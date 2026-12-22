@@ -52,6 +52,7 @@ embedded-lora = ["localrsi-inference/embedded-lora"]
 postgres-store = ["localrsi-swarm/postgres-store"]
 
 [dev-dependencies]
+sqlx = { workspace = true, features = ["sqlite-bundled"] }
 tempfile = { workspace = true }
 
 [lints]

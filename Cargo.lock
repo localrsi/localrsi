@@ -4556,6 +4556,7 @@ dependencies = [
  "serde-saphyr 3.1.0",
  "serde_json",
  "sha2 0.11.3",
+ "sqlx",
  "tempfile",
  "tokio",
  "tokio-util",
