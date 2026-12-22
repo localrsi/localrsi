@@ -1,0 +1,86 @@
+# LoRA recipe research (09, section B.4). Contract only: plugs into workers/rlvr-mlx and
+# workers/rlvr-cuda in v0.2. No training code reads sealed_vault (D-1).
+schema_version: 1
+name: lora-research
+version: 0.2.0
+status: contract
+summary: "Quality-diversity search over LoRA adapter recipes (rank, targets, method, learning rate, data mix) trained by the RLVR workers and scored only by deterministic verifiers on the inner holdout and synthetic tasks."
+spec: "docs/sdlc/09-RESEARCH-TEMPLATES-AND-KERNEL.md#b4-lora-research"
+requirements: [FR-061, FR-074, FR-097, FR-101]
+
+genome:
+  schema_version: 1
+  fields:
+    lora.rank: {type: int, min: 1, max: 256, log: true, default: 16}
+    lora.alpha: {type: float, min: 1, max: 512, default: 32}
+    lora.dropout: {type: float, min: 0, max: 0.3, default: 0.05}
+    lora.targets: {type: enum_list, values: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj], min_items: 1, max_items: 7, default: [q_proj, v_proj]}
+    train.method: {type: enum, values: [sft, dpo, grpo, dr_grpo], default: dr_grpo}
+    train.lr: {type: float, min: 1e-6, max: 1e-3, log: true, default: 1e-4}
+    train.group_size: {type: int, min: 2, max: 64, default: 8}
+    train.kl_beta_init: {type: float, min: 0, max: 0.5, default: 0.04, note: "starting value; the core's KL controller sets beta per step (TrainStep.kl_beta)"}
+    data.mix: {type: weights, min_keys: 2, max_keys: 16, default: {synthetic: 0.2, real: 0.8}}
+  constraints:
+    - {id: LG-01, rule: "data.mix synthetic share >= 0.2 (05 section 9.6)"}
+    - {id: LG-02, rule: "the GRPO loss is our own; mlx-tune never receives loss_type or beta (05 TR-32)"}
+    - {id: LG-03, rule: "adapter fits the probe tier's memory ceiling (05 section 13)"}
+  archetypes:
+    - {name: recipe_scout, role: proposer, share: 0.40}
+    - {name: recipe_engineer, role: mutator, share: 0.45}
+    - {name: reward_auditor, role: auditor, share: 0.15, actions: [reward_audit, propose_check]}
+
+action_lane:
+  executor: rlvr
+  sidecar: workers/rlvr-mlx
+  ops: [preflight, train, train_step, score_tokens]
+  eta: 3
+  rungs:
+    - {rung: 0, steps: 50}
+    - {rung: 1, steps: 300}
+    - {rung: 2, steps: 1500}
+  concurrency: {agents: 64, lanes: 16, workers: 1}
+
+descriptor:
+  axes:
+    - {name: rank_bucket, kind: int_bucket, buckets: 9, from: "floor(log2(lora.rank))"}
+    - {name: target_family, kind: enum, values: [attention, mlp, all]}
+    - {name: method, kind: enum, values: [sft, dpo, grpo, dr_grpo]}
+  novelty:
+    hash: sha256
+    exact: "sha256(len-prefixed 'localrsi.lora.genome.v1', canonical JSON)"
+    coarse_bits: 32
+    sketch_bits: 64
+    near_hamming: 3
+    scan_cap: 256
+    budget_us: 50
+
+verifier:
+  split: {kind: entity_hash, unit: database or task id, inner_folds: 4}
+  partitions:
+    - {name: fit, share: 45, holder: agents}
+    - {name: inner_holdout, share: 15, holder: reward}
+    - {name: sealed_vault, share: 40, holder: vault_gate}
+  hard_gates:
+    - {id: LE-01, class: integrity, check: "training run records zero Vault reads (D-1, FR-074)"}
+    - {id: LE-02, class: integrity, check: "reward audit every 50 steps finds no false claim with q > 0 (05 RW-09)"}
+    - {id: LE-03, class: failure, check: "finite loss and reward (05 RW-11)"}
+    - {id: LE-04, class: failure, check: "no swap or Metal timeout; memory within the tier ceiling"}
+  reward:
+    form: multiplicative
+    partition: inner_holdout
+    formula: "R = r_task * r_stability; task reward is the 05 section 9 composite on held-out tasks"
+    components:
+      - {name: r_task, range: [0, 1], definition: "clamp((R_adapter - R_base) / 0.10, 0, 1) on inner-holdout and synthetic tasks"}
+      - {name: r_stability, range: [0.5, 1], definition: "1 if KL to base stays under target, else 0.5"}
+    penalties: {integrity: -0.2, failure: -0.1}
+  multiplicity:
+    method: bh
+    alpha: 0.05
+    screen_cap: 64
+    look_spending: "alpha / 2^k"
+    confirm_test: "paired bootstrap of task reward over Vault databases, adapter vs base"
+
+receipts:
+  schema_version: 1
+  fields: [run_id, template, template_version, seed, dataset_hash, split_hash, code_hash, genome_hash,
+           isolation_level, base_model_hash, adapter_hash, vault_reads, steps, reward]

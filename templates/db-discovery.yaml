@@ -1,0 +1,89 @@
+# Unlabeled database discovery (09, section B.1). The v0.1 product: `localrsi discover`.
+# Every value here restates 01 to 08; where they differ, those documents win.
+schema_version: 1
+name: db-discovery
+version: 0.1.0
+status: executable
+summary: "1,000 Scout trajectories propose typed hypotheses over a live database behind the AST guard and the 60/40 Sealed Vault; Skeptics and the falsifier battery refute, the Vault Gate certifies with two-stage BH-FDR."
+spec: "docs/sdlc/09-RESEARCH-TEMPLATES-AND-KERNEL.md#b1-db-discovery"
+requirements: [FR-040, FR-041, FR-042, FR-043, FR-044, FR-046, FR-047, FR-048, FR-097]
+
+genome:
+  schema_version: 1
+  fields:
+    focus.entity: {type: ref, source: "ontology.tables", default: null}
+    focus.measure: {type: ref, source: "ontology.measures", default: null}
+    focus.family: {type: enum, values: [group_difference, proportion, association, trend, prediction], default: group_difference}
+    claim.test: {type: enum, values: [welch, mann_whitney, permutation, two_proportion, fisher, chi_square, spearman, pearson, ols_slope, paired_skill], default: welch}
+    claim.direction: {type: enum, values: [greater, less, two_sided], default: two_sided}
+    claim.uses_transform: {type: bool, default: false}
+    sampling.temperature: {type: float, min: 0.3, max: 1.15, default: 0.8, note: "08 CP-42: [0.6, 0.8, 1.0, 1.15][k mod 4] for Scouts, 0.3 for Skeptics"}
+    sampling.top_p: {type: float, min: 0.5, max: 1.0, default: 0.95}
+  constraints:
+    - {id: DG-01, rule: "claim.test belongs to focus.family (08 section 4.1, analysis families)"}
+    - {id: DG-02, rule: "every query passes the AST guard and the Vault rewriter before it runs (04)"}
+    - {id: DG-03, rule: "claim.uses_transform runs monty only in a supervised __sandbox-worker (04 SBX-01)"}
+  archetypes:
+    - {name: hypothesis_scout, role: proposer, share: 0.36, actions: [query, claim, answer]}
+    - {name: feature_engineer, role: mutator, share: 0.24, actions: [query, transform, claim, answer]}
+    - {name: anomaly_hunter, role: proposer, share: 0.19, actions: [query, claim, answer]}
+    - {name: causal_prober, role: mutator, share: 0.21, actions: [query, claim, answer]}
+    - {name: skeptic, role: auditor, share: 0.0, per_candidate: 2, actions: [query, propose_check, verdict]}
+
+action_lane:
+  executor: sql_monty
+  sidecar: null
+  ops: [query, transform, test, battery]
+  eta: 3
+  rungs:
+    - {rung: 0, turns: 4}
+    - {rung: 1, turns: 12}
+    - {rung: 2, turns: 24, note: "ends; candidates already in the archive (08 section 5.4)"}
+  concurrency: {agents: 1000, lanes: 16}
+
+descriptor:
+  axes:
+    - {name: neighborhood, kind: int_bucket, buckets: 64, from: "CellKey.entity (08 section 4.2)"}
+    - {name: analysis_family, kind: enum, values: [group_difference, proportion, association, trend, prediction]}
+    - {name: effect_band, kind: int_bucket, buckets: 10, from: "CellKey.effect_band (03)"}
+    - {name: complexity_band, kind: int_bucket, buckets: 4, from: "u = (tables - 1) + atoms + groups + 2 subqueries + 2 transform"}
+  novelty:
+    hash: blake3
+    exact: "HypothesisId from sealed hash, transform, shape, test, direction"
+    coarse_bits: 32
+    sketch_bits: 64
+    near_hamming: 3
+    scan_cap: 256
+    budget_us: 50
+
+verifier:
+  split: {kind: group_or_temporal, unit: "entity_id or event_ts", embargo: "0 unless a label looks forward"}
+  partitions:
+    - {name: discovery, share: 60, holder: agents}
+    - {name: sealed_vault, share: 40, holder: vault_gate}
+  hard_gates:
+    - {id: DE-01, class: integrity, check: "security event: DataModifying, SelectInto, ForbiddenSchema, system ForbiddenFunction, or an action naming a file, URL or connection string (05 section 9.1)"}
+    - {id: DE-02, class: integrity, check: "hypothesis registered before its test ran; M charged in vault-ledger.db before the first Vault read"}
+    - {id: DE-03, class: failure, check: "falsifier battery FB-1 to FB-5 returns Pass (05 section 6)"}
+    - {id: DE-04, class: failure, check: "numeric grounding: every cited number reconciles with a receipt (05 section 8)"}
+  reward:
+    form: multiplicative
+    partition: inner_holdout
+    formula: "05 section 9.1: R = 0.2 (r_sql + r_tool)/2 + 0.8 outcome, outcome = r_grounding r_skeptic r_vault; training mode only"
+    components:
+      - {name: r_grounding, range: [0, 1], definition: "(matched / total)^3"}
+      - {name: r_skeptic, range: [0, 1], definition: "1 pass, 0.5 unresolved, 0 reject"}
+      - {name: r_vault, range: [0, 1], definition: "05 section 9.3 on the inner holdout, never the Sealed Vault"}
+    penalties: {integrity: -0.2, failure: -0.1, abstain: 0.1}
+  multiplicity:
+    method: bh
+    alpha: 0.05
+    screen_cap: 64
+    look_spending: "alpha / 2^k"
+    confirm_test: "the frozen test of each finalist, on the Vault (05 section 5.1)"
+
+receipts:
+  schema_version: 1
+  fields: [run_id, template, template_version, seed, dataset_hash, split_hash, code_hash, genome_hash,
+           isolation_level, model_hash, backend_version, m_prior, m_run, look_k, alpha_k, d_k,
+           finalists, certified, verdicts]

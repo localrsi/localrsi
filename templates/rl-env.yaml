@@ -1,0 +1,85 @@
+# Reinforcement-learning environment research (09, section B.5). Contract only for v0.2: the
+# environment runner sidecar does not exist yet, so `sidecar` is null.
+schema_version: 1
+name: rl-env
+version: 0.2.0
+status: contract
+summary: "Quality-diversity search over policy-training recipes for deterministic, seeded environments; levels are split by seed hash so the sealed 40% of seeds is played once, by frozen finalists, at the Vault Gate."
+spec: "docs/sdlc/09-RESEARCH-TEMPLATES-AND-KERNEL.md#b5-rl-env"
+requirements: [FR-097, FR-102]
+
+genome:
+  schema_version: 1
+  fields:
+    env.id: {type: ref, source: "registered environment", default: null}
+    rl.algorithm: {type: enum, values: [ppo, grpo, dr_grpo], default: ppo}
+    rl.lr: {type: float, min: 1e-6, max: 1e-2, log: true, default: 3e-4}
+    rl.gamma: {type: float, min: 0.9, max: 0.9999, default: 0.99}
+    rl.gae_lambda: {type: float, min: 0.8, max: 1.0, default: 0.95}
+    rl.clip: {type: float, min: 0.05, max: 0.4, default: 0.2}
+    rl.entropy_coef: {type: float, min: 0, max: 0.05, default: 0.01}
+    rl.rollout_len: {type: int, min: 16, max: 4096, log: true, default: 256}
+    policy.hidden: {type: int, min: 16, max: 1024, log: true, default: 64}
+  constraints:
+    - {id: RG-01, rule: "the environment is deterministic given (env.id, level seed, action sequence)"}
+    - {id: RG-02, rule: "the reward is computed by the environment's own code, never by a model"}
+  archetypes:
+    - {name: recipe_scout, role: proposer, share: 0.40}
+    - {name: recipe_engineer, role: mutator, share: 0.45}
+    - {name: exploit_auditor, role: auditor, share: 0.15, actions: [replay_episode, propose_check]}
+
+action_lane:
+  executor: rl_env
+  sidecar: null
+  ops: [preflight, train_rung, evaluate_sealed]
+  eta: 3
+  rungs:
+    - {rung: 0, env_steps: 50000}
+    - {rung: 1, env_steps: 500000}
+    - {rung: 2, env_steps: 2000000}
+  concurrency: {agents: 256, lanes: 16, workers: 4}
+
+descriptor:
+  axes:
+    - {name: algorithm, kind: enum, values: [ppo, grpo, dr_grpo]}
+    - {name: horizon_bucket, kind: int_bucket, buckets: 9, from: "floor(log2(rl.rollout_len)) - 4"}
+    - {name: size_bucket, kind: int_bucket, buckets: 7, from: "floor(log2(policy.hidden)) - 4"}
+  novelty:
+    hash: sha256
+    exact: "sha256(len-prefixed 'localrsi.rlenv.genome.v1', canonical JSON)"
+    coarse_bits: 32
+    sketch_bits: 64
+    near_hamming: 3
+    scan_cap: 256
+    budget_us: 50
+
+verifier:
+  split: {kind: seed_hash, unit: level seed, inner_folds: 4}
+  partitions:
+    - {name: fit, share: 45, holder: agents}
+    - {name: inner_holdout, share: 15, holder: reward}
+    - {name: sealed_vault, share: 40, holder: vault_gate}
+  hard_gates:
+    - {id: RE-01, class: integrity, check: "environment code hash equals the locked hash"}
+    - {id: RE-02, class: integrity, check: "replay of a sampled episode reproduces its return exactly"}
+    - {id: RE-03, class: failure, check: "finite losses and returns"}
+    - {id: RE-04, class: failure, check: "env steps used <= rung budget"}
+  reward:
+    form: multiplicative
+    partition: inner_holdout
+    formula: "R = r_return * r_budget"
+    components:
+      - {name: r_return, range: [0, 1], definition: "clamp((mean return - baseline) / (target - baseline), 0, 1) on inner-holdout seeds"}
+      - {name: r_budget, range: [0.5, 1], definition: "1 within 0.8 of the rung, linear to 0.5 at the rung"}
+    penalties: {integrity: -0.2, failure: -0.1}
+  multiplicity:
+    method: bh
+    alpha: 0.05
+    screen_cap: 64
+    look_spending: "alpha / 2^k"
+    confirm_test: "paired bootstrap over sealed level seeds vs baseline recipe"
+
+receipts:
+  schema_version: 1
+  fields: [run_id, template, template_version, seed, dataset_hash, split_hash, code_hash, genome_hash,
+           isolation_level, env_hash, env_steps, mean_return, reward]

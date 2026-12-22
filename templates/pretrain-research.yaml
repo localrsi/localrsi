@@ -1,0 +1,111 @@
+# Proxy pretraining recipe research (09, section B.3). Executable in v0.1 through
+# workers/pretrain-runner. Field names, ranges and defaults equal genome.py exactly (PR-01).
+schema_version: 1
+name: pretrain-research
+version: 0.1.0
+status: executable
+summary: "1,000-agent quality-diversity search over byte-level proxy LM recipes: architecture, optimizer, schedule and data mix, ranked on InnerHoldout BPB over fixed wall-clock ASHA rungs and confirmed once on a hash-locked sealed eval corpus."
+spec: "docs/sdlc/09-RESEARCH-TEMPLATES-AND-KERNEL.md#b3-pretrain-research"
+requirements: [FR-097, FR-099, FR-100, NFR-041, NFR-042, NFR-043]
+
+genome:
+  schema_version: 1
+  fields:
+    arch.n_layer: {type: int, min: 1, max: 48, default: 4}
+    arch.d_model: {type: int, min: 16, max: 4096, default: 128}
+    arch.n_head: {type: int, min: 1, max: 64, default: 4}
+    arch.n_kv_head: {type: int, min: 1, max: 64, default: 4}
+    arch.qk_norm: {type: bool, default: true}
+    arch.rope_theta: {type: float, min: 100, max: 10000000, log: true, default: 10000}
+    arch.mlp_ratio: {type: float, min: 1, max: 8, default: 4.0}
+    arch.activation: {type: enum, values: [gelu, relu, relu2, silu, swiglu], default: gelu}
+    arch.weight_tying: {type: bool, default: true}
+    arch.seq_len: {type: int, min: 16, max: 8192, default: 64}
+    optim.name: {type: enum, values: [adamw, muon], default: adamw}
+    optim.lr: {type: float, min: 1e-5, max: 1e-1, log: true, default: 3e-3}
+    optim.beta1: {type: float, min: 0.5, max: 0.999, default: 0.9}
+    optim.beta2: {type: float, min: 0.8, max: 0.9999, default: 0.95}
+    optim.eps: {type: float, min: 1e-10, max: 1e-6, log: true, default: 1e-8}
+    optim.weight_decay: {type: float, min: 0, max: 0.5, default: 0.1}
+    optim.grad_clip: {type: float, min: 0, max: 10, default: 1.0, note: "0 disables clipping"}
+    optim.muon_momentum: {type: float, min: 0.5, max: 0.99, default: 0.95}
+    optim.muon_ns_steps: {type: int, min: 1, max: 10, default: 5}
+    schedule.name: {type: enum, values: [cosine, wsd, linear, constant], default: cosine}
+    schedule.warmup_frac: {type: float, min: 0, max: 0.5, default: 0.05}
+    schedule.wsd_decay_frac: {type: float, min: 0, max: 0.9, default: 0.2}
+    schedule.min_lr_ratio: {type: float, min: 0, max: 1, default: 0.1}
+    data.batch_size: {type: int, min: 1, max: 1024, default: 16}
+    data.curriculum: {type: weights, min_keys: 1, max_keys: 32, default: {default: 1.0}, note: "normalized to sum 1, rounded to 6 decimals in canonical form"}
+  constraints:
+    - {id: PG-01, rule: "arch.n_head % arch.n_kv_head == 0"}
+    - {id: PG-02, rule: "arch.d_model % arch.n_head == 0"}
+    - {id: PG-03, rule: "(arch.d_model / arch.n_head) % 2 == 0, so RoPE can rotate pairs"}
+    - {id: PG-04, rule: "schedule.warmup_frac + schedule.wsd_decay_frac <= 1"}
+    - {id: PG-05, rule: "unknown keys are rejected; the seed is not part of the genome"}
+  archetypes:
+    - {name: recipe_scout, role: proposer, share: 0.40, actions: [propose_genome]}
+    - {name: recipe_engineer, role: mutator, share: 0.45, actions: [mutate_genome, crossover_genome]}
+    - {name: eval_auditor, role: auditor, share: 0.15, actions: [audit_corpus, audit_curve, propose_check]}
+
+action_lane:
+  executor: pretrain_runner
+  sidecar: workers/pretrain-runner
+  ops: [preflight, fingerprint, audit_corpus, train_rung, evaluate_sealed]
+  eta: 3
+  rungs:
+    - {rung: 0, wall_seconds: 30, wall_seconds_cloud: 120, step_seconds_max: 2.0}
+    - {rung: 1, wall_seconds: 300, wall_seconds_cloud: 300, step_seconds_max: 5.0}
+    - {rung: 2, wall_seconds: 1200, wall_seconds_cloud: 1200, step_seconds_max: 10.0}
+  concurrency: {agents: 1000, lanes: 16, workers: 4}
+
+descriptor:
+  axes:
+    - {name: param_bucket, kind: int_bucket, buckets: 41, from: "floor(log2(non-embedding params)), clamped 0..40"}
+    - {name: arch_family, kind: family, from: "<mha|gqa|mqa>.<activation>[.qkn]"}
+    - {name: optim_family, kind: family, from: "<optim.name>.<schedule.name>"}
+    - {name: throughput_bucket, kind: int_bucket, buckets: 64, from: "floor(log2(6 * N_total + 12 * n_layer * seq_len * d_model))"}
+  novelty:
+    hash: sha256
+    exact: "sha256(len-prefixed 'localrsi.pretrain.genome.v1', canonical JSON)"
+    coarse_bits: 32
+    sketch_bits: 64
+    near_hamming: 3
+    scan_cap: 256
+    budget_us: 50
+
+verifier:
+  split: {kind: document_hash, unit: doc_id, inner_folds: 4}
+  partitions:
+    - {name: fit, share: 45, holder: agents}
+    - {name: inner_holdout, share: 15, holder: reward}
+    - {name: sealed_vault, share: 40, holder: vault_gate}
+  hard_gates:
+    - {id: PE-01, class: integrity, check: "presented eval bytes hash to the corpus lock"}
+    - {id: PE-02, class: integrity, check: "no exact duplicate document and no shared byte span >= 2n-1 (n = 50) between train and eval, tolerance 0"}
+    - {id: PE-03, class: integrity, check: "scored bytes equal corpus bytes; every log-prob finite and <= 0"}
+    - {id: PE-04, class: integrity, check: "reported steps, tokens and time agree with the runner's own measurements"}
+    - {id: PE-05, class: failure, check: "every train loss finite; final loss <= 1.5 x initial loss"}
+    - {id: PE-06, class: failure, check: "peak memory <= memory ceiling (no OOM)"}
+    - {id: PE-07, class: failure, check: "wall time <= rung budget x 1.05"}
+    - {id: PE-08, class: failure, check: "max step time <= step_seconds_max"}
+  reward:
+    form: multiplicative
+    partition: inner_holdout
+    formula: "R = r_bpb * r_mem * r_time; -0.2 on any integrity gate; -0.1 on any failure gate"
+    components:
+      - {name: r_bpb, range: [0, 1], definition: "clamp(((bpb_ref - bpb) / bpb_ref) / 0.05, 0, 1)"}
+      - {name: r_mem, range: [0.5, 1], definition: "1 if peak <= 0.8 ceiling, else linear to 0.5 at the ceiling"}
+      - {name: r_time, range: [0.5, 1], definition: "same shape on median step time vs step_seconds_max"}
+    penalties: {integrity: -0.2, failure: -0.1}
+  multiplicity:
+    method: bh
+    alpha: 0.05
+    screen_cap: 64
+    look_spending: "alpha / 2^k"
+    confirm_test: "one-sided paired bootstrap over sealed chunks vs baseline recipe, 10,000 replicates"
+
+receipts:
+  schema_version: 1
+  fields: [run_id, template, template_version, seed, dataset_hash, split_hash, corpus_lock, code_hash,
+           genome_hash, isolation_level, backend, backend_version, hardware, rung, steps, tokens_seen,
+           wall_seconds, max_step_seconds, peak_memory_bytes, inner_bpb, verdict, reward]
