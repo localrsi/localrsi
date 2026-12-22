@@ -1,0 +1,557 @@
+//! One model call: build the prompt, read the stream, decide what the agent asked for (spec
+//! `08`, sections 2.3 and 3.7).
+
+use std::{sync::Arc, time::Duration};
+
+use futures_util::StreamExt;
+use localrsi_types::{
+    data::QueryFingerprint,
+    error::{Classify, DataError, ErrorClass, InferenceError},
+    id::{AgentId, ContentHash, HypothesisId, RunId, StepId},
+    inference::{
+        CompletionChunk, CompletionRequest, CompletionStream, PlacementHint, SamplingParams,
+        TokenUsage,
+    },
+    num::FiniteF64,
+    schema,
+    verify::{Claim, FalsifierKind},
+};
+use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    action::{self, Action},
+    brief::SkepticBrief,
+    engine::{Engines, Failed, millis_since},
+    pool::Priority,
+    prompt::{Prompt, Spoken},
+};
+use crate::{
+    core::{
+        arena::{AgentSlot, Archetype},
+        event::{ClaimFacts, ControlEvent, Fault, Method, TurnKey, TurnOutcome, TurnResult, Usage},
+        note::Note,
+    },
+    search::{blackboard::DiscoveryWitness, island::UNNAMED},
+    store::{access::Packed, control::Side},
+};
+
+/// No action is longer (FR-034).
+const OUTPUT_BYTES: usize = 32 * 1_024;
+/// What the agent sees again of an output that was too long.
+const SHOWN_BYTES: usize = 1_024;
+/// Section 8.3: between two tokens.
+const GAP: Duration = Duration::from_secs(10);
+/// The estimate of the reducer (section 3.4).
+const BYTES_PER_TOKEN: u32 = 3;
+
+/// Everything about the agent that a turn needs. Copied from the slot when the turn is released,
+/// so the task holds no reference to the state.
+#[derive(Debug, Clone)]
+pub(crate) struct TurnJob {
+    pub(crate) key: TurnKey,
+    pub(crate) route: u8,
+    pub(crate) step: StepId,
+    agent: AgentId,
+    archetype: Archetype,
+    island: u8,
+    head: ContentHash,
+    compacted_at: u16,
+    prompt_tokens: u32,
+    temperature_milli: u16,
+    top_p_milli: u16,
+    prefix: [u64; 4],
+    warm: bool,
+}
+
+impl TurnJob {
+    pub(crate) fn new(key: TurnKey, slot: &AgentSlot) -> Self {
+        Self {
+            key,
+            route: slot.backend,
+            step: slot.step_id,
+            agent: slot.agent_id,
+            archetype: slot.archetype,
+            island: slot.island,
+            head: slot.transcript_head,
+            compacted_at: slot.compacted_at,
+            prompt_tokens: slot.prompt_tokens,
+            temperature_milli: slot.temperature_milli,
+            top_p_milli: slot.top_p_milli,
+            prefix: slot.prefix,
+            warm: slot.has(crate::core::arena::flag::WARM),
+        }
+    }
+}
+
+pub(crate) type Completion = (TurnOutcome, Box<Side>);
+
+/// Runs until the outcome is known. A cancelled call drops its stream, which frees the lane of
+/// the server by contract.
+pub(crate) async fn run(
+    engines: &Arc<Engines>,
+    job: &TurnJob,
+    cancel: &CancellationToken,
+    started: impl FnOnce(ControlEvent),
+) -> Completion {
+    let none = |outcome| (outcome, Box::default());
+    let Some(served) = engines.served.get(usize::from(job.route)) else {
+        return none(TurnOutcome::failed(
+            ErrorClass::Permanent,
+            Fault::Refused,
+            Usage::default(),
+        ));
+    };
+    let start = Instant::now();
+    let (whole, first) = served.patience();
+    let request = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return none(TurnOutcome::cancelled(Usage::default(), 0)),
+        request = build(engines, job, whole) => request,
+    };
+    let request = match request {
+        Ok(request) => request,
+        Err(failed) => {
+            return none(TurnOutcome::failed(
+                failed.class,
+                Fault::Request,
+                Usage::default(),
+            ));
+        }
+    };
+    let mut heard = Heard::default();
+    let deadline = start + Duration::from_millis(whole);
+    let ended = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Broken::Cancelled),
+        ended = timeout_at(deadline, listen(served, request, Duration::from_millis(first), &mut heard, || {
+            started(ControlEvent::TurnStarted { key: job.key });
+        })) => ended.unwrap_or(Err(Broken::Failed(ErrorClass::Transient, Fault::Deadline, 0))),
+    };
+    let usage = heard.usage(job.prompt_tokens);
+    let price = engines.header.routes.get(usize::from(job.route));
+    let spend = price.map_or(0, |route| {
+        route.price(u64::from(usage.prompt), u64::from(usage.completion))
+    });
+    match ended {
+        Err(Broken::Cancelled) => none(TurnOutcome::cancelled(usage, spend)),
+        Err(Broken::Failed(class, fault, retry_after_ms)) => {
+            let result = TurnResult::Error {
+                class,
+                fault,
+                retry_after_ms,
+            };
+            none(TurnOutcome {
+                spend,
+                result,
+                ..TurnOutcome::failed(class, fault, usage)
+            })
+        }
+        Ok(()) => {
+            served.took(heard.first_ms, u64::from(millis_since(start)));
+            conclude(engines, job, heard, usage, spend).await
+        }
+    }
+}
+
+enum Broken {
+    Cancelled,
+    Failed(ErrorClass, Fault, u32),
+}
+
+/// What has arrived of the stream.
+#[derive(Default)]
+struct Heard {
+    text: String,
+    too_long: bool,
+    sent: bool,
+    first_ms: u64,
+    usage: Option<TokenUsage>,
+}
+
+impl Heard {
+    /// Without a report of the server, an estimate.
+    fn usage(&self, prompt_tokens: u32) -> Usage {
+        match self.usage {
+            Some(usage) if usage.prompt_tokens > 0 => Usage {
+                prompt: usage.prompt_tokens,
+                cached: usage.cached_prompt_tokens.min(usage.prompt_tokens),
+                completion: usage.completion_tokens,
+            },
+            _ if self.sent => Usage {
+                prompt: prompt_tokens,
+                cached: 0,
+                completion: self.text.len() as u32 / BYTES_PER_TOKEN,
+            },
+            _ => Usage::default(),
+        }
+    }
+
+    fn hear(&mut self, text: &str) {
+        let room = OUTPUT_BYTES.saturating_sub(self.text.len());
+        if text.len() > room {
+            self.too_long = true;
+        }
+        let cut = (0..=text.len().min(room))
+            .rev()
+            .find(|at| text.is_char_boundary(*at))
+            .unwrap_or(0);
+        self.text.push_str(&text[..cut]);
+    }
+}
+
+async fn listen(
+    served: &super::engine::Served,
+    request: CompletionRequest,
+    first: Duration,
+    heard: &mut Heard,
+    started: impl FnOnce(),
+) -> Result<(), Broken> {
+    let failed = |error: &InferenceError| {
+        let (fault, wait) = fault(error);
+        Broken::Failed(error.class(), fault, wait)
+    };
+    let stalled = || Broken::Failed(ErrorClass::Transient, Fault::Stall, 0);
+    heard.sent = true;
+    let start = Instant::now();
+    let mut stream: CompletionStream = match timeout(first, served.backend.complete(request)).await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(error)) => return Err(failed(&error)),
+        Err(_) => return Err(stalled()),
+    };
+    let mut started = Some(started);
+    loop {
+        // The wait for the first token began with the request.
+        let patience = if started.is_some() {
+            first.saturating_sub(start.elapsed())
+        } else {
+            GAP
+        };
+        let chunk = match timeout(patience, stream.next()).await {
+            Err(_) => return Err(stalled()),
+            Ok(None) => return Err(Broken::Failed(ErrorClass::Transient, Fault::Stream, 0)),
+            Ok(Some(Err(error))) => return Err(failed(&error)),
+            Ok(Some(Ok(chunk))) => chunk,
+        };
+        if let Some(started) = started.take() {
+            heard.first_ms = u64::from(millis_since(start));
+            started();
+        }
+        match chunk {
+            CompletionChunk::Text { delta } => heard.hear(delta.get()),
+            // Servers with their own tool syntax. The arguments are the action.
+            CompletionChunk::ToolCall { arguments_json, .. } => heard.hear(arguments_json.get()),
+            CompletionChunk::Tokens { .. } => {}
+            CompletionChunk::Finished { usage, .. } => {
+                heard.usage = Some(usage);
+                return Ok(());
+            }
+        }
+        if heard.too_long {
+            // Dropping the stream stops the server.
+            return Ok(());
+        }
+    }
+}
+
+/// Section 8.3.
+fn fault(error: &InferenceError) -> (Fault, u32) {
+    let wait = |ms: &u64| u32::try_from(*ms).unwrap_or(u32::MAX);
+    match error {
+        InferenceError::Connect(_) => (Fault::Connect, 0),
+        InferenceError::Saturated { retry_after_ms } => (Fault::RateLimited, wait(retry_after_ms)),
+        InferenceError::Http { status: 429, .. } => (Fault::RateLimited, 0),
+        InferenceError::Http { status: 507, .. } => (Fault::OutOfMemory, 0),
+        InferenceError::Http { status: 500.., .. } => (Fault::Server, 0),
+        InferenceError::Http {
+            status: 400 | 401 | 403 | 404,
+            ..
+        }
+        | InferenceError::EgressDenied { .. }
+        | InferenceError::Unsupported { .. }
+        | InferenceError::NotImplemented(_) => (Fault::Refused, 0),
+        InferenceError::Http { .. }
+        | InferenceError::ContextOverflow { .. }
+        | InferenceError::Adapter { .. } => (Fault::Request, 0),
+        InferenceError::Protocol { .. } => (Fault::Stream, 0),
+        InferenceError::Deadline => (Fault::Deadline, 0),
+    }
+}
+
+async fn build(
+    engines: &Arc<Engines>,
+    job: &TurnJob,
+    deadline_ms: u64,
+) -> Result<CompletionRequest, Failed> {
+    let blobs = engines
+        .hydrate(job.agent, job.head)
+        .await
+        .map_err(|error| Failed::from(&error))?;
+    let brief = match (job.archetype, blobs.first()) {
+        (Archetype::Skeptic, Some(first)) => Some(brief(engines, first).await?),
+        _ => None,
+    };
+    let served = &engines.served[usize::from(job.route)];
+    let model = served.backend.descriptor();
+    let max_tokens = engines.header.routes[usize::from(job.route)].max_output;
+    let number = |milli: u16| {
+        FiniteF64::new(f64::from(milli) / 1_000.0)
+            .map_err(|_| Failed::new(ErrorClass::Permanent, Default::default()))
+    };
+    let sampling = SamplingParams {
+        temperature: number(job.temperature_milli)?,
+        top_p: number(job.top_p_milli)?,
+        max_tokens,
+        stop: Vec::new(),
+        seed: Some(
+            job.step
+                .0
+                .iter()
+                .take(8)
+                .fold(0, |seed, byte| seed << 8 | u64::from(*byte)),
+        ),
+    };
+    let shared = Arc::clone(engines);
+    let (agent, archetype, island, compacted_at) =
+        (job.agent, job.archetype, job.island, job.compacted_at);
+    let priority = if archetype == Archetype::Skeptic {
+        Priority::Skeptic
+    } else {
+        Priority::Usual
+    };
+    let messages = engines
+        .compute(priority, move || {
+            let prompt = Prompt {
+                levels: &shared.levels,
+                space: &shared.header.space,
+                nonce_key: shared.header.nonce_key,
+                agent,
+                archetype,
+                island,
+                compacted_at,
+                brief,
+            };
+            prompt.render(&blobs, &*shared.redactor)
+        })
+        .await?
+        .map_err(|error| Failed::from(&error))?;
+    Ok(CompletionRequest {
+        schema_version: schema::COMPLETION_REQUEST,
+        step_id: job.step,
+        model: model.backend_model.clone(),
+        messages,
+        sampling,
+        json_schema: model
+            .capabilities
+            .constrained_json
+            .then(|| action::json_schema(archetype)),
+        token_logprobs: false,
+        adapter: served.adapter.clone(),
+        deadline_ms,
+        hint: Some(PlacementHint {
+            affinity: agent,
+            prefix: job.prefix,
+            warm: job.warm,
+        }),
+    })
+}
+
+/// The text of a Skeptic's first message, made of typed fields of the store (section 6.2). The
+/// words of the Scout are read here and not passed on: `SkepticBrief` has no input for them.
+async fn brief(engines: &Arc<Engines>, first: &Packed) -> Result<String, Failed> {
+    let stored = |error| Failed::from(&error);
+    let bytes = first.unpack().map_err(stored)?;
+    let Ok(Note::Brief { hypothesis, focus }) = serde_json::from_slice(&bytes) else {
+        return Err(Failed::new(ErrorClass::Permanent, Default::default()));
+    };
+    let claim = engines.store.claim(hypothesis).await.map_err(stored)?;
+    let (result, _, report) = engines.store.evidence(hypothesis).await.map_err(stored)?;
+    let request = engines.request(&claim.measurement.sql);
+    let fingerprint = engines
+        .discovery
+        .fingerprint(&request)
+        .await
+        .map_err(|error| Failed::from(&error))?;
+    let brief = SkepticBrief::new(
+        &DiscoveryWitness::lent_by_search(engines),
+        &claim.lineage,
+        &claim.test,
+        claim.direction,
+        &claim.min_effect,
+        &fingerprint,
+        claim.measurement.transform.as_ref(),
+        &result,
+        &report,
+        engines.discovery.schema(),
+        engines.discovery.ontology(),
+        focus.map(|index| FalsifierKind::ALL[usize::from(index) % FalsifierKind::ALL.len()]),
+    );
+    let text = brief.and_then(|brief| brief.render());
+    text.map_err(|_| Failed::new(ErrorClass::Permanent, Default::default()))
+}
+
+/// Reads the action, and for a claim the identity of what it measures.
+async fn conclude(
+    engines: &Arc<Engines>,
+    job: &TurnJob,
+    heard: Heard,
+    usage: Usage,
+    spend: u64,
+) -> Completion {
+    let (result, claim) = if heard.too_long {
+        (
+            TurnResult::Invalid {
+                security: false,
+                cause: None,
+            },
+            None,
+        )
+    } else {
+        decide(engines, job, &heard.text).await
+    };
+    let mut text = heard.text;
+    if heard.too_long {
+        text.truncate(
+            (0..=SHOWN_BYTES)
+                .rev()
+                .find(|at| text.is_char_boundary(*at))
+                .unwrap_or(0),
+        );
+        text.push_str("...");
+    }
+    let shared = Arc::clone(engines);
+    let packed = engines
+        .compute(Priority::Usual, move || {
+            Spoken::Assistant {
+                text: localrsi_types::redact::Redacted::text(&*shared.redactor, &text).into_inner(),
+            }
+            .pack()
+        })
+        .await;
+    let Ok(Ok(blob)) = packed else {
+        let failed = TurnOutcome::failed(ErrorClass::Permanent, Fault::Request, usage);
+        return (TurnOutcome { spend, ..failed }, Box::default());
+    };
+    engines.keep_warm(&blob);
+    let outcome = TurnOutcome {
+        usage,
+        spend,
+        output: blob.hash,
+        output_bytes: blob.raw_bytes as u32,
+        result,
+    };
+    (
+        outcome,
+        Box::new(Side {
+            blobs: vec![blob],
+            claim,
+            ..Side::default()
+        }),
+    )
+}
+
+async fn decide(engines: &Arc<Engines>, job: &TurnJob, text: &str) -> (TurnResult, Option<Claim>) {
+    let invalid = |cause, security| (TurnResult::Invalid { security, cause }, None);
+    let seed = engines.header.seed;
+    let schema = engines.discovery.schema();
+    match action::parse(text, job.archetype, seed, schema, &*engines.redactor) {
+        Err(_) => invalid(None, false),
+        Ok(Action::Query { .. }) => (TurnResult::Query, None),
+        Ok(Action::Transform { .. }) => (TurnResult::Transform, None),
+        Ok(Action::Answer) => (TurnResult::Answer, None),
+        Ok(Action::Check(spec)) => {
+            let falsifier = FalsifierKind::ALL
+                .iter()
+                .position(|kind| *kind == spec.falsifier)
+                .unwrap_or(0) as u8;
+            (TurnResult::Check { falsifier }, None)
+        }
+        Ok(Action::Claim(claim)) => {
+            let request = engines.request(&claim.measurement.sql);
+            match engines.discovery.fingerprint(&request).await {
+                Ok(fingerprint) => match facts(engines, &claim, &fingerprint) {
+                    Some(facts) => (TurnResult::Claim(facts), Some(*claim)),
+                    None => invalid(None, false),
+                },
+                Err(DataError::Guard(error)) => {
+                    invalid(Some(error.code), error.class() == ErrorClass::Security)
+                }
+                Err(error) => {
+                    // The source is at fault and not the model, so the same prompt may be tried again.
+                    (
+                        TurnResult::Error {
+                            class: error.class(),
+                            fault: Fault::Request,
+                            retry_after_ms: 0,
+                        },
+                        None,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// `None` if a name is not in the run's name table.
+fn facts(engines: &Engines, claim: &Claim, fingerprint: &QueryFingerprint) -> Option<ClaimFacts> {
+    let space = &engines.header.space;
+    let known = |name: &str| Some(space.intern(name)).filter(|index| *index != UNNAMED);
+    let method = Method::of(&claim.test);
+    let transform = claim.measurement.transform.is_some();
+    Some(ClaimFacts {
+        hypothesis: hypothesis_id(engines.header.run_id, fingerprint.sealed_hash, claim)?,
+        claim_hash: claim_hash(claim)?,
+        sketch: fingerprint.sketch,
+        coarse: coarse(fingerprint, claim, method),
+        entity: known(&claim.lineage.entity.to_string())?,
+        measure: known(&claim.lineage.measure)?,
+        method,
+        direction: claim.direction,
+        complexity: fingerprint
+            .complexity
+            .saturating_add(if transform { 2 } else { 0 }),
+        transform,
+    })
+}
+
+pub(crate) fn claim_hash(claim: &Claim) -> Option<ContentHash> {
+    ContentHash::of_json("localrsi.claim.v1", claim).ok()
+}
+
+/// `03`, `HypothesisId`: two claims with the same measurement, test and direction are one
+/// hypothesis, whatever their words say (MT-01).
+pub(crate) fn hypothesis_id(
+    run: RunId,
+    sealed: ContentHash,
+    claim: &Claim,
+) -> Option<HypothesisId> {
+    let parts = [
+        ContentHash::of_json("localrsi.transform_spec.v1", &claim.measurement.transform).ok()?,
+        ContentHash::of_json("localrsi.sample_shape.v1", &claim.measurement.shape).ok()?,
+        ContentHash::of_json("localrsi.stat_test.v1", &claim.test).ok()?,
+        ContentHash::of_json("localrsi.direction.v1", &claim.direction).ok()?,
+    ];
+    Some(HypothesisId::derive(&[
+        &run.0,
+        &sealed.0,
+        &parts[0].0,
+        &parts[1].0,
+        &parts[2].0,
+        &parts[3].0,
+    ]))
+}
+
+/// What near duplicates have in common, apart from their literals (section 4.3).
+fn coarse(fingerprint: &QueryFingerprint, claim: &Claim, method: Method) -> u32 {
+    let tables: Vec<String> = fingerprint.tables.iter().map(ToString::to_string).collect();
+    let mut parts: Vec<&[u8]> = tables.iter().map(String::as_bytes).collect();
+    let (shape, grouping) = (
+        fingerprint.predicate_shape.to_le_bytes(),
+        fingerprint.grouping.to_le_bytes(),
+    );
+    let family = [method.family()];
+    parts.extend([claim.lineage.measure.as_bytes(), &shape, &grouping, &family]);
+    let hash = ContentHash::of_parts("localrsi.coarse.v1", &parts).0;
+    u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]])
+}

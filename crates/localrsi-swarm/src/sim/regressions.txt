@@ -1,0 +1,16 @@
+# Seeds that failed at some point: `<profile> <seed>  # what was reported`. Every one runs in CI.
+# The cause may have been in the control plane or in what the simulation expected of it.
+calm 0         # INV-03: a turn was passed over 9 times (how `bypassed` was counted)
+hostile 0      # INV-03: the same
+hostile 3      # INV-09: a retry with a wrong attempt (`attempt` was reset)
+hostile 6      # INV-11: an effect was never answered
+hostile 8      # INV-02: the run took too long
+contended 0    # INV-02: the same
+contended 1    # INV-02: the same
+contended 2    # INV-02: the same
+hostile 2      # INV-10: a phase was not over in the replay
+hostile 52     # INV-10: the same
+default 10     # INV-10: the same
+default 33     # INV-10: the same
+cluster 8      # INV-10: the same
+cluster 23     # INV-10: the same

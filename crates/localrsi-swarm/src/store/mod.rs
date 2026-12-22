@@ -1,5 +1,11 @@
 //! Durable stores. Visible to this crate's integration tests only.
 
+pub(crate) mod access;
+pub(crate) mod control;
+pub(crate) mod export;
+mod ledger;
+mod memo;
+mod project;
 pub mod recipes;
 pub mod sqlite;
-mod stubs;
+pub(crate) mod state;
