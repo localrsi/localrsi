@@ -32,25 +32,32 @@ fn an_unknown_flag_is_a_usage_error() {
     assert!(output.stdout.is_empty());
 }
 
+/// Bad input is refused with its exit code before any work (`01` section 2.2).
 #[test]
-fn every_command_says_that_it_is_not_implemented() {
-    for (line, name) in [
-        ("probe", "probe"),
-        ("discover data", "discover"),
-        ("specialize a.csv --target y", "specialize"),
-        ("train --rollback", "train"),
-        ("compile --check p.yaml", "compile"),
-        ("watch p.yaml", "watch"),
-        ("cluster status", "cluster"),
-        ("tui", "tui"),
-        ("serve", "serve"),
-        ("bench systems", "bench"),
+fn commands_refuse_bad_input_with_their_exit_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    let project = project.display();
+    for (line, code) in [
+        (format!("--project {project} --config absent.toml probe"), 2),
+        (format!("--project {project} discover"), 2),
+        (format!("--project {project} train --rollback"), 2),
+        (
+            format!("--project {project} compile --check {project}/absent.yaml"),
+            1,
+        ),
+        (format!("--project {project} cluster jaccl plan"), 5),
+        (format!("--project {project} bench b2"), 8),
+        (format!("--project {project} bench b1 --profile gate"), 5),
     ] {
-        let output = localrsi(line);
-        assert_eq!(output.status.code(), Some(1), "{line}");
-        assert!(output.stdout.is_empty(), "{line}");
-        let expected = format!("error: `{name}` is not implemented in this build\n");
-        assert_eq!(String::from_utf8(output.stderr).unwrap(), expected);
+        let output = localrsi(&line);
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{line}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.stderr.is_empty(), "{line} says why");
     }
 }
 

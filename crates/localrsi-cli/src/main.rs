@@ -5,20 +5,27 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-#[allow(dead_code, reason = "the commands that read these fields are Wave 1")]
+mod app;
+mod bench;
 mod cli;
-#[expect(
-    dead_code,
-    reason = "`dispatch` calls it once the arguments are mapped, in Wave 1"
-)]
+mod cluster;
 mod discover;
+mod exit;
+mod model;
+mod probe;
+mod program;
 mod scaffold;
+mod serve;
+mod specialize;
+mod template;
+mod train;
 
 use std::{io, process::ExitCode};
 
 use clap::Parser;
-use localrsi_types::error::LocalRsiError;
+use tokio_util::sync::CancellationToken;
 
+use app::App;
 use cli::{Cli, Command, Exit};
 
 /// Makes the `monty` memory limit effective in the sandbox worker (SBX-03).
@@ -38,8 +45,13 @@ fn main() -> ExitCode {
     let exit = match start(cli) {
         Ok(exit) => exit,
         Err(error) => {
-            eprintln!("error: {error:#}");
-            Exit::Failure
+            let text = format!("error: {error:#}");
+            eprintln!(
+                "{}",
+                localrsi_types::redact::Redactor::redact_str(&localrsi_redact::ByteRedactor, &text)
+                    .0
+            );
+            exit::exit_of(&error)
         }
     };
     exit.into()
@@ -55,24 +67,84 @@ fn sandbox_worker() -> ExitCode {
 
 fn start(cli: Cli) -> anyhow::Result<Exit> {
     install_crypto_provider()?;
-    runtime()?.block_on(dispatch(cli.command))
+    logging();
+    runtime()?.block_on(async move {
+        let cancel = CancellationToken::new();
+        shutdown_on_signal(cancel.clone())?;
+        let app = App::new(cli.global, cancel);
+        if let Some(file) = &app.config {
+            // FR-092 (layered configuration) is not in this build. Refusing is better than
+            // silently ignoring a file the operator meant to apply.
+            return Err(exit::refuse(
+                Exit::Usage,
+                format!(
+                    "{}: configuration files are not read by this build (FR-092); pass flags",
+                    file.display()
+                ),
+            ));
+        }
+        dispatch(&app, cli.command).await
+    })
 }
 
-/// Scaffold: every command is parsed and refused.
-async fn dispatch(command: Command) -> anyhow::Result<Exit> {
-    let feature = match command {
-        Command::Probe { .. } => "probe",
-        Command::Discover(_) => "discover",
-        Command::Specialize(_) => "specialize",
-        Command::Train(_) => "train",
-        Command::Compile(_) => "compile",
-        Command::Watch(_) => "watch",
-        Command::Cluster(_) => "cluster",
-        Command::Tui { .. } => "tui",
-        Command::Serve { .. } => "serve",
-        Command::Bench(_) => "bench",
-    };
-    Err(LocalRsiError::NotImplemented { feature }.into())
+/// Logs go to stderr as text. `RUST_LOG` overrides the level.
+fn logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .try_init();
+}
+
+/// CP-164: the first `SIGINT` or `SIGTERM` drains the work in flight, which leaves every run
+/// resumable. A second one ends the process at once; the state on disk survives that too.
+fn shutdown_on_signal(cancel: CancellationToken) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::spawn(async move {
+            for round in 0..2 {
+                tokio::select! {
+                    _ = interrupt.recv() => {}
+                    _ = terminate.recv() => {}
+                }
+                if round == 0 {
+                    eprintln!(
+                        "localrsi: stopping; the run stays resumable (signal again to quit now)"
+                    );
+                    cancel.cancel();
+                } else {
+                    std::process::exit(i32::from(Exit::Failure as u8));
+                }
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            cancel.cancel();
+        }
+    });
+    Ok(())
+}
+
+async fn dispatch(app: &App, command: Command) -> anyhow::Result<Exit> {
+    match command {
+        Command::Probe { bench } => probe::run(app, bench).await,
+        Command::Discover(args) => discover::run(app, *args).await,
+        Command::Specialize(args) => specialize::run(app, *args).await,
+        Command::Train(args) => train::run(app, *args).await,
+        Command::Compile(args) => program::compile(app, args).await,
+        Command::Watch(args) => program::watch(app, args).await,
+        Command::Cluster(command) => cluster::run(app, command).await,
+        Command::Tui { run_id } => discover::tui(app, run_id).await,
+        Command::Serve { bind } => serve::run(app, bind).await,
+        Command::Bench(command) => bench::run(app, command).await,
+    }
 }
 
 /// ARC-10: few async threads, because CPU work runs on the blocking pool.

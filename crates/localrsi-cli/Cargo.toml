@@ -24,13 +24,23 @@ localrsi-specialize = { workspace = true }
 localrsi-cluster = { workspace = true }
 localrsi-tui = { workspace = true }
 anyhow = { workspace = true }
+arrow-array = { workspace = true }
+async-trait = { workspace = true }
 axum = { workspace = true }
+blake3 = { workspace = true }
 clap = { workspace = true }
+futures-util = { workspace = true }
 getrandom = { workspace = true }
+# `06` section 2.2: TrapBench-50 takes `ln`, `exp` and `sqrt` from pure Rust, for equal bytes on
+# arm64 and x86_64. Already in the lock file through DataFusion.
+libm = "0.2.16"
 monty-alloc = { workspace = true }
+reqwest = { workspace = true }
 rustls = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde-saphyr = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

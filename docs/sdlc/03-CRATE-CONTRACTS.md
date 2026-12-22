@@ -7457,7 +7457,7 @@ pub enum FdrMethodArg {
 #[derive(Debug, Args)]
 pub struct DiscoverArgs {
     /// Connection string, directory or file.
-    #[arg(required_unless_present_any = ["resume", "replay"])]
+    #[arg(required_unless_present_any = ["resume", "replay", "template"])]
     pub source: Option<String>,
     #[arg(long, value_name = "RUN_ID", conflicts_with = "source")]
     pub resume: Option<String>,
@@ -7495,6 +7495,78 @@ pub struct DiscoverArgs {
     pub fwer: bool,
     #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=1000))]
     pub max_finalists: u32,
+    #[command(flatten)]
+    pub backend: BackendArgs,
+    /// Lets a Postgres host resolve to a private address (NET-02). Loopback is always allowed.
+    #[arg(long)]
+    pub allow_private_net: bool,
+    /// Research template (`09`). `db-discovery` when omitted.
+    #[arg(long, value_enum)]
+    pub template: Option<TemplateArg>,
+    /// Column to predict, for `--template classical-ml`.
+    #[arg(long, value_name = "COLUMN")]
+    pub target: Option<String>,
+}
+
+/// Where model text comes from. Shared by `discover`, `specialize` and `train`.
+#[derive(Debug, Clone, Args)]
+pub struct BackendArgs {
+    /// `local` is a server of the user on loopback; the others are cloud APIs and need
+    /// `--allow-egress transcripts`.
+    #[arg(long, value_enum, default_value_t = ProviderArg::Local)]
+    pub provider: ProviderArg,
+    /// Address of a `local` or `custom` server. Default: the first one `probe` finds.
+    #[arg(long, value_name = "URL")]
+    pub endpoint: Option<String>,
+    /// Environment variable that holds the key. Default by provider, e.g. `OPENROUTER_API_KEY`.
+    #[arg(long, value_name = "VAR")]
+    pub api_key_env: Option<String>,
+    /// Hard cap on API spend for this run, in US dollars.
+    #[arg(long, value_name = "USD", value_parser = dollars)]
+    pub max_dollars: Option<f64>,
+    /// Frontier model for Skeptics and crossover; the swarm model stays the cheap Scout model.
+    #[arg(long, value_name = "MODEL")]
+    pub hybrid_frontier: Option<String>,
+}
+
+fn dollars(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() && value > 0.0 => Ok(value),
+        _ => Err("a positive number of dollars".to_owned()),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProviderArg {
+    Local,
+    Openrouter,
+    Sarvam,
+    Openai,
+    Together,
+    Fireworks,
+    Custom,
+}
+
+/// `templates/*.yaml`. Only executable templates run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TemplateArg {
+    DbDiscovery,
+    ClassicalMl,
+    PretrainResearch,
+    LoraResearch,
+    RlEnv,
+}
+
+impl TemplateArg {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::DbDiscovery => "db-discovery",
+            Self::ClassicalMl => "classical-ml",
+            Self::PretrainResearch => "pretrain-research",
+            Self::LoraResearch => "lora-research",
+            Self::RlEnv => "rl-env",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -7529,6 +7601,8 @@ pub struct SpecializeArgs {
     /// Accepts non-commercial weight terms (FR-067). Recorded in the receipt.
     #[arg(long)]
     pub accept_license: bool,
+    #[command(flatten)]
+    pub backend: BackendArgs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -7563,6 +7637,8 @@ pub struct TrainArgs {
     /// Tier 4. `--cluster` alone means `lan`.
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "lan")]
     pub cluster: Option<ClusterArg>,
+    #[command(flatten)]
+    pub backend: BackendArgs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -7615,7 +7691,11 @@ pub enum ClusterCommand {
 #[derive(Debug, Subcommand)]
 pub enum JacclCommand {
     /// Check cabling and RDMA, print the hostfile. `train --cluster jaccl` runs it too.
-    Plan,
+    Plan {
+        /// Output of `mlx.distributed_config --over thunderbolt --backend jaccl --output <file>`.
+        #[arg(long, value_name = "FILE")]
+        hostfile: Option<PathBuf>,
+    },
     /// Mode C: serve a model that fits no single node, for inference.
     Launch {
         #[arg(long)]
@@ -7642,6 +7722,18 @@ pub struct SuiteArgs {
     pub estimate: bool,
 }
 
+/// `bench b1` and `bench all`: the suite, plus the model of the swarm arms.
+#[derive(Debug, Args)]
+pub struct B1Args {
+    #[command(flatten)]
+    pub suite: SuiteArgs,
+    /// Without `--endpoint` or a cloud preset, `b1` runs a scripted model (smoke and dev only).
+    #[arg(long)]
+    pub model: Option<String>,
+    #[command(flatten)]
+    pub backend: BackendArgs,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum HalfArg {
     A,
@@ -7653,7 +7745,7 @@ pub enum HalfArg {
 pub enum BenchCommand {
     /// Fetch, verify and lock datasets, models and generator output.
     Lock,
-    B1(SuiteArgs),
+    B1(B1Args),
     B2 {
         #[command(flatten)]
         suite: SuiteArgs,
@@ -7678,9 +7770,12 @@ pub enum BenchCommand {
         nodes: Option<PathBuf>,
     },
     /// Every suite this host class can run, in dependency order.
-    All(SuiteArgs),
+    All(B1Args),
     /// Model-free part of `b4`, used in CI.
-    Systems,
+    Systems {
+        #[arg(long, value_enum, default_value_t = ProfileArg::Dev)]
+        profile: ProfileArg,
+    },
     /// Recompute a receipt's metrics from its raw trials.
     Verify {
         receipt: PathBuf,
