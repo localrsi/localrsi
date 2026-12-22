@@ -5,35 +5,74 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
+mod adapter;
+mod audit;
+mod batch;
+mod conformal;
+mod env;
+mod frame;
+mod gepa;
+pub mod grpo;
+mod math;
+mod metric;
+mod minhash;
+mod mipro;
+mod online;
+mod pipeline;
+mod predict;
+mod preflight;
+mod promote;
+mod prompts;
+mod receipt;
+mod rollout;
+mod route;
+pub mod selfplay;
+mod sidecar;
+mod split;
+#[cfg(test)]
+mod testing;
+mod text;
+mod tier1;
+mod train;
+pub mod trajectory;
+
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use async_trait::async_trait;
 use localrsi_types::{
-    cluster::*, data::*, error::*, hardware::TierPlan, inference::InferenceBackend,
+    cluster::RolloutPool, data::*, error::*, hardware::TierPlan, inference::InferenceBackend,
     sidecar::SidecarHost, specialize::*, store::*, swarm::RunReceipt, verify::*,
 };
 use tokio_util::sync::CancellationToken;
 
-const fn todo(feature: &'static str) -> LocalRsiError {
-    LocalRsiError::NotImplemented { feature }
-}
+pub use adapter::{AdapterStore, adapter_hash, promote, rollback};
+pub use batch::training_data;
+pub use conformal::{AdaptiveLevel, Calibration, cv_plus};
+pub use env::{ChatCodec, PlantedSignal, PlantedTruth, Prompts, default_policy};
+pub use gepa::{FrontEntry, PromptFile, PromptModule};
+pub use pipeline::SpecializeContext;
+pub use preflight::{check_tier, exit_code, tier_of};
+pub use promote::PromotionReport;
+pub use prompts::{PromptOptimizer, PromptRequest, evolve_prompts, read_prompts};
+pub use route::{RftEvidence, escalate};
+pub use train::TrainContext;
 
 /// CPU-bound and pure. Runs before any model and without Python (FR-062).
 pub fn audit(
-    _rows: &[RecordBatch],
-    _config: &SpecializeConfig,
+    rows: &[RecordBatch],
+    config: &SpecializeConfig,
 ) -> Result<DatasetAuditReport, SwarmError> {
-    Err(todo("specialize::audit").into())
+    let frame = frame::Frame::read(rows)?;
+    Ok(audit::run(frame, config, split::Scope::WholeFile)?.report)
 }
 
 /// Pure: the PRD §2.5 table (FR-065).
 pub fn plan(
-    _audit: &DatasetAuditReport,
-    _config: &SpecializeConfig,
-    _tiers: &TierPlan,
+    audit: &DatasetAuditReport,
+    config: &SpecializeConfig,
+    tiers: &TierPlan,
 ) -> Result<SpecializePlan, SwarmError> {
-    Err(todo("specialize::plan").into())
+    route::choose(audit, config, tiers)
 }
 
 pub struct SpecializeDeps {
@@ -45,16 +84,18 @@ pub struct SpecializeDeps {
     pub trainer: Arc<dyn TrainerBackend>,
     pub verifier: Arc<dyn Verifier>,
     pub tiers: TierPlan,
+    /// What the traits above cannot supply: redactor, tokenizer, directories, the split.
+    pub context: SpecializeContext,
 }
 
 /// S0 to S8. The gate arrives as a trait object: this crate cannot name the vault.
 pub async fn specialize(
-    _config: SpecializeConfig,
-    _deps: SpecializeDeps,
-    _gate: Arc<dyn VaultGate>,
-    _cancel: CancellationToken,
+    config: SpecializeConfig,
+    deps: SpecializeDeps,
+    gate: Arc<dyn VaultGate>,
+    cancel: CancellationToken,
 ) -> Result<RunReceipt, SwarmError> {
-    Err(todo("specialize::specialize").into())
+    pipeline::run(config, deps, gate, cancel).await
 }
 
 /// One training environment: agents use `fit`, the reward process uses `holdout`.
@@ -72,71 +113,27 @@ pub struct TrainDeps {
     pub trainer: Arc<dyn TrainerBackend>,
     pub verifier: Arc<dyn Verifier>,
     pub project: Arc<dyn ProjectStore>,
+    /// What the traits above cannot supply: tokenizer, redactor, directories, planted truth.
+    pub context: TrainContext,
 }
 
-/// Tiers 0 to 3 on whatever `RolloutPool` and `TrainerBackend` it is given.
+/// Tiers 1 to 3 on whatever `RolloutPool` and `TrainerBackend` it is given (FR-071 to FR-077).
 pub async fn train(
-    _request: TrainRequest,
-    _deps: TrainDeps,
-    _cancel: CancellationToken,
+    request: TrainRequest,
+    deps: TrainDeps,
+    cancel: CancellationToken,
 ) -> Result<RunReceipt, SwarmError> {
-    Err(todo("specialize::train").into())
+    train::run(request, deps, cancel).await
 }
 
 /// Single-machine [`RolloutPool`] over one backend.
 #[must_use]
 pub fn local_rollouts(backend: Arc<dyn InferenceBackend>) -> Arc<dyn RolloutPool> {
-    Arc::new(LocalRollouts { _backend: backend })
-}
-
-struct LocalRollouts {
-    _backend: Arc<dyn InferenceBackend>,
-}
-
-#[async_trait]
-impl RolloutPool for LocalRollouts {
-    fn mode(&self) -> Option<ClusterMode> {
-        None
-    }
-
-    fn nodes(&self) -> Vec<ClusterNode> {
-        vec![]
-    }
-
-    async fn generate(&self, _tasks: Vec<RolloutTask>) -> Result<Vec<RolloutBatch>, ClusterError> {
-        Err(todo("RolloutPool::generate").into())
-    }
-
-    async fn publish(&self, _adapter: AdapterBroadcast) -> Result<(), ClusterError> {
-        Err(todo("RolloutPool::publish").into())
-    }
+    Arc::new(rollout::LocalRollouts::new(backend))
 }
 
 /// [`TrainerBackend`] over `workers/rlvr-mlx` or `workers/rlvr-cuda`, by platform.
 #[must_use]
 pub fn sidecar_trainer(host: Arc<dyn SidecarHost>) -> Arc<dyn TrainerBackend> {
-    Arc::new(SidecarTrainer { _host: host })
-}
-
-struct SidecarTrainer {
-    _host: Arc<dyn SidecarHost>,
-}
-
-#[async_trait]
-impl TrainerBackend for SidecarTrainer {
-    fn supports(&self, _method: &TrainMethod) -> bool {
-        false
-    }
-
-    async fn preflight(&self, _request: &TrainRequest) -> Result<PreflightReport, TrainerError> {
-        Err(todo("TrainerBackend::preflight").into())
-    }
-
-    async fn train(
-        &self,
-        _request: TrainRequest,
-        _resume: Option<TrainingCheckpoint>,
-    ) -> Result<TrainStream, TrainerError> {
-        Err(todo("TrainerBackend::train").into())
-    }
+    Arc::new(sidecar::SidecarTrainer::new(host))
 }
