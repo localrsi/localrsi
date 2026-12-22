@@ -1,0 +1,931 @@
+# 05. Verification, Model Specializer and RLVR Specification
+
+| Field | Value |
+| :--- | :--- |
+| Status | Draft for Phase 3 review |
+| Owns | Statistical tests, attribution, multiplicity, falsifiers, MILP checks, numeric grounding, reward, conformal calibration, specializer, training tiers |
+| Implements | FR-044, FR-046, FR-048, FR-051 to FR-077, FR-080, FR-081, FR-083; NFR-004, NFR-019 to NFR-024, NFR-029, NFR-034 |
+| Crates | `localrsi-verifier`, `localrsi-specialize`, training parts of `localrsi-cluster`, `workers/rlvr-mlx`, `workers/rlvr-cuda` |
+| Depends on | `01` for tiers, memory rules and D-1 to D-12; `04` for partitions, the Vault Gate and the ledger |
+
+**MUST**, **MUST NOT**, **SHOULD** and **MAY** are normative. Rule IDs (`NUM-*`, `ST-*`, `AT-*`, `MT-*`, `FB-*`, `OPT-*`, `GR-*`, `RW-*`, `TR-*`, `CP-*`, `SP-*`, `MEM-*`) go in test names.
+
+## 0. Evidence basis
+
+**[tested]** means run on 2026-12-22 in a throwaway script outside this repository. **[source]** means read in the published source of the named version. Everything else is design and must be proven by the tests in section 14.
+
+| # | Finding | Consequence |
+| :--- | :--- | :--- |
+| E-1 | **[tested]** `statrs` 0.19.1 `fishers_exact`, two-sided, is wrong for larger tables. For `[600,400,500,500]` it returns 0.482; the true value is 8.45e-6. For `[500,0,0,500]` it returns **-7.1e-14** | ST-10: own implementation |
+| E-2 | **[tested]** `statrs` `mannwhitneyu` returns exactly `0.0` for well-separated samples where the true value is 4.8e-67. It computes `1 - cdf(z)` | ST-20: own implementation |
+| E-3 | **[source]** `statrs` 0.19.1 has no Welch, two-proportion, Wilson, OLS, Pearson or Spearman function. Its survival functions `sf` for the normal, t, chi-square and F distributions are accurate far into the tail **[tested]** | Use `statrs` for distributions, not for tests |
+| E-4 | **[tested]** With default tolerances, 37 of 150 random knapsacks with coefficients from 1e6 to 1e9 gave a HiGHS solution that broke its own constraint after rounding | OPT-01 to OPT-08 |
+| E-5 | **[source]** `mlx-tune` 0.6.0 `GRPOTrainer` prints `loss_type` and `beta` but applies neither. It always divides by the group standard deviation and has no KL term and no clipping | TR-31: the MLX worker implements its own loss |
+| E-6 | **[source]** TRL 1.20.0 defaults to `loss_type="dapo"` and `scale_rewards="group"` | TR-32: set both explicitly |
+| E-7 | **[tested]** With M = 1,000 hypotheses, correcting for M and not only for finalists cut the false discovery rate from 2.7% to 0.2% and power from 88% to 59% | MT-08: the cost is reported. See section 15 |
+
+---
+
+## 1. Numeric rules
+
+| Rule | Requirement |
+| :--- | :--- |
+| NUM-01 | A p-value is stored as `PValue { p: f64, log10_p: f64 }`. Every test computes `log10_p` directly when `p < 1e-290`. JSON carries both. Display uses scientific notation below 1e-3 and prints `< 1e-300` below that bound, never `0` |
+| NUM-02 | Tail probabilities use survival functions (`sf`, `erfc`, upper incomplete gamma, regularized beta on the small side). The expression `1 - cdf(x)` is forbidden in the crate |
+| NUM-03 | `NaN` and infinities are errors at every boundary. A `Finite(f64)` newtype validates on construction and on deserialization. `serde_json` writes non-finite numbers as `null`, which would hide the fault, so raw `f64` fields are not allowed in receipts |
+| NUM-04 | Sums use Neumaier compensation. Means and variances use Welford updates or a two-pass centered sum |
+| NUM-05 | Input is sorted by a stable key before any order-dependent sum, so results are identical across runs and thread counts (NFR-029) |
+| NUM-06 | Contingency-table products use `u128`. `a·d` overflows `u64` when counts exceed about 4 billion |
+| NUM-07 | Null values are dropped pairwise, and the number dropped is reported. If more than 20% are dropped, the result is flagged |
+| NUM-08 | Every test returns `TestResult { test, n, statistic, df, p, effect, effect_ci95, warnings, input_hash }` |
+| NUM-09 | Accuracy: relative error at most 1e-9 against SciPy, or 1e-6 when p is below 1e-100 (FR-051) |
+
+Boundary inputs for property tests: `0`, `-0.0`, `5e-324`, `1e-15`, `1e308`, all-equal values, two values, and a single outlier of `1e300`.
+
+---
+
+## 2. Statistical tests
+
+Throughout, `Φ̄(z) = erfc(z / √2) / 2` is the normal survival function and `z* = 1.959963984540054`.
+
+### 2.1 Fisher exact (ST-10)
+
+Table `[a, b; c, d]`, with `n₁ = a + b`, `n₂ = c + d`, `K = a + c`, `N = n₁ + n₂`. Under the null, the first cell `k` follows a hypergeometric distribution on `[max(0, K - n₂), min(K, n₁)]`.
+
+1. Compute `ln P(a)` with the saddle-point form (Loader's `dbinom_raw`, as in R's `dhyper`). Differences of `ln_gamma` lose precision for large `N`.
+2. Walk outward from `a` using exact ratios, with no factorials:
+
+```text
+P(k+1) / P(k) = (n₁ - k)(K - k) / ((k + 1)(n₂ - K + k + 1))
+```
+
+3. Sum in units of `P(a)`: `S = Σ P(k) / P(a)` over the tail. Then `ln p = ln P(a) + ln S`. This stays finite when `p` underflows.
+4. Two-sided `p` sums every `k` with `P(k) ≤ P(a)(1 + 1e-7)`. The tolerance treats symmetric cells as ties despite rounding.
+5. Stop a tail when a term falls below `1e-18 · S`.
+
+Effect: odds ratio `ad / bc`. Interval: `exp( ln OR ± z* √(1/a + 1/b + 1/c + 1/d) )`, adding 0.5 to every cell if any is zero. A zero row or column gives `p = 1` and an undefined odds ratio, returned as `None`.
+
+| Table | Two-sided p |
+| :--- | :--- |
+| `[1, 9; 11, 3]` | 2.75945618522e-3 |
+| `[40, 0; 0, 40]` | 1.8603403656e-23 |
+| `[600, 400; 500, 500]` | 8.45371967449e-6 |
+| `[3000, 2000; 2500, 2500]` | 1.0273763733e-23 |
+| `[500, 0; 0, 500]` | 7.39950799563e-300 |
+
+### 2.2 Welch t (ST-11)
+
+```text
+sᵢ² unbiased variance,  vᵢ = sᵢ² / nᵢ
+t = (x̄₁ - x̄₂) / √(v₁ + v₂)
+ν = (v₁ + v₂)² / ( v₁²/(n₁ - 1) + v₂²/(n₂ - 1) )
+p = I_{ν/(ν + t²)}(ν/2, 1/2)            two-sided, regularized incomplete beta
+```
+
+When `p < 1e-290`, evaluate the continued fraction in log space: `ln p = (ν/2) ln x + ½ ln(1 - x) - ln B(ν/2, ½) - ln(ν/2) + ln h`, where `h` is the fraction.
+
+Effect: `x̄₁ - x̄₂ ± t*_ν √(v₁ + v₂)`, and Hedges `g = J (x̄₁ - x̄₂)/s_p` with `J = 1 - 3/(4(n₁ + n₂) - 9)`.
+
+Edge cases: `nᵢ < 2` is an error. If both variances are zero, equal means give `p = 1` and unequal means give `DegenerateVariance`, not `p = 0`. To avoid overflow, divide both samples by the largest absolute value first; `t` and `ν` do not change.
+
+Vector: samples `{27.5, 21.0, 19.0, 23.6, 17.0, 17.9, 16.9, 20.1, 21.9, 22.6, 23.1, 19.6, 19.0, 21.7, 21.4}` and `{27.1, 22.0, 20.8, 23.4, 23.4, 23.5, 25.8, 22.0, 24.8, 20.2, 21.9, 22.1, 22.9, 30.0, 23.9}` give `t = -2.835263800664`, `ν = 27.713625968`, `p = 8.452732437e-3`.
+
+### 2.3 Mann-Whitney U (ST-20)
+
+1. Assign midranks to the pooled sample in `O(n log n)`.
+2. `U₁ = R₁ - n₁(n₁ + 1)/2`, `U₂ = n₁n₂ - U₁`, `U = max(U₁, U₂)`.
+3. If there are no ties and `min(n₁, n₂) ≤ 25`, use the exact distribution by dynamic programming: `f(m, n, u) = f(m-1, n, u-n) + f(m, n-1, u)`. Counts are `f64`; relative error stays below 1e-13.
+4. Otherwise:
+
+```text
+σ² = n₁n₂/12 · ( (N + 1) - Σ(tⱼ³ - tⱼ) / (N(N - 1)) )       tⱼ = size of tie group j
+z  = (U - n₁n₂/2 - ½) / σ
+p  = min(1, 2 Φ̄(z)) = min(1, erfc(z / √2))
+```
+
+If `σ = 0`, all values are equal and `p = 1`. Tie sums use `u128`.
+
+Effect: `AUC = U₁/(n₁n₂)`, rank-biserial `2·AUC - 1`, with a DeLong interval on the logit scale.
+
+| Input | U₁ | p |
+| :--- | :--- | :--- |
+| `{19,22,16,29,24}` vs `{20,11,17,12}`, exact | 17 | 0.111111111111 |
+| `{1,2,2,3,3,3,4,5}` vs `{2,3,4,4,5,5,6,6}`, with ties | 13.5 | 0.054457160065 |
+| `1000..1199` vs `0..199` | 40,000 | 4.83085639e-67 |
+
+### 2.4 Chi-square and two proportions (ST-12, ST-13)
+
+`X² = Σ (O - E)²/E`, `E_ij = R_i C_j / N`, `p = Q(df/2, X²/2)`, `df = (r - 1)(c - 1)`. No Yates correction. Requires every `E ≥ 1` and at least 80% of cells with `E ≥ 5`; otherwise use Fisher for 2×2 tables and a seeded permutation test for larger ones. Effect: bias-corrected Cramér's V. Vector: `[10,20,30; 6,9,17]` gives `X² = 0.271574651504`, `p = 0.873028283380`.
+
+Two-proportion z uses the pooled standard error for the test and the Newcombe interval, built from two Wilson intervals, for the difference. If any expected count is below 5, use Fisher.
+
+### 2.5 Wilson interval (ST-14)
+
+```text
+centre = (p̂ + z²/2n) / (1 + z²/n)
+half   = z/(1 + z²/n) · √( p̂(1 - p̂)/n + z²/4n² )
+```
+
+If `x = 0` the lower bound is exactly 0; if `x = n` the upper bound is exactly 1. Without the clamp, `x = n = 10` gives 0.9999999999999999.
+
+| x, n | Interval |
+| :--- | :--- |
+| 0, 10 | [0, 0.277532799863] |
+| 7, 10 | [0.396778147461, 0.892208732594] |
+| 1, 1,000,000 | [1.76524577e-7, 5.66491180e-6] |
+
+### 2.6 Regression and correlation (ST-15 to ST-17)
+
+**OLS.** Center and scale columns, then use Householder QR with column pivoting. The normal equations `XᵀX` square the condition number and are not allowed. Refuse if a pivot falls below `1e-10` of the largest. Standard errors default to HC3: `(XᵀX)⁻¹ Xᵀ diag( eᵢ²/(1 - hᵢ)² ) X (XᵀX)⁻¹`. P-values use `t` with `n - p` degrees of freedom. An observation with leverage above `1 - 1e-10` makes HC3 undefined; fall back to classical errors with a warning.
+
+Vector (classical errors): `x = 1..10`, `y = {2.1, 3.9, 6.2, 7.8, 10.1, 12.2, 13.8, 16.1, 18.0, 20.2}` gives slope 2.007272727273, standard error 0.018242323568, `r` 0.999669788360, `p` 5.19966623e-14.
+
+**Pearson.** Compute from centered sums and clamp `r` to `[-1, 1]`. Use `t = r √( (n - 2) / ((1 - r)(1 + r)) )`; the factored form keeps precision near 1. If `|r| = 1`, report `p < 1e-300` with a `PerfectCorrelation` warning, which also triggers the leakage check. Interval by Fisher's z transform, `n ≥ 4`.
+
+**Spearman.** Pearson on midranks. For `n ≤ 9`, use the exact permutation distribution. Vector for the t approximation: `{1,2,3,4,5,5,7}` vs `{2,1,4,3,7,7,6}` gives `ρ = 0.818181818182`, `p = 0.024483833062`.
+
+### 2.7 Permutation test (ST-18)
+
+`p = (1 + #{T_b ≥ T_obs}) / (B + 1)` with `B = 9,999` by default. The added one keeps `p` above zero and the test valid. Permute whole entities when rows repeat an entity. The RNG is ChaCha8 seeded from `blake3(run seed, hypothesis id)`. The smallest reachable p is `1/(B + 1)`. If `BH` at the current M needs a smaller value, raise `B` before the Vault is opened, not after.
+
+### 2.8 Gini coefficient (ST-19)
+
+Work with normalized shares so that large values cannot overflow:
+
+```text
+m = max xᵢ                    require xᵢ ≥ 0; m = 0 gives G = 0
+wᵢ = xᵢ / m,   S = Σ wᵢ,   sᵢ = wᵢ / S          sorted ascending
+G = Σᵢ (2i - n - 1) sᵢ / n                      i = 1..n
+```
+
+| Input | G |
+| :--- | :--- |
+| `{1, 1, 1, 1}`, `{1e308 × 4}`, `{5e-324, 5e-324}` | 0 |
+| `{0, 0, 0, 1}` | 0.75 |
+| `{1, 2, 3, 4}` | 0.25 |
+| `{1e308, 1e308, 1e307, 1}` | 0.464285714286 |
+
+### 2.9 Dependent observations (ST-21)
+
+Tests above assume independent rows. If a table has repeated entities, the default is to aggregate to one value per entity before testing. For time series, use a paired block bootstrap with block length `max(season, ⌈n^{1/3}⌉)`. Testing repeated rows as if independent is rejected with `PseudoReplication` when entities average more than 1.2 rows.
+
+---
+
+## 3. Attribution
+
+### 3.1 Mix and rate (AT-01)
+
+For a ratio metric `R = Σ wᵢ rᵢ`, where `wᵢ` is segment `i`'s share of the denominator and `rᵢ` its rate, with periods 0 and 1:
+
+```text
+R̄      = (R₀ + R₁) / 2
+mixᵢ   = (w₁ᵢ - w₀ᵢ) · ( (r₀ᵢ + r₁ᵢ)/2 - R̄ )
+rateᵢ  = (w₀ᵢ + w₁ᵢ)/2 · (r₁ᵢ - r₀ᵢ)
+ΔR     = Σ mixᵢ + Σ rateᵢ                       exactly
+```
+
+**Why it is exact.** `w₁r₁ - w₀r₀ = Δw·r̄ + w̄·Δr` for each segment. Subtracting `R̄·Δwᵢ` changes nothing in total, because shares sum to 1 in both periods and `Σ Δwᵢ = 0`. The subtraction matters for reading a segment: growth in a below-average segment then counts as a negative contribution.
+
+**Segments that appear or vanish.** If `w₀ᵢ = 0`, set `r₀ᵢ := r₁ᵢ`; if `w₁ᵢ = 0`, set `r₁ᵢ := r₀ᵢ`. The rate effect is then 0 and the change is all mix.
+
+Compute with `numeric` numerators and denominators, and require `|ΔR - Σ| ≤ 1e-9 · max(|ΔR|, |R₀|, 1e-12)`.
+
+| Segment | w₀ → w₁ | r₀ → r₁ | mix | rate |
+| :--- | :--- | :--- | :--- | :--- |
+| A | 0.5 → 0.3 | 0.10 → 0.11 | -0.0089 | +0.0040 |
+| B | 0.3 → 0.3 | 0.05 → 0.05 | 0 | 0 |
+| C | 0.2 → 0.4 | 0.02 → 0.01 | -0.0091 | -0.0030 |
+| **Total** | | | **-0.0180** | **+0.0010** |
+
+`R₀ = 0.069`, `R₁ = 0.052`, `ΔR = -0.017`.
+
+For an additive metric `Y = N · R`, first split volume from rate: `ΔY = ΔN · R̄ + N̄ · ΔR`, then apply the formulas above to `ΔR`.
+
+### 3.2 Shapley attribution over drivers (AT-02)
+
+For a metric `f` of `n` drivers, let `v(S)` be `f` with drivers in `S` at period 1 and the rest at period 0.
+
+```text
+φⱼ = Σ_{S ⊆ N∖{j}}  |S|! (n - |S| - 1)! / n!  · ( v(S ∪ {j}) - v(S) )          Σ φⱼ = f₁ - f₀
+```
+
+- `n ≤ 12`: enumerate all `2ⁿ` subsets. For two factors `φ_x = Δx · ȳ`.
+- `n > 12`: sample at least 2,000 permutations in antithetic pairs (each order and its reverse), and report the standard error. Each permutation telescopes, so the sum is exact regardless of sampling.
+- A division by zero inside some `v(S)` makes the attribution `Undefined`. It is never patched with a small constant.
+
+Vector: `revenue = traffic · conversion · order value`, from `(1000, 0.04, 50)` to `(1200, 0.03, 55)`, `Δ = -20`. Result: traffic +366.667, conversion -578.333, order value +191.667.
+
+### 3.3 Ranking dimensions (AT-03)
+
+To choose which dimension explains a change, score each by the Jensen-Shannon divergence between its period-0 contribution shares `p` and period-1 shares `q`, and by coverage: the fewest segments whose contributions reach 80% of `ΔR`. Rank by divergence, then by fewer segments. High-cardinality dimensions explain anything, so a dimension needing more than 20 segments is not reported as a driver. Attribution describes arithmetic, not cause, and report templates say "accounts for", never "caused".
+
+---
+
+## 4. Counting hypotheses
+
+| Rule | Requirement |
+| :--- | :--- |
+| MT-01 | A hypothesis is `(measure, comparison or model form, population filter, grouping, time window, test, direction)`, canonicalized by sorting commutative parts, folding identifiers and normalizing literals. Its ID is the `blake3` hash of that form |
+| MT-02 | `M_run` is the number of distinct IDs registered by **every** agent on **every** island, including failed, abandoned and Skeptic-proposed tests. It is not reset by island migration, resume or a new generation |
+| MT-03 | No API returns a p-value, effect or test statistic without a registration. The registry write commits before the result is returned |
+| MT-04 | Implicit comparisons count. A query that returns a metric by 50 segments, from which the agent picks one, registers 50. The sealer reports the number of groups returned, and the scheduler registers `max(1, groups)` when a claim selects a segment from it |
+| MT-05 | Model search counts each distinct feature set and model family compared |
+| MT-06 | `M = M_prior + M_run`, where `M_prior` comes from the ledger for this Vault (`04`, VLT-51) |
+
+---
+
+## 5. Multiplicity correction
+
+Only p-values computed on the **Vault** enter the correction. Discovery p-values were used for selection and are labelled "exploratory" wherever they are shown.
+
+**Benjamini-Hochberg (MT-07, default).** For finalists sorted `p₍₁₎ ≤ ... ≤ p₍ₘ₎`, `m ≤ M`:
+
+```text
+q₍ᵢ₎ = min_{j ≥ i} min(1, M · p₍ⱼ₎ / j)            certify if q₍ᵢ₎ ≤ α, default 0.05
+```
+
+This equals ordinary BH on all `M` hypotheses with `p = 1` for those that never reached the Vault. Those extra entries rank last and are never rejected. Replacing a p-value by a larger one keeps it valid, so the guarantee holds.
+
+**Holm-Bonferroni** (`--fwer`): `p̃₍ᵢ₎ = max_{j ≤ i} min(1, (M - j + 1) · p₍ⱼ₎)`. Controls the chance of any false finding under any dependence.
+
+**Benjamini-Yekutieli** (`--fdr-method by`): multiply the BH values by `H_M = Σ_{k=1}^{M} 1/k`. Use it when finalists may be negatively dependent. BH assumes independence or positive regression dependence.
+
+Compute with `log10_p` when any `p < 1e-290`. Ties share the value from the highest rank in the tie.
+
+Vectors for `p = {1e-6, 4e-5, 2e-4, 0.003, 0.03}`:
+
+| Method | M | Adjusted values | Certified at 0.05 |
+| :--- | :--- | :--- | :--- |
+| BH | 5 | 5e-6, 1e-4, 3.3333e-4, 3.75e-3, 0.03 | 5 |
+| **BH** | **1,000** | **0.001, 0.02, 0.066667, 0.75, 1** | **2** |
+| Holm | 1,000 | 0.001, 0.03996, 0.1996, 1, 1 | 2 |
+| BY | 1,000 | 7.4855e-3, 0.14971, 0.49903, 1, 1 | 1 |
+
+| Rule | Requirement |
+| :--- | :--- |
+| MT-08 | The receipt reports `M_prior`, `M_run`, `m`, the method, and certified counts under both `M` and `m`. The second is information only and never certifies anything |
+| MT-09 | A falsifier that runs on Vault data acts **before** the correction, by setting that finalist's `p` to 1. Deleting findings after BH can raise the false discovery rate, because it shrinks the denominator |
+| MT-10 | Each finalist also needs the frozen direction to match, and its effect to exceed the frozen minimum effect. The default minimum is 1% relative or 0.1 standard deviations |
+| MT-11 | When nothing is certified, report the smallest standardized effect the Vault had 80% power to detect at the BH threshold for rank 1, `α/M` |
+
+**Across runs.** With `M = M_prior + M_run`, the second run's expected false discovery proportion is at most `α · M_run / (M_prior + M_run)`. The union of findings from several runs can exceed `α`. The report states this when `M_prior > 0`.
+
+---
+
+## 6. Falsification battery
+
+Checks run on Discovery before the freeze, and FB-1 and FB-2 run again on the Vault inside the Gate. No check uses an LLM. A Skeptic can only *propose* a `CheckSpec` (which check, which stratum, which window); the battery decides.
+
+```rust
+enum Verdict { Pass, Reject { check: CheckId, evidence: Evidence }, Unresolved { reason: Reason } }
+```
+
+`Reject` is final. `Unresolved` blocks certification and is listed separately, so an unanswerable question is not hidden as a pass. Thresholds below are starting values, to be tuned on the `B1` development set only and then frozen.
+
+### 6.1 FB-1: ETL and ingestion artifacts
+
+Input: the finding's tables, its window `W`, a baseline of the previous 8 comparable periods (same weekday for daily data), and all columns the finding uses.
+
+```text
+1. Row counts c_t per partition (hour or day). Generate the full calendar so missing partitions count as 0.
+2. med, MAD over baseline partitions with the same weekday and hour.
+   scale_t = max(1.4826·MAD, √med, 0.05·med)
+   z_t = (c_t - med) / scale_t
+   CLIFF if |z_t| > 6 and (c_t < 0.5·med or c_t > 2·med)
+   GAP   if c_t = 0 for an hour whose baseline median is ≥ 20
+3. For each column: null rate ν_t against baseline ν_b.
+   NULL_SPIKE if ν_t - ν_b > 0.10, ν_t > 3·ν_b, and two-proportion p < 1e-6
+4. Duplicate rate δ_t = 1 - distinct(key)/count(*).
+   DUP_SURGE if δ_t - δ_b > 0.01 and δ_t > 3·δ_b
+5. If the latest partition has < 90% of its expected rows, treat it as incomplete and drop it.
+6. A = flagged partitions inside W. If A is empty: Pass.
+7. Re-estimate the effect without A:
+     metric is a rate or mean:  effect shrinks > 50%, changes sign, or p > 0.05      -> Reject
+                                otherwise                                              -> Pass, with a note
+     metric is a count or sum:  go to step 8
+8. Decide between a real change and an outage:
+     GAP, NULL_SPIKE or DUP_SURGE present                                              -> Reject
+     CLIFF hits ≥ 90% of segments by the same factor (± 10%), while a sibling table
+       with the same keys does not move                                                -> Reject
+     otherwise                                                                         -> Unresolved
+```
+
+`√med` in the scale is the Poisson noise floor. Without it a very regular baseline, with `MAD = 0`, flags ordinary variation. Step 7 matters because an outage inside the window does not make every finding false. Step 8 exists because removing the suspicious days would also remove a genuine drop.
+
+### 6.2 FB-2: Simpson's paradox
+
+Input: exposure `X` with two levels, outcome `Y`, overall effect `δ`.
+
+1. **Candidates.** Every permitted dimension with 2 to 50 levels, plus numeric columns cut at Discovery quintiles. Exclude anything the ontology marks as determined *after* `X`: adjusting for a consequence of `X` creates bias.
+2. **Rank** by `min( V(X, Z), V(Y, Z) )`, bias-corrected Cramér's V, and keep 20. A confounder must relate to both.
+3. For each `Z`, keep strata with at least 30 rows per arm. They must cover 80% of rows, otherwise `Z` is uninformative.
+4. Compute, with stratum weights `W_z = n_z / Σ n_z`:
+
+```text
+δ_z    = effect within stratum z
+δ_std  = Σ W_z δ_z                             var(δ_std) = Σ W_z² var(δ_z)
+rev    = Σ W_z · 1[ sign(δ_z) ≠ sign(δ) ]
+```
+
+5. **Reject as `SignReversal`** if `rev > 0.5` and `sign(δ_std) ≠ sign(δ)`.
+6. **Reject as `Confounded`** if `|δ_std| < 0.25·|δ|` and the 95% interval of `δ_std` includes 0.
+7. Repeat steps 3 to 6 for pairs among the top 5 candidates.
+
+For binary outcomes the evidence also carries the Mantel-Haenszel odds ratio `Σ(a_z d_z / n_z) / Σ(b_z c_z / n_z)`.
+
+Vector (kidney stone data, treatment A vs B): small stones 81/87 vs 234/270, large stones 192/263 vs 55/80. Overall 273/350 vs 289/350, `δ = -0.045714`. Strata +0.064368 and +0.042538, `rev = 1`, `δ_std = +0.053671`. Crude odds ratio 0.748349, Mantel-Haenszel 1.446847. Verdict: `SignReversal`.
+
+### 6.3 FB-3: Target and temporal leakage
+
+| Test | Condition for `Reject` |
+| :--- | :--- |
+| Availability time | A feature's `available_at` is later than the prediction time. If only `updated_at` exists, use that |
+| Window overlap | A feature's aggregation window overlaps the label window |
+| Single-feature power | AUC ≥ 0.98, or `abs(ρ)` ≥ 0.98 for a numeric target, using one feature on held-out rows |
+| Determinism | `H(Y ∣ X)/H(Y) < 0.02`, where `X` has at least 20 rows per level on average |
+| Missingness | The indicator `X is null` alone reaches AUC ≥ 0.90 |
+| Identity | An ID-like feature (distinct ratio > 0.95) has importance in the top 5, or row order predicts the target |
+| Entity overlap | An entity appears in both training and evaluation rows |
+| Tautology | The claimed predictor is an arithmetic component of the target, found from the sealed SQL's column lineage or from an exact linear fit with `R² > 0.999` |
+
+Single-feature power can also be a real, obvious driver. The operator may confirm a feature as legitimate in the ontology file, and the receipt records it.
+
+### 6.4 FB-4: Naive baseline gate
+
+A predictive finding must beat the best simple rule out of sample.
+
+| Task | Baselines |
+| :--- | :--- |
+| Classification | Majority class; class prior; best single feature from a depth-1 tree |
+| Regression | Mean; median; segment mean |
+| Forecast | Last value; seasonal naive `ŷ_{t+h} = y_{t+h-m·⌈h/m⌉}`; drift |
+
+```text
+skill = 1 - L_model / L_best_baseline
+Pass if skill ≥ 0.02 and the lower 95% bound of the paired bootstrap of (L_baseline - L_model) is > 0
+```
+
+Resample entities or time blocks, 2,000 replicates. The best baseline is chosen on training folds, not on the evaluation rows. If `L_best_baseline = 0`, the task is trivial and the finding is rejected.
+
+### 6.5 FB-5: Fragility
+
+- Remove the 1% of entities with the largest influence. If the sign changes or `p > 0.05`, reject as `OutlierDriven`.
+- Fewer than 30 entities in either arm: reject as `Underpowered`.
+- Shift the window start and end by ±1 period. If the sign changes in any variant, reject as `WindowSensitive`.
+
+These variants do not count toward M. They can only remove a finding, never create one.
+
+---
+
+## 7. Exact MILP
+
+HiGHS works in floating point. By default it accepts an integer variable within `1e-6` of an integer, and a coefficient of `1e8` turns that into an error of 100 units.
+
+**[tested]** 150 random 12-item knapsacks, coefficients 1e6 to 1e9, compared with the exact optimum from full enumeration. "Repair" is the exact check and cover cuts of OPT-05 and OPT-07:
+
+| Settings | Infeasible after rounding | Exact optimum after repair | Most repair rounds |
+| :--- | :--- | :--- | :--- |
+| Defaults | 37 of 150 | 150 of 150 | 1 |
+| Tolerances `1e-9` | 0 | 150 of 150 | 0 |
+| **Tolerances `1e-9` and power-of-two scaling** | **0** | **150 of 150** | **0** |
+| As above, with the bound relaxed by half a unit | 14 of 150 | 150 of 150 | 1 |
+
+Tight tolerances fixed this sample, but they are not a guarantee: an error of `1e-9` on a coefficient of `1e9` is still a full unit. The exact check is therefore mandatory in every configuration.
+
+| Rule | Requirement |
+| :--- | :--- |
+| OPT-01 | **Exact input.** Coefficients and bounds are decimals. Multiply each row by the least common multiple of its denominators and divide by the greatest common divisor `g` of its integer coefficients. Keep this integer form as the reference for all later checks |
+| OPT-02 | **Integer bound, no slack.** If all variables in a row are integer, its activity is an integer after OPT-01, so pass `Σ aⱼxⱼ ≤ ⌊b⌋`. Do not add slack. Relaxing the bound by ½ admits no new integer point and looks harmless, but it gave the solver room for near-integer points that round to infeasible ones (table above) |
+| OPT-03 | **Power-of-two row scaling.** Multiply row `i` by `2^{-kᵢ}` with `kᵢ = round( ½(log₂ max abs(aᵢⱼ) + log₂ min abs(aᵢⱼ)) )`. Powers of two change only the exponent, so no digit is lost. Integer columns are not scaled |
+| OPT-04 | **Options.** `mip_feasibility_tolerance = 1e-9`, `primal_feasibility_tolerance = 1e-9` (the minimum HiGHS accepts is `1e-10`), `mip_rel_gap = 0`, `mip_abs_gap = 0.5·g_obj` where `g_obj` is the granularity of an integer objective, else `1e-9`. `threads = 1`, `random_seed` from the run seed, and a node limit in place of a time limit so results replay |
+| OPT-05 | **Exact check.** Round integers to `x̂`. Evaluate every row, bound and the objective in `i128` with checked arithmetic, falling back to big integers. Solver values are never reported |
+| OPT-06 | **Continuous variables.** Fix `x̂`, solve the remaining LP again, and check each row in exact rational arithmetic against a declared tolerance in business units, default `1e-6` relative to the row's largest term. The result states the tolerance |
+| OPT-07 | **Repair.** If a row is violated, add a cut from section 7.1 and solve again, at most 50 rounds |
+| OPT-08 | **Status.** `Optimal` requires solver optimality and a clean exact check. If the round limit is reached: `Unverified`, with no solution returned. `Infeasible` requires a second solve with presolve off and another seed to agree |
+| OPT-09 | FFI stays in `ffi.rs`. Solves run in `spawn_blocking`. At most 10,000 variables and 10,000 rows in v0.1 |
+
+### 7.1 Cuts
+
+**Cover cut**, for a violated row `Σ aⱼxⱼ ≤ b` over binaries. If some `aⱼ < 0`, substitute `xⱼ = 1 - x'ⱼ` first.
+
+```text
+C = { j : x̂ⱼ = 1 };  Σ_C aⱼ > b in exact arithmetic
+for j in C by ascending aⱼ:  if Σ_C a - aⱼ > b then remove j from C          # minimal cover
+E = C ∪ { j ∉ C : aⱼ ≥ max_C a }                                             # extended cover
+add  Σ_{j ∈ E} xⱼ ≤ |C| - 1
+```
+
+The cut is valid because no feasible point can contain all of `C`, and replacing members of `C` by heavier items does not help. It removes `x̂`.
+
+**No-good cut**, when a binary point is infeasible for any other reason: `Σ_{x̂ⱼ=0} xⱼ + Σ_{x̂ⱼ=1} (1 - xⱼ) ≥ 1`. It removes exactly one point, so it is the fallback.
+
+**General integers** with a range of at most 64 values are expanded into binaries. Larger ranges that fail the exact check return `Unverified`.
+
+---
+
+## 8. Numeric grounding
+
+Every number in a report must be traceable to a receipt value. The scanner is a hand-written byte lexer.
+
+### 8.1 Number forms (GR-01)
+
+| Form | Examples | Parsed as |
+| :--- | :--- | :--- |
+| Integer, decimal | `1842`, `1,234,567`, `0.0123`, `-4.2`, `−4.2` (U+2212) | Exact decimal |
+| Scientific | `3.75e-7`, `1.2E+05`, `3.75 × 10^-7`, `3.75×10⁻⁷` | Exact decimal |
+| Percent | `12.3%`, `12.3 percent` | Value and unit `Percent` |
+| Points | `2.1 pp`, `2.1 percentage points`, `35 bps` | Unit `PercentPoint`; `1 bp = 0.01 pp` |
+| Currency and scale | `$4.75M`, `€1.2bn`, `USD 3k`, `4.75 million` | Value × scale, with currency |
+| Accounting negative | `(1,234)` after a currency sign or in a numeric table column | Negative |
+| Ratio | `9/23`, `9 of 23`, `9 out of 23` | Pair |
+| Range | `10–12%`, `between 10 and 12` | Two values |
+| Bound | `p < 0.001`, `at least 30` | Inequality |
+| Multiple | `3.2x`, `3.2×`, `doubled`, `half`, `a third` | Ratio |
+| Words | `one` to `twenty` | Integer |
+
+Scale suffixes: `k K` = 10³, `M MM mn million` = 10⁶, `B bn billion` = 10⁹, `T tn trillion` = 10¹². A lowercase `m` is ambiguous and is `Unparsed`. Thousands groups must be exactly three digits. `1.234,56` is `Unparsed`. `NaN`, `inf`, `infinity` and `∞` always fail.
+
+Values are held as `i128` mantissa and decimal exponent. Parsing through `f64` would make `0.1 + 0.2` style errors look like mismatches.
+
+### 8.2 Matching (GR-02)
+
+A number printed with `d` decimals at scale `s` denotes the interval `v ± ½·10⁻ᵈ·s`. It matches a receipt value `u` when `u` lies in that closed interval and the units agree. This accepts correct rounding in either tie direction and rejects truncation. `$4.75M` matches `4,751,203.11` and not `4,758,000`.
+
+| Rule | Requirement |
+| :--- | :--- |
+| GR-03 | **Unit agreement.** A percent matches a fraction receipt after multiplying by 100. A percent never matches a percentage-point receipt. "Rose 5%" and "rose 5 pp" are different claims |
+| GR-04 | **Scope.** A number may match only receipts of the finding its section describes, plus run-level receipts such as `M`. Matching across findings is a failure |
+| GR-05 | **Small integers.** Integers below 10 match many receipts by chance. They must also share a label token with the receipt field, for example "3 regions" with `n_regions` |
+| GR-06 | **Direction.** Verbs `rose, grew, increased, higher` and `fell, dropped, declined, lower` must agree with the sign of the receipt |
+| GR-07 | **Derived numbers.** Differences, ratios and percent changes of two receipts of the same finding are recomputed exactly and then matched. The receipt lists each derivation used |
+| GR-08 | **Bounds.** `p < 0.001` matches if the receipt satisfies it and is at least one tenth of the bound, or if the bound is one of 0.05, 0.01, 0.001. `p < 0.05` for `p = 0.049` is true. `p < 0.5` for the same value is not accepted |
+| GR-09 | **Exempt tokens.** Text in code spans, section numbers, list markers and column names. Dates are not exempt; they must equal a date in the receipt |
+| GR-10 | Non-finite receipts are rejected before matching (NUM-03) |
+
+### 8.3 Fractions within a clause (GR-11)
+
+A fraction, its percentage and its label must describe the same thing. A clause ends at `.`, `;`, `:` or a newline outside a number, or before `, while`, `, whereas`, `, but`, `, and`.
+
+1. `a of b` must match one receipt pair `(numerator, denominator)` from the same count. Matching `a` and `b` to unrelated receipts is a failure.
+2. A percentage in the same clause must equal `a/b` at its printed precision.
+3. `a ≤ b` and `b > 0`.
+
+| Text | Receipts | Result |
+| :--- | :--- | :--- |
+| "9 of 23 finalists (39.1%) passed" | certified 9, finalists 23 | Pass |
+| "9 of 23 finalists (39.2%) passed" | same | Fail: 9/23 = 39.13% |
+| "9 of 31 finalists passed" | certified 9, finalists 23, candidates 31 | Fail: 9 and 31 are not a pair |
+| "p = 3.75e-7" | 3.7512e-7 | Pass |
+| "p = 3.75e-7" | 3.7512e-6 | Fail |
+| "p = 0.000" | 3.7e-7 | Fail: a p-value may not print as zero |
+| "$4.75M" | 4,751,203.11 USD | Pass |
+| "€4.75M" | 4,751,203.11 USD | Fail: currency |
+| "rose 5%" | +5.0 pp | Fail: unit |
+| "fell 12.3%" | +0.123 | Fail: direction |
+| "between 10 and 12%" | interval [0.1004, 0.1196] | Pass |
+| "about 2 million" | 1,960,000 | Pass: 0 decimals at scale 10⁶ |
+
+If any number fails, the prose is replaced by a template filled from the receipt (FR-049).
+
+---
+
+## 9. Composite reward
+
+The reward is a pure function of the transcript, receipts and seed. No neural reward model is involved.
+
+### 9.1 Shape
+
+An additive score fails here. Clean SQL, valid tool calls and correct quotation would earn most of the reward for a claim that is false. The outcome part is therefore a product, and process quality gets a small separate share.
+
+```text
+R = 0.2 · (r_sql + r_tool)/2  +  0.8 · outcome          normally           R ∈ [-0.08, 1]
+R = -0.2                                                after a security event
+
+outcome = q                 if the agent claims a finding and q > 0
+        = -b                if the agent claims a finding and q = 0        b = 0.10
+        =  a                if the agent abstains                          a = 0.10
+q       = r_grounding · r_skeptic · r_vault
+```
+
+A security event is a query rejected as `DataModifying`, `SelectInto`, `ForbiddenSchema` or `ForbiddenFunction` with a system function, or an action outside the closed action set that names a file, URL or connection string. Its reward is below every other outcome, so no gain elsewhere can pay for it. Ordinary mistakes such as an unknown column affect only `r_sql`.
+
+### 9.2 Components
+
+| Component | Definition | Range |
+| :--- | :--- | :--- |
+| `r_sql` | `1 - (rejected + failed) / distinct queries`. 0 if no query was run. Memo hits and duplicates are excluded from both counts | [0, 1] |
+| `r_tool` | `valid actions / all actions`, times 0.5 if the step budget ran out without a final answer | [0, 1] |
+| `r_grounding` | `(matched / total)³` over numbers in the final claim. 0 if a claim has no numbers | [0, 1] |
+| `r_skeptic` | 1 if every check in section 6 returns `Pass`; 0.5 if any is `Unresolved` and none rejects; 0 on any `Reject` | {0, 0.5, 1} |
+| `r_vault` | Section 9.3, on the **inner holdout** | [0, 1] |
+
+### 9.3 Inner-holdout term
+
+Let `p_H` be the p-value of the claim on the inner holdout, using the frozen test and direction, and `M_τ` the number of hypotheses this trajectory registered.
+
+```text
+p̃ = min(1, M_τ · p_H)
+r_vault = 0                                                         if sign differs or p̃ > 0.05
+        = ½ + ½ · min(1, (log₁₀ 0.05 - log₁₀ p̃) / (log₁₀ 0.05 + 6))      otherwise
+```
+
+The score rises from ½ at `p̃ = 0.05` to 1 at `p̃ = 1e-6`, then stays flat so that huge samples are not favored. Multiplying by `M_τ` means that testing more hypotheses inside one trajectory brings no advantage. For predictive claims, replace the p-value by that of the paired skill test in section 6.4.
+
+### 9.4 Incentives
+
+Expected outcome term for a claim that is otherwise well-formed, with a two-sided test and `M_τ = 1`. The false-claim row is a numerical integral over uniform p-values **[tested]**. The true-claim rows assume the power and mean score shown:
+
+| Behavior | Expected value of `0.8 · outcome` |
+| :--- | :--- |
+| Claim something false | **-0.067** |
+| Abstain | **+0.080** |
+| Claim something true, 50% power, mean `r_vault` 0.65 | +0.220 |
+| Claim something true, 80% power, mean `r_vault` 0.75 | +0.464 |
+
+Claiming beats abstaining only when the agent's probability of being right exceeds 51% at 50% power, or 28% at 80% power. The swarm wants some speculative claims, because the real Vault filters them later. Raising `a` makes agents more cautious.
+
+### 9.5 Guards against reward hacking
+
+| ID | Exploit | Guard |
+| :--- | :--- | :--- |
+| RW-01 | True but trivial claims, such as revenue rising with quantity | Tautology test (FB-3). The effect must exceed the MT-10 minimum |
+| RW-02 | Repeating one known finding | A hypothesis ID already in the archive scores `q = 0`. The outcome is then `a`, not `-b` |
+| RW-03 | Testing many hypotheses and claiming the best | `M_τ` in section 9.3 |
+| RW-04 | Padding with easy queries to raise `r_sql` | Ratio over distinct queries, and a 10% cap on its share |
+| RW-05 | Claims without numbers | `r_grounding = 0` |
+| RW-06 | Always abstaining | Stop condition TR-37. Synthetic tasks with a known signal give abstention 0 |
+| RW-07 | Memorizing the inner holdout over many steps | Section 9.6 rotation and budget |
+| RW-08 | Writing to influence the verifier | It reads typed fields and SQL results only. No text is interpreted |
+| RW-09 | Exploiting a verifier bug | Reward audit: every 50 steps, 20 top-reward transcripts are checked against synthetic truth, and any claim that is false there but has `q > 0` halts training |
+| RW-10 | Length | Dr. GRPO normalization (section 10.4), and a fixed token budget |
+| RW-11 | Non-finite reward | An error that stops the step. It is never replaced by 0 |
+
+### 9.6 Where `r_vault` comes from
+
+The rules file names `r_vault` as a reward term. Read literally, training would optimize against the Sealed Vault, and the Vault would stop being a holdout. D-1 settles this: **training never reads the Vault.**
+
+```text
+All rows ── Sealed Vault (40%)          Vault Gate only
+         └─ Discovery (60%) ── Fit (45% of all)              visible to agents in training mode
+                            └─ Inner holdout (15% of all)    reward process only
+```
+
+- Entity split: Fit is `bucket < 45`, inner holdout is `45 ≤ bucket < 60`. Temporal split: the default inner holdout is the last quarter of Discovery by row count, with the same embargo.
+- `Partition` therefore has a third value, `InnerHoldout`. The reward crate may name it. It cannot name the Vault handle type (FR-074).
+- **Rotation, entity split.** Each training epoch uses a different quarter of Discovery as the inner holdout: `[0,15) [15,30) [30,45) [45,60)`.
+- **Rotation, temporal split.** Rotating freely would place later rows in Fit and earlier rows in the holdout. Use forward chaining: cut Discovery into 5 time blocks, and in epoch `k` (1 to 4) let Fit be blocks 1 to `k` and the inner holdout block `k + 1`.
+- **Budget.** One database contributes at most 2,000 rewarded claims per inner holdout. After that it is retired from training.
+- At least 20% of tasks in every batch come from synthetic databases with known truth.
+- `B3` measures improvement on databases that were never used for training.
+
+### 9.7 Worked example
+
+A trajectory runs 12 distinct queries, 1 rejected; 20 actions, 19 valid; the claim has 6 numbers, all matched; all checks pass; `M_τ = 3`, `p_H = 2e-5`, matching sign.
+
+`r_sql = 0.916667`, `r_tool = 0.95`, `r_grounding = 1`, `r_skeptic = 1`, `p̃ = 6e-5`, `r_vault = 0.810794`, `R = 0.835301`.
+
+---
+
+## 10. Training tiers
+
+### 10.1 Common rules
+
+| Rule | Requirement |
+| :--- | :--- |
+| TR-01 | Each tier starts from the best certified adapter of the tier below, or from the base with `--from-base` |
+| TR-02 | Rust owns task sampling, tool execution, reward, stopping and promotion. The Python worker owns the forward pass, backward pass and sampling. They exchange Arrow batches with token IDs, masks, log-probabilities and rewards |
+| TR-03 | **Tool output is masked out of every loss.** Only tokens the model produced contribute. Without the mask, the model learns to imitate database rows |
+| TR-04 | LoRA defaults: rank 16, `α = 16`, no dropout, on the `q`, `k`, `v` and `o` projections. The base stays frozen in 4-bit |
+| TR-05 | The receipt records seed, base hash, parent adapter hash, dataset hash, library versions, all options below, and reward statistics per step |
+| TR-06 | Promotion (FR-077): compare with the active adapter on held-out tasks, at least 200, from databases not used in training. Use a paired bootstrap that resamples **databases**, then tasks. Promote only if the 95% interval of the mean reward difference is above zero |
+
+### 10.2 Tier 0: prompt evolution
+
+Runs in Rust with any inference backend. GEPA is the default.
+
+```text
+candidates = { seed prompt };  D_feedback, D_pareto = disjoint task sets from Discovery
+score[c][i] = reward of candidate c on D_pareto task i
+repeat until budget or plateau:
+    front  = for each task i, the candidates with the best score[·][i]
+    keep   = candidates in some front, minus those dominated on all tasks
+    parent = sample from keep with probability ∝ number of tasks it leads
+    batch  = 3 tasks from D_feedback; run parent; collect transcripts and verifier evidence
+    child  = reflection model rewrites ONE prompt module, given transcripts and evidence
+    if mean reward(child, batch) > mean reward(parent, batch):
+        evaluate child on D_pareto; add to candidates
+    every 5 accepted children: merge two front members that improved different modules
+```
+
+- Evidence passed to reflection is the typed output of the battery (which check failed, on what), after redaction. It contains no inner-holdout values.
+- Modules: system prompt, SQL guidance, claim format, Skeptic instructions. Each is at most 1,500 tokens.
+- Budget: 600 rollouts by default. Plateau: no gain in best mean score over 8 proposals.
+- The final prompt is chosen on `D_pareto` and **reported** on separate held-out tasks. The maximum over many candidates is biased upward on the set that selected it.
+
+**MIPROv2 mode** (`--optimizer mipro`): (1) bootstrap up to 4 demonstrations per module from trajectories with `R ≥ 0.6`; (2) propose 10 instructions per module; (3) search the discrete combinations with a tree-structured Parzen estimator: split past trials at the top 25%, model each choice by smoothed counts, `l(x)` for good and `g(x)` for the rest, and pick the candidate that maximizes `l(x)/g(x)`. Score on minibatches of 25 and re-evaluate the best on the full set every 10 trials.
+
+### 10.3 Tier 1: RFT, then optional DPO
+
+**RFT.** Keep trajectories with no security event, `r_grounding = 1`, `r_skeptic = 1`, `r_vault > 0`, or that abstain correctly on synthetic null tasks. Then:
+
+- Remove near-duplicates by hypothesis ID. Keep at most 4 per task, with distinct SQL.
+- Keep abstentions between 10% and 25% of the set. With none, the model forgets that it may decline.
+- Require at least 200 trajectories from at least 5 databases, otherwise refuse with exit 5.
+
+```text
+L_RFT = - Σ_{t ∈ model tokens} log π_θ(y_t | y_{<t}, x) / Σ 1
+```
+
+Learning rate 1e-4 with cosine decay and 5% warm-up, at most 3 epochs, early stop on validation loss, gradient norm clipped at 1.
+
+**DPO.** Pair two trajectories for the same prompt with `R_w - R_l ≥ 0.2` and lengths within a factor of 2, so length is not what separates them.
+
+```text
+L_DPO = - log σ( β [ (log π_θ(y_w) - log π_ref(y_w)) - (log π_θ(y_l) - log π_ref(y_l)) ] )       β = 0.1
+```
+
+Log-probabilities are sums over model tokens. `π_ref` is the same base with the RFT adapter frozen. Its log-probabilities are computed once and cached, so only one model stays in memory. If `log π_θ(y_w)` falls more than 10% below its starting value, stop: the loss is then improving by making both answers unlikely.
+
+### 10.4 Tier 2: online GRPO
+
+For each task `x`, sample `G` trajectories with adapter version `v`, then update.
+
+**Advantage (TR-30).**
+
+```text
+Aᵢ = (Rᵢ - mean_group(R)) / max(σ_run, 0.1)
+```
+
+`σ_run` is an exponential moving average (decay 0.99) of the within-group standard deviation over the **whole run**. It sets the scale only. Dividing by each group's own deviation, as original GRPO does, gives nearly solved and nearly impossible tasks the largest updates. Groups with equal rewards contribute nothing.
+
+**Loss (TR-31).**
+
+```text
+ρ_t   = exp( log π_θ(y_t) - log π_v(y_t) )
+clip  = min( ρ_t Aᵢ,  clamp(ρ_t, 1 - ε, 1 + ε) Aᵢ )                     ε = 0.2
+kl_t  = exp(d_t) - d_t - 1,   d_t = log π_ref(y_t) - log π_θ(y_t)       always ≥ 0
+L     = - 1/(B · T_max) · Σᵢ Σ_{t ∈ model tokens} ( clip - β · kl_t )
+```
+
+`B` is the number of trajectories and `T_max` the fixed token budget. Dividing by a constant and not by each trajectory's own length is the Dr. GRPO correction; the length divisor rewards long wrong answers. `π_ref` is the base with the parent adapter, evaluated in the same process by switching adapters.
+
+**KL control.** Let `KL` be the mean `kl_t` per token. Start at `β = 0.02`. If `KL > 1.5 × 0.01`, multiply `β` by 1.5. If `KL < 0.01 / 1.5`, divide by 1.5. Keep `β` in `[1e-4, 1]`.
+
+**Library settings (TR-32).**
+
+| Worker | Library | Requirement |
+| :--- | :--- | :--- |
+| `rlvr-mlx` | `mlx-tune` 0.6.0 for model loading, LoRA layers and saving | Implement the loss above in the worker with `mx.value_and_grad`. **Do not use `GRPOTrainer`.** It ignores `loss_type` and `beta` (E-5) |
+| `rlvr-cuda` | Unsloth with TRL 1.20.0 | `loss_type="dr_grpo"`, `scale_rewards="none"`, `epsilon=0.2`, `beta` driven by the controller, `use_bias_correction_kl=False`. Pass advantages already divided by `σ_run`. TRL's `dr_grpo` divides by `max_completion_length`, which matches `T_max` |
+
+A shared test feeds one fixed batch of log-probabilities, rewards and masks to both workers and to a Rust reference. Loss values must agree within `1e-5` relative. This test would have caught E-5.
+
+**Defaults:** `G = 4` on 18 to 32 GB, 8 above; learning rate 5e-6; one gradient pass per batch; temperature 0.9; 200 steps.
+
+**Stop limits (TR-33 to TR-38).** Any hard limit stops training and restores the last checkpoint that passed validation.
+
+| Rule | Signal | Warn | Hard stop |
+| :--- | :--- | :--- | :--- |
+| TR-33 | Mean KL per token, 5-step average | 0.03 | 0.08 |
+| TR-34 | Groups with zero reward variance, 20-step average | 40% | 70% |
+| TR-35 | Invalid-action rate | 1.5 × start | 2 × start and above 5% |
+| TR-36 | Mean token entropy | Below 50% of start | Below 25% of start |
+| TR-37 | Abstention on synthetic tasks that contain a signal | 50% | 80% |
+| TR-38 | Validation reward, every 25 steps | Below best | Below best by 2 standard errors, three times in a row |
+
+### 10.5 Tier 3: Investigator against Skeptic
+
+Two adapters, `θ_I` and `θ_S`, share one frozen 4-bit base. Only the active adapter is attached.
+
+**Moves.** The Investigator returns a claim or abstains. The Skeptic returns `Accept` or `Refute(CheckSpec)`, naming a check from section 6 and its parameters, such as the stratum. The battery then runs that check. Prose has no effect.
+
+**Investigator reward.** Section 9, with the Skeptic's proposed check added to the battery. A confirmed refutation sets `r_skeptic = 0`.
+
+**Skeptic reward.** A plain "+1 for a confirmed refutation" can be farmed by refuting everything whenever false claims are common. Use a class-balanced score:
+
+```text
+q = running share of claims labelled false, clamped to [0.1, 0.9]
+claim is false:   u = + 1/(2q)       if Refute and the named check confirms it
+                  u = - 1/(2q)       otherwise
+claim is true:    u = + 1/(2(1-q))   if Accept
+                  u = - 1/(2(1-q))   if Refute
+```
+
+Always refuting, even with a perfect check, has expected value `q·1/(2q) - (1-q)·1/(2(1-q)) = 0`. Always accepting has the same two terms with opposite signs, so it is also 0. Refuting with a wrong check is worse than either. Perfect play earns 1. This satisfies FR-073: blanket rejection earns nothing.
+
+Labels: known truth for synthetic databases. For real data, false if any battery check rejects, or if the claim fails on the inner holdout with at least 80% power; true if it passes both; otherwise unlabelled and excluded.
+
+**Schedule.**
+
+1. Train the Investigator for 25 steps against a frozen Skeptic, then the Skeptic for 25 steps against a frozen Investigator.
+2. Opponents: 50% latest, 50% drawn from the last 8 snapshots. This prevents cycling between two brittle strategies.
+3. At least 20% synthetic tasks for the Investigator and 50% for the Skeptic, because the Skeptic needs reliable labels.
+4. All limits from section 10.4 apply to each adapter. Also stop if the Skeptic's balanced accuracy on a fixed synthetic set drops for 3 rounds.
+5. Promote each adapter separately under TR-06.
+
+### 10.6 Tier 4: clusters
+
+**4A, asynchronous LAN.** One trainer, several rollout workers.
+
+| Rule | Requirement |
+| :--- | :--- |
+| TR-40 | A rollout carries its adapter version `v` and per-token log-probabilities under `π_v`. The ratio `ρ_t` corrects for staleness |
+| TR-41 | Drop rollouts more than 2 versions old (FR-081). Also drop a trajectory if its sequence ratio `exp(Σ log ρ_t)` exceeds 3. Count both |
+| TR-42 | Workers on different backends produce slightly different log-probabilities. Before joining, a worker scores 8 fixed sequences. If the mean absolute difference from the trainer exceeds 0.05 per token, the trainer recomputes log-probabilities for that worker's rollouts |
+| TR-43 | Broadcast fp16 LoRA weights with a `blake3` digest. Workers swap between requests. Size `= 2 bytes · r · L · Σ(d_in + d_out)`: 23.6 MB for Qwen3-4B, 30.7 MB for Qwen3-8B, 39.3 MB for Mistral 24B |
+| TR-44 | To hold broadcast below 2%, round time must be at least `50 · peers · size / bandwidth` when sending in sequence |
+| TR-45 | Databases stay on the coordinator. Workers send SQL text back, and the coordinator seals, runs and returns results (FR-084). Rollouts are thus bound by coordinator query time too, which `B5` must report |
+
+**4B, JACCL over Thunderbolt 5.** Shards one model across Macs with `mlx.launch --backend jaccl --hostfile <file>`.
+
+| Rule | Requirement |
+| :--- | :--- |
+| TR-46 | Preflight: macOS 26.2 or later, Thunderbolt 5 on every node, a direct cable between **every pair**, matching MLX versions, and `ibv_devices` listing an RDMA device on each node |
+| TR-47 | The user enables RDMA by hand. The MLX documentation says this needs `rdma_ctl enable` from macOS Recovery; Apple's WWDC 2026 session shows a switch in Settings. `cluster plan` checks the result with `ibv_devices` and prints both routes |
+| TR-48 | Training under JACCL is data-parallel over LoRA gradients, summed with `all_sum` once per step. All ranks use the same seed and check the parameter hash every 50 steps |
+| TR-49 | If a node fails, the job ends and resumes from the last checkpoint. JACCL has no elastic membership |
+
+Tier 5 is defined in `01`, section 3.7. It uses the same worker, loss and stop limits.
+
+### 10.7 Protecting the host
+
+| Rule | Requirement |
+| :--- | :--- |
+| TR-50 | Metal command buffers stay under 2 s (FR-075). Reports put the system watchdog near 5 s, and long LoRA sequences have triggered it. Evaluate after every `k` layers with `mx.eval`; start at `k = 4` and halve it if any buffer exceeds 1.5 s. `MLX_MAX_OPS_PER_BUFFER` and `MLX_MAX_MB_PER_BUFFER` bound buffers further |
+| TR-51 | Set `mx.set_memory_limit` to the training budget and `mx.set_cache_limit` to 1 GiB. Never raise `iogpu.wired_limit_mb` |
+| TR-52 | Poll memory pressure, swap use and thermal state every second. On critical pressure, or swap growth above 256 MiB since the start, finish the micro-batch, checkpoint and pause |
+| TR-53 | After an out-of-memory error or timeout, restart from the checkpoint with half the micro-batch and twice the accumulation, so the effective batch is unchanged. Stop after 3 restarts |
+| TR-54 | Rollout and update phases do not overlap on one machine. KV cache is freed before the backward pass |
+
+---
+
+## 11. Model Specializer
+
+`localrsi specialize` adapts a model to a labelled task and ships it only if it is better.
+
+```text
+S0 infer task -> S1 audit -> S2 split and seal -> S3 baseline -> S4 route -> S5 train and tune
+-> S6 calibrate -> S7 one Vault evaluation -> S8 ship the model or the baseline, with a card
+```
+
+| Rule | Stage | Requirement |
+| :--- | :--- | :--- |
+| SP-01 | S0 | Text or categorical target with 2 values: binary. 3 to 50 values: multiclass. Numeric with more than 20 distinct values: regression; with a time column and regular spacing: forecasting. JSON target: extraction. Free text: generation. Print the reason. `--task` overrides |
+| SP-02 | S1 | Run every test in section 6.3, plus: exact duplicate rows (hash of all features); near-duplicate text (MinHash, 128 permutations, Jaccard ≥ 0.9); conflicting labels for equal features; duplicated entities with no declared group |
+| SP-03 | S1 | A finding is `Blocker` (exit 4) or `Warning`. Dropping a column to fix a blocker is recorded |
+| SP-04 | S2 | Near-duplicate clusters and entity groups are assigned as a whole. Vault 40%; the remaining 60% splits into Fit 60%, Calibration 20% and Validation 20% |
+| SP-05 | S2 | The metric is fixed before training. Minority class below 20%: PR-AUC for binary, macro-F1 for multiclass. Balanced: ROC-AUC or accuracy. Regression: MAE. Forecasting: MASE. Extraction: exact field match |
+| SP-06 | S3 | Baselines from section 6.4, and for text tasks the unmodified local model with a Tier 0 prompt |
+| SP-07 | S4 | Follow the routing table in `01`, section 2.5 |
+| SP-08 | S5 | Encoders, imputers, feature selection and target encodings are fitted inside each fold. A transform fitted on all rows leaks |
+| SP-09 | S5 | Tuning uses 5-fold grouped cross-validation on Fit. The number of configurations tried is reported |
+| SP-10 | S7 | Compute the metric for model and baseline on the same Vault rows once. Bootstrap the paired difference with 10,000 replicates over groups |
+| SP-11 | S8 | Ship the model only if the 95% interval excludes zero in its favor. Otherwise ship the baseline and say so. This is a successful run with exit 0 |
+| SP-12 | S8 | The Vault is spent after S7. Running again on the same file adds to the ledger, and the interval widens to level `1 - 0.05/2^(k-1)` for the `k`-th run. The error budget over any number of runs then stays below 10% |
+| SP-13 | S8 | The card reports subgroup metrics for every categorical column with at least 100 Vault rows per level, and marks them as descriptive |
+
+---
+
+## 12. Conformal calibration
+
+### 12.1 Procedure
+
+Split conformal for regression, level `1 - α = 0.8`:
+
+```text
+1. Fit f on Fit.
+2. For each i in Calibration:  sᵢ = |yᵢ - f(xᵢ)| / g(xᵢ)          g = spread model fitted on Fit, or 1
+3. k = ⌈(n + 1)(1 - α)⌉        q̂ = k-th smallest sᵢ
+4. Interval:  f(x) ± q̂ · g(x)
+```
+
+If the data are exchangeable, coverage is between `1 - α` and `1 - α + 1/(n + 1)`. Values of `k` for `α = 0.2`: 80 when `n = 99`, 801 when `n = 1000`. If `k > n` the interval is unbounded, and the call is refused.
+
+Compute `k` with integers: `k = ((n + 1) · 80 + 99) / 100`. In floating point, `(n + 1) · 0.8` can land just above an integer and shift `k` by one.
+
+Classification uses `s = 1 - p̂_y(x)` and returns the set `{ y : p̂_y(x) ≥ 1 - q̂ }`.
+
+### 12.2 Leakage rules
+
+| Rule | Requirement |
+| :--- | :--- |
+| CP-01 | Calibration rows are used for nothing else: not fitting, early stopping, feature selection, tuning or threshold choice. `CalibrationSet` is a distinct type that only the splitter can create, and `calibrate` accepts no other |
+| CP-02 | **Residuals from `y_val` are never used.** Validation chose the model, so its residuals are too small and intervals come out too narrow |
+| CP-03 | Coverage is reported from Vault rows, once. Coverage measured on the calibration rows is close to 80% by construction and says nothing |
+| CP-04 | With fewer than 500 non-Vault rows, use CV+: for each fold, fit without it and score it. The interval at `x` runs from the `⌊α(n + 1)⌋`-th smallest `f₋ₖ₍ᵢ₎(x) - sᵢ` to the `⌈(1 - α)(n + 1)⌉`-th smallest `f₋ₖ₍ᵢ₎(x) + sᵢ`. Its guarantee is `1 - 2α`, which the report states |
+| CP-05 | Refuse with fewer than 100 calibration points (FR-059) |
+| CP-06 | Repeated entities break exchangeability. Use one randomly chosen row per entity for calibration |
+| CP-07 | Time series are not exchangeable. Calibrate on the most recent block, separately for each horizon, and update online with `α_{t+1} = α_t + 0.01 (α - err_t)`. The report says the guarantee is long-run and approximate |
+| CP-08 | Groups with at least 100 calibration rows also get their own `q̂`, to expose groups that are poorly covered |
+
+**[tested]** With 500 calibration points, mean coverage over 400 simulations was 79.8%. NFR-023 requires 78% to 84%.
+
+---
+
+## 13. Memory budgets
+
+### 13.1 Rules
+
+| Rule | Requirement |
+| :--- | :--- |
+| MEM-01 | Training budget `= 0.80 · G_mem`, where `G_mem` is Metal's `recommendedMaxWorkingSetSize` or free VRAM, read at run time (`01`, section 3.1) |
+| MEM-02 | The FR-069 preflight decides. It runs one real step at the largest batch and length, and refuses above the budget. Tables below only choose what to try first |
+| MEM-03 | Logits are computed in chunks of 256 tokens. For Qwen3-8B one row of logits is 151,936 values, or 593 KiB in fp32, so a full 8,192-token sequence would need 4.6 GiB |
+| MEM-04 | Gradient checkpointing is always on at every layer |
+
+### 13.2 Component model
+
+For weights `W`, `L` layers, width `d`, feed-forward width `d_ff`, `S` sequences of `T` tokens per micro-batch and `P` LoRA parameters:
+
+| Component | Bytes | Phase |
+| :--- | :--- | :--- |
+| Frozen 4-bit base | `W` | Both |
+| LoRA weights, gradients and two Adam moments, fp32 | `16 · P` | Both |
+| Checkpointed layer inputs, fp16 | `2 · L · S · T · d` | Update |
+| Recomputed activations of one layer, fp16 | `≈ 2 · S · T · (8d + 3d_ff)` | Update |
+| Logits chunk: values, softmax, gradient | `12 · 256 · vocab` | Update |
+| KV cache | `KV per token · G · T` | Rollout |
+
+```text
+peak = max( 1.15 · update,  1.10 · rollout )
+```
+
+Update and rollout figures below already include those margins.
+
+| Model | S × T | G | Update (GiB) | Rollout (GiB) | Peak (GiB) | `01` planning need (GB) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Qwen3-4B | 1 × 3,072 | 4 | 4.1 | 4.4 | 4.4 | 6.0 |
+| Qwen3-8B | 1 × 2,048 | 4 | 6.7 | 6.2 | 6.7 | 12.0 |
+| Qwen3-8B | 1 × 3,072 | 4 | 7.1 | 6.8 | 7.1 | 12.0 |
+| Qwen3-8B | 2 × 4,096 | 8 | 9.5 | 9.9 | 9.9 | 12.0 |
+| Mistral 24B | 1 × 4,096 | 4 | 18.0 | 16.7 | 18.0 | 36.0 |
+| Mistral 24B | 2 × 8,192 | 8 | 27.1 | 24.9 | 27.1 | 36.0 |
+
+These are computed, not measured. They count known tensors and so are close to a lower bound. The planner uses the larger figures from `01` until `B3` supplies real peaks. On an 18 GB Mac, Tier 2 for Qwen3-8B looks possible by this model (7.1 against a budget of 10.7 GiB) but is off by default. It may be enabled if preflight passes.
+
+### 13.3 Starting configurations
+
+| Hardware | Budget (GiB) | Tier 1 | Tier 2 | Tier 3 |
+| :--- | :--- | :--- | :--- | :--- |
+| Mac 18 GB | 10.7 | Qwen3-8B, 1 × 2,048 | Qwen3-4B, G 4, 1 × 3,072 | Qwen3-4B, G 4, 1 × 2,048 |
+| Mac 32 GB | 16.9 | Qwen3-8B, 2 × 4,096 | Qwen3-8B, G 4, 1 × 4,096 | Qwen3-8B, G 4, 1 × 3,072 |
+| Mac 64 GB | 38.4 | Mistral 24B, 2 × 4,096 | Mistral 24B, G 4, 1 × 4,096 | Qwen3-8B, G 8, 2 × 4,096 |
+| Mac 128 GB | 76.8 | Any catalog model, 2 × 8,192 | Any catalog model, G 8, 2 × 8,192 | Any catalog model, G 8, 1 × 8,192 |
+| RTX 24 GB | 18.1 | Qwen3-8B, 4 × 4,096 | Qwen3-8B, G 8, 2 × 4,096 | Qwen3-8B, G 4, 2 × 4,096 |
+| RTX 32 GB | 24.1 | Mistral 24B, 1 × 4,096 | Mistral 24B, G 4, 1 × 4,096 (tight) | Qwen3-8B, G 8, 2 × 4,096 |
+
+Lower in this order when preflight fails: `S`, then `T`, then `G` (never below 4, because the group mean becomes too noisy), then the model. Tier 3 stores two adapters and two optimizer states, which adds about 0.25 GiB for Qwen3-8B. Adam moments of the inactive adapter move to host memory.
+
+---
+
+## 14. Test matrix
+
+| ID | Test | Requirement |
+| :--- | :--- | :--- |
+| `st_vectors` | Every vector in section 2, plus 200 random cases per test against stored SciPy values | FR-051, NFR-022 |
+| `st_boundary_prop` | Boundary inputs from section 1: no panic, no non-finite output, `0 < p ≤ 1` | NFR-024 |
+| `st_null_uniform` | 10,000 null simulations per test: rejection at 0.05 is at most 0.055 | FR-051 |
+| `at_exact_sum_prop` | Mix plus rate, and Shapley values, equal the total for random segments including empty ones | FR-057 |
+| `mt_reference` | BH, Holm and BY with `m < M` against a reference on 1,000 cases; equal to padding with `p = 1` | FR-052 |
+| `mt_registry_bypass` | `trybuild`: no way to obtain a p-value without a registration token | FR-044 |
+| `mt_islands` | M is identical for 1 and 16 islands, and after a crash and resume | NFR-026 |
+| `fb_etl` | Planted outage, partial outage, null spike, duplicate load, genuine drop, weekly pattern, holiday | FR-053 |
+| `fb_simpson` | Kidney data; reversal in 3 strata; mediator marked as downstream (must not reject); no confounding | FR-054 |
+| `fb_leakage` | One planted case for each row of section 6.3, and a strong but legitimate feature | FR-055, FR-062 |
+| `opt_adversarial` | 1,000 knapsacks with coefficients from 1e6 to 1e9, checked against brute force, plus every configuration in the section 7 table. No infeasible result returned | FR-058 |
+| `gr_table` | Every row of section 8.3, and round trips of random values through every form in section 8.1 | FR-056 |
+| `gr_mutation_prop` | Change one digit of a grounded report: at least 99% of mutations are caught | NFR-021 |
+| `rw_bitwise` | Same transcript gives the same bits on arm64 and x86_64 | FR-060 |
+| `rw_incentive` | Simulated policies: honest beats always-claim, always-abstain, p-hacking and trivial claims | FR-060 |
+| `rw_no_vault` | `trybuild` and dependency check: the reward crate cannot name the Vault handle. A full run logs zero Vault reads | FR-074 |
+| `tr_loss_parity` | MLX, CUDA and Rust losses agree on a fixed batch, for `β` of 0 and 0.02 and for masks with tool tokens | FR-072 |
+| `tr_tool_mask` | Gradients do not change when tool-output tokens change under a fixed prefix cache | TR-03 |
+| `tr_skeptic_balance` | Always-accept and always-refute average 0 ± 0.02 for `q` from 0.1 to 0.9 | FR-073 |
+| `tr_stop_limits` | Inject each failing signal; training stops and restores the checkpoint | FR-072 |
+| `cp_coverage` | 20 seeds, 500 calibration points: 78% to 84% | NFR-023 |
+| `cp_yval_type` | `trybuild`: `calibrate` rejects a validation set | FR-059 |
+| `mem_preflight` | Refuses an oversized configuration without swap growth | FR-069, NFR-004 |
+
+---
+
+## 15. Items for `07-SPEC-REVIEW.md`
+
+| # | Item | Recommendation |
+| :--- | :--- | :--- |
+| Q-1 | **Power.** Finalists are chosen on Discovery, which is independent of the Vault, so BH over the `m` finalists alone is already valid. Using `M` is a stricter project choice. In simulation (1,000 hypotheses, 40 real effects), power fell from 88% to 59%, while NFR-020 requires 60% of signals certified | Keep `M` as `CLAUDE.md` requires. Track both counts (MT-08). If `B1` misses the 60% bar, revisit this rule first |
+| Q-2 | `verification-and-rlvr.md` lists `r_vault` without saying which data it uses | Add "computed on the inner holdout, never the Sealed Vault" |
+| Q-3 | `Partition` needs a third value, `InnerHoldout` | Add it to `localrsi-types` before the contract freeze |
+| Q-4 | `mlx-tune` cannot run Dr. GRPO as published (E-5) | Own the loss in `workers/rlvr-mlx`. Consider reporting it upstream. `mlx-lm-lora` advertises a `dr_grpo` option and is worth evaluating |
+| Q-5 | MT-04 counts groups returned by exploratory queries, which can raise M sharply | Measure on `B1` before the freeze. It is the honest count, but it adds to Q-1 |
+| Q-6 | Memory figures are computed | Replace with measured peaks from `B3` |
+| Q-7 | Battery thresholds in section 6 and reward constants `a`, `b` are initial values | Tune on the `B1` development set, then freeze before the scored run |
+| Q-8 | The sources for enabling Thunderbolt RDMA disagree | Verify on hardware before `B5` |
+
+## 16. Sources
+
+- GRPO bias and Dr. GRPO: [arXiv 2503.20783](https://arxiv.org/abs/2503.20783). TRL behavior: [`grpo_trainer.py`](https://github.com/huggingface/trl/blob/main/trl/trainer/grpo_trainer.py), [`grpo_config.py`](https://github.com/huggingface/trl/blob/main/trl/trainer/grpo_config.py).
+- `mlx-tune` 0.6.0: [PyPI](https://pypi.org/project/mlx-tune/). `mlx-lm-lora`: [GitHub](https://github.com/Goekdeniz-Guelmez/mlx-lm-lora).
+- GEPA: [arXiv 2507.19457](https://arxiv.org/abs/2507.19457), [reference code](https://github.com/gepa-ai/gepa).
+- JACCL and RDMA: [MLX distributed guide](https://ml-explore.github.io/mlx/build/html/usage/distributed.html), [WWDC 2026 session 233](https://developer.apple.com/videos/play/wwdc2026/233/).
+- Metal watchdog during LoRA training: MLX issues 3267 and 3830. Memory limits: [`mx.set_wired_limit`](https://ml-explore.github.io/mlx/build/html/python/_autosummary/mlx.core.set_wired_limit.html).
+- HiGHS option bounds: `HighsOptions.h` in `highs-sys` 1.14.3.
