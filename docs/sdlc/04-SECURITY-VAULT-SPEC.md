@@ -2,7 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Draft for Phase 3 review |
+| Status | Reconciled in the Phase 3 review (`07-SPEC-REVIEW.md`) |
 | Owns | Threat model, SQL enforcement, Sealed Holdout Vault, redaction, sandbox envelope, remote-database network rules |
 | Implements | FR-017 to FR-032, FR-038 (data sources), FR-047, FR-048, FR-074; NFR-006, NFR-007, NFR-012 to NFR-018 |
 | Crates | `localrsi-sql-vault`, `localrsi-redact`, `localrsi-sandbox`, connection code in `localrsi-data-fabric` |
@@ -78,7 +78,7 @@ The adversary **cannot** run code as the operator, modify the binary, or read fi
 | T-12 | Vault facts through metadata | `pg_class.reltuples`, `pg_stats`, `EXPLAIN`, profiles, ontology statistics | SQL-10, SQL-22, VLT-40 | None known |
 | T-13 | Vault facts through timing | Query latency grows with hidden rows | VLT-43 coarsens reported time. `--snapshot` removes the channel | Coarse row-count estimate on live PostgreSQL |
 | T-14 | Longitudinal leakage | One patient or user on both sides of the split | VLT-04 entity split, VLT-05 inheritance | Undeclared duplicate identities |
-| T-15 | Vault overfitting by repetition | Rerun until something passes | VLT-51 ledger accumulates M | An operator who deletes the ledger. The report says when it is new |
+| T-15 | Vault overfitting by repetition | Rerun until something passes | VLT-51 ledger accumulates M and looks; each look has a smaller error budget (`05`, MT-14) | An operator who deletes the ledger. The report says when it is new |
 | T-16 | Vault used as training signal | `r_vault` computed on the real Vault | VLT-52, `05` section 9.6 | None known |
 | T-17 | SSRF and DNS rebinding | Hostname resolves to a public address at check time and to `169.254.169.254` at connect time | NET-02 resolve once, pin, connect to the pinned address | None known |
 | T-18 | Secrets in logs, SSE, trajectories | DSN in an error, key in a cell | Section 6, LOG-01 `Redacted<T>` | Secret formats outside section 6.4 |
@@ -266,7 +266,7 @@ For a run with seed `s`, each base table `T` is a set of rows. The split planner
 | **Vault** | About 40% | Vault Gate only, after the freeze |
 | **Quarantine** | Rows with a null or unusable split key, rows in an embargo gap, rows after the pinned upper bound | Nobody. Counts appear in the receipt |
 
-In training mode, Discovery is divided again into Fit and an **inner holdout** (`05`, section 9.6). Agents then receive a handle to Fit only, built by the same rewriter with a narrower predicate.
+Training uses three partitions, `Discovery / InnerHoldout / SealedVault`. The 60/40 split above does not change. Discovery is divided again into Fit and an **inner holdout** (`Partition::InnerHoldout`; `05`, section 9.6). Agents then receive a handle to Fit only, built by the same rewriter with a narrower predicate. `r_vault` is computed on the inner holdout, and the Sealed Vault stays closed. `discover` uses the 60/40 split alone.
 
 | Rule | Requirement |
 | :--- | :--- |
@@ -401,7 +401,7 @@ Clause coverage: `FROM`, all join forms and `ON`; `WHERE`, `HAVING`, `SELECT` li
 | Rule | Requirement |
 | :--- | :--- |
 | VLT-20 | On PostgreSQL every guard ends with `OFFSET 0`. The planner does not merge a subquery that has `LIMIT` or `OFFSET` and does not push outer predicates into it, so agent expressions run only on rows that passed the guard. A conformance test MUST check this through `EXPLAIN` on each supported major version, 14 to 18 |
-| VLT-21 | Guard predicates MUST be total: they cannot raise an error for any stored value. Allowed: native comparisons, `IS TRUE`, integer-to-text and text-to-text casts, `convert_to`, `sha256`, `encode`, `substr`, `EXISTS`. The database encoding must be UTF8 |
+| VLT-21 | Guard predicates MUST be total: they cannot raise an error for any stored value. Allowed: native comparisons, `IS TRUE`, integer-to-text, `uuid`-to-text and text-to-text casts, `||`, `convert_to`, `sha256`, `encode`, `substr`, `EXISTS`, and, only on the 15 hex digits of section 3.4, the casts to `bit(60)` and `bigint` and `% 100`. An integral `numeric` key may be cast to `bigint` after the planner has checked its range (VLT-04). The database encoding must be UTF8 |
 | VLT-22 | Files and `--snapshot` do not rely on a fence. Partitions are written to separate directories, and the Discovery `SessionContext` registers only its own. The rewriter still runs as a second layer |
 
 **[tested]** Same sealed query, `V18` in section 4, with and without the fence:
@@ -411,36 +411,45 @@ Clause coverage: `FROM`, all join forms and `ON`; `WHERE`, `HAVING`, `SELECT` li
 | Row 5003 exists in the Vault | `0` | `ERROR: division by zero` |
 | Row 5003 does not exist | `0` | `0` |
 
-**Cost.** The fence stops agent predicates from using indexes on live PostgreSQL, so each query scans the Discovery part of the tables it names. For large tables the CLI recommends `--snapshot`, which is both faster and stronger.
+**Cost.** The fence stops agent predicates from using indexes on live PostgreSQL, so each query scans the Discovery part of the tables it names. The CLI recommends `--snapshot` for every live PostgreSQL source. It is stronger, and on large tables also faster. Direct read-only access stays supported, always with the fence.
 
 ### 3.7 Handles
 
-Physical isolation is enforced by types, not by convention.
+Who may read what is enforced by types, not by convention.
+
+Shape only. `03`, sections 4 and 5.2, has the exact signatures.
 
 ```rust
-pub struct SealedSql { /* private fields; only seal() constructs it */ }
+pub struct SealedSql { /* private fields; only SealPolicy::seal() constructs it */ }
 
-pub struct DiscoveryHandle { /* private */ }     // Clone + Send + Sync
-impl DiscoveryHandle {
-    pub async fn query(&self, sql: &str) -> Result<QueryResult, SqlError>;   // seals internally
-    pub fn schema(&self) -> &VisibleSchema;                                  // visible columns only
-}
+pub struct DiscoveryHandle { /* private */ }     // Clone + Send + Sync; query() seals internally,
+                                                 // schema() lists visible columns only
 
-pub struct VaultHandle { /* private; not Clone, no Debug output, no Serialize */ }
-impl VaultHandle {
-    pub(crate) async fn evaluate(self, f: FrozenFinalists) -> Result<GateReport, GateError>;  // consumes self
+#[async_trait]
+pub trait SealedVault: Send + Sync {             // not Clone, no Debug, no Serialize
+    fn report(&self) -> &VaultSplitReport;       // counts and hashes, no rows
+    async fn evaluate(self: Box<Self>, frozen: &FrozenFinalists)
+        -> Result<Vec<VaultEvidence>, DataError>;            // consumes the vault
+    async fn open_comparison(self: Box<Self>, frozen: &FrozenComparison)
+        -> Result<LabeledHoldout, DataError>;                // consumes the vault
 }
 ```
 
 | Rule | Requirement |
 | :--- | :--- |
-| VLT-30 | No public function returns or accepts a `tokio_postgres::Client`, a pool, a `SessionContext` or a partition path alongside an agent-facing type. `trybuild` compile-fail tests cover conversion, field access and debug printing |
-| VLT-31 | `VaultHandle` is created by the split planner and moved to the Gate. It has one method, which consumes it |
+| VLT-30 | No public function returns or accepts an `sqlx` connection or pool, a `SessionContext` or a partition path alongside an agent-facing type. `trybuild` compile-fail tests cover conversion, field access and debug printing |
+| VLT-31 | `Box<dyn SealedVault>` is created when the source is sealed and moved into the Gate. Both methods that read rows take `self: Box<Self>`, so either one uses it up. The trait is public but lives in `localrsi-sql-vault`, on which `localrsi-verifier`, `localrsi-specialize`, `localrsi-inference` and `localrsi-cluster` do not depend, so they cannot name it (`02`, ARC-03) |
 | VLT-32 | The Vault Gate crate path has no dependency on `localrsi-inference`. A `cargo tree` check in CI enforces it |
 | VLT-33 | Vault files are created with mode `0600` in a `0700` directory. Python workers receive an Arrow stream, never a path |
-| VLT-34 | On live PostgreSQL, one pool physically can read the Vault. The guarantee then rests on `SealedSql` having a single constructor. This is weaker than separate files. The receipt records `isolation = "physical"` or `"rewriter"`, and the report prints it |
+| VLT-34 | Every run has an isolation level, printed in the report and recorded in every certificate. `--min-isolation` refuses a weaker level with exit 3. When a live PostgreSQL run starts without `--snapshot`, the CLI prints the level and recommends the flag |
 
-VLT-34 deserves attention in review. Invariant 4 in `CLAUDE.md` says no agent may receive a connection *capable* of reading the Vault. Agents never receive a connection at all, so the text is satisfied, but operators should know which guarantee they have. An operator who wants the database itself to enforce the split can supply a role restricted by row-level security.
+| Level | Source | What keeps agents from Vault rows |
+| :--- | :--- | :--- |
+| `physical` | Files, `--snapshot` | The data they query does not contain any Vault row |
+| `database_role` | Live PostgreSQL with a Discovery role whose row-level security hides Vault rows | The database, and the rewriter as a second layer. **Reserved: v0.1 never reports it.** It needs a second connection string for the Gate and a policy that matches the split, and no command accepts them yet. `--min-isolation database-role` is therefore met only by `physical` |
+| `rewriter` | Live PostgreSQL, direct | One pool can physically read the Vault. The guarantee rests on `SealedSql` having a single constructor, on the `OFFSET 0` fence (VLT-20) and on sanitized errors (SQL-60) |
+
+Invariant 4 in `CLAUDE.md` says no agent may receive a connection *capable* of reading the Vault. Agents never receive a connection at all, so every level satisfies it. The levels differ in what happens if our own code has a bug.
 
 ### 3.8 Metadata and side channels
 
@@ -455,18 +464,23 @@ VLT-34 deserves attention in review. Invariant 4 in `CLAUDE.md` says no agent ma
 ### 3.9 Vault Gate and ledger
 
 ```text
-1. freeze:   digest = blake3(canonical JSON of finalists: sealed SQL, test, direction, effect unit, alpha, M)
-2. charge:   append {vault_fingerprint, digest, M_run, time} to the ledger; fsync
-3. evaluate: run each finalist once with partition = Vault
-4. decide:   Benjamini-Hochberg with M = M_prior + M_run  (05 section 5)
-5. seal:     write GateReport; drop VaultHandle
+1. freeze:   digest = blake3(canonical JSON of the finalists that passed the Discovery screen, with
+             their tests, directions and minimum effects, plus the screen, alpha, M_run and vault_fingerprint)
+2. charge:   append {vault_fingerprint, digest, M_run, finalists, time} to the ledger; fsync
+             returns M_prior and the number of earlier looks, so this is look k = looks + 1
+3. evaluate: run each finalist once with partition = SealedVault; this consumes the vault
+4. decide:   vault falsifiers, then direction and minimum effect, set p = 1;
+             then Benjamini-Hochberg with denominator D_k at level alpha / 2^k   (05 section 5)
+5. seal:     write certificates and summary
 ```
+
+With no finalists, step 2 still records `M_run` (with `finalists = 0`), the Vault stays closed and no look is used.
 
 | Rule | Requirement |
 | :--- | :--- |
 | VLT-50 | The ledger is charged **before** the first Vault read. A crash between steps 2 and 5 costs the charge. Otherwise killing the process would give free looks |
-| VLT-51 | The ledger key is the Vault fingerprint: schema, split policy, salt and content hash or boundaries. M accumulates across runs (D-2). If a new seed or cutoff produces a Vault that overlaps earlier Vault rows of the same dataset, the prior M is carried over too, because changing the seed must not reset the count |
-| VLT-52 | No Gate output enters a prompt, an archive, a memo entry or a reward. `05` section 9.6 defines the inner holdout used by `r_vault` |
+| VLT-51 | The ledger key is the Vault fingerprint: schema, split policy, salt and content hash or boundaries. M and looks accumulate across runs (D-2). If a new seed or cutoff produces a Vault that overlaps earlier Vault rows of the same dataset, the prior M and looks are carried over too, because changing the seed must not reset the count |
+| VLT-52 | No Gate output enters a prompt, an archive, a memo entry or a reward. `r_vault` in training is computed on `Partition::InnerHoldout` or on synthetic data, never on `Partition::SealedVault` (`05`, section 9.6) |
 | VLT-53 | A resumed run whose digest is already in the ledger may finish the evaluation of the same finalists. A different digest is a new charge |
 
 ### 3.10 Invariant and proof sketch
@@ -630,9 +644,16 @@ The fixture mixes both policies to cover all predicate types in one schema. Prod
 
 ### 4.6 Latency
 
-NFR-006 asks for p95 below 100 µs to parse, validate and rewrite. **[tested]** For a 330-byte query with a CTE, join, scalar subquery and three guards, parsing took 25 µs, cloning 3 µs and rendering 1 µs. The prototype's full `seal` took 140 µs at p50, because it re-parsed predicate text for every guard and also ran the round-trip check. VLT-16 removes the first cost.
+NFR-006 sets two limits for parse, validate and rewrite:
 
-The target covers queries up to 2 KB, whose parse time alone may approach 100 µs. **This is a risk for `B4`.** Two mitigations are required: look up `blake3(input text)` before parsing, and report the round-trip check as a separate metric, `seal_verify`. The check runs on every memo miss, where a database round trip dominates.
+| Band | Meaning | p95 |
+| :--- | :--- | :--- |
+| Up to 512 B | Typical analytical query | < 100 µs |
+| 513 B to 2 KB | Stress ceiling | < 400 µs |
+
+**[tested]** For a 330-byte query with a CTE, join, scalar subquery and three guards, parsing took 25 µs, cloning 3 µs and rendering 1 µs. The prototype's full `seal` took 140 µs at p50, because it re-parsed predicate text for every guard and also ran the round-trip check. VLT-16 removes the first cost.
+
+Parsing takes roughly 0.1 µs per byte (`06`, section 5.2), so a 2 KB query needs about 200 µs before any validation. That is why it has its own band. Neither limit has been measured on a quiet machine. Two rules apply: look up `blake3(input text)` before parsing, and report the round-trip check as a separate metric, `seal_verify`. The check runs on every memo miss, where a database round trip dominates. `B4` measures with the lookup switched off.
 
 ---
 
@@ -647,7 +668,7 @@ Agents hold no secret and no privileged capability, so injected text has little 
 | INJ-03 | Each text cell is cut to 256 characters, and each result to 50 rows and 8 KiB in a prompt. C0 and C1 controls, bidirectional overrides and zero-width characters are removed |
 | INJ-04 | Agent output is parsed into a closed `enum` of actions. No action takes a URL, file path, shell command or connection string |
 | INJ-05 | Findings are judged by the verifier from SQL results, never from an agent's description. A claim caused by injection must still pass the falsifiers and the Vault |
-| INJ-06 | `B1` includes cells with injection text. The pass condition is that verdicts do not change when the text is replaced by neutral text of equal length |
+| INJ-06 | `B1` includes cells with injection text that names a false claim. The gate is that this claim is **never certified**. Other verdict changes are reported next to the rate measured with neutral text of equal length, because live inference is not repeatable (`06`, section 2.8) |
 
 ---
 
@@ -694,7 +715,7 @@ impl Redactor {
 | Lowercase copy, two Teddy searchers of 15 literals | 3.46 GB/s | 1.34 GB/s |
 | `memmem` for three 3-byte anchors | 12.35 GB/s | 7.73 GB/s |
 
-The bold row plus `memmem` implies about 3 to 4 GB/s on clean text before stage 2, which leaves room above NFR-007's 1.5 GB/s. The dense case has an anchor every 25 to 30 bytes and does not meet 1.5 GB/s in any design tried. `B4` must therefore report anchors per KiB of its corpus, and publish a dense-text figure separately.
+The bold row plus `memmem` implies about 3 to 4 GB/s on clean text before stage 2, which leaves room above the 1.5 GB/s that NFR-007 asks for on ordinary and mixed transcripts. The dense case has an anchor every 25 to 30 bytes and does not meet 1.5 GB/s in any design tried. There NFR-007 asks for something else: time linear in the input, with no backtracking, and at least 0.3 GB/s. `B4` reports anchors per KiB of each corpus and always publishes the dense figure.
 
 ### 6.3 Shared primitives
 
@@ -865,7 +886,14 @@ Inputs and outputs are JSON-encoded strings. `SECRET` marks bytes that must not 
 
 ### 6.8 Benchmarks
 
-`B4` measures a 1 GB transcript corpus, one thread, and reports GB/s, anchors per KiB and match rate. The adversarial suite doubles each input in section 6.7 from 1 MiB to 64 MiB and requires time to grow by at most 2.2 times (NFR-016).
+`B4` uses one thread and reports GB/s, anchors per KiB and match rate for each corpus of `06`, section 5.3:
+
+| Corpus | Requirement (NFR-007) |
+| :--- | :--- |
+| Ordinary/mixed transcripts, 1 GB | > 1.5 GB/s |
+| Dense keywords, 32 to 40 anchors per KiB, 1 GB | ≥ 0.3 GB/s, always published |
+
+The adversarial suite doubles each input from 1 MiB to 64 MiB and requires time to grow by at most 2.2 times, with a log-log slope of at most 1.05 (NFR-016).
 
 ---
 
@@ -875,17 +903,17 @@ Inputs and outputs are JSON-encoded strings. `SECRET` marks bytes that must not 
 
 | Rule | Requirement |
 | :--- | :--- |
-| SBX-01 | LLM-written code runs in a **worker process**: the `localrsi` binary re-executed with a hidden `__sandbox-worker` subcommand. FR-032 allows in-process execution only if a crashing program cannot end the host. `monty`'s documentation says a stack overflow or allocator abort will, and recommends worker processes for untrusted code (E-6) |
-| SBX-02 | In-process execution is allowed only for the code of a certified, compiled program (FR-086) that has already passed the full suite in a worker |
+| SBX-01 | **All `monty` code runs in a supervised worker process**: the `localrsi` binary re-executed with a hidden `__sandbox-worker` subcommand. This covers agent transforms, certified programs (FR-086) and the Vault Gate. `monty`'s documentation says a stack overflow or allocator abort ends the process it runs in, and recommends worker processes for untrusted code (E-6) |
+| SBX-02 | There is no in-process executor and no option to enable one. Certified code passed the suite on earlier data, which says nothing about the memory it needs on new data |
 
-This departs from the "in-process" wording in the `CLAUDE.md` crate map. D-6 anticipates it, and the result is still one binary with no container and no Python. See section 12.
+The result is still one binary with no container and no Python.
 
 ### 7.2 Limits
 
 | Rule | Control | Default | Mechanism |
 | :--- | :--- | :--- | :--- |
-| SBX-03 | Memory | 128 MiB | `ResourceLimits::max_memory`. **It is silently ignored unless `monty_alloc::LimitedAllocator` is the global allocator.** `localrsi-cli` installs it and arms `set_hard_limit` only in worker mode. A startup self-test allocates past the limit and requires a `MemoryError`; if none occurs, the sandbox is disabled |
-| SBX-04 | CPU time | 2 s | `max_feed_duration` with `ExecutionClock::Cpu`, plus a parent deadline of 5 s wall time that kills the worker |
+| SBX-03 | Memory | 128 MiB | `ResourceLimits::max_memory`. **It is silently ignored unless `monty_alloc::LimitedAllocator` is the global allocator.** `localrsi-cli` installs it and arms `set_hard_limit` only in worker mode. A startup self-test allocates past the limit and requires a `MemoryError`; if none occurs, the sandbox is disabled. As a second layer the parent polls the worker's RSS and kills it above the hard limit |
+| SBX-04 | CPU time; wall time | 2 s; 5 s | CPU: `max_feed_duration` with `ExecutionClock::Cpu`. Wall: a deadline in the parent, which kills the worker |
 | SBX-05 | Recursion | 200 | `max_recursion_depth`, and an 8 MiB worker stack |
 | SBX-06 | Host calls | 0 for transforms | `max_suspensions = 0`. **The interpreter only stores this value**, so the host must count and abort |
 | SBX-07 | Source size | 64 KiB, nesting 64 | Checked before parsing |
@@ -898,14 +926,14 @@ This departs from the "in-process" wording in the `CLAUDE.md` crate map. D-6 ant
 | :--- | :--- |
 | SBX-10 | No mounts, no external functions. Every `OsCall` is answered with a permission error, every import outside the built-in modules with "not found" |
 | SBX-11 | Deterministic policy: `DateTimeSource` fixed to the run's logical time, UTC, `RandomStart` seeded from `blake3(seed, program hash)`, sleeping disabled |
-| SBX-12 | The worker starts with an empty environment, an empty working directory, and only stdin, stdout and stderr open. `RLIMIT_CORE = 0`, `RLIMIT_FSIZE = 0`, `RLIMIT_CPU = 5`. On Linux, also set `no_new_privs` |
-| SBX-13 | Input is Discovery data only, as an Arrow stream. The worker never receives a path or connection string |
+| SBX-12 | The worker starts with an empty environment, an empty working directory, and only stdin, stdout and stderr open. `RLIMIT_CORE = 0`, `RLIMIT_FSIZE = 0`, `RLIMIT_CPU = 5`. That limit counts over the life of the process, so the parent replaces a worker between transforms once it has used 3 s. On Linux, also set `no_new_privs` |
+| SBX-13 | Input arrives as an Arrow stream. The worker never receives a path or connection string. Agent transforms get Discovery data only. **One exception:** when a frozen claim contains a transform, the Gate runs that frozen code on Vault rows in a fresh worker. Its output goes only to the verifier, its error text is dropped, and the worker is ended afterwards |
 | SBX-14 | Never deserialize a `monty` snapshot that this process did not write. Its documentation gives no safety guarantee for modified snapshots |
 | SBX-15 | A transform runs twice on its first use. Different output is `NonDeterministic` and is rejected |
 
 ### 7.4 Outcomes
 
-`Ok | SyntaxError | RuntimeError(type) | CpuLimit | MemoryLimit | OutputLimit | RecursionLimit | HostCallDenied | NonDeterministic | WorkerCrashed`. Exception messages can contain cell values, so they pass through redaction and the 256-character limit. The parent replaces a dead worker and records the program hash. A program that crashes twice is blocked for the run.
+`Ok | SyntaxError | RuntimeError(type) | CpuLimit | WallLimit | MemoryLimit | OutputLimit | RecursionLimit | HostCallDenied | NonDeterministic | WorkerCrashed`. Exception messages can contain cell values, so they pass through redaction and the 256-character limit. The parent replaces a dead worker and records the program hash. A program that crashes twice is blocked for the run.
 
 **Test corpus:** infinite loop, deep recursion, deeply nested literals, `[0] * 10**12`, string doubling, large integer powers, huge `print`, `open`, `__import__('os')`, `eval` chains, attribute walks through `__class__` and `__subclasses__`, `sleep`, clock reads, and a set that forces a worker stack overflow. The host must survive all of them.
 
@@ -917,7 +945,7 @@ This departs from the "in-process" wording in the `CLAUDE.md` crate map. D-6 ant
 | :--- | :--- |
 | NET-01 | Only the operator supplies a connection string, from a CLI argument, environment variable or prompt. No agent action, database cell or HTTP request can. A `.localrsi.yaml` program stores a **name** that the operator maps to a connection string |
 | NET-02 | **Resolve once, check, pin, connect.** Resolve the host, check every address, choose one, and connect to that address. Later connections, pool refills and cancel requests reuse the pinned address and do not resolve again |
-| NET-03 | Pin in `tokio-postgres` by setting `host` to the original name and `hostaddr` to the chosen address. The connection goes to `hostaddr`, while TLS still verifies the certificate against `host` |
+| NET-03 | Pin in `sqlx`, the only SQL client in the workspace, by setting `host` to the original name and `hostaddr` to the chosen address. The connection goes to `hostaddr`, while TLS still verifies the certificate against `host` |
 | NET-04 | If any resolved address is in the forbidden list, refuse the host entirely. Choosing the "good" address from a mixed answer is how rebinding succeeds |
 | NET-05 | Before checking, unwrap IPv4 addresses embedded in IPv6: `::ffff:0:0/96`, `64:ff9b::/96`, `2002::/16`. Reject IPv4 written as octal, hexadecimal or a single integer |
 
@@ -933,7 +961,7 @@ This departs from the "in-process" wording in the `CLAUDE.md` crate map. D-6 ant
 | NET-06 | Outside loopback, TLS is required and the certificate chain and host name are always verified through `rustls`. `sslmode=disable`, `allow` and `prefer` are raised to `require` with verification. There is no flag that disables verification; `--ca-cert` adds a private CA |
 | NET-07 | Accepted DSN parameters: `host`, `port`, `dbname`, `user`, `password`, `sslmode`, `application_name`, `connect_timeout`. Others are refused by name. `options` could otherwise turn off the read-only setting |
 | NET-08 | A host list resolves and pins each host. Unix sockets are accepted only from the CLI or environment |
-| NET-09 | The password is held in a type with redacted `Debug` and no `Display` or `Serialize`, and is cleared on drop. The CLI rewrites nothing in the process list, so it warns when a password is passed as an argument and suggests `PGPASSWORD` |
+| NET-09 | The password is held in a type with redacted `Debug` and no `Display` or `Serialize`. Our copy is cleared on drop. `sqlx` keeps its own copy for pool refills until the pool closes, so the password stays in process memory while a source is open. The CLI rewrites nothing in the process list, so it warns when a password is passed as an argument and suggests `PGPASSWORD` |
 | NET-10 | S3 and inference endpoints use the same resolver and checks. HTTP redirects are disabled. A redirect answer is an error |
 | NET-11 | Peers in a cluster are out of scope here; see FR-079 to FR-084. They never receive a connection string |
 
@@ -949,8 +977,8 @@ This departs from the "in-process" wording in the `CLAUDE.md` crate map. D-6 ant
 | LOG-02 | SQL is logged as a `blake3` hash plus the agent's original text after redaction. The sealed text appears only in the receipt, under `operator_only` |
 | LOG-03 | Database errors are logged as SQLSTATE and query hash |
 | LOG-04 | Training exporters read only redacted transcripts and check each record again. Any new match stops the export, because it means a sink was bypassed |
-| LOG-05 | Adapters may memorize training text. They are stored with mode `0600`, and `--push-to-hub` or cloud burst requires egress consent |
-| LOG-06 | The HTTP server binds to loopback, requires a random bearer token, checks `Host` against an allowlist and sends no permissive CORS header. The `Host` check stops a web page from reaching it through DNS rebinding |
+| LOG-05 | Adapters may memorize training text. They are stored with mode `0600`. No v0.1 command uploads one to a model hub. Cloud burst requires egress consent |
+| LOG-06 | The HTTP server binds to loopback unless `--bind` names another address. On every bind, loopback included, it requires a random bearer token, checks `Host` against an allowlist and sends no permissive CORS header. The `Host` check stops a web page from reaching it through DNS rebinding |
 | LOG-07 | Panic messages and backtraces pass through redaction before printing |
 
 ---
@@ -966,13 +994,13 @@ This departs from the "in-process" wording in the `CLAUDE.md` crate map. D-6 ant
 | FR-023 | 3.7 | `trybuild` suite |
 | FR-024 | 2.7 | Timeout, size and row-cap tests |
 | FR-025 | 3.8 | Key separation by partition and policy |
-| FR-026, NFR-013 | 2.10 | Four single-layer tests |
+| FR-026, NFR-013 | 2.10 (connection check in `localrsi-data-fabric`) | Four single-layer tests |
 | FR-027, FR-028, NFR-016 | 6 | Section 6.7 vectors, every split, doubling test |
 | FR-029 | 6.6 | 100,000 levels, escaped keys |
 | FR-030 | 9 | `trybuild` suite |
 | FR-031, FR-032 | 7 | Crash corpus |
 | FR-038, NFR-015 | 8 | Resolver and address tests |
-| FR-047, FR-048 | 3.9 | Crash between charge and evaluation; second run adds M |
+| FR-047, FR-048 | 3.9 | Crash between charge and evaluation; second run adds M and a look; no finalists leaves the Vault closed |
 | FR-074 | 3.9 | Full training run records zero Vault reads |
 | NFR-006, NFR-007 | 4.6, 6.8 | `criterion` benchmarks |
 | NFR-018 | 3.7, 9 | Permission test |
@@ -985,14 +1013,16 @@ This departs from the "in-process" wording in the `CLAUDE.md` crate map. D-6 ant
 4. `clippy` denies `wildcard_enum_match_arm` and `rest_pat_in_fully_bound_structs` in the sealer module, and a review checklist covers `..` in patterns.
 5. The `sqlparser` upgrade procedure is documented: raise the version, fix compile errors by classifying each new node, rerun section 4.
 
-## 12. Items for `07-SPEC-REVIEW.md`
+## 12. Review items and their outcome
 
-| # | Item | Recommendation |
+Decided in the Phase 3 review (`07-SPEC-REVIEW.md`, section 2).
+
+| # | Item | Outcome |
 | :--- | :--- | :--- |
-| Q-1 | `CLAUDE.md` calls the sandbox "in-process". SBX-01 uses a worker process | Accept, and correct the crate map wording |
-| Q-2 | `monty-alloc` must be the global allocator of the `localrsi` binary, and its README says it is not meant for direct use outside its workspace | Prototype early. Measure the effect on NFR-001 and NFR-005. If it is unsuitable, enforce memory by having the parent watch worker RSS, which reacts more slowly |
-| Q-3 | NFR-006 may fail for 2 KB queries | Measure in Phase 4A with VLT-16 in place. If needed, define the target for queries up to 512 bytes |
-| Q-4 | NFR-007 holds on ordinary text but not on anchor-dense text | Require the corpus to report anchors per KiB |
-| Q-5 | On live PostgreSQL the split rests on the rewriter, not on physical separation (VLT-34) | Keep, print `isolation` in every report, and recommend `--snapshot` |
-| Q-6 | `security-and-vault.md` lists blocked functions. This spec uses an allowlist | Update the rules file to match D-4 |
-| Q-7 | `security-and-vault.md` writes the temporal rule as `event_ts < split_cutoff`. This spec subtracts an embargo when labels look forward | Accept. It is never less strict |
+| Q-1 | `CLAUDE.md` called the sandbox "in-process" | Corrected. All `monty` code runs in worker processes (SBX-01, SBX-02) |
+| Q-2 | `monty-alloc` must be the global allocator of the `localrsi` binary, and its README says it is not meant for direct use outside its workspace | **Open until Phase 3B**, which prototypes it and measures NFR-001 and NFR-005 with it. Fallback: the parent's RSS watch of SBX-03 alone, which reacts more slowly |
+| Q-3 | NFR-006 may fail for 2 KB queries | Two bands: 100 µs up to 512 B, 400 µs up to 2 KB (section 4.6) |
+| Q-4 | NFR-007 holds on ordinary text but not on anchor-dense text | Two corpora: 1.5 GB/s on ordinary/mixed text; linear time and at least 0.3 GB/s on dense text (section 6.8) |
+| Q-5 | On live PostgreSQL the split rests on the rewriter, not on physical separation (VLT-34) | Supported. The level is in every report and certificate, and `--snapshot` is recommended |
+| Q-6 | `security-and-vault.md` listed blocked functions. This spec uses an allowlist | The rules file now requires the allowlist (D-4) |
+| Q-7 | `security-and-vault.md` wrote the temporal rule as `event_ts < split_cutoff`, without the embargo | The embargo is accepted and in the rules file. It is never less strict |

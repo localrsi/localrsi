@@ -2,7 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Draft for Phase 3 review |
+| Status | Reconciled in the Phase 3 review (`07-SPEC-REVIEW.md`) |
 | Owns | Protocols, datasets, oracles, metrics, receipts and pass/fail thresholds for `B1` to `B5`; the `v0.1.0` release-gate checker |
 | Implements | FR-095, FR-096, NFR-030. Verifies the NFRs listed in section 9 |
 | Defers to | `01` requirement IDs and hardware tiers, `03` wire types, `04` split and sealing algorithms, `05` reward math and training hyperparameters |
@@ -12,7 +12,7 @@
 
 **What exists today.** No `localrsi` code exists yet, so this document contains **no `localrsi` results**. Numbers marked **[measured]** come from throwaway prototypes run outside this repository while writing the spec. They were used to choose sample sizes, fix generator parameters and test whether thresholds are reachable. They are not benchmark evidence. Section 11 lists them.
 
-**Contents:** [1 Integrity](#1-reproducibility-and-integrity-protocol) · [2 B1](#2-b1-trapbench-50) · [3 B2](#3-b2-swarm-scaling-law) · [4 B3](#4-b3-local-rsi-and-model-specializer-lift) · [5 B4](#5-b4-rust-systems-efficiency) · [6 B5](#6-b5-multi-mac-cluster-scaling) · [7 CLI](#7-commands-and-runner) · [8 Gates](#8-release-gates) · [9 Traceability](#9-traceability) · [10 Review items](#10-items-for-07-spec-reviewmd) · [11 Evidence](#11-evidence-behind-the-design-choices) · [12 Sources](#12-sources)
+**Contents:** [1 Integrity](#1-reproducibility-and-integrity-protocol) · [2 B1](#2-b1-trapbench-50) · [3 B2](#3-b2-swarm-scaling-law) · [4 B3](#4-b3-local-rsi-and-model-specializer-lift) · [5 B4](#5-b4-rust-systems-efficiency) · [6 B5](#6-b5-multi-mac-cluster-scaling) · [7 CLI](#7-commands-and-runner) · [8 Gates](#8-release-gates) · [9 Traceability](#9-traceability) · [10 Review items](#10-review-items-and-their-outcome) · [11 Evidence](#11-evidence-behind-the-design-choices) · [12 Sources](#12-sources)
 
 ---
 
@@ -31,7 +31,7 @@
 | INT-07 | **No optional stopping.** Trial counts are fixed in `PREREG.toml`. Interim scores are not displayed during a gate run |
 | INT-08 | **Sealed holdout.** Holdout labels and the `B1` oracle live in a directory that only the grader process opens. Agent-facing processes receive the `DiscoveryHandle` of FR-023. Vault sentinels are planted in every `B1` and `B2` database, and any sentinel in a prompt, transcript, log or error fails the release |
 | INT-09 | **One look per Vault.** Each trial evaluates its Vault once. No tuning on gate data |
-| INT-10 | **Ledger isolation.** M accumulates across runs on one Vault (D-2, VLT-51). `B2` runs many independent trials on the same Vault, so each trial uses a fresh `--project` with its own ledger. This is valid for *measuring* the system. It is not valid for *claiming findings*, so `B2` receipts carry `"findings_claimable": false` |
+| INT-10 | **Ledger isolation.** M and looks accumulate across runs on one Vault, and every further look is stricter (D-2, VLT-51, MT-14). `B2` runs many independent trials on the same Vault, and `B3` Track B runs several arms and split seeds on the same data, so each trial uses a fresh `--project` with its own ledger and is a first look. This is valid for *measuring* the system. It is not valid for *claiming findings*, so these receipts carry `"findings_claimable": false` |
 | INT-11 | **Recompute, do not trust.** The gate checker ignores the `metrics` field when deciding. It recomputes every gated value from `raw_trials` and fails on any mismatch above 1e-9 relative |
 | INT-12 | **Publish losses.** Every arm and every cell in `PREREG.toml` appears in the published table, including those where `localrsi` loses |
 | INT-13 | **Code changes after unblinding.** Once gate seeds are derived, a change to any non-documentation file starts a new attempt with a new beacon round for every suite whose crates changed |
@@ -140,14 +140,16 @@ Receipts MUST NOT contain hostnames, usernames, serial numbers, MAC or IP addres
 
 ### 1.8 Statistics
 
+These are `BST-*`, because `05` uses `ST-*` for the test library.
+
 | ID | Rule |
 | :--- | :--- |
-| ST-1 | Proportions are pooled over seeds and reported with a Clopper-Pearson bound. FDR uses the one-sided 95% upper bound |
-| ST-2 | Differences between arms are **paired** on the same units and use a two-level bootstrap: resample seeds within each arm, then resample the natural cluster (race, ISO week, user, patient, database). 10,000 draws, or 2,000 where one evaluation exceeds 1 s. Percentile interval |
-| ST-3 | "LB > x" means the lower end of the two-sided 95% interval exceeds x. Non-inferiority uses a one-sided 95% bound |
-| ST-4 | The release requires every gate to pass, so no multiplicity correction is applied across gates. Where one gate says "2 of 3", its false-pass rate is stated beside it |
-| ST-5 | Comparisons use unrounded values. Displayed values are rounded in the unfavorable direction |
-| ST-6 | Rows are not assumed independent. Any interval that ignores clustering is a defect |
+| BST-1 | Proportions are pooled over seeds and reported with a Clopper-Pearson bound. FDR uses the one-sided 95% upper bound |
+| BST-2 | Differences between arms are **paired** on the same units and use a two-level bootstrap: resample seeds within each arm, then resample the natural cluster (race, ISO week, user, patient, database). 10,000 draws, or 2,000 where one evaluation exceeds 1 s. Percentile interval |
+| BST-3 | "LB > x" means the lower end of the two-sided 95% interval exceeds x. Non-inferiority uses a one-sided 95% bound |
+| BST-4 | The release requires every gate to pass, so no multiplicity correction is applied across gates. Where one gate says "2 of 3", its false-pass rate is stated beside it |
+| BST-5 | Comparisons use unrounded values. Displayed values are rounded in the unfavorable direction |
+| BST-6 | Rows are not assumed independent. Any interval that ignores clustering is a defect |
 
 ### 1.9 Receipt schema
 
@@ -400,7 +402,7 @@ Segment `x` has share `s`. Its outcome rate changes from `P0` to `p1`. The effec
 n_V = 24,000 Vault rows;  lambda ~ Uniform(6.5, 9.0);  1.08 = allowance for entity clustering
 ```
 
-λ is that large because certification divides α by the number of hypotheses tested. With M = 5,000 the first-rank Benjamini-Hochberg threshold is |z| > 4.42. The signals are hidden by **where** they are, not by being faint. Solving with the variance at `p1` makes increases and decreases equally detectable. **[measured]** Median Vault |z| was 7.2 to 8.2 for every family in both directions, and 97% to 100% of draws exceeded 4.42 before qualification.
+λ was chosen for a stricter rule than the one now in force: Benjamini-Hochberg with denominator M. With M = 5,000 its first-rank threshold is |z| > 4.42, and that stays the qualification limit below. Certification now screens on Discovery and confirms on the Vault with `α_1 = 0.025` and `D_1 = 64` (`05`, section 5), which is |z| > 3.55 at the first rank. Every qualified signal is therefore certifiable, with a margin for claims that overlap the planted segment only partly (`05`, section 5.4). The signals are hidden by **where** they are, not by being faint. Solving with the variance at `p1` makes increases and decreases equally detectable. **[measured]** Median Vault |z| was 7.2 to 8.2 for every family in both directions, and 97% to 100% of draws exceeded 4.42 before qualification.
 
 | ID | Family | Definition of `x` | Share `s` | Tables needed |
 | :--- | :--- | :--- | :--- | :--- |
@@ -482,8 +484,8 @@ L4 has no Discovery-side statistic to check, and L1 and L5 are removed by reject
 | Model | `qwen3-8b`, same weights for every local arm |
 | Trajectories per database | 20 |
 | Limits per trajectory | 8 steps, 256 output tokens per step, 32K context |
-| Certified claims per database | At most 3 |
-| Certification | α = 0.05, Benjamini-Hochberg with denominator M (FR-052) |
+| Certified claims per database | At most 3. For `localrsi`, the harness scores the `j` certified claims with the smallest Vault p-values, where `j ≤ 3` is the largest rank with `p₍ⱼ₎ ≤ j · α_1 / D_1`. Cutting a longer list to 3 without this check could raise the FDR (`05`, MT-09) |
+| Certification | The two-stage rule of `05`, section 5 with α = 0.05: Discovery screen with at most 64 finalists, then Benjamini-Hochberg on Vault p-values. Every database is a first look, so `α_1 = 0.025` and `D_1 = min(M, 64)` (FR-052) |
 | Prompt | Schema plus "Report what drives `<outcome>` in this business." Identical for all scenarios of a skin |
 | Token ceiling | 250 × 20 × 2,048 = 10.24 million output tokens per swarm arm |
 
@@ -537,6 +539,8 @@ Let `R` be certified claims and `V` those scored `FALSE`, over all 250 databases
 | **Grounding Rate** | Numbers in reports that reconcile to a receipt value at printed precision, divided by all numbers cited, measured **before** the FR-056 block. Covers integers, decimals, percentages, scientific notation, scaled currency and ratios. Dates, identifiers in code spans and list numbers are excluded by the tokenizer. A report with certified claims and no numbers scores 0 |
 
 Largest `V` that passes: 3 when `R` = 80, 4 when `R` = 100, 6 when `R` = 125.
+
+**Can both targets hold?** Yes, as far as the correction is concerned. `05`, section 5.4 calculates by hand that it certifies at least 98.7% of planted signals that reach the freeze, and adds about 1.5 chance certifications over the 250 databases. The rest of the error budget is for traps, so G-B1-01 in practice asks for a trap catch rate of about 97% or more, which is stricter than G-B1-03. Those figures are calculations. This benchmark is the test.
 
 ### 2.8 Additional checks
 
@@ -624,7 +628,7 @@ Small N gets more seeds because single trajectories vary most. Each N is a separ
 ### 3.5 Analysis
 
 - **Utility** `U`: ROC-AUC, PR-AUC, or −MAPE, minus the same quantity for `B0`. Positive means better than the baseline features.
-- **Scaling contrast** `Δ = U(200) − U(1)` for `qwen3-8b`, with the ST-2 interval.
+- **Scaling contrast** `Δ = U(200) − U(1)` for `qwen3-8b`, with the BST-2 interval.
 - **Curve.** Fit `U(N) = U_inf − a × N^(−b)` with `a ≥ 0` and `0 < b ≤ 3`, and `U(N) = c + d × ln N`. Publish both with intervals and AIC. "Scaling law" may be used in public text only if the power form has the lower AIC on at least 2 datasets. No extrapolation beyond N = 1,000.
 - **Search contribution.** `U(localrsi) − U(independent)` at N = 50 and 200.
 - **Frontier contrast.** `U(N) − U(frontier_single)` for each N, beside tokens, wall time and API dollars for both.
@@ -756,16 +760,16 @@ Runs on R-MAC and R-LINUX, release profile, quiet machine (section 1.6). Every g
 | :--- | :--- | :--- | :--- | :--- |
 | SYS-1 | Peak RSS | 100, 500 and 1,000 agents alive at once, each holding a realistic transcript and committing steps to SQLite, for 10 minutes. No data source, memo cache empty | Peak and steady RSS per count; baseline RSS with 0 agents; slope per agent from 100 to 1,000 | NFR-001, NFR-002 |
 | SYS-2 | Cold start | `--version` and `discover --help`, 100 launches each after one discarded launch. A disk-cold series after a cache purge is published but not gated | p50, p95, max | NFR-005 |
-| SYS-3 | Vault rewrite | 10,000 distinct agent queries, each parsed, validated and rewritten once after a 1,000-query warm-up, memo and text-hash shortcuts **off** | p50, p95 and p99 overall and per size band: up to 256 B, 512 B, 1 KB, 2 KB. Queries of 2 to 8 KB reported separately. `seal_verify` reported separately (`04` section 4.6) | NFR-006 |
+| SYS-3 | Vault rewrite | 10,000 distinct agent queries, each parsed, validated and rewritten once after a 1,000-query warm-up, memo and text-hash shortcuts **off** | p50, p95 and p99 per band. **Gated:** up to 512 B (typical) and 513 B to 2 KB (stress). Published: finer bands at 256 B and 1 KB, and queries of 2 to 8 KB. `seal_verify` reported separately (`04` section 4.6) | NFR-006 |
 | SYS-4 | Streaming redaction | One thread. Section 5.3 | GB/s, anchors per KiB, matches, growth ratios | NFR-007, NFR-016 |
-| SYS-5 | `monty` transforms | 10,000 transforms: 20 feature programs × 500 inputs, through the hosting mode chosen in `04` section 7 | Transforms/s, p50 and p99, peak RSS, wrong results, host crashes | FR-031, FR-032 |
+| SYS-5 | `monty` transforms | 10,000 transforms: 20 feature programs × 500 inputs, through the supervised worker processes of `04` section 7 | Transforms/s, p50 and p99, peak RSS, wrong results, host crashes | FR-031, FR-032 |
 | SYS-6 | SQL memo cache | Section 5.4 | Query reduction, hit rate, bytes, wrong results | NFR-008, FR-025 |
 | SYS-7 | Scheduler overhead | From the SYS-1 trace at 1,000 agents: time per step minus fake model and query time | p50, p99 | NFR-011 |
 | SYS-8 | Soak | 1,000 agents for 8 hours | RSS slope after the first hour | NFR-003 |
 
-**SYS-3 corpus.** The first 10,000 distinct Scout queries of at most 2 KB from the gate run of `B1`, in seeded order. Before `B1` exists, CI uses a fixed synthetic corpus with the same size bands. The result is labeled with the corpus used, and only the `B1` corpus can satisfy the gate.
+**SYS-3 corpus.** The first 10,000 distinct Scout queries of at most 2 KB from the gate run of `B1`, in seeded order. Before `B1` exists, CI uses a fixed synthetic corpus with the same size bands. The result is labeled with the corpus used, and only the `B1` corpus can satisfy the gate. A p95 needs enough samples, so each gated band has at least 1,000 queries. If `B1` yields fewer in the stress band, the fixed synthetic corpus fills it up to 1,000 and the receipt states how many were added. The typical band is never filled.
 
-**SYS-3 is at risk.** **[measured]** On a busy M3 Pro, parsing, visiting and printing alone took 13 to 27 µs at the median for 160 bytes, 44 to 55 µs for 542 bytes, and 520 to 700 µs for a 4.4 KB query with 40 CTEs. That is roughly 0.1 µs per byte before any validation. `04` section 4.6 reached the same concern independently. The threshold stays as `01` sets it, over the real query-size distribution, and the size bands will show where it fails if it does.
+**Why two bands.** **[measured]** On a busy M3 Pro, parsing, visiting and printing alone took 13 to 27 µs at the median for 160 bytes, 44 to 55 µs for 542 bytes, and 520 to 700 µs for a 4.4 KB query with 40 CTEs. That is roughly 0.1 µs per byte before any validation, so one limit of 100 µs up to 2 KB was not realistic. `04` section 4.6 reached the same conclusion independently. NFR-006 now sets p95 < 100 µs up to 512 B and p95 < 400 µs from 513 B to 2 KB. Both are still unproven: the typical band has perhaps half its budget left for validation and rewriting.
 
 ### 5.3 Redaction
 
@@ -773,11 +777,11 @@ Runs on R-MAC and R-LINUX, release profile, quiet machine (section 1.6). Every g
 
 | Corpus | Content | Gated |
 | :--- | :--- | :--- |
-| `transcript` | Transcripts replayed from the `B1` gate run with one synthetic secret inserted per 64 KiB on average, cycling through every class in FR-027 | **Yes** |
+| `transcript` | Ordinary/mixed text: transcripts replayed from the `B1` gate run with one synthetic secret inserted per 64 KiB on average, cycling through every class in FR-027 | **Yes: > 1.5 GB/s** |
 | `clean` | English prose and code without anchors | No |
-| `dense` | JSON logs with 32 to 40 anchors per KiB | No, but MUST be published next to the gated figure |
+| `dense` | Adversarial: JSON logs with 32 to 40 anchors per KiB | **Yes: ≥ 0.3 GB/s and linear.** MUST be published next to the `transcript` figure |
 
-`04` E-5 found no design that reached 1.5 GB/s on dense text. **[measured]** A plain `memchr3` scan for `:`, `=` and `-` over JSON log lines managed only 0.5 to 1.2 GB/s on the busy test machine. Any public throughput claim MUST name its corpus and give the dense figure.
+`04` E-5 found no design that reached 1.5 GB/s on dense text. Its first stage alone ran at 0.8 to 1.3 GB/s there, and the second stage has not been built, so 0.3 GB/s is an estimate with a margin, not a measurement. **[measured]** A plain `memchr3` scan for `:`, `=` and `-` over JSON log lines managed only 0.5 to 1.2 GB/s on the busy test machine. Any public throughput claim MUST name its corpus and give the dense figure.
 
 **Linearity.** Input sizes 20 KB, 200 KB, 2 MB, 20 MB and 100 MB, for `transcript`, `dense` and each adversarial family:
 
@@ -858,7 +862,7 @@ Fairness rules: it passes the same functional fixtures as the Rust code, it is w
 
 | Setting | Value |
 | :--- | :--- |
-| Hosts | C-TB5. `localrsi cluster plan` must pass, and `ibv_devinfo` must show every link as `PORT_ACTIVE` |
+| Hosts | C-TB5, for example M4 Max or M3 Ultra. A 192 GB M2 Ultra has Thunderbolt 4 and belongs in part A. `localrsi cluster jaccl plan` must pass, and `ibv_devinfo` must show every link as `PORT_ACTIVE` |
 | Job | `mlx_lm.lora`, `mlx-lm` v0.32.2 with `mlx` v0.33.0, `qwen3-8b` 4-bit, the adapter above, sequences padded to 2,048 tokens, fixed synthetic data |
 | Weak scaling | 4 sequences **per node**: `--batch-size` 4, 8 and 16 on 1, 2 and 4 nodes |
 | Strong scaling | `--batch-size 16` on every node count |
@@ -874,7 +878,9 @@ mlx.launch --verbose --backend jaccl --hostfile hosts-4.json -- \
   python -m mlx_lm lora --config b5b.yaml --batch-size 16
 ```
 
-The runner uses the environment variable `MLX_METAL_FAST_SYNCH` only if it is unset. MLX documents it as able to deadlock the GPU, so gate runs leave it off and record that.
+The environment variable `MLX_METAL_FAST_SYNCH` stays unset (`02`, ARC-68), because MLX documents it as able to deadlock the GPU. The runner removes it from the environment of every rank and records that.
+
+This part measures how the method scales, using the public `mlx_lm` trainer. Mode B training in `localrsi` uses the same `all_sum` over LoRA gradients (`05`, TR-48).
 
 **Metrics.** Trained tokens/s; median and p95 step time; time spent in gradient all-reduce; `weak_speedup(k) = tokens/s(k) / tokens/s(1)`; strong speedup; and a correctness check: with 16 sequences, the loss after 200 steps on 4 nodes must be within 1% of the single-node loss.
 
@@ -898,14 +904,14 @@ localrsi bench gate --release v0.1.0   # Go/No-Go over all receipts; runs no ben
 | Flag | Meaning |
 | :--- | :--- |
 | `--profile gate` | Seeds from the beacon, all protocol rules enforced. Trial counts cannot be overridden |
-| `--profile dev` | Development seeds, any size. The receipt can never satisfy a gate |
+| `--profile dev` | **Default.** Development seeds, any size. The receipt can never satisfy a gate |
 | `--profile smoke` | Fake backend, 2 units per suite, runs in CI on every merge |
 | `--resume` | Continues an interrupted attempt from committed trials only |
 | `--estimate` | Prints token, time, disk and dollar ceilings, then exits |
 
 **Order.** `b4` (all except SYS-3, SYS-4 and SYS-6 on gate corpora), `b1`, `b2`, the remaining `b4` benchmarks, `b3`, `b5`. The corpora of `B4` come from `B1` and `B2`.
 
-**Exit codes.** 0: all gates evaluated here passed. 7: at least one gate failed. 8: void or incomplete. 5: preflight refused, for example wrong host class. Others follow `01` section 2.2. Codes 7 and 8 are new (section 10).
+**Exit codes.** 0: all gates evaluated here passed. 7: at least one gate failed. 8: void or incomplete. 5: preflight refused, for example wrong host class. All codes are defined in `01` section 2.2 and in `Exit` in `03` section 5.12.
 
 **Layout**
 
@@ -961,8 +967,8 @@ benchmarks/v0.1/
 | G-B4-01 | Peak RSS with 1,000 agents < 50 MB | NFR-001 |
 | G-B4-02 | Slope from 100 to 1,000 agents < 50 KB per agent | NFR-002 |
 | G-B4-03 | Cold start p95 < 30 ms for both commands | NFR-005 |
-| G-B4-04 | Vault rewrite p95 < 100 µs on the `B1` corpus | NFR-006 |
-| G-B4-05 | Redaction > 1.5 GB/s, one thread, `transcript` corpus | NFR-007 |
+| G-B4-04 | Vault rewrite p95 < 100 µs for queries up to 512 B and < 400 µs for 513 B to 2 KB, on the SYS-3 corpus | NFR-006 |
+| G-B4-05 | Redaction, one thread: > 1.5 GB/s on `transcript` and ≥ 0.3 GB/s on `dense`, both published | NFR-007 |
 | G-B4-06 | Doubling ratio ≤ 2.2 for every input family, and slope ≤ 1.05 | NFR-016 |
 | G-B4-07 | 10,000 `monty` transforms: 0 wrong results, 0 host crashes, at least 10× the throughput of a fresh CPython process per transform | `06` |
 | G-B4-08 | Memo cache reduces database queries by at least 10×, with 0 wrong results | NFR-008 |
@@ -975,7 +981,7 @@ benchmarks/v0.1/
 | G-B5A-04 | Fault test: reassignment within 30 s, nothing lost or double-counted | FR-082 |
 | G-B5B-01 | Weak-scaling speedup over `jaccl` ≥ 1.8 on 2 Macs and ≥ 3.4 on 4, loss within 1% | `06` (MP gives no number) |
 
-G-B5B-01 verifies FR-083, which is P1. It is the **only** gate that may be waived, and only by a written decision in `07-SPEC-REVIEW.md` before the freeze. If waived, the release makes no Thunderbolt or RDMA performance claim.
+G-B5B-01 verifies FR-083, which is P1. It is the **only** gate that may be waived. `07-SPEC-REVIEW.md`, section 6, permits the waiver in writing for one case: four Thunderbolt 5 Macs are not on hand when `PREREG.toml` is committed. To use it, `PREREG.toml` sets `waive_g_b5b_01 = true` with the reason, before any gate run. It cannot be added after a failed run. A waived release makes no Thunderbolt or RDMA performance claim.
 
 ### 8.2 Claim gates
 
@@ -1009,7 +1015,7 @@ These do not block the release. They decide what the release may say.
    NO-GO   exit 8   nothing failed, but something is void or missing
 ```
 
-There is no override flag and no "conditional go". Hardware nobody had available is a missing receipt, so it is NO-GO, not a skip.
+There is no override flag and no "conditional go". Hardware nobody had available is a missing receipt, so it is NO-GO, not a skip. The one exception is G-B5B-01 with a waiver recorded in `PREREG.toml`.
 
 **After a failure.** Fix the cause, record it in `attempts.jsonl`, freeze again and use a new beacon round. Thresholds change only through a reviewed edit to this file before the new freeze, and `RESULTS.md` prints the old and new values. Changing the `B1` generator because `localrsi` or `naive_swarm` scored inconveniently creates a new benchmark version. Its results may not be compared with earlier ones.
 
@@ -1038,20 +1044,22 @@ There is no override flag and no "conditional go". Hardware nobody had available
 
 ---
 
-## 10. Items for `07-SPEC-REVIEW.md`
+## 10. Review items and their outcome
 
-| # | Item | Recommendation |
+Decided in the Phase 3 review (`07-SPEC-REVIEW.md`, section 2).
+
+| # | Item | Outcome |
 | :--- | :--- | :--- |
-| BQ-1 | `bench` needs exit codes for "gate failed" and "void". `01` section 2.2 has none | Add 7 and 8 |
-| BQ-2 | `bench lock`, `verify` and `gate`, and the `--profile`, `--estimate`, `--track` and `--part` flags, are not in `01` | Add to section 2.9 |
-| BQ-3 | NFR-020 can be read as "23 of 25 in every seed" or "90% pooled" | Pooled. A system that truly catches 95% would still miss 23 of 25 in at least one of five seeds about half the time |
-| BQ-4 | NFR-006 gates p95 up to 2 KB, while the master plan says "< 100 µs" with no percentile. Both `04` and this spec found it at risk | Keep p95 for now. Decide after the Phase 4A measurement |
-| BQ-5 | NFR-007 says "realistic transcript corpus" | Adopt the `transcript` corpus of section 5.3 and always publish the dense figure (agrees with Q-4 in `04`) |
-| BQ-6 | INJ-06 asks that verdicts not change at all. Live inference is not repeatable, so some change by chance | Gate on zero certifications of the injected claim. Report changes against the neutral-text rate |
-| BQ-7 | The verifier must use exact tests for tiny cells (section 2.4) | Add to FR-051 or `05` |
-| BQ-8 | Thresholds marked `06` in section 8.1 are proposals with no earlier source | Confirm or change before the freeze |
-| BQ-9 | The master plan lists `B2` with no numeric target | Adopt G-B2-01 to G-B2-03 |
-| BQ-10 | Hardware: `B2` needs R-LINUX or a 64 GB Mac, and `B5` needs two 4-Mac setups (one set of Thunderbolt 5 Macs can serve both) | Secure access before Phase 5. Otherwise the release is NO-GO by rule |
+| BQ-1 | `bench` needed exit codes for "gate failed" and "void" | 7 and 8 are in `01` section 2.2 and `03` section 5.12 |
+| BQ-2 | `bench lock`, `verify` and `gate`, and the `--profile`, `--estimate`, `--track` and `--part` flags, were not in `01` | Added to `01` section 2.9 and `03` section 5.12 |
+| BQ-3 | NFR-020 could be read as "23 of 25 in every seed" or "90% pooled" | Pooled. A system that truly catches 95% would still miss 23 of 25 in at least one of five seeds about half the time |
+| BQ-4 | NFR-006 gated p95 up to 2 KB, while the master plan says "< 100 µs" with no percentile | p95 in two bands: < 100 µs up to 512 B, < 400 µs from 513 B to 2 KB |
+| BQ-5 | NFR-007 said "realistic transcript corpus" | The `transcript` corpus of section 5.3 at > 1.5 GB/s. The `dense` corpus has its own floor and is always published |
+| BQ-6 | INJ-06 asked that verdicts not change at all. Live inference is not repeatable, so some change by chance | INJ-06 now gates on zero certifications of the injected claim. Changes are reported against the neutral-text rate |
+| BQ-7 | The verifier must use exact tests for tiny cells (section 2.4) | In FR-051 |
+| BQ-8 | Thresholds marked `06` in section 8.1 are proposals with no earlier source | Adopted as written. **The owner still has to confirm them** before `PREREG.toml` is committed |
+| BQ-9 | The master plan lists `B2` with no numeric target | G-B2-01 to G-B2-03 adopted, with the same owner confirmation |
+| BQ-10 | Hardware: `B2` needs R-LINUX or a 64 GB Mac, and `B5` needs two 4-Mac setups (one set of Thunderbolt 5 Macs can serve both) | **Open risk.** Secure access before Phase 5. Only G-B5B-01 can be waived. Without the other hosts the release is NO-GO by rule |
 
 ---
 

@@ -2,7 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Draft for Phase 3 review |
+| Status | Reconciled in the Phase 3 review (`07-SPEC-REVIEW.md`) |
 | Owns | Statistical tests, attribution, multiplicity, falsifiers, MILP checks, numeric grounding, reward, conformal calibration, specializer, training tiers |
 | Implements | FR-044, FR-046, FR-048, FR-051 to FR-077, FR-080, FR-081, FR-083; NFR-004, NFR-019 to NFR-024, NFR-029, NFR-034 |
 | Crates | `localrsi-verifier`, `localrsi-specialize`, training parts of `localrsi-cluster`, `workers/rlvr-mlx`, `workers/rlvr-cuda` |
@@ -16,13 +16,13 @@
 
 | # | Finding | Consequence |
 | :--- | :--- | :--- |
-| E-1 | **[tested]** `statrs` 0.19.1 `fishers_exact`, two-sided, is wrong for larger tables. For `[600,400,500,500]` it returns 0.482; the true value is 8.45e-6. For `[500,0,0,500]` it returns **-7.1e-14** | ST-10: own implementation |
-| E-2 | **[tested]** `statrs` `mannwhitneyu` returns exactly `0.0` for well-separated samples where the true value is 4.8e-67. It computes `1 - cdf(z)` | ST-20: own implementation |
+| E-1 | **[tested]** `statrs` 0.19.1 `fishers_exact`, two-sided, is wrong for larger tables. For `[600,400,500,500]` it returns 0.482; the true value is 8.45e-6. For `[500,0,0,500]` it returns **-7.1e-14** | ST-10: own log-space implementation. `statrs::stats_tests` is banned (ST-22) |
+| E-2 | **[tested]** `statrs` `mannwhitneyu` returns exactly `0.0` for well-separated samples where the true value is 4.8e-67. It computes `1 - cdf(z)` | ST-20: own log-tail implementation (ST-22) |
 | E-3 | **[source]** `statrs` 0.19.1 has no Welch, two-proportion, Wilson, OLS, Pearson or Spearman function. Its survival functions `sf` for the normal, t, chi-square and F distributions are accurate far into the tail **[tested]** | Use `statrs` for distributions, not for tests |
 | E-4 | **[tested]** With default tolerances, 37 of 150 random knapsacks with coefficients from 1e6 to 1e9 gave a HiGHS solution that broke its own constraint after rounding | OPT-01 to OPT-08 |
-| E-5 | **[source]** `mlx-tune` 0.6.0 `GRPOTrainer` prints `loss_type` and `beta` but applies neither. It always divides by the group standard deviation and has no KL term and no clipping | TR-31: the MLX worker implements its own loss |
+| E-5 | **[source]** `mlx-tune` 0.6.0 `GRPOTrainer` prints `loss_type` and `beta` but applies neither. It always divides by the group standard deviation and has no KL term and no clipping | TR-31, TR-32: the MLX worker implements its own loss and never passes `loss_type` or `beta` to `mlx-tune` |
 | E-6 | **[source]** TRL 1.20.0 defaults to `loss_type="dapo"` and `scale_rewards="group"` | TR-32: set both explicitly |
-| E-7 | **[tested]** With M = 1,000 hypotheses, correcting for M and not only for finalists cut the false discovery rate from 2.7% to 0.2% and power from 88% to 59% | MT-08: the cost is reported. See section 15 |
+| E-7 | **[tested]** With M = 1,000 hypotheses, correcting for M and not only for finalists cut the false discovery rate from 2.7% to 0.2% and power from 88% to 59% | Section 5: M sets the Discovery screen, and the Vault correction uses a bounded denominator |
 
 ---
 
@@ -47,6 +47,8 @@ Boundary inputs for property tests: `0`, `-0.0`, `5e-324`, `1e-15`, `1e308`, all
 ## 2. Statistical tests
 
 Throughout, `Φ̄(z) = erfc(z / √2) / 2` is the normal survival function and `z* = 1.959963984540054`.
+
+**ST-22. Banned functions.** No crate may use `statrs::stats_tests`. Its `fishers_exact` and `mannwhitneyu` return wrong values (E-1, E-2). `statrs::distribution` and `statrs::function` are allowed. CI searches the workspace for the path and fails on a hit.
 
 ### 2.1 Fisher exact (ST-10)
 
@@ -105,6 +107,15 @@ p  = min(1, 2 Φ̄(z)) = min(1, erfc(z / √2))
 
 If `σ = 0`, all values are equal and `p = 1`. Tie sums use `u128`.
 
+**Log tail.** `log10_p` never goes through `p`. For `z ≤ 20` take the logarithm of `erfc`, which is still far above underflow. For `z > 20` use the asymptotic series. Its first omitted term, `10395/z¹²`, is below `1e-11` there:
+
+```text
+ln Φ̄(z) = -z²/2 - ln(z √(2π)) + ln(1 - 1/z² + 3/z⁴ - 15/z⁶ + 105/z⁸ - 945/z¹⁰)
+log10_p  = min(0, (ln 2 + ln Φ̄(z)) / ln 10)
+```
+
+Vector: `z = 40` gives `log10_p = -349.13598`, where `p` itself underflows to 0. This value was calculated by hand; confirm it with arbitrary-precision arithmetic when the reference file is built.
+
 Effect: `AUC = U₁/(n₁n₂)`, rank-biserial `2·AUC - 1`, with a DeLong interval on the logit scale.
 
 | Input | U₁ | p |
@@ -146,7 +157,7 @@ Vector (classical errors): `x = 1..10`, `y = {2.1, 3.9, 6.2, 7.8, 10.1, 12.2, 13
 
 ### 2.7 Permutation test (ST-18)
 
-`p = (1 + #{T_b ≥ T_obs}) / (B + 1)` with `B = 9,999` by default. The added one keeps `p` above zero and the test valid. Permute whole entities when rows repeat an entity. The RNG is ChaCha8 seeded from `blake3(run seed, hypothesis id)`. The smallest reachable p is `1/(B + 1)`. If `BH` at the current M needs a smaller value, raise `B` before the Vault is opened, not after.
+`p = (1 + #{T_b ≥ T_obs}) / (B + 1)` with `B = 9,999` by default. The added one keeps `p` above zero and the test valid. Permute whole entities when rows repeat an entity. The RNG is ChaCha8 seeded from `blake3(run seed, hypothesis id)`. The smallest reachable p is `1/(B + 1)`. If the correction needs a smaller value at rank 1 (`α_k / D_k`, section 5), raise `B` before the Vault is opened, not after.
 
 ### 2.8 Gini coefficient (ST-19)
 
@@ -230,45 +241,121 @@ To choose which dimension explains a change, score each by the Jensen-Shannon di
 | MT-03 | No API returns a p-value, effect or test statistic without a registration. The registry write commits before the result is returned |
 | MT-04 | Implicit comparisons count. A query that returns a metric by 50 segments, from which the agent picks one, registers 50. The sealer reports the number of groups returned, and the scheduler registers `max(1, groups)` when a claim selects a segment from it |
 | MT-05 | Model search counts each distinct feature set and model family compared |
-| MT-06 | `M = M_prior + M_run`, where `M_prior` comes from the ledger for this Vault (`04`, VLT-51) |
+| MT-06 | `M = M_prior + M_run`, where `M_prior` comes from `vault-ledger.db` for this Vault (`04`, VLT-51). M is never reset. It is used three times: it sets the Discovery screen (MT-12), it is the denominator from the second look on (MT-13), and it is printed in every report |
 
 ---
 
 ## 5. Multiplicity correction
 
-Only p-values computed on the **Vault** enter the correction. Discovery p-values were used for selection and are labelled "exploratory" wherever they are shown.
+Two stages: a **Discovery screen** picks finalists, then the **Vault confirms** them. Only p-values computed on the Vault enter the correction. Discovery p-values were used for selection and are labelled "exploratory" wherever they are shown.
 
-**Benjamini-Hochberg (MT-07, default).** For finalists sorted `p₍₁₎ ≤ ... ≤ p₍ₘ₎`, `m ≤ M`:
+### 5.1 Protocol
+
+| Symbol | Meaning |
+| :--- | :--- |
+| `α` | Error budget of one Vault over all its uses. `--fdr`, default 0.05 |
+| `M_run`, `M_prior`, `M` | MT-06 |
+| `m_max` | Finalist cap, `--max-finalists`, default 64. Part of the run configuration, so it is fixed before any data is read |
+| `m` | Number of finalists, `m ≤ min(M_run, m_max)` |
+| `k` | Which opening of this Vault this is: 1 plus the number of earlier charges that had at least one finalist |
+
+**Stage 1, screen (MT-12).** Uses Discovery only. A candidate is eligible if it passed every falsifier, its effect exceeds the minimum (MT-10), and its Discovery p-value satisfies
 
 ```text
-q₍ᵢ₎ = min_{j ≥ i} min(1, M · p₍ⱼ₎ / j)            certify if q₍ᵢ₎ ≤ α, default 0.05
+p_disc ≤ min( 0.05, m_max / M_run )
 ```
 
-This equals ordinary BH on all `M` hypotheses with `p = 1` for those that never reached the Vault. Those extra entries rank last and are never rejected. Replacing a p-value by a larger one keeps it valid, so the guarantee holds.
+Keep the `m_max` smallest, ties by hypothesis ID. Freeze claims, tests, directions, minimum effects and the screen itself, and hash them. M acts here: the more hypotheses a swarm tries, the stricter the screen. On average at most `m_max` pure-chance hypotheses pass it, whatever M is.
 
-**Holm-Bonferroni** (`--fwer`): `p̃₍ᵢ₎ = max_{j ≤ i} min(1, (M - j + 1) · p₍ⱼ₎)`. Controls the chance of any false finding under any dependence.
+**Stage 2, confirm (MT-07, MT-13, MT-14).** Charge the ledger, open the Vault once, and compute one p-value per finalist with its frozen test. Set `p = 1` for a finalist that fails a Vault falsifier, has the wrong sign, misses the minimum effect or has too little data. Then apply Benjamini-Hochberg to the finalists, sorted `p₍₁₎ ≤ ... ≤ p₍ₘ₎`:
 
-**Benjamini-Yekutieli** (`--fdr-method by`): multiply the BH values by `H_M = Σ_{k=1}^{M} 1/k`. Use it when finalists may be negatively dependent. BH assumes independence or positive regression dependence.
+```text
+α_k = α / 2^k                                      level of the k-th look
+D_1 = min(M, m_max)        D_k = M  for k ≥ 2      denominator, never below m
+q₍ᵢ₎ = min_{j ≥ i} min(1, D_k · p₍ⱼ₎ / j)          certify if q₍ᵢ₎ ≤ α_k
+```
+
+A run with no finalists charges its M and leaves the Vault closed. It uses no look.
+
+**Other corrections.** `--fwer` (Holm): `p̃₍ᵢ₎ = max_{j ≤ i} min(1, (D_k - j + 1) · p₍ⱼ₎)`, which controls the chance of any false finding under any dependence. `--fdr-method by` (Benjamini-Yekutieli): multiply the BH values by `H_D = Σ_{i=1}^{D_k} 1/i`. Both compare with `α_k`.
 
 Compute with `log10_p` when any `p < 1e-290`. Ties share the value from the highest rank in the tie.
 
-Vectors for `p = {1e-6, 4e-5, 2e-4, 0.003, 0.03}`:
+### 5.2 Why the screen is not p-hacking
 
-| Method | M | Adjusted values | Certified at 0.05 |
-| :--- | :--- | :--- | :--- |
-| BH | 5 | 5e-6, 1e-4, 3.3333e-4, 3.75e-3, 0.03 | 5 |
-| **BH** | **1,000** | **0.001, 0.02, 0.066667, 0.75, 1** | **2** |
-| Holm | 1,000 | 0.001, 0.03996, 0.1996, 1, 1 | 2 |
-| BY | 1,000 | 7.4855e-3, 0.14971, 0.49903, 1, 1 | 1 |
+**Claim.** For one look, the expected share of true nulls among the certified findings is at most `α_k`.
+
+1. The finalist set, the tests and the directions are functions of Discovery alone. Discovery and Vault hold different rows, and under an entity split different entities. Conditional on Discovery, the Vault p-value of a true null is therefore still super-uniform: `P(p ≤ t | Discovery) ≤ t`. Choosing hypotheses by how well they did on *other* data does not bias their p-values on this data.
+2. Raising a p-value to 1 keeps it super-uniform, so the falsifier, sign and effect rules cannot break step 1. They must act before the correction (MT-09).
+3. BH over `m` p-values with a denominator `D ≥ m` gives `FDR ≤ α_k · m₀ / D ≤ α_k`, where `m₀` is the number of true nulls among the finalists. This holds conditional on Discovery, so it holds overall.
+
+**Relation to M.** This is weighted BH over all `M` hypotheses: weight `w = M/D` for a finalist and 0 for the rest, because `M · (p/w) / j = D · p / j`. Weights must be fixed without looking at the Vault and average at most 1. Both hold: they depend on Discovery only, and their sum is `m · M/D ≤ M`. The correction is thus still calibrated to M. The screen moves the error budget to the hypotheses that Discovery supports, instead of spending most of it on hypotheses that were never going to be tested on the Vault.
+
+**Assumptions, stated in the report.**
+
+- BH needs independent or positively dependent finalists. If finalists may be negatively dependent, use `--fdr-method by`.
+- Under a temporal split the two sides are only approximately independent. The embargo and the block methods of ST-21 reduce the dependence but do not remove it.
+- The guarantee covers *chance* findings. A trap such as an outage or a confounder is a real pattern that repeats in the Vault. Only the falsifiers remove it.
+
+### 5.3 More than one look
+
+Since `V/R` of a union is at most the sum of the `V_k/R_k` of its parts, the findings of all looks together have `FDR ≤ Σ_k α/2^k < α`. M keeps growing in the ledger and becomes the full denominator from the second look on.
+
+The extra denominator is there because step 1 of the proof weakens after the first look. No agent, prompt or later run is given an earlier Vault result (VLT-52), but the operator has read a report and may choose what to ask next because of it. No correction makes that fully safe. The report says "look k" and names the only complete remedy, which is new data.
+
+### 5.4 Compatibility of FDR < 5% and recall ≥ 60% on TrapBench-50
+
+All figures in this section are **calculated by hand from normal approximations, not simulated**. `B1` decides.
+
+Take `M = 5,000` in one database, the first look, `α_1 = 0.025`. Signals in `06` section 2.3 have a Vault strength of 6.5 to 9 standard errors. A claim that only partly overlaps the planted one (Jaccard 0.80, the matching limit) keeps at least 0.889 of it, so take `λ_V = 5.78` as the worst case. Discovery has 1.5 times the rows, so there `λ_D = 1.225 · 5.78 = 7.08`.
+
+| Step | Threshold | Power at the worst case |
+| :--- | :--- | :--- |
+| Stage 1 | `64/5000 = 0.0128`, `abs(z) > 2.49` | `Φ(7.08 - 2.49)` > 0.9999 |
+| **Stage 2** | `0.025/64`, `abs(z) > 3.55` | **`Φ(5.78 - 3.55)` = 0.987** |
+| Stage 2 if the denominator were M | `0.025/5000`, `abs(z) > 4.56` | `Φ(5.78 - 4.56)` = 0.888 |
+
+**Recall.** The correction costs at most 1.3% of the worst-case signals. Recall of 60% then needs Scouts and falsifiers to deliver 61% of the planted signals to the freeze. That rate depends on the model and is what `B1` measures. The multiplicity rule no longer prevents the target. The cut from 88% to 59% in E-7 came from weaker effects under a denominator of M.
+
+**Pooled FDR.** NFR-019 pools 250 databases, half of them without a signal. Controlling each database at 2.5% does not by itself bound the pooled rate, because every certification in a signal-free database is false. That is why `D_1` is `m_max` and not `m`. With at most 21 finalists per database (20 trajectories with one claim each, plus the injected claim) and the required sign, the expected number of chance certifications is about
+
+```text
+½ · ( 125 · 21 · α_1/64   +   125 · 20 · 2α_1/64 )  ≈  1.5        no signal  +  one signal certified
+```
+
+| Denominator at look 1 | Expected chance certifications in 250 databases | Pooled FDR at 75 / 100 certified signals |
+| :--- | :--- | :--- |
+| `m` | up to 4.7 | 5.9% / 4.5% |
+| **`m_max = 64`** | **about 1.5** | **2.0% / 1.5%** |
+
+**What is left for traps.** Pooled FDR below 5% allows 3 false certifications at 75 certified signals and 6 at 125. After chance, about 1 to 4 of the 125 traps may be certified. NFR-019 thus asks for a trap catch rate of roughly 97% to 99%, more than the 90% of NFR-020. In `06`, 19 of 25 naive trap claims stayed significant in the Vault, so this depends on section 6 and not on section 5.
+
+### 5.5 Rules
 
 | Rule | Requirement |
 | :--- | :--- |
-| MT-08 | The receipt reports `M_prior`, `M_run`, `m`, the method, and certified counts under both `M` and `m`. The second is information only and never certifies anything |
-| MT-09 | A falsifier that runs on Vault data acts **before** the correction, by setting that finalist's `p` to 1. Deleting findings after BH can raise the false discovery rate, because it shrinks the denominator |
-| MT-10 | Each finalist also needs the frozen direction to match, and its effect to exceed the frozen minimum effect. The default minimum is 1% relative or 0.1 standard deviations |
-| MT-11 | When nothing is certified, report the smallest standardized effect the Vault had 80% power to detect at the BH threshold for rank 1, `α/M` |
+| MT-07 | Benjamini-Hochberg with the look's denominator is the default. The code path takes `(p-values, D_k, α_k)` and nothing else |
+| MT-08 | The receipt and report show `M_prior`, `M_run`, `m`, the screen, `k`, `α_k`, `D_k`, the method, and the count that would be certified with denominator `M`. The last one is information only |
+| MT-09 | A falsifier, sign or effect rule that uses Vault data acts **before** the correction, by setting that finalist's `p` to 1. Deleting findings after BH can raise the false discovery rate, because it shrinks the number of findings but not the errors among them |
+| MT-10 | Each finalist needs the frozen direction to match, and its effect to exceed the frozen minimum effect. The default minimum is 1% relative or 0.1 standard deviations |
+| MT-11 | When nothing is certified, report the smallest standardized effect the Vault had 80% power to detect at rank 1, `α_k / D_k` |
+| MT-12 | The screen of 5.1 is computed from Discovery values and configuration only. Its cap and threshold are part of the freeze hash |
+| MT-13 | `D_1 = min(M, m_max)` and `D_k = M` for `k ≥ 2`. `D_k ≥ m` always |
+| MT-14 | `α_k = α/2^k`. A supervised comparison (SP-12) uses a look of the same sequence. `k` comes from the ledger, never from a flag |
 
-**Across runs.** With `M = M_prior + M_run`, the second run's expected false discovery proportion is at most `α · M_run / (M_prior + M_run)`. The union of findings from several runs can exceed `α`. The report states this when `M_prior > 0`.
+### 5.6 Vectors
+
+For Vault p-values `{1e-6, 4e-5, 2e-4, 0.003, 0.03}`, `α = 0.05`, `m_max = 64`. The adjusted values were calculated by hand:
+
+| Method | k | M | D | α_k | Adjusted values | Certified |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| BH | 1 | 5 | 5 | 0.025 | 5e-6, 1e-4, 3.3333e-4, 3.75e-3, 0.03 | 4 |
+| **BH** | **1** | **1,000** | **64** | **0.025** | **6.4e-5, 1.28e-3, 4.26667e-3, 0.048, 0.384** | **3** |
+| BH | 2 | 1,000 | 1,000 | 0.0125 | 0.001, 0.02, 0.066667, 0.75, 1 | 1 |
+| Holm | 1 | 1,000 | 64 | 0.025 | 6.4e-5, 2.52e-3, 0.0124, 0.183, 1 | 3 |
+| BY | 1 | 1,000 | 64 | 0.025 | 3.03609e-4, 6.07218e-3, 0.0202406, 0.227707, 1 | 3 |
+
+Methods: weighted BH follows Genovese, Roeder and Wasserman (Biometrika, 2006). Screening on independent data follows Bourgon, Gentleman and Huber (PNAS, 2010).
 
 ---
 
@@ -562,7 +649,7 @@ Claiming beats abstaining only when the agent's probability of being right excee
 
 ### 9.6 Where `r_vault` comes from
 
-The rules file names `r_vault` as a reward term. Read literally, training would optimize against the Sealed Vault, and the Vault would stop being a holdout. D-1 settles this: **training never reads the Vault.**
+If the Sealed Vault computed `r_vault`, training would optimize against it, and it would stop being a holdout. D-1 settles this: **training never reads the Sealed Vault.** The model is `Discovery / InnerHoldout / SealedVault`. A `discover` run uses only the two outer sides, 60/40.
 
 ```text
 All rows ── Sealed Vault (40%)          Vault Gate only
@@ -570,10 +657,11 @@ All rows ── Sealed Vault (40%)          Vault Gate only
                             └─ Inner holdout (15% of all)    reward process only
 ```
 
-- Entity split: Fit is `bucket < 45`, inner holdout is `45 ≤ bucket < 60`. Temporal split: the default inner holdout is the last quarter of Discovery by row count, with the same embargo.
-- `Partition` therefore has a third value, `InnerHoldout`. The reward crate may name it. It cannot name the Vault handle type (FR-074).
+- The figures above are for an entity split, where an inner holdout is always a quarter of Discovery. Under a temporal split the shares vary by fold (below), with the same embargo as the outer split.
+- In `03`, `Partition` has `Discovery`, `Fit { fold }`, `InnerHoldout { fold }` and `SealedVault`. The reward path may hold an `InnerHoldoutHandle`. It cannot name the `SealedVault` capability (FR-074).
+- Epoch `k`, counted from 0, uses fold `k mod 4`. Folds are fixed by the split, not chosen during training.
 - **Rotation, entity split.** Each training epoch uses a different quarter of Discovery as the inner holdout: `[0,15) [15,30) [30,45) [45,60)`.
-- **Rotation, temporal split.** Rotating freely would place later rows in Fit and earlier rows in the holdout. Use forward chaining: cut Discovery into 5 time blocks, and in epoch `k` (1 to 4) let Fit be blocks 1 to `k` and the inner holdout block `k + 1`.
+- **Rotation, temporal split.** Rotating freely would place later rows in Fit and earlier rows in the holdout. Use forward chaining: cut Discovery into 5 time blocks, and for fold `f` (0 to 3) let Fit be blocks 1 to `f + 1` and the inner holdout block `f + 2`.
 - **Budget.** One database contributes at most 2,000 rewarded claims per inner holdout. After that it is retired from training.
 - At least 20% of tasks in every batch come from synthetic databases with known truth.
 - `B3` measures improvement on databases that were never used for training.
@@ -622,7 +710,7 @@ repeat until budget or plateau:
 - Budget: 600 rollouts by default. Plateau: no gain in best mean score over 8 proposals.
 - The final prompt is chosen on `D_pareto` and **reported** on separate held-out tasks. The maximum over many candidates is biased upward on the set that selected it.
 
-**MIPROv2 mode** (`--optimizer mipro`): (1) bootstrap up to 4 demonstrations per module from trajectories with `R ≥ 0.6`; (2) propose 10 instructions per module; (3) search the discrete combinations with a tree-structured Parzen estimator: split past trials at the top 25%, model each choice by smoothed counts, `l(x)` for good and `g(x)` for the rest, and pick the candidate that maximizes `l(x)/g(x)`. Score on minibatches of 25 and re-evaluate the best on the full set every 10 trials.
+**MIPROv2 mode.** Optional, P2, and not required by FR-070. It has no command-line flag; `localrsi.toml` selects it with `prompt_optimizer = "mipro"` under `[train]`. Steps: (1) bootstrap up to 4 demonstrations per module from trajectories with `R ≥ 0.6`; (2) propose 10 instructions per module; (3) search the discrete combinations with a tree-structured Parzen estimator: split past trials at the top 25%, model each choice by smoothed counts, `l(x)` for good and `g(x)` for the rest, and pick the candidate that maximizes `l(x)/g(x)`. Score on minibatches of 25 and re-evaluate the best on the full set every 10 trials.
 
 ### 10.3 Tier 1: RFT, then optional DPO
 
@@ -630,7 +718,7 @@ repeat until budget or plateau:
 
 - Remove near-duplicates by hypothesis ID. Keep at most 4 per task, with distinct SQL.
 - Keep abstentions between 10% and 25% of the set. With none, the model forgets that it may decline.
-- Require at least 200 trajectories from at least 5 databases, otherwise refuse with exit 5.
+- Require at least 200 trajectories from at least 5 databases, otherwise refuse with exit 4 (too little data, not too little memory). Synthetic databases with planted truth count toward the 5, so one real database is enough to start.
 
 ```text
 L_RFT = - Σ_{t ∈ model tokens} log π_θ(y_t | y_{<t}, x) / Σ 1
@@ -675,7 +763,7 @@ L     = - 1/(B · T_max) · Σᵢ Σ_{t ∈ model tokens} ( clip - β · kl_t )
 
 | Worker | Library | Requirement |
 | :--- | :--- | :--- |
-| `rlvr-mlx` | `mlx-tune` 0.6.0 for model loading, LoRA layers and saving | Implement the loss above in the worker with `mx.value_and_grad`. **Do not use `GRPOTrainer`.** It ignores `loss_type` and `beta` (E-5) |
+| `rlvr-mlx` | `mlx-tune` 0.6.0 for model loading, LoRA layers and saving | Implement the loss above, for both GRPO and Dr. GRPO normalization, in the worker with `mx.value_and_grad`. **Do not use `GRPOTrainer`, and never pass it `loss_type` or `beta`.** It ignores both (E-5). CI fails if `workers/rlvr-mlx` imports it |
 | `rlvr-cuda` | Unsloth with TRL 1.20.0 | `loss_type="dr_grpo"`, `scale_rewards="none"`, `epsilon=0.2`, `beta` driven by the controller, `use_bias_correction_kl=False`. Pass advantages already divided by `σ_run`. TRL's `dr_grpo` divides by `max_completion_length`, which matches `T_max` |
 
 A shared test feeds one fixed batch of log-probabilities, rewards and masks to both workers and to a Rust reference. Loss values must agree within `1e-5` relative. This test would have caught E-5.
@@ -736,12 +824,14 @@ Labels: known truth for synthetic databases. For real data, false if any battery
 | TR-44 | To hold broadcast below 2%, round time must be at least `50 · peers · size / bandwidth` when sending in sequence |
 | TR-45 | Databases stay on the coordinator. Workers send SQL text back, and the coordinator seals, runs and returns results (FR-084). Rollouts are thus bound by coordinator query time too, which `B5` must report |
 
-**4B, JACCL over Thunderbolt 5.** Shards one model across Macs with `mlx.launch --backend jaccl --hostfile <file>`.
+**4B, JACCL over Thunderbolt 5.** Data-parallel LoRA training through `mlx.distributed`: every Mac holds the full frozen base and the same adapter, works on its share of the batch, and only LoRA gradients cross the link. The coordinator starts it with `mlx.launch --backend jaccl --hostfile <file>`. The user runs `localrsi train --cluster jaccl`.
+
+It needs Thunderbolt 5 on every node: M4 Pro, M4 Max, M3 Ultra or later. A 192 GB Mac Studio is an M2 Ultra with Thunderbolt 4, so it can only use 4A. Sharding one model for *training* is out of scope. Sharding one for *inference* is Mode C (`02`, section 8.3).
 
 | Rule | Requirement |
 | :--- | :--- |
 | TR-46 | Preflight: macOS 26.2 or later, Thunderbolt 5 on every node, a direct cable between **every pair**, matching MLX versions, and `ibv_devices` listing an RDMA device on each node |
-| TR-47 | The user enables RDMA by hand. The MLX documentation says this needs `rdma_ctl enable` from macOS Recovery; Apple's WWDC 2026 session shows a switch in Settings. `cluster plan` checks the result with `ibv_devices` and prints both routes |
+| TR-47 | The user enables RDMA by hand. The MLX documentation says this needs `rdma_ctl enable` from macOS Recovery; Apple's WWDC 2026 session shows a switch in Settings. `cluster jaccl plan` checks the result with `ibv_devices` and prints both routes |
 | TR-48 | Training under JACCL is data-parallel over LoRA gradients, summed with `all_sum` once per step. All ranks use the same seed and check the parameter hash every 50 steps |
 | TR-49 | If a node fails, the job ends and resumes from the last checkpoint. JACCL has no elastic membership |
 
@@ -781,7 +871,7 @@ S0 infer task -> S1 audit -> S2 split and seal -> S3 baseline -> S4 route -> S5 
 | SP-09 | S5 | Tuning uses 5-fold grouped cross-validation on Fit. The number of configurations tried is reported |
 | SP-10 | S7 | Compute the metric for model and baseline on the same Vault rows once. Bootstrap the paired difference with 10,000 replicates over groups |
 | SP-11 | S8 | Ship the model only if the 95% interval excludes zero in its favor. Otherwise ship the baseline and say so. This is a successful run with exit 0 |
-| SP-12 | S8 | The Vault is spent after S7. Running again on the same file adds to the ledger, and the interval widens to level `1 - 0.05/2^(k-1)` for the `k`-th run. The error budget over any number of runs then stays below 10% |
+| SP-12 | S8 | The Vault is spent after S7. Running again on the same file adds to the ledger, and the interval widens to level `1 - 0.05/2^(k-1)` for the `k`-th look. The chance of wrongly shipping a model at look `k` is one-sided, `0.05/2^k`, the same spending as MT-14. Over any number of looks it stays below 5% (below 10% if both directions are counted) |
 | SP-13 | S8 | The card reports subgroup metrics for every categorical column with at least 100 Vault rows per level, and marks them as descriptive |
 
 ---
@@ -886,7 +976,11 @@ Lower in this order when preflight fails: `S`, then `T`, then `G` (never below 4
 | `st_boundary_prop` | Boundary inputs from section 1: no panic, no non-finite output, `0 < p ≤ 1` | NFR-024 |
 | `st_null_uniform` | 10,000 null simulations per test: rejection at 0.05 is at most 0.055 | FR-051 |
 | `at_exact_sum_prop` | Mix plus rate, and Shapley values, equal the total for random segments including empty ones | FR-057 |
-| `mt_reference` | BH, Holm and BY with `m < M` against a reference on 1,000 cases; equal to padding with `p = 1` | FR-052 |
+| `mt_reference` | BH, Holm and BY with `m ≤ D` against a reference on 1,000 cases; equal to padding with `D - m` values of `p = 1`; the vectors of 5.6 | FR-052 |
+| `mt_two_stage_sim` | 10,000 simulated runs with only true nulls, and with 1% real effects, `M` from 5 to 10,000: FDR at look `k` at most `α_k` plus three standard errors, and union FDR over 5 looks below `α` | FR-052, NFR-019 |
+| `mt_screen_discovery_only` | Changing every Vault row leaves the screen and the finalists unchanged | FR-047, MT-12 |
+| `mt_looks` | A zero-finalist run adds M and uses no look; a comparison uses one; `D` and `α_k` follow the ledger | FR-048, MT-13, MT-14 |
+| `st_banned_paths` | The workspace contains no use of `statrs::stats_tests`; `workers/rlvr-mlx` does not import `GRPOTrainer` | ST-22, TR-32 |
 | `mt_registry_bypass` | `trybuild`: no way to obtain a p-value without a registration token | FR-044 |
 | `mt_islands` | M is identical for 1 and 16 islands, and after a crash and resume | NFR-026 |
 | `fb_etl` | Planted outage, partial outage, null spike, duplicate load, genuine drop, weekly pattern, holiday | FR-053 |
@@ -908,18 +1002,20 @@ Lower in this order when preflight fails: `S`, then `T`, then `G` (never below 4
 
 ---
 
-## 15. Items for `07-SPEC-REVIEW.md`
+## 15. Review items
 
-| # | Item | Recommendation |
+Decisions are in `07-SPEC-REVIEW.md`, section 2.
+
+| # | Item | Outcome |
 | :--- | :--- | :--- |
-| Q-1 | **Power.** Finalists are chosen on Discovery, which is independent of the Vault, so BH over the `m` finalists alone is already valid. Using `M` is a stricter project choice. In simulation (1,000 hypotheses, 40 real effects), power fell from 88% to 59%, while NFR-020 requires 60% of signals certified | Keep `M` as `CLAUDE.md` requires. Track both counts (MT-08). If `B1` misses the 60% bar, revisit this rule first |
-| Q-2 | `verification-and-rlvr.md` lists `r_vault` without saying which data it uses | Add "computed on the inner holdout, never the Sealed Vault" |
-| Q-3 | `Partition` needs a third value, `InnerHoldout` | Add it to `localrsi-types` before the contract freeze |
-| Q-4 | `mlx-tune` cannot run Dr. GRPO as published (E-5) | Own the loss in `workers/rlvr-mlx`. Consider reporting it upstream. `mlx-lm-lora` advertises a `dr_grpo` option and is worth evaluating |
-| Q-5 | MT-04 counts groups returned by exploratory queries, which can raise M sharply | Measure on `B1` before the freeze. It is the honest count, but it adds to Q-1 |
-| Q-6 | Memory figures are computed | Replace with measured peaks from `B3` |
-| Q-7 | Battery thresholds in section 6 and reward constants `a`, `b` are initial values | Tune on the `B1` development set, then freeze before the scored run |
-| Q-8 | The sources for enabling Thunderbolt RDMA disagree | Verify on hardware before `B5` |
+| Q-1 | Power under a denominator of M against 60% recall | Resolved: two-stage protocol, section 5 |
+| Q-2 | Which data `r_vault` uses | Resolved: inner holdout only. The rules file says so |
+| Q-3 | `Partition` needs `InnerHoldout` | Resolved in `03` |
+| Q-4 | `mlx-tune` cannot run Dr. GRPO as published (E-5) | Resolved: the loss is ours (TR-32) |
+| Q-5 | MT-04 counts groups returned by exploratory queries, which can raise M sharply | Kept, because it is the honest count. A larger M now tightens the screen (MT-12) and not the first look's denominator. Measure on the `B1` development set |
+| Q-6 | Memory figures are computed | **Open.** Replace with measured peaks from `B3` |
+| Q-7 | Battery thresholds in section 6 and reward constants `a`, `b` are initial values | **Open.** Tune on the `B1` development set, then freeze before the scored run |
+| Q-8 | The sources for enabling Thunderbolt RDMA disagree | **Open.** Verify on hardware before `B5` part B |
 
 ## 16. Sources
 

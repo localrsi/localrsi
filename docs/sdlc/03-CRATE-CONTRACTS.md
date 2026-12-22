@@ -2,7 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Draft for Phase 3 review. Frozen once `07-SPEC-REVIEW.md` accepts it |
+| Status | Reconciled in the Phase 3 review. Frozen once the Phase 3B gate in `07-SPEC-REVIEW.md` §7 compiles and tests it |
 | Owns | Every type and trait in `localrsi-types`, the public surface of each crate, SQL schemas, wire formats, Cargo manifests |
 | Implements | NFR-040, and the interface part of every FR |
 | Depends on | `02-ARCHITECTURE.md` for how the parts work together. `04` and `05` for algorithms |
@@ -22,6 +22,21 @@
 | Public surfaces in section 5 against the compiled signatures | Equal |
 
 The crates in that check have stub bodies. It shows that the contracts compile, fit together and round-trip. It says nothing about the implementations. Linux was not checked.
+
+**Not covered by that table.** The Phase 3 review changed the blocks below by reading only. They have **not** been compiled, linted or run since. Phase 3B repeats every row above before the freeze.
+
+| Block | Change |
+| :--- | :--- |
+| Workspace and `localrsi-redact` manifests | `aho-corasick` added |
+| `error.rs` | `SandboxError::LimitUnsupported` removed, `SandboxLimitKind::Wall` added |
+| `data.rs` | `Partition::Vault` renamed to `Partition::SealedVault` |
+| `sandbox.rs` | `SandboxIsolation` removed, `memory_bytes` is not optional, `wall_ms` added |
+| `verify.rs` | `DiscoveryScreen` added; `look`, `alpha_look` and `denominator` in certificates and summary; `uses_prior` in `CertificationInput` |
+| `swarm.rs`, contract tests | `SwarmConfig::max_finalists` |
+| `store.rs` | `VaultClaim::finalists` |
+| Sections 5.3 and 5.12, `main.rs` | `InProcessSandbox` removed; `cli.rs` with the command line and `Exit` added |
+| Section 7 migrations and statements, both dialects | `vault_certificates`, `vault_charges`, `finish_step`, `fail_step`, `charge_vault` |
+| `QueryFailure`, `VaultIsolation`, `Analytics::solve_milp`, `TrainMethod::Dpo`, `SealPolicy::seal` | Doc comments only |
 
 ---
 
@@ -155,6 +170,7 @@ monty-types = "=1.5.0"
 monty-alloc = { version = "=1.5.0", features = ["exit-code"] }
 statrs = { version = "0.19.1", default-features = false }
 highs = "2.4.0"
+aho-corasick = "1.1"
 memchr = "2.8.4"
 objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
 rustix = { version = "1.1.7", features = ["process"] }
@@ -242,6 +258,7 @@ publish.workspace = true
 
 [dependencies]
 localrsi-types = { workspace = true }
+aho-corasick = { workspace = true }
 memchr = { workspace = true }
 
 [dev-dependencies]
@@ -665,9 +682,10 @@ A crate that adds a `criterion` benchmark also adds `[[bench]]` with `harness = 
 | `croner`, `jiff` | `swarm` | Cron with time zones and daylight-saving rules (FR-088) | `chrono` and `chrono-tz`: larger |
 | `monty`, `monty-types` | `sandbox` | The sandbox itself. 1.5.0 is the newest that builds on Rust 1.97 | CPython, WASM: large or slow to start |
 | `monty-alloc` | `cli` | Without it, the memory limit is silently ignored (SBX-03) | |
-| `statrs` | `verifier` | Reference distributions. Where it loses precision in the tails, `05` gives the formula | `libm` only: more code to verify |
+| `statrs` | `verifier` | `statrs::distribution` and `statrs::function` only. Where they lose precision in the tails, `05` gives the formula. **The module `statrs::stats_tests` is banned** (`fishers_exact` and `mannwhitneyu` return wrong values, `05` E-1 and E-2); CI fails if the path appears in any crate | `libm` only: more code to verify |
 | `highs` | `verifier` | Safe binding to HiGHS for the MILP | `highs-sys`: would need our own `unsafe` |
-| `memchr` | `redact` | SIMD anchor search for 1.5 GB/s | `regex`, `aho-corasick`: forbidden, or slower on short literals |
+| `aho-corasick` | `redact` | Only `packed::Searcher` (Teddy) for the 30 anchors of 4 or more bytes, measured at 5.69 GB/s (`04` RED-11). It matches literals in one forward pass and is not a regular expression engine. Version to be confirmed by `Cargo.lock` in Phase 3B | `regex`: forbidden. A table-driven DFA over every byte: 0.51 GB/s |
+| `memchr` | `redact` | `memmem` for the 3-byte anchors (`04` RED-12) | Adding them to the Teddy set: drops it to 1.31 GB/s |
 | `objc2-metal` | `probe`, macOS | Reads `recommendedMaxWorkingSetSize` in safe Rust | `metal`: superseded by `objc2-metal`. Our own FFI |
 | `rustix` | `sandbox` | `setrlimit` without `unsafe` | `libc` |
 | `sysinfo` | `probe`, `data-fabric` | RAM, cores, worker memory | Parsing `sysctl` and `/proc` |
@@ -1551,7 +1569,8 @@ pub enum DataError {
     Arrow(#[from] arrow_schema::ArrowError),
 }
 
-/// Spec `04` §2.8 classes, mapped from SQLSTATE or a DataFusion error variant.
+/// Spec `04` §2.8 classes, mapped from SQLSTATE or a DataFusion error variant. Message, detail,
+/// hint and context are dropped at the driver boundary and never stored (SQL-60).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QueryFailure {
@@ -1586,8 +1605,6 @@ pub enum SandboxError {
     },
     #[error("transform exceeded its {limit:?} limit")]
     Limit { limit: SandboxLimitKind },
-    #[error("isolation mode cannot enforce the {limit:?} limit")]
-    LimitUnsupported { limit: SandboxLimitKind },
     #[error("transform tried to call the host: {name}")]
     HostCallDenied { name: String },
     #[error("transform output does not match its declared schema: {reason}")]
@@ -1604,6 +1621,8 @@ pub enum SandboxError {
 #[serde(rename_all = "snake_case")]
 pub enum SandboxLimitKind {
     Cpu,
+    /// The parent killed the worker at `SandboxLimits::wall_ms`.
+    Wall,
     Memory,
     Recursion,
     Source,
@@ -2106,7 +2125,7 @@ pub enum SqlDialect {
     Postgres,
 }
 
-/// Which rows a [`DataSource`] can reach. There is deliberately no `Vault` variant.
+/// Which rows a [`DataSource`] can reach. There is deliberately no `SealedVault` variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
 pub enum AccessScope {
@@ -2127,7 +2146,8 @@ pub enum AccessScope {
 pub enum VaultIsolation {
     /// Separate partition directories (file sources, `--snapshot`).
     Physical,
-    /// Live Postgres, fenced rewrite, plus a role whose RLS policy hides vault rows.
+    /// Live Postgres, fenced rewrite, plus a role whose RLS policy hides vault rows. Reserved:
+    /// v0.1 has no way to supply that role, so no source reports it.
     DatabaseRole,
     /// Live Postgres, fenced rewrite only.
     Rewriter,
@@ -2386,17 +2406,25 @@ pub enum InnerFold {
 }
 
 /// Which rows the rewriter must confine a query to.
+///
+/// A dataset has two sides that never change: `Discovery` (60%) and `SealedVault` (40%).
+/// Training divides Discovery again, per fold, into `Fit` and `InnerHoldout`, so the model is
+/// `Discovery / InnerHoldout / SealedVault`. `discover` uses only the two outer sides.
+/// `r_vault` is computed on `InnerHoldout` and never on `SealedVault` (FR-074).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "side", rename_all = "snake_case")]
 pub enum Partition {
     Discovery,
+    /// Discovery minus inner holdout `fold`. 45% of all rows under an entity split.
     Fit {
         fold: u8,
     },
+    /// A quarter of Discovery. 15% of all rows under an entity split.
     InnerHoldout {
         fold: u8,
     },
-    Vault,
+    /// Read only through `SealedVault` in `localrsi-sql-vault`, once per freeze.
+    SealedVault,
     /// No split predicate. Used only for [`AccessScope::Production`].
     Unfiltered,
 }
@@ -2601,6 +2629,11 @@ impl fmt::Debug for VaultEvidence {
 
 ```rust
 //! Deterministic feature transforms written by agents, executed by `monty`.
+//!
+//! `monty` always runs in a supervised child process (`localrsi __sandbox-worker`), for agent
+//! code and for certified programs alike. An abort, a stack overflow or memory exhaustion in
+//! the interpreter ends the worker and never the host (SBX-01, SBX-02). There is no type or
+//! flag for running it in this process.
 
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
@@ -2608,21 +2641,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{data::LogicalType, error::SandboxError, id::ContentHash, redact::Redacted};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SandboxIsolation {
-    /// Interpreter in this process. An interpreter abort kills the host and memory limits
-    /// cannot be enforced. Only for certified programs (SBX-02) and tests.
-    InProcess,
-    /// `localrsi __sandbox-worker`. Required for agent-written code (SBX-01).
-    WorkerProcess,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxLimits {
     pub cpu_ms: u64,
-    /// `None` is accepted only by [`SandboxIsolation::InProcess`].
-    pub memory_bytes: Option<u64>,
+    /// Parent-side deadline. The parent kills and replaces the worker when it passes (SBX-04).
+    pub wall_ms: u64,
+    /// Enforced by the worker's allocator; the parent also watches its RSS (SBX-03).
+    pub memory_bytes: u64,
     pub recursion_depth: u32,
     pub input_cells: u64,
     pub output_bytes: u64,
@@ -2633,7 +2658,8 @@ impl Default for SandboxLimits {
     fn default() -> Self {
         Self {
             cpu_ms: 2_000,
-            memory_bytes: Some(128 * 1024 * 1024),
+            wall_ms: 5_000,
+            memory_bytes: 128 * 1024 * 1024,
             recursion_depth: 200,
             input_cells: 5_000_000,
             output_bytes: 16 * 1024 * 1024,
@@ -2670,7 +2696,6 @@ pub struct TransformReceipt {
     pub code_hash: ContentHash,
     pub input_hash: ContentHash,
     pub output_hash: ContentHash,
-    pub isolation: SandboxIsolation,
     pub rows: u64,
     /// Excluded from receipt hashes.
     pub cpu_us: u64,
@@ -2682,10 +2707,9 @@ pub struct TransformResult {
     pub receipt: TransformReceipt,
 }
 
+/// Implementations own a pool of worker processes and replace a worker that dies.
 #[async_trait]
 pub trait SandboxExecutor: Send + Sync {
-    fn isolation(&self) -> SandboxIsolation;
-
     /// Parses and compiles without running.
     async fn check(&self, spec: &TransformSpec) -> Result<(), SandboxError>;
 
@@ -3284,6 +3308,18 @@ pub struct Finalist {
     pub vault_checks: EvidencePlan,
 }
 
+/// Stage 1 of the two-stage protocol (spec `05` §5): which candidates may become finalists.
+///
+/// A function of Discovery results only, so conditional on it the vault p-values of true
+/// nulls are still super-uniform. Ties at the cut are broken by `HypothesisId`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveryScreen {
+    /// `SwarmConfig::max_finalists`. 64.
+    pub max_finalists: u32,
+    /// `min(0.05, max_finalists / m_run)`. Compared with `Finalist::discovery.p`.
+    pub p_threshold: UnitF64,
+}
+
 /// The commitment made before the vault opens (FR-047).
 ///
 /// `freeze_hash = of_json("localrsi.freeze.v1", frozen)`.
@@ -3294,13 +3330,17 @@ pub struct FrozenFinalists {
     pub split_hash: ContentHash,
     pub vault_fingerprint: ContentHash,
     pub correction: Correction,
+    /// Total error budget of this vault over all its uses.
     pub alpha: UnitF64,
     /// This run's distinct registered hypotheses, including failures and implicit ones.
     pub m_run: u64,
-    /// Sorted by `HypothesisId`.
+    pub screen: DiscoveryScreen,
+    /// Sorted by `HypothesisId`. At most `screen.max_finalists`.
     pub finalists: Vec<Finalist>,
 }
 
+/// Outcome for one finalist. The first of these that applies is recorded:
+/// `InsufficientData`, `Falsified`, `EffectMismatch`, then `NotSignificant` or `Certified`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VaultVerdict {
@@ -3308,8 +3348,9 @@ pub enum VaultVerdict {
     /// A vault falsifier did not pass, so `p` was set to 1 before the correction (MT-09).
     Falsified,
     NotSignificant,
-    /// Significant, but opposite in sign or below `min_effect`.
+    /// Opposite in sign or below `min_effect`, so `p` was set to 1 before the correction.
     EffectMismatch,
+    /// No usable sample, so `p` was set to 1 before the correction.
     InsufficientData,
 }
 
@@ -3328,8 +3369,14 @@ pub struct VaultCertificate {
     pub m_run: u64,
     /// Hypotheses earlier runs charged against the same or an overlapping vault (FR-048).
     pub m_prior: u64,
-    /// Rank among finalists by the p-value used, 1-based. The denominator is
-    /// `m_run + m_prior`.
+    /// `k`, 1-based: which opening of this vault issued the certificate (MT-14).
+    pub look: u32,
+    /// `alpha / 2^look`. `p_adjusted` is compared with this, not with `alpha`.
+    pub alpha_look: UnitF64,
+    /// What the correction divided by (MT-13): `min(m_run + m_prior, max_finalists)` at look 1,
+    /// `m_run + m_prior` at every later look. Never below the number of finalists.
+    pub denominator: u64,
+    /// Rank among finalists by the p-value used, 1-based.
     pub rank: u64,
     pub discovery: TestResult,
     /// The raw vault result. `None` only for [`VaultVerdict::InsufficientData`].
@@ -3343,7 +3390,7 @@ pub struct VaultCertificate {
     pub verdict: VaultVerdict,
 }
 
-/// MT-08 and MT-11 figures. Stored as a receipt next to the certificates.
+/// Run-level figures of spec `05` §5. Stored as a receipt next to the certificates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CertificationSummary {
     pub schema_version: u32,
@@ -3352,12 +3399,16 @@ pub struct CertificationSummary {
     pub alpha: UnitF64,
     pub m_run: u64,
     pub m_prior: u64,
+    pub look: u32,
+    pub alpha_look: UnitF64,
+    pub denominator: u64,
     pub finalists: u64,
     pub certified: u64,
-    /// What the count would be with `finalists` as the denominator. Certifies nothing.
-    pub certified_if_finalists_only: u64,
+    /// What the count would be with `m_run + m_prior` as the denominator at `alpha_look`.
+    /// Printed next to `certified`; certifies nothing.
+    pub certified_full_m: u64,
     /// Set when `certified = 0`: the smallest standardized effect the vault had 80% power
-    /// to detect at `alpha / (m_run + m_prior)`.
+    /// to detect at `alpha_look / denominator`.
     pub detectable_effect: Option<FiniteF64>,
 }
 
@@ -3373,7 +3424,10 @@ pub struct CertificationInput<'a> {
     pub frozen: &'a FrozenFinalists,
     pub freeze_hash: ContentHash,
     pub isolation: VaultIsolation,
+    /// `VaultCharge::m_prior`.
     pub m_prior: u64,
+    /// `VaultCharge::uses_prior`. The look is `uses_prior + 1`.
+    pub uses_prior: u64,
     /// One entry per finalist, in finalist order.
     pub evidence: &'a [VaultEvidence],
 }
@@ -3421,7 +3475,8 @@ pub trait Verifier: Send + Sync {
 
     fn skeptic_reward(&self, outcome: &SkepticOutcome) -> Result<SkepticReward, VerifyError>;
 
-    /// Vault falsifiers, then the correction over `m_run + m_prior`, then effect checks.
+    /// Stage 2 of spec `05` §5, in this order: vault falsifiers, sign and minimum effect (each
+    /// failure sets `p = 1`), then the correction with the look's denominator and `alpha_look`.
     fn certify(&self, input: &CertificationInput<'_>) -> Result<Certification, VerifyError>;
 }
 
@@ -3556,6 +3611,8 @@ pub trait Analytics: Send + Sync {
         calibration: &CalibrationSet,
         coverage: UnitF64,
     ) -> Result<FiniteF64, VerifyError>;
+    /// Scales rows by powers of two, checks the rounded solution in exact integer arithmetic,
+    /// and repairs violations with cuts, at most 50 rounds (OPT-03, OPT-05, OPT-07).
     fn solve_milp(&self, problem: &MilpProblem) -> Result<MilpOutcome, VerifyError>;
 }
 
@@ -3603,7 +3660,8 @@ pub struct PairedEffect {
     pub value: FiniteF64,
     pub ci_low: FiniteF64,
     pub ci_high: FiniteF64,
-    /// `1 - 0.05 / 2^(k-1)` for the `k`-th use of this vault (SP-12).
+    /// `1 - 0.05 / 2^(k-1)` for the `k`-th use of this vault (SP-12). Two-sided, so the
+    /// one-sided error is `0.05 / 2^k`, the same spending as `VaultCertificate::alpha_look`.
     pub level: UnitF64,
 }
 
@@ -3647,7 +3705,8 @@ pub trait Predictor: Send + Sync {
 #[async_trait]
 pub trait VaultGate: Send + Sync {
     /// Charges M to the vault ledger, then evaluates each finalist once. Repeating the call
-    /// with the same freeze hash returns the stored certification.
+    /// with the same freeze hash returns the stored certification. With no finalists it only
+    /// charges M: the vault stays closed and no look is used.
     async fn certify(&self, frozen: &FrozenFinalists) -> Result<Certification, SwarmError>;
 
     /// One paired evaluation per run.
@@ -4185,6 +4244,9 @@ pub struct SwarmConfig {
     pub min_isolation: VaultIsolation,
     pub correction: Correction,
     pub alpha: UnitF64,
+    /// Finalist cap of the Discovery screen (MT-12). 64. Fixed in the configuration, so it
+    /// cannot depend on results.
+    pub max_finalists: u32,
     pub agent: AgentLimits,
     pub query: QueryLimits,
     pub sandbox: SandboxLimits,
@@ -4851,7 +4913,8 @@ pub struct SpecializePlan {
 pub enum TrainMethod {
     /// SFT on trajectories that passed every verifier.
     Rft,
-    /// The reference policy is the same base with the adapter disabled.
+    /// The reference policy is the same base with the parent RFT adapter, frozen. Its
+    /// log-probabilities are computed once and cached (spec `05` §10.3).
     Dpo {
         beta: FiniteF64,
     },
@@ -5847,6 +5910,10 @@ pub struct VaultClaim {
     pub time_range: Option<(UnixMillis, UnixMillis)>,
     /// 1 for a specializer comparison.
     pub m_run: u64,
+    /// Claims the vault is opened for: `FrozenFinalists::finalists.len()`, or 1 for a
+    /// comparison. With 0 the vault stays closed. The charge still adds `m_run` to M, but it
+    /// is not a use.
+    pub finalists: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -5854,7 +5921,8 @@ pub struct VaultCharge {
     pub m_run: u64,
     /// Sum of earlier charges with the same lineage whose vault may overlap this one.
     pub m_prior: u64,
-    /// Number of those charges. A comparison is use `uses_prior + 1` of its vault (SP-12).
+    /// Number of those charges with `finalists > 0`. This opening is look `uses_prior + 1`
+    /// (MT-14, SP-12).
     pub uses_prior: u64,
     /// `true` when no earlier charge exists for this lineage.
     pub ledger_new: bool,
@@ -6035,6 +6103,9 @@ impl SealPolicy {
     /// Parse, validate, resolve, mask, confine, bound, render, re-parse. The only constructor
     /// of [`SealedSql`]. `Unfiltered` works only on a `production` policy, and no other
     /// partition works on it.
+    ///
+    /// For Postgres, every guard subquery in the output ends with `OFFSET 0`. Without it the
+    /// planner may run an agent's expression on a vault row before the guard removes it (VLT-20).
     pub fn seal(
         &self,
         sql: &str,
@@ -6083,7 +6154,7 @@ impl MemoCache {
     pub fn new(max_bytes: u64) -> Self;
     #[must_use]
     pub fn get(&self, sealed: &SealedSql) -> Option<QueryResult>;
-    /// Ignores `Vault` and `InnerHoldout` results, and any result above a quarter of the budget.
+    /// Ignores `SealedVault` and `InnerHoldout` results, and any result above a quarter of the budget.
     pub fn insert(&self, sealed: &SealedSql, result: &QueryResult);
     #[must_use]
     pub fn bytes(&self) -> u64;
@@ -6124,8 +6195,8 @@ use std::{num::NonZeroUsize, path::PathBuf, process::ExitCode};
 
 use localrsi_types::sandbox::*;
 
-/// Runs agent-written code in a pool of `localrsi __sandbox-worker` processes.
-/// Implements [`SandboxExecutor`].
+/// Runs all `monty` code, from agents and from certified programs, in a pool of
+/// `localrsi __sandbox-worker` processes. The only implementation of [`SandboxExecutor`].
 pub struct WorkerSandbox {
     /* private */
 }
@@ -6135,10 +6206,6 @@ impl WorkerSandbox {
     #[must_use]
     pub fn new(executable: PathBuf, workers: NonZeroUsize) -> Self;
 }
-
-/// Runs code of a certified program in this process (SBX-02). Implements [`SandboxExecutor`].
-#[derive(Debug, Default)]
-pub struct InProcessSandbox;
 
 /// Body of the hidden `__sandbox-worker` subcommand. The caller has armed the allocator limit.
 #[must_use]
@@ -6666,6 +6733,371 @@ pub async fn run(
 ) -> std::io::Result<()>;
 ```
 
+### 5.12 `localrsi-cli`
+
+`01`, section 2, describes the commands. This file is the same surface in `clap`. A command, flag or exit code exists only if it is in both.
+
+**`crates/localrsi-cli/src/cli.rs`**
+
+```rust
+//! Command line and exit codes (`01` §2).
+
+use std::{path::PathBuf, process::ExitCode};
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+/// Every value the process exits with. `clap` itself uses 0 for help and 2 for usage errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Exit {
+    /// Includes "nothing certified", "baseline kept" and "no promotion".
+    Success = 0,
+    Failure = 1,
+    Usage = 2,
+    /// SQL, vault, isolation, egress or license refusal.
+    Policy = 3,
+    AuditBlocked = 4,
+    /// Memory, hardware or RDMA preflight refused.
+    Preflight = 5,
+    NoBackend = 6,
+    /// `bench`: at least one gate failed.
+    GateFailed = 7,
+    /// `bench`: nothing failed, but a result is void or missing.
+    BenchVoid = 8,
+    /// `watch`: an alert fired.
+    WatchAlert = 10,
+}
+
+impl From<Exit> for ExitCode {
+    fn from(exit: Exit) -> Self {
+        Self::from(exit as u8)
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(name = "localrsi", version, about = "Local discovery and self-improvement")]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: GlobalArgs,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Args)]
+pub struct GlobalArgs {
+    #[arg(long, global = true, default_value_t = 0)]
+    pub seed: u64,
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[arg(long, global = true, default_value = "./.localrsi")]
+    pub project: PathBuf,
+    #[arg(long, global = true, value_enum, default_value_t = EgressArg::None)]
+    pub allow_egress: EgressArg,
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EgressArg {
+    None,
+    Weights,
+    Transcripts,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Detect hardware and backends, recommend a tier.
+    Probe {
+        /// Also measure decode throughput.
+        #[arg(long)]
+        bench: bool,
+    },
+    /// Unlabeled discovery behind the Sealed Vault.
+    Discover(Box<DiscoverArgs>),
+    /// Audited supervised specialization.
+    Specialize(Box<SpecializeArgs>),
+    /// Improve the local model from verified trajectories.
+    Train(Box<TrainArgs>),
+    /// Freeze a certified finding into a zero-token program.
+    Compile(CompileArgs),
+    /// Run compiled programs on a schedule and score their predictions.
+    Watch(WatchArgs),
+    /// Coordinate several machines.
+    #[command(subcommand)]
+    Cluster(ClusterCommand),
+    /// Live view of a run.
+    Tui { run_id: Option<String> },
+    /// Local HTTP API.
+    Serve {
+        /// Every request needs the bearer token, on loopback too (FR-094).
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        bind: std::net::SocketAddr,
+    },
+    /// Launch benchmarks and the release gate.
+    #[command(subcommand)]
+    Bench(BenchCommand),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SplitArg {
+    Auto,
+    Temporal,
+    Entity,
+}
+
+/// Strongest first, like `VaultIsolation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum IsolationArg {
+    Physical,
+    DatabaseRole,
+    Rewriter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FdrMethodArg {
+    Bh,
+    By,
+}
+
+#[derive(Debug, Args)]
+pub struct DiscoverArgs {
+    /// Connection string, directory or file.
+    #[arg(required_unless_present_any = ["resume", "replay"])]
+    pub source: Option<String>,
+    #[arg(long, value_name = "RUN_ID", conflicts_with = "source")]
+    pub resume: Option<String>,
+    #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["source", "resume"])]
+    pub replay: Option<String>,
+    #[arg(long, default_value_t = 200, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub trajectories: u32,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long, value_enum, default_value_t = SplitArg::Auto)]
+    pub split: SplitArg,
+    #[arg(long)]
+    pub snapshot: bool,
+    #[arg(long, value_enum, default_value_t = IsolationArg::Rewriter)]
+    pub min_isolation: IsolationArg,
+    #[arg(long)]
+    pub accept_split: bool,
+    #[arg(long)]
+    pub accept_writable_role: bool,
+    /// Adds a private certificate authority. Verification cannot be turned off.
+    #[arg(long, value_name = "FILE")]
+    pub ca_cert: Option<PathBuf>,
+    #[arg(long, value_name = "FILE")]
+    pub ontology: Option<PathBuf>,
+    #[arg(long)]
+    pub focus: Option<String>,
+    #[arg(long, default_value_t = 8.0)]
+    pub max_hours: f64,
+    #[arg(long, default_value_t = 0.05)]
+    pub fdr: f64,
+    #[arg(long, value_enum, default_value_t = FdrMethodArg::Bh, conflicts_with = "fwer")]
+    pub fdr_method: FdrMethodArg,
+    /// Holm correction instead of a false discovery rate.
+    #[arg(long)]
+    pub fwer: bool,
+    #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=1000))]
+    pub max_finalists: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RouteArg {
+    Auto,
+    Gepa,
+    Rft,
+    Grpo,
+    Tabular,
+}
+
+#[derive(Debug, Args)]
+pub struct SpecializeArgs {
+    pub data: PathBuf,
+    #[arg(long)]
+    pub target: String,
+    /// Overrides the inferred task type (FR-061).
+    #[arg(long)]
+    pub task: Option<String>,
+    #[arg(long)]
+    pub group: Option<String>,
+    #[arg(long)]
+    pub time: Option<String>,
+    #[arg(long, value_enum, default_value_t = RouteArg::Auto)]
+    pub route: RouteArg,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long)]
+    pub audit_only: bool,
+    #[arg(long)]
+    pub yes: bool,
+    /// Accepts non-commercial weight terms (FR-067). Recorded in the receipt.
+    #[arg(long)]
+    pub accept_license: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TierArg {
+    Auto,
+    #[value(name = "0")]
+    Zero,
+    #[value(name = "1")]
+    One,
+    #[value(name = "2")]
+    Two,
+    #[value(name = "3")]
+    Three,
+}
+
+#[derive(Debug, Args)]
+pub struct TrainArgs {
+    #[arg(long, num_args = 1.., required_unless_present_any = ["resume", "rollback"])]
+    pub from_runs: Vec<String>,
+    #[arg(long, value_name = "TRAIN_ID", conflicts_with = "from_runs")]
+    pub resume: Option<String>,
+    /// Reactivates the adapter that was active before the current one (FR-077).
+    #[arg(long, conflicts_with_all = ["from_runs", "resume"])]
+    pub rollback: bool,
+    #[arg(long, value_enum, default_value_t = TierArg::Auto)]
+    pub tier: TierArg,
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Lets Tier 2 start without a certified Tier 1 adapter.
+    #[arg(long)]
+    pub from_base: bool,
+    /// Tier 4. `--cluster` alone means `lan`.
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "lan")]
+    pub cluster: Option<ClusterArg>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ClusterArg {
+    /// Mode A: rollouts on paired nodes, one trainer.
+    Lan,
+    /// Mode B: data-parallel LoRA over Thunderbolt 5.
+    Jaccl,
+}
+
+#[derive(Debug, Args)]
+pub struct CompileArgs {
+    #[arg(required_unless_present = "check")]
+    pub run_id: Option<String>,
+    #[arg(long, required_unless_present = "check")]
+    pub finding: Option<String>,
+    #[arg(short, long, requires = "run_id")]
+    pub output: Option<PathBuf>,
+    #[arg(long, value_name = "PROGRAM", conflicts_with = "run_id")]
+    pub check: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct WatchArgs {
+    pub program: PathBuf,
+    #[arg(long)]
+    pub cron: Option<String>,
+    #[arg(long, conflicts_with = "cron")]
+    pub once: bool,
+    /// Prints the calibration history and exits.
+    #[arg(long, conflicts_with_all = ["cron", "once"])]
+    pub ledger: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ClusterCommand {
+    /// Start pairing and print a one-time join code.
+    Init,
+    Join {
+        coordinator: String,
+        #[arg(long)]
+        code: String,
+    },
+    Status,
+    #[command(subcommand)]
+    Jaccl(JacclCommand),
+}
+
+/// Exit 5 when a check fails (FR-083).
+#[derive(Debug, Subcommand)]
+pub enum JacclCommand {
+    /// Check cabling and RDMA, print the hostfile. `train --cluster jaccl` runs it too.
+    Plan,
+    /// Mode C: serve a model that fits no single node, for inference.
+    Launch {
+        #[arg(long)]
+        model: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ProfileArg {
+    Gate,
+    Dev,
+    Smoke,
+}
+
+#[derive(Debug, Args)]
+pub struct SuiteArgs {
+    #[arg(long, value_enum, default_value_t = ProfileArg::Dev)]
+    pub profile: ProfileArg,
+    /// Continue an interrupted attempt from committed trials.
+    #[arg(long)]
+    pub resume: bool,
+    /// Print token, time, disk and dollar ceilings, then exit.
+    #[arg(long)]
+    pub estimate: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HalfArg {
+    A,
+    B,
+}
+
+/// `06` §7.
+#[derive(Debug, Subcommand)]
+pub enum BenchCommand {
+    /// Fetch, verify and lock datasets, models and generator output.
+    Lock,
+    B1(SuiteArgs),
+    B2 {
+        #[command(flatten)]
+        suite: SuiteArgs,
+        #[arg(long)]
+        dataset: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    B3 {
+        #[command(flatten)]
+        suite: SuiteArgs,
+        #[arg(long, value_enum)]
+        track: Option<HalfArg>,
+    },
+    B4(SuiteArgs),
+    B5 {
+        #[command(flatten)]
+        suite: SuiteArgs,
+        #[arg(long, value_enum)]
+        part: Option<HalfArg>,
+        #[arg(long, value_name = "FILE")]
+        nodes: Option<PathBuf>,
+    },
+    /// Every suite this host class can run, in dependency order.
+    All(SuiteArgs),
+    /// Model-free part of `b4`, used in CI.
+    Systems,
+    /// Recompute a receipt's metrics from its raw trials.
+    Verify { receipt: PathBuf },
+    /// Go or no-go over all receipts. Runs no benchmark.
+    Gate {
+        #[arg(long)]
+        release: String,
+    },
+}
+```
+
+The hidden `__sandbox-worker` argument is handled in `main` before `clap`, so it is not part of this surface.
+
 ### Wiring
 
 `crates/localrsi-cli/src/main.rs`, for `discover`. It type-checks against the surfaces above and shows the one place where the Vault changes hands.
@@ -6675,6 +7107,9 @@ pub async fn run(
 ```rust
 //! Composition root. The only crate that names concrete implementations.
 #![forbid(unsafe_code)]
+
+#[allow(dead_code)] // Used by the command dispatch, which this excerpt leaves out.
+mod cli;
 
 use std::{num::NonZeroUsize, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -6856,7 +7291,7 @@ fn main() -> ExitCode {
 | `Redactor`, `RedactionStream` | `redact` | `data-fabric`, `inference`, `swarm` | The real one; it is pure |
 | `DataSource` | `data-fabric` | Through `DiscoveryHandle`, `InnerHoldoutHandle`; program runner | In-memory batches keyed by SQL |
 | `SealedVault` (`sql-vault`) | `data-fabric` | `swarm::Gate` only | Prepared `VaultEvidence` |
-| `SandboxExecutor` | `sandbox` (two) | `swarm`, `data-fabric` | Identity transform |
+| `SandboxExecutor` | `sandbox` | `swarm`, `data-fabric` | Identity transform |
 | `Verifier`, `Analytics` | `verifier` | `swarm`, `specialize` | The real one; it is pure |
 | `VaultGate` | `swarm` | `specialize`, `cli` | Fixed certification |
 | `Predictor` | `specialize` | `swarm::Gate` | Constant prediction |
@@ -7064,9 +7499,10 @@ CREATE TABLE vault_certificates (
     freeze_hash       BLOB    NOT NULL REFERENCES freezes (freeze_hash),
     certificate_hash  BLOB    NOT NULL UNIQUE CHECK (length(certificate_hash) = 32),
     schema_version    INTEGER NOT NULL CHECK (schema_version >= 1),
+    look              INTEGER NOT NULL CHECK (look >= 1),
     vault_rank        INTEGER NOT NULL CHECK (vault_rank >= 1),
-    m_total           INTEGER NOT NULL CHECK (m_total >= vault_rank),
-    -- The p-value that entered the correction: 0 (p = 1) after a failed vault falsifier.
+    denominator       INTEGER NOT NULL CHECK (denominator >= vault_rank),
+    -- The p-value that entered the correction. 0 (p = 1) for the three verdicts below.
     p_used_log10      REAL    NOT NULL CHECK (p_used_log10 <= 0),
     p_adjusted_log10  REAL    NOT NULL CHECK (p_adjusted_log10 <= 0),
     verdict           TEXT    NOT NULL CHECK (verdict IN
@@ -7074,7 +7510,7 @@ CREATE TABLE vault_certificates (
     body_json         TEXT    NOT NULL CHECK (json_valid(body_json)),
     PRIMARY KEY (run_id, hypothesis_id),
     CHECK (p_adjusted_log10 >= p_used_log10),
-    CHECK (verdict NOT IN ('falsified', 'insufficient_data') OR p_used_log10 = 0)
+    CHECK (verdict NOT IN ('falsified', 'effect_mismatch', 'insufficient_data') OR p_used_log10 = 0)
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE training_checkpoints (
@@ -7132,6 +7568,8 @@ CREATE TABLE vault_charges (
     range_start_ms     INTEGER,
     range_end_ms       INTEGER,
     m_run              INTEGER NOT NULL CHECK (m_run >= 0),
+    -- 0 means the vault stayed closed: m_run still counts, the charge is not a use.
+    finalists          INTEGER NOT NULL CHECK (finalists BETWEEN 0 AND m_run),
     m_prior            INTEGER NOT NULL CHECK (m_prior >= 0),
     uses_prior         INTEGER NOT NULL CHECK (uses_prior >= 0),
     ledger_new         INTEGER NOT NULL CHECK (ledger_new IN (0, 1)),
@@ -7433,9 +7871,10 @@ CREATE TABLE vault_certificates (
     freeze_hash       BYTEA    NOT NULL REFERENCES freezes (freeze_hash),
     certificate_hash  BYTEA    NOT NULL UNIQUE CHECK (octet_length(certificate_hash) = 32),
     schema_version    BIGINT NOT NULL CHECK (schema_version >= 1),
+    look              BIGINT NOT NULL CHECK (look >= 1),
     vault_rank        BIGINT NOT NULL CHECK (vault_rank >= 1),
-    m_total           BIGINT NOT NULL CHECK (m_total >= vault_rank),
-    -- The p-value that entered the correction: 0 (p = 1) after a failed vault falsifier.
+    denominator       BIGINT NOT NULL CHECK (denominator >= vault_rank),
+    -- The p-value that entered the correction. 0 (p = 1) for the three verdicts below.
     p_used_log10      DOUBLE PRECISION    NOT NULL CHECK (p_used_log10 <= 0),
     p_adjusted_log10  DOUBLE PRECISION    NOT NULL CHECK (p_adjusted_log10 <= 0),
     verdict           TEXT    NOT NULL CHECK (verdict IN
@@ -7443,7 +7882,7 @@ CREATE TABLE vault_certificates (
     body_json         TEXT    NOT NULL CHECK (body_json IS NULL OR body_json::json IS NOT NULL),
     PRIMARY KEY (run_id, hypothesis_id),
     CHECK (p_adjusted_log10 >= p_used_log10),
-    CHECK (verdict NOT IN ('falsified', 'insufficient_data') OR p_used_log10 = 0)
+    CHECK (verdict NOT IN ('falsified', 'effect_mismatch', 'insufficient_data') OR p_used_log10 = 0)
 );
 
 CREATE TABLE training_checkpoints (
@@ -7480,6 +7919,8 @@ CREATE TABLE vault_charges (
     range_start_ms     BIGINT,
     range_end_ms       BIGINT,
     m_run              BIGINT NOT NULL CHECK (m_run >= 0),
+    -- 0 means the vault stayed closed: m_run still counts, the charge is not a use.
+    finalists          BIGINT NOT NULL CHECK (finalists BETWEEN 0 AND m_run),
     m_prior            BIGINT NOT NULL CHECK (m_prior >= 0),
     uses_prior         BIGINT NOT NULL CHECK (uses_prior >= 0),
     ledger_new         BIGINT NOT NULL CHECK (ledger_new IN (0, 1)),
@@ -7653,8 +8094,15 @@ RETURNING spend_settled;
 
 -- name: finish_step
 -- Runs after settle_run. No row from either means the step was already committed: compare outcomes.
-UPDATE steps SET state = 'ok', output_hash = :output_hash, prompt_tokens = :prompt_tokens, completion_tokens = :completion_tokens,
-                 spend = :actual_spend, finished_ms = :now
+UPDATE steps SET state = 'ok', output_hash = :output_hash, prompt_tokens = :prompt_tokens, cached_tokens = :cached_tokens,
+                 completion_tokens = :completion_tokens, spend = :actual_spend, finished_ms = :now
+WHERE step_id = :step AND state = 'started'
+RETURNING step_id;
+
+-- name: fail_step
+-- StepOutcome::Err. Runs after settle_run, in place of finish_step.
+UPDATE steps SET state = 'error', error_json = :error, prompt_tokens = :prompt_tokens, cached_tokens = :cached_tokens,
+                 completion_tokens = :completion_tokens, spend = :actual_spend, finished_ms = :now
 WHERE step_id = :step AND state = 'started'
 RETURNING step_id;
 
@@ -7694,14 +8142,14 @@ RETURNING elite;
 -- name: charge_vault
 -- Its own transaction, taken with BEGIN IMMEDIATE. Durable before the first vault read.
 WITH prior AS (
-    SELECT COALESCE(SUM(c.m_run), 0) AS m, COUNT(*) AS uses FROM vault_charges AS c
+    SELECT COALESCE(SUM(c.m_run), 0) AS m, COUNT(*) FILTER (WHERE c.finalists > 0) AS uses FROM vault_charges AS c
     WHERE c.lineage = :lineage
       AND NOT (c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
                AND (c.range_end_ms < :range_start OR c.range_start_ms > :range_end))
 )
 INSERT INTO vault_charges (freeze_hash, run_id, vault_fingerprint, lineage, range_start_ms, range_end_ms,
-                           m_run, m_prior, uses_prior, ledger_new, charged_ms)
-SELECT :freeze, :run, :vault, :lineage, :range_start, :range_end, :m_run, prior.m, prior.uses,
+                           m_run, finalists, m_prior, uses_prior, ledger_new, charged_ms)
+SELECT :freeze, :run, :vault, :lineage, :range_start, :range_end, :m_run, :finalists, prior.m, prior.uses,
        CASE WHEN EXISTS (SELECT 1 FROM vault_charges AS c WHERE c.lineage = :lineage) THEN 0 ELSE 1 END,
        :now
 FROM prior WHERE TRUE
@@ -7742,7 +8190,7 @@ WHERE batch_id = :batch AND state = 'accepted' RETURNING rollouts;
 | Any write | `fence` first |
 | `begin_step`, new | `reserve`, `open_step` |
 | `begin_step`, found `started` | `charge_abandoned`, then `reserve` and `retry_step`; or `quarantine_step` at the attempt limit |
-| `commit_step` | Blobs, `settle_run`, `finish_step`, agent row, `agent_messages`, `append_event` per event |
+| `commit_step` | Blobs, `settle_run`, `finish_step` for `StepOutcome::Ok` or `fail_step` for `StepOutcome::Err`, agent row, `agent_messages`, `append_event` per event |
 | `register_hypothesis` | `register_hypothesis`, `count_hypothesis`, then `register_implicit` and `count_hypothesis` per new group |
 | `VaultLedger::charge` | `charge_vault`, `read_charge` |
 | `put_checkpoint` after a GRPO step | Insert checkpoint, `consume_batch` per batch |
@@ -8248,6 +8696,7 @@ fn run_config_and_event_round_trip() {
             min_isolation: VaultIsolation::Rewriter,
             correction: Correction::BenjaminiHochberg,
             alpha: UnitF64::new(0.05).unwrap(),
+            max_finalists: 64,
             agent: AgentLimits::default(),
             query: QueryLimits::default(),
             sandbox: SandboxLimits::default(),
@@ -8324,10 +8773,11 @@ Each implementing crate adds the tests of its own spec. In addition:
 
 | Crate | Required by this document |
 | :--- | :--- |
-| `swarm` | Every row of section 7.4 against SQLite, and against Postgres when `LOCALRSI_TEST_PG` is set: fencing, budget race, retry, quarantine, duplicate and implicit hypotheses, ledger overlap, append-only triggers, adapter swap, batch reuse |
+| `swarm` | Every row of section 7.4 against SQLite, and against Postgres when `LOCALRSI_TEST_PG` is set: fencing, budget race, retry, quarantine, failed step, cached tokens, duplicate and implicit hypotheses, ledger overlap, a zero-finalist charge that adds M but no use, append-only triggers, adapter swap, batch reuse |
 | `swarm` | 200 random `kill -9` points (NFR-025, NFR-026) |
 | `sql-vault` | `trybuild`: `SealedSql` cannot be built, `SealedVault` cannot be cloned or used twice |
-| `verifier` | `trybuild`: no p-value without a `Registration` |
+| `verifier` | `trybuild`: no p-value without a `Registration`. The vectors of `05` §5.6 for both denominators |
+| `cli` | One test per `Exit` value. `Cli::command().debug_assert()`. Every command and flag in `01` §2 parses, and nothing else does |
 | `data-fabric` | Frame fuzzing from Python and Rust; a worker killed mid-frame |
 | Workspace | The graph check of ARC-04 |
 
@@ -8350,4 +8800,4 @@ Each implementing crate adds the tests of its own spec. In addition:
 | Tables: runs, hypotheses, archive cells, SQL memo, verification receipts, prediction ledger | Section 7 |
 | Workspace manifest with reasons | Section 3 |
 
-Open points for review are in `02`, section 13.
+The open points of the first draft are resolved in `07-SPEC-REVIEW.md`, section 2.
