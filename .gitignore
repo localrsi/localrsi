@@ -35,3 +35,6 @@
 .DS_Store
 .idea/
 .vscode/
+
+# Local lock-free Cargo cache
+.cargo-home/
