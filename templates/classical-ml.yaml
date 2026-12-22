@@ -1,0 +1,106 @@
+# Tabular and time-series quality-diversity search (09, section B.2). Executable in v0.1 for the
+# LightGBM and TabPFN v2 routes that ml-zoo serves; TimesFM, Ridge and ensembles wait for the
+# ml-zoo branch to add them (09, departure X-5).
+schema_version: 1
+name: classical-ml
+version: 0.1.0
+status: executable
+summary: "1,000-agent quality-diversity search over monty feature transforms and a model zoo (LightGBM, TabPFN v2, TimesFM, Ridge, ensembles) behind the 7-hazard leakage auditor, a group or temporal 60/40 Vault, Fit/Cal/Val 60/20/20, split conformal and a paired bootstrap against the naive baseline."
+spec: "docs/sdlc/09-RESEARCH-TEMPLATES-AND-KERNEL.md#b2-classical-ml"
+requirements: [FR-059, FR-062, FR-063, FR-097, FR-098, NFR-023, NFR-041]
+
+genome:
+  schema_version: 1
+  fields:
+    features.transforms: {type: enum_list, values: [lag, rolling_mean, rolling_std, diff, ratio, log1p, rank, count_encode, target_encode_oof, interaction, bucketize, datetime_parts], min_items: 0, max_items: 8, default: []}
+    features.window: {type: int, min: 1, max: 400, default: 7}
+    features.selection: {type: enum, values: [none, mutual_info_topk, l1, permutation], default: none}
+    features.top_k: {type: int, min: 1, max: 512, default: 64}
+    model.family: {type: enum, values: [lightgbm, tabpfn_v2, timesfm, ridge, ensemble], default: lightgbm}
+    model.ensemble_members: {type: enum_list, values: [lightgbm, tabpfn_v2, timesfm, ridge], min_items: 0, max_items: 4, default: []}
+    model.lgbm_num_leaves: {type: int, min: 4, max: 256, default: 31}
+    model.lgbm_learning_rate: {type: float, min: 0.001, max: 0.3, log: true, default: 0.05}
+    model.lgbm_n_estimators: {type: int, min: 10, max: 5000, log: true, default: 500}
+    model.lgbm_min_child_samples: {type: int, min: 1, max: 500, default: 20}
+    model.ridge_alpha: {type: float, min: 1e-6, max: 10000, log: true, default: 1.0}
+    model.tabpfn_n_estimators: {type: int, min: 1, max: 32, default: 4}
+    model.timesfm_context: {type: int, min: 32, max: 2048, default: 512}
+    model.timesfm_horizon: {type: int, min: 1, max: 256, default: 12}
+    calibration.alpha: {type: float, min: 0.05, max: 0.5, default: 0.2}
+    calibration.method: {type: enum, values: [split, cv_plus, aci], default: split}
+  constraints:
+    - {id: CG-01, rule: "model.family == ensemble requires 2 to 4 ensemble_members; otherwise ensemble_members is empty"}
+    - {id: CG-02, rule: "timesfm and aci only for a forecasting task (05 SP-01, CP-07)"}
+    - {id: CG-03, rule: "encoders, imputers, selection and target_encode_oof are fitted inside each fold (05 SP-08)"}
+    - {id: CG-04, rule: "cv_plus only with fewer than 500 non-Vault rows (05 CP-04)"}
+    - {id: CG-05, rule: "every transform is monty code run in a supervised __sandbox-worker (04 SBX-01)"}
+  archetypes:
+    - {name: feature_engineer, role: proposer, share: 0.35, actions: [profile, transform, propose_genome]}
+    - {name: model_scout, role: proposer, share: 0.25, actions: [propose_genome]}
+    - {name: pipeline_mutator, role: mutator, share: 0.25, actions: [mutate_genome, crossover_genome]}
+    - {name: leakage_auditor, role: auditor, share: 0.15, actions: [audit_hazards, propose_check, verdict]}
+
+action_lane:
+  executor: ml_zoo
+  sidecar: workers/ml-zoo
+  ops: [audit, transform, fit_tabular, predict_tabular, calibrate]
+  eta: 3
+  rungs:
+    - {rung: 0, wall_seconds: 20, note: "one fold, subsample of Fit"}
+    - {rung: 1, wall_seconds: 120, note: "5-fold grouped CV on Fit (05 SP-09)"}
+    - {rung: 2, wall_seconds: 600, note: "full Fit, then Calibration and Validation"}
+  concurrency: {agents: 1000, lanes: 16, workers: 4}
+
+descriptor:
+  axes:
+    - {name: model_family, kind: enum, values: [lightgbm, tabpfn_v2, timesfm, ridge, ensemble]}
+    - {name: feature_family, kind: enum, values: [none, temporal, encoding, arithmetic, mixed]}
+    - {name: complexity_band, kind: int_bucket, buckets: 4, from: "0 transforms, 1-2, 3-5, 6-8"}
+    - {name: skill_band, kind: int_bucket, buckets: 10, from: "floor(10 * clamp(skill, 0, 0.999)) on Validation"}
+  novelty:
+    hash: sha256
+    exact: "sha256(len-prefixed 'localrsi.classical.genome.v1', canonical JSON, transform code hashes)"
+    coarse_bits: 32
+    sketch_bits: 64
+    near_hamming: 3
+    scan_cap: 256
+    budget_us: 50
+
+verifier:
+  split: {kind: group_or_temporal, unit: "group key or event_ts", embargo: "label horizon when the label looks forward"}
+  partitions:
+    - {name: fit, share: 36, holder: agents}
+    - {name: calibration, share: 12, holder: verifier}
+    - {name: validation, share: 12, holder: reward}
+    - {name: sealed_vault, share: 40, holder: vault_gate}
+  hard_gates:
+    - {id: CE-01, class: integrity, check: "H1 availability time: no feature available after prediction time"}
+    - {id: CE-02, class: integrity, check: "H2 window overlap: no aggregation window overlaps the label window"}
+    - {id: CE-03, class: integrity, check: "H3 single-feature power: AUC or abs(rho) >= 0.98 from one feature is a blocker unless confirmed in the ontology"}
+    - {id: CE-04, class: integrity, check: "H4 identity: no ID-like feature (distinct ratio > 0.95) in the top 5, row order does not predict"}
+    - {id: CE-05, class: integrity, check: "H5 entity or group overlap between any two partitions is zero"}
+    - {id: CE-06, class: integrity, check: "H6 near duplicates: exact row hashes and MinHash Jaccard >= 0.9 clusters stay in one partition"}
+    - {id: CE-07, class: integrity, check: "H7 tautology: no arithmetic component of the target (lineage or R^2 > 0.999)"}
+    - {id: CE-08, class: failure, check: "skill >= 0.02 over the best naive baseline and paired bootstrap lower bound > 0 (05 FB-4)"}
+    - {id: CE-09, class: failure, check: "at least 100 calibration rows (05 CP-05)"}
+  reward:
+    form: multiplicative
+    partition: validation
+    formula: "R = r_skill * r_cov * r_cost; -0.2 on any integrity gate; -0.1 on any failure gate"
+    components:
+      - {name: r_skill, range: [0, 1], definition: "clamp(skill / 0.10, 0, 1), skill = 1 - L_model / L_best_baseline on Validation"}
+      - {name: r_cov, range: [0, 1], definition: "1 if Validation coverage of the 80% interval is in [0.78, 0.84], else 0.5"}
+      - {name: r_cost, range: [0.5, 1], definition: "1 within 0.8 of the rung budget, linear to 0.5 at the budget"}
+    penalties: {integrity: -0.2, failure: -0.1}
+  multiplicity:
+    method: bh
+    alpha: 0.05
+    screen_cap: 64
+    look_spending: "alpha / 2^k"
+    confirm_test: "paired bootstrap of (L_baseline - L_model) over Vault groups, 10,000 replicates (05 SP-10)"
+
+receipts:
+  schema_version: 1
+  fields: [run_id, template, template_version, seed, dataset_hash, split_hash, code_hash, genome_hash,
+           transform_hashes, isolation_level, hazards_reported, configurations_tried, metric, baseline,
+           skill, coverage_80_pct, look_k, verdict, reward]

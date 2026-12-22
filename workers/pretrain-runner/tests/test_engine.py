@@ -1,0 +1,224 @@
+"""Training engine: schedules, sampler, gradients, real offline training, budgets (09 B.3.5, B.3.6)."""
+
+from __future__ import annotations
+
+import math
+import threading
+import time
+import unittest
+
+from _support import HAVE_NUMPY, backend, parts, small
+
+from localrsi_pretrain_runner import engine as E
+from localrsi_pretrain_runner import genome as G
+from localrsi_pretrain_runner._util import FakeClock
+
+
+class ScheduleTest(unittest.TestCase):
+    def lr(self, schedule: dict, p: float) -> float:
+        return E.learning_rate(small(optim={"lr": 0.01}, schedule=schedule), p)
+
+    def test_warmup_then_cosine(self):
+        s = {"name": "cosine", "warmup_frac": 0.1, "min_lr_ratio": 0.1}
+        self.assertEqual(self.lr(s, 0.0), 0.0)
+        self.assertAlmostEqual(self.lr(s, 0.05), 0.005)
+        self.assertAlmostEqual(self.lr(s, 0.1), 0.01)
+        self.assertAlmostEqual(self.lr(s, 0.55), 0.0055)
+        self.assertAlmostEqual(self.lr(s, 1.0), 0.001)
+
+    def test_wsd_is_stable_then_decays(self):
+        s = {"name": "wsd", "warmup_frac": 0.0, "wsd_decay_frac": 0.2, "min_lr_ratio": 0.0}
+        self.assertAlmostEqual(self.lr(s, 0.5), 0.01)
+        self.assertAlmostEqual(self.lr(s, 0.79), 0.01)
+        self.assertAlmostEqual(self.lr(s, 0.9), 0.005)
+        self.assertAlmostEqual(self.lr(s, 1.0), 0.0)
+
+    def test_linear_and_constant(self):
+        self.assertAlmostEqual(self.lr({"name": "linear", "warmup_frac": 0, "min_lr_ratio": 0}, 0.25), 0.0075)
+        self.assertAlmostEqual(self.lr({"name": "constant", "warmup_frac": 0}, 0.9), 0.01)
+
+
+class SamplerTest(unittest.TestCase):
+    def test_deterministic_and_curriculum_aware(self):
+        fit = parts()["fit"]
+        a = E.Sampler(fit, {"default": 1.0}, 32, 4, seed=1).batch()
+        self.assertEqual(a, E.Sampler(fit, {"default": 1.0}, 32, 4, seed=1).batch())
+        self.assertNotEqual(a, E.Sampler(fit, {"default": 1.0}, 32, 4, seed=2).batch())
+        xs, ys = a
+        self.assertEqual(xs[0][0], G.BOS)
+        self.assertEqual(xs[0][1:], ys[0][:-1])
+        records = E.Sampler(fit, {"records": 1.0}, 32, 64, seed=1).batch()[1]
+        self.assertTrue(all(b"=" in bytes(y) or bytes(y).isdigit() for y in records))
+        with self.assertRaises(E.PreflightError):
+            E.Sampler(fit, {"missing": 1.0}, 32, 4, seed=1)
+
+
+@unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
+class GradientTest(unittest.TestCase):
+    def test_backward_matches_finite_differences(self):
+        import numpy as np
+
+        from localrsi_pretrain_runner.numpy_backend import NumpyTransformer
+
+        configs = [
+            {"activation": "gelu", "n_kv_head": 1, "qk_norm": True, "weight_tying": True},
+            {"activation": "swiglu", "n_kv_head": 2, "qk_norm": False, "weight_tying": False},
+            {"activation": "relu2", "n_kv_head": 4, "qk_norm": True, "weight_tying": False},
+        ]
+        for over in configs:
+            g = G.validate(
+                {"arch": {"n_layer": 2, "d_model": 16, "n_head": 4, "seq_len": 16, "mlp_ratio": 2.0, **over}}
+            )
+            model = NumpyTransformer(g, 1)
+            rng = np.random.default_rng(0)
+            x, y = rng.integers(0, 257, (2, 16)), rng.integers(0, 256, (2, 16))
+            _, grads = model.loss_and_grads(x, y)
+            worst = 0.0
+            for name, w in model.params.items():
+                for _ in range(2):
+                    i = tuple(int(rng.integers(0, s)) for s in w.shape)
+                    old = w[i]
+                    w[i] = old + 1e-5
+                    up, _ = model.loss_and_grads(x, y)
+                    w[i] = old - 1e-5
+                    down, _ = model.loss_and_grads(x, y)
+                    w[i] = old
+                    numeric, analytic = (up - down) / 2e-5, grads[name][i]
+                    if abs(numeric) + abs(analytic) > 1e-8:
+                        worst = max(worst, abs(numeric - analytic) / (abs(numeric) + abs(analytic)))
+            self.assertLess(worst, 1e-3, over)
+
+    def test_distribution_sums_to_one(self):
+        from localrsi_pretrain_runner.numpy_backend import NumpyTransformer
+
+        model = NumpyTransformer(small(), 3)
+        windows = [b"the model" + bytes([b]) for b in range(256)]
+        total = math.fsum(2.0 ** model.log2_probs([w])[-1] for w in windows)
+        self.assertAlmostEqual(total, 1.0, places=9)
+
+
+class TrainingTest(unittest.TestCase):
+    def run_backend(self, name: str, steps: int, every: int, seed: int = 1):
+        p = parts()
+        budget = E.Budget(max_steps=steps, eval_every=every)
+        return E.train(small(), p["fit"], budget, seed, name, eval_docs=p["inner_holdout"][:6])
+
+    def check_learns(self, name: str, steps: int, every: int):
+        t0 = time.perf_counter()
+        result = self.run_backend(name, steps, every)
+        elapsed = time.perf_counter() - t0
+        curve = [b for _, b in result.eval_curve]
+        print(f"\n{name}: {steps} steps in {elapsed:.3f} s, inner BPB {curve[0]:.3f} -> {curve[-1]:.3f}")
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.steps, steps)
+        self.assertTrue(
+            all(b < a for a, b in zip(curve, curve[1:], strict=False)), curve
+        )  # strictly decreasing
+        first, last = result.losses[:5], result.losses[-5:]
+        self.assertLess(sum(last) / 5, sum(first) / 5)
+        again = self.run_backend(name, steps, every)
+        self.assertEqual(again.losses, result.losses)  # bit-for-bit with one seed
+        self.assertEqual(again.eval_curve, result.eval_curve)
+        self.assertNotEqual(self.run_backend(name, steps, every, seed=2).losses, result.losses)
+        return result
+
+    @unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
+    def test_numpy_transformer_learns_and_reproduces(self):
+        result = self.check_learns("numpy", 60, 10)
+        self.assertLess(result.eval_curve[-1][1], 4.5)
+        self.assertEqual(result.memory_source, "tracemalloc")
+        self.assertGreater(result.peak_memory_bytes, 0)
+
+    def test_python_mlp_learns_and_reproduces(self):
+        result = self.check_learns("python", 30, 10)
+        self.assertIn("arch.n_head", result.ignored_fields)
+
+    def test_python_distribution_sums_to_one(self):
+        from localrsi_pretrain_runner.python_backend import PythonMlp
+
+        model = PythonMlp(small(), 3, b"abcdef")
+        total = math.fsum(2.0 ** model.log2_probs([b"ab" + bytes([b])])[-1] for b in range(256))
+        self.assertAlmostEqual(total, 1.0, places=9)
+
+    @unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
+    def test_muon_and_every_schedule_train(self):
+        p = parts()
+        for over in ({"optim": {"name": "muon", "lr": 0.02}}, {"schedule": {"name": "wsd"}},
+                     {"schedule": {"name": "linear"}}, {"schedule": {"name": "constant"}}):  # fmt: skip
+            result = E.train(small(**over), p["fit"], E.Budget(max_steps=30), 1, "numpy")
+            self.assertEqual(result.status, "ok", over)
+            self.assertLess(sum(result.losses[-5:]), sum(result.losses[:5]), over)
+
+
+class BudgetTest(unittest.TestCase):
+    def test_time_mode_never_starts_a_step_it_cannot_finish(self):
+        # Every clock read advances 0.1 s, so each step measures 0.1 s.
+        clock = FakeClock(tick=0.1)
+        result = E.train(small(), parts()["fit"], E.Budget(wall_seconds=3.0), 1, backend(), clock)
+        self.assertEqual(result.status, "ok")
+        self.assertLessEqual(result.wall_seconds, 3.0 + 1e-9)
+        self.assertGreater(result.steps, 5)
+        self.assertEqual(len(result.step_seconds), result.steps)
+        self.assertEqual(result.tokens_seen, result.steps * result.tokens_per_step)
+
+    def test_step_ceiling_stops_the_run(self):
+        clock = FakeClock(tick=2.0)
+        budget = E.Budget(max_steps=10, step_seconds_ceiling=1.0)
+        result = E.train(small(), parts()["fit"], budget, 1, backend(), clock)
+        self.assertEqual((result.status, result.steps), ("step_time", 1))
+
+    def test_memory_ceiling(self):
+        tiny = E.Budget(max_steps=5, memory_bytes_ceiling=1024)
+        self.assertEqual(E.train(small(), parts()["fit"], tiny, 1, backend()).status, "preflight")
+        big = G.validate({"arch": {"n_layer": 48, "d_model": 4096, "n_head": 32, "seq_len": 8192}})
+        # The pure-Python proxy caps its own width, so even this genome fits there.
+        self.assertTrue(E.preflight(big, E.Budget(max_steps=1), "python")["ok"])
+        if HAVE_NUMPY:
+            self.assertFalse(E.preflight(big, E.Budget(max_steps=1), "numpy")["ok"])
+
+    def test_cancel_stops_at_the_next_step(self):
+        cancel = threading.Event()
+        cancel.set()
+        result = E.train(small(), parts()["fit"], E.Budget(max_steps=1000), 1, backend(), cancel=cancel)
+        self.assertEqual((result.status, result.steps), ("cancelled", 0))
+
+    def test_budget_needs_a_limit(self):
+        with self.assertRaises(ValueError):
+            E.Budget()
+        with self.assertRaises(ValueError):
+            E.Budget(wall_seconds=math.inf)
+
+
+class BackendRegistryTest(unittest.TestCase):
+    def test_optional_backends_fail_cleanly(self):
+        have = E.available()
+        self.assertTrue(have["python"])
+        for name in ("mlx", "torch"):
+            if not have[name]:
+                with self.assertRaises(E.PreflightError) as ctx:
+                    E.resolve(name)
+                self.assertEqual(ctx.exception.code, "backend_unavailable")
+        self.assertIn(E.resolve("auto"), ("mlx", "numpy", "python"))
+        with self.assertRaises(E.PreflightError):
+            E.resolve("tpu")
+
+    @unittest.skipUnless(E.available()["mlx"], "mlx not installed")
+    def test_mlx_backend_trains(self):  # pragma: no cover - needs Apple Silicon with mlx
+        p = parts()
+        result = E.train(small(), p["fit"], E.Budget(max_steps=30), 1, "mlx")
+        self.assertEqual(result.status, "ok")
+        self.assertLess(sum(result.losses[-5:]), sum(result.losses[:5]))
+        self.assertEqual(result.memory_source, "mlx")
+        self.assertTrue(E.evaluate(result.model, p["inner_holdout"], 32).valid)
+
+    @unittest.skipUnless(E.available()["torch"], "torch not installed")
+    def test_torch_backend_trains(self):  # pragma: no cover - needs torch
+        p = parts()
+        result = E.train(small(), p["fit"], E.Budget(max_steps=30), 1, "torch")
+        self.assertEqual(result.status, "ok")
+        self.assertLess(sum(result.losses[-5:]), sum(result.losses[:5]))
+        self.assertTrue(E.evaluate(result.model, p["inner_holdout"], 32).valid)
+
+
+if __name__ == "__main__":
+    unittest.main()

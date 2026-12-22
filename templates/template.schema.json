@@ -1,0 +1,214 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "localrsi/templates/template.schema.json",
+  "title": "localrsi ResearchTemplate manifest, schema_version 1 (09, section A.6)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "name", "version", "status", "summary", "spec", "requirements",
+               "genome", "action_lane", "descriptor", "verifier", "receipts"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,40}$"},
+    "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
+    "status": {"enum": ["executable", "contract"]},
+    "summary": {"type": "string", "minLength": 20},
+    "spec": {"type": "string", "pattern": "^docs/sdlc/09-RESEARCH-TEMPLATES-AND-KERNEL\\.md#"},
+    "requirements": {"type": "array", "minItems": 1,
+                     "items": {"type": "string", "pattern": "^(N?FR)-[0-9]{3}$"}},
+    "genome": {"$ref": "#/$defs/genome"},
+    "action_lane": {"$ref": "#/$defs/action_lane"},
+    "descriptor": {"$ref": "#/$defs/descriptor"},
+    "verifier": {"$ref": "#/$defs/verifier"},
+    "receipts": {
+      "type": "object", "additionalProperties": false, "required": ["schema_version", "fields"],
+      "properties": {
+        "schema_version": {"type": "integer", "minimum": 1},
+        "fields": {"type": "array", "minItems": 6,
+                   "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}}
+      }
+    }
+  },
+  "$defs": {
+    "number_or_null": {"type": ["number", "null"]},
+    "field": {
+      "type": "object", "additionalProperties": false, "required": ["type"],
+      "properties": {
+        "type": {"enum": ["int", "float", "bool", "enum", "enum_list", "weights", "ref"]},
+        "min": {"type": "number"},
+        "max": {"type": "number"},
+        "log": {"type": "boolean"},
+        "values": {"type": "array", "minItems": 1},
+        "min_items": {"type": "integer", "minimum": 0},
+        "max_items": {"type": "integer", "minimum": 0},
+        "min_keys": {"type": "integer", "minimum": 1},
+        "max_keys": {"type": "integer", "minimum": 1},
+        "source": {"type": "string"},
+        "default": {},
+        "note": {"type": "string"}
+      }
+    },
+    "genome": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "fields", "constraints", "archetypes"],
+      "properties": {
+        "schema_version": {"type": "integer", "minimum": 1},
+        "fields": {"type": "object", "additionalProperties": {"$ref": "#/$defs/field"}},
+        "constraints": {
+          "type": "array",
+          "items": {"type": "object", "additionalProperties": false, "required": ["id", "rule"],
+                    "properties": {"id": {"type": "string", "pattern": "^[A-Z]+-[0-9]{2}$"},
+                                   "rule": {"type": "string"}}}
+        },
+        "archetypes": {
+          "type": "array", "minItems": 2,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "role", "share"],
+            "properties": {
+              "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+              "role": {"enum": ["proposer", "mutator", "auditor"]},
+              "share": {"type": "number", "minimum": 0, "maximum": 1},
+              "per_candidate": {"type": "integer", "minimum": 1, "maximum": 8},
+              "actions": {"type": "array", "items": {"type": "string"}}
+            }
+          }
+        }
+      }
+    },
+    "action_lane": {
+      "type": "object", "additionalProperties": false,
+      "required": ["executor", "sidecar", "ops", "eta", "rungs", "concurrency"],
+      "properties": {
+        "executor": {"enum": ["sql_monty", "ml_zoo", "pretrain_runner", "rlvr", "rl_env"]},
+        "sidecar": {"type": ["string", "null"]},
+        "ops": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+        "eta": {"type": "integer", "minimum": 2, "maximum": 8},
+        "rungs": {
+          "type": "array", "minItems": 1, "maxItems": 6,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["rung"],
+            "properties": {
+              "rung": {"type": "integer", "minimum": 0},
+              "wall_seconds": {"type": "number", "minimum": 1},
+              "wall_seconds_cloud": {"type": "number", "minimum": 1},
+              "turns": {"type": "integer", "minimum": 1},
+              "steps": {"type": "integer", "minimum": 1},
+              "env_steps": {"type": "integer", "minimum": 1},
+              "step_seconds_max": {"type": "number", "minimum": 0},
+              "note": {"type": "string"}
+            }
+          }
+        },
+        "concurrency": {
+          "type": "object", "additionalProperties": false, "required": ["agents", "lanes"],
+          "properties": {
+            "agents": {"type": "integer", "minimum": 1, "maximum": 20480},
+            "lanes": {"type": "integer", "minimum": 1, "maximum": 1024},
+            "workers": {"type": "integer", "minimum": 1, "maximum": 1024}
+          }
+        }
+      }
+    },
+    "descriptor": {
+      "type": "object", "additionalProperties": false, "required": ["axes", "novelty"],
+      "properties": {
+        "axes": {
+          "type": "array", "minItems": 2, "maxItems": 6,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "kind"],
+            "properties": {
+              "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+              "kind": {"enum": ["int_bucket", "enum", "family"]},
+              "buckets": {"type": "integer", "minimum": 2, "maximum": 256},
+              "values": {"type": "array", "minItems": 2},
+              "from": {"type": "string"}
+            }
+          }
+        },
+        "novelty": {
+          "type": "object", "additionalProperties": false,
+          "required": ["hash", "exact", "coarse_bits", "sketch_bits", "near_hamming", "scan_cap", "budget_us"],
+          "properties": {
+            "hash": {"enum": ["sha256", "blake3"]},
+            "exact": {"type": "string"},
+            "coarse_bits": {"const": 32},
+            "sketch_bits": {"const": 64},
+            "near_hamming": {"type": "integer", "minimum": 0, "maximum": 8},
+            "scan_cap": {"type": "integer", "minimum": 1, "maximum": 256},
+            "budget_us": {"type": "number", "minimum": 1}
+          }
+        }
+      }
+    },
+    "verifier": {
+      "type": "object", "additionalProperties": false,
+      "required": ["split", "partitions", "hard_gates", "reward", "multiplicity"],
+      "properties": {
+        "split": {
+          "type": "object", "additionalProperties": false, "required": ["kind", "unit"],
+          "properties": {
+            "kind": {"enum": ["entity_hash", "temporal", "group_or_temporal", "document_hash", "seed_hash"]},
+            "unit": {"type": "string"},
+            "embargo": {"type": "string"},
+            "inner_folds": {"type": "integer", "minimum": 1, "maximum": 8}
+          }
+        },
+        "partitions": {
+          "type": "array", "minItems": 2,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "share", "holder"],
+            "properties": {
+              "name": {"enum": ["discovery", "fit", "calibration", "validation", "inner_holdout",
+                                "dev_fast", "sealed_vault"]},
+              "share": {"type": "integer", "minimum": 1, "maximum": 100},
+              "holder": {"enum": ["agents", "reward", "verifier", "vault_gate"]}
+            }
+          }
+        },
+        "hard_gates": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["id", "class", "check"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^[A-Z]+-[0-9]{2}$"},
+              "class": {"enum": ["integrity", "failure"]},
+              "check": {"type": "string"}
+            }
+          }
+        },
+        "reward": {
+          "type": "object", "additionalProperties": false,
+          "required": ["form", "partition", "formula", "components", "penalties"],
+          "properties": {
+            "form": {"const": "multiplicative"},
+            "partition": {"enum": ["inner_holdout", "dev_fast", "synthetic", "validation"]},
+            "formula": {"type": "string"},
+            "components": {
+              "type": "array", "minItems": 1,
+              "items": {"type": "object", "additionalProperties": false, "required": ["name", "range"],
+                        "properties": {"name": {"type": "string"},
+                                       "range": {"type": "array", "minItems": 2, "maxItems": 2,
+                                                 "items": {"type": "number"}},
+                                       "definition": {"type": "string"}}}
+            },
+            "penalties": {
+              "type": "object", "additionalProperties": false, "required": ["integrity", "failure"],
+              "properties": {"integrity": {"type": "number"}, "failure": {"type": "number"},
+                             "abstain": {"type": "number"}}
+            }
+          }
+        },
+        "multiplicity": {
+          "type": "object", "additionalProperties": false,
+          "required": ["method", "alpha", "screen_cap", "look_spending"],
+          "properties": {
+            "method": {"enum": ["bh", "holm", "by"]},
+            "alpha": {"type": "number", "minimum": 0.001, "maximum": 0.1},
+            "screen_cap": {"type": "integer", "minimum": 1},
+            "look_spending": {"const": "alpha / 2^k"},
+            "confirm_test": {"type": "string"}
+          }
+        }
+      }
+    }
+  }
+}
