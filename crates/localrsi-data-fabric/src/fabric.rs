@@ -1,0 +1,799 @@
+//! `open -> propose_split -> seal`, and `open_production`.
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use localrsi_sql_vault::{GateTicket, SealPolicy, VaultTicket};
+use localrsi_types::{
+    data::{
+        AccessScope, ColumnAccess, DataSource, DiscoveryHandle, InnerHoldoutHandle, InnerSplit,
+        OntologyGraph, Partition, QueryLimits, SchemaCatalog, SqlDialect, TableRef, TableSchema,
+        VaultIsolation, VaultSplitReport, VaultSplitSpec,
+    },
+    error::{DataError, LocalRsiError},
+    id::ContentHash,
+    redact::Redactor,
+    sandbox::SandboxExecutor,
+    schema,
+    store::MemoStore,
+    swarm::SplitPreference,
+    time::Clock,
+};
+
+use crate::{
+    backend::Backend,
+    dsn::Dsn,
+    files::{DuckDb, RawFiles, TableIntake},
+    names,
+    net::{Resolve, SystemResolver},
+    ontology::{self, Contained, Overrides},
+    partition::{Partitions, root_of},
+    plan,
+    postgres::{Declared, DeclaredLink, Frozen, Live, Server},
+    private::{PrivateDir, create_dir, replace_file},
+    profile::{Profiler, TableProfile, binary_columns},
+    reason::{connect, file as file_error, lost_task},
+    source::{DataPlane, Guarded, Plane},
+    sql,
+    survey::{Survey, Surveyed},
+    ticket::OpenVault,
+};
+
+pub enum SourceLocation {
+    /// Files, directories or `*`/`?` patterns: Parquet, CSV, TSV, JSONL. `.duckdb` is exported
+    /// to Parquet through the user's own `duckdb` CLI (FR-010).
+    Files(Vec<PathBuf>),
+    /// `s3://bucket/prefix`. FR-008, not in this build.
+    S3(String),
+    Postgres(Dsn),
+}
+
+pub struct SourceConfig {
+    /// Operator-chosen name. The only thing receipts say about the location.
+    pub name: String,
+    pub location: SourceLocation,
+    /// Copy Postgres tables to partition files first, for `VaultIsolation::Physical`.
+    pub snapshot: bool,
+    pub withheld: Vec<(TableRef, String)>,
+    /// Contents of a reviewed ontology file.
+    pub ontology_yaml: Option<String>,
+    /// Partition files go to `<run_dir>/partitions/{discovery,vault}`.
+    pub run_dir: PathBuf,
+}
+
+#[derive(Clone)]
+pub struct FabricDeps {
+    pub redactor: Arc<dyn Redactor>,
+    pub sandbox: Arc<dyn SandboxExecutor>,
+    pub clock: Arc<dyn Clock>,
+    pub memo: Option<Arc<dyn MemoStore>>,
+    pub memo_memory_bytes: u64,
+}
+
+/// What [`open`] uses to reach the outside. Tests replace it.
+pub struct Outside {
+    pub resolver: Arc<dyn Resolve>,
+    pub duckdb: DuckDb,
+}
+
+impl Default for Outside {
+    fn default() -> Self {
+        Self {
+            resolver: Arc::new(SystemResolver),
+            duckdb: DuckDb::default(),
+        }
+    }
+}
+
+/// An unsealed source. Private to this crate: it can read every row.
+struct Raw {
+    backend: Backend,
+    /// Set for Postgres. A later connection goes to the same checked address.
+    server: Option<Arc<Server>>,
+    staging: Option<Arc<PrivateDir>>,
+    declared: Declared,
+    /// Content hashes of files, or the snapshot of a server.
+    identity: Vec<Vec<u8>>,
+    intake: Vec<TableIntake>,
+}
+
+fn not_empty(tables: &[TableSchema]) -> Result<(), DataError> {
+    if tables.is_empty() {
+        Err(connect("the source has no table that can be read"))
+    } else {
+        Ok(())
+    }
+}
+
+async fn open_raw(config: &SourceConfig, outside: &Outside) -> Result<Raw, DataError> {
+    match &config.location {
+        SourceLocation::S3(_) => Err(LocalRsiError::NotImplemented {
+            feature: "S3 sources (FR-008)",
+        }
+        .into()),
+        SourceLocation::Files(inputs) => {
+            let root = root_of(&config.run_dir)?;
+            let staging = tokio::task::spawn_blocking(move || {
+                let created = create_dir(&root);
+                created.and_then(|()| PrivateDir::create(root.join("staging")))
+            })
+            .await
+            .map_err(lost_task)?
+            .map_err(|error| file_error("create", Path::new("staging"), &error))?;
+            let files = RawFiles::open(inputs.clone(), staging, &outside.duckdb).await?;
+            let hashes = files.contents.iter().map(|hash| hash.0.to_vec());
+            Ok(Raw {
+                backend: Backend::Files(Arc::new(files.engine)),
+                server: None,
+                staging: Some(Arc::new(files.staging)),
+                declared: Declared {
+                    tables: files.tables,
+                    links: Vec::new(),
+                    unscaled: Vec::new(),
+                },
+                identity: hashes.collect(),
+                intake: files.intake,
+            })
+        }
+        SourceLocation::Postgres(dsn) => {
+            let server = Arc::new(Server::resolve(dsn, &*outside.resolver).await?);
+            let frozen = Frozen::begin(Arc::clone(&server)).await?;
+            let mut declared = frozen.declared().await?;
+            let identity = vec![frozen.snapshot.clone().into_bytes()];
+            let backend = Backend::Frozen(Arc::new(frozen));
+            measure_scales(&backend, &mut declared).await?;
+            declared.tables.sort_by(|a, b| a.table.cmp(&b.table));
+            Ok(Raw {
+                backend,
+                server: Some(server),
+                staging: None,
+                declared,
+                identity,
+                intake: Vec::new(),
+            })
+        }
+    }
+}
+
+/// `numeric` without a precision: one type that holds every stored value.
+async fn measure_scales(backend: &Backend, declared: &mut Declared) -> Result<(), DataError> {
+    for (table, column) in std::mem::take(&mut declared.unscaled) {
+        let schema = &mut declared.tables[table];
+        let name = sql::identifier(&schema.columns[column].name);
+        let statement = format!(
+            "SELECT COALESCE(MAX(scale(c)), 0)::int8, \
+             COALESCE(MAX(length(trunc(abs(c))::text)), 1)::int8 \
+             FROM (SELECT {name} AS c FROM {}) AS t WHERE scale(c) IS NOT NULL",
+            sql::relation(&schema.table)
+        );
+        let limits = QueryLimits {
+            timeout_ms: 3_600_000,
+            ..QueryLimits::default()
+        };
+        let answer = backend.fetch(&statement, 1, &limits).await?;
+        let (scale, whole) = (
+            sql::count(&answer.batch, 0, 0),
+            sql::count(&answer.batch, 0, 1),
+        );
+        if let (Ok(scale), Ok(precision)) = (i8::try_from(scale), u8::try_from(scale + whole))
+            && precision <= 38
+        {
+            schema.columns[column].logical_type =
+                localrsi_types::data::LogicalType::Decimal { precision, scale };
+        }
+    }
+    Ok(())
+}
+
+/// Names and types of all tables, without statistics and without inferred facts.
+fn structure(tables: &[TableSchema]) -> Result<ContentHash, DataError> {
+    let tables = tables.iter().map(|table| {
+        let columns = table
+            .columns
+            .iter()
+            .map(|column| (&column.name, &column.logical_type));
+        (&table.table, columns.collect::<Vec<_>>())
+    });
+    ContentHash::of_json("localrsi.structure.v1", &tables.collect::<Vec<_>>())
+        .map_err(|_| connect("the schema cannot be hashed"))
+}
+
+/// Withholds by name, by configuration and by the ontology file. A name in the configuration
+/// wins over a release in the file.
+fn mask_by_name(
+    tables: &mut [TableSchema],
+    config: &SourceConfig,
+    overrides: &Overrides,
+) -> Result<(), DataError> {
+    for (table, name) in &config.withheld {
+        let mut known = tables.iter().filter(|entry| entry.table == *table);
+        if !known.any(|entry| entry.columns.iter().any(|column| column.name == *name)) {
+            return Err(connect(format!(
+                "there is no column {table}.{name} to withhold"
+            )));
+        }
+    }
+    for table in tables {
+        for column in &mut table.columns {
+            let pair = (table.table.clone(), column.name.clone());
+            let released = overrides.clear.contains(&pair);
+            let named = names::is_personal(&column.name) && !released;
+            if named || overrides.withheld.contains(&pair) || config.withheld.contains(&pair) {
+                column.access = ColumnAccess::Withheld;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn withhold(
+    catalog: &mut SchemaCatalog,
+    columns: impl IntoIterator<Item = (TableRef, String)>,
+    overrides: &Overrides,
+) {
+    for pair in columns {
+        if overrides.clear.contains(&pair) {
+            continue;
+        }
+        let tables = catalog
+            .tables
+            .iter_mut()
+            .filter(|table| table.table == pair.0);
+        for column in tables.flat_map(|table| &mut table.columns) {
+            if column.name == pair.1 {
+                column.access = ColumnAccess::Withheld;
+            }
+        }
+    }
+}
+
+fn overrides_of(config: &SourceConfig, tables: &[TableSchema]) -> Result<Overrides, DataError> {
+    let text = config.ontology_yaml.as_deref();
+    text.map_or_else(
+        || Ok(Overrides::default()),
+        |text| Overrides::parse(text, tables),
+    )
+}
+
+/// Phase `Connect`.
+pub async fn open(config: SourceConfig, deps: FabricDeps) -> Result<OpenSource, DataError> {
+    open_with(config, deps, &Outside::default()).await
+}
+
+/// [`open`] with another resolver or another `duckdb` program.
+pub async fn open_with(
+    config: SourceConfig,
+    deps: FabricDeps,
+    outside: &Outside,
+) -> Result<OpenSource, DataError> {
+    let mut raw = open_raw(&config, outside).await?;
+    not_empty(&raw.declared.tables)?;
+    let mut tables = std::mem::take(&mut raw.declared.tables);
+    let overrides = overrides_of(&config, &tables)?;
+    mask_by_name(&mut tables, &config, &overrides)?;
+    let mut links = std::mem::take(&mut raw.declared.links);
+    let supplied = |link: &DeclaredLink| {
+        let mut relations = overrides.relations.iter();
+        relations.any(|other| other.from == link.from && other.from_columns == link.from_columns)
+    };
+    links.retain(|link| !supplied(link));
+    links.extend(overrides.relations.iter().cloned());
+
+    let structure = structure(&tables)?;
+    let survey = Survey::take(&raw.backend, tables, &links, &overrides).await?;
+    for (intake, table) in raw.intake.iter_mut().zip(&survey.tables) {
+        intake.rows = table.rows;
+    }
+    let rows = survey
+        .tables
+        .iter()
+        .map(|table| table.rows.to_le_bytes().to_vec());
+    let parts = raw.identity.iter().cloned().chain(rows).collect::<Vec<_>>();
+    let mut parts = parts.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    parts.insert(0, &structure.0);
+    let catalog = SchemaCatalog {
+        schema_version: schema::CATALOG,
+        source_name: config.name.clone(),
+        dialect: raw.backend.dialect(),
+        tables: survey
+            .tables
+            .iter()
+            .map(|table| table.schema.clone())
+            .collect(),
+        dataset_fingerprint: ContentHash::of_parts("localrsi.dataset.v1", &parts),
+    };
+    let lineage = ContentHash::of_parts(
+        "localrsi.lineage.v1",
+        &[config.name.as_bytes(), &structure.0],
+    );
+    Ok(OpenSource {
+        catalog,
+        lineage,
+        survey,
+        overrides,
+        raw,
+        config,
+        deps,
+    })
+}
+
+/// Structure only: column names, types, keys and declared constraints. It has no `query`.
+pub struct OpenSource {
+    catalog: SchemaCatalog,
+    lineage: ContentHash,
+    survey: Survey,
+    overrides: Overrides,
+    raw: Raw,
+    config: SourceConfig,
+    deps: FabricDeps,
+}
+
+impl OpenSource {
+    #[must_use]
+    pub fn catalog(&self) -> &SchemaCatalog {
+        &self.catalog
+    }
+
+    /// Row counts per input file, with the records that could not be read (FR-007). Empty for
+    /// Postgres. For the operator, not for a prompt: the counts include vault rows.
+    #[must_use]
+    pub fn intake(&self) -> &[TableIntake] {
+        &self.raw.intake
+    }
+
+    /// The same source, seed and ontology file always give the same split. Tables that are not
+    /// in the result are invisible to agents.
+    pub fn propose_split(
+        &self,
+        seed: u64,
+        preference: SplitPreference,
+    ) -> Result<VaultSplitSpec, DataError> {
+        let dataset = self.catalog.dataset_fingerprint;
+        let split = plan::propose(&self.survey, &self.overrides, seed, preference, dataset)?;
+        let hidden = self.catalog.tables.len() - split.tables.len();
+        if hidden > 0 {
+            tracing::warn!(
+                hidden,
+                "tables without a split class are not visible to agents"
+            );
+        }
+        Ok(split)
+    }
+
+    /// Phase `Seal`. Consumes the unsealed source, so nothing can query it afterwards.
+    /// Idempotent: a resumed run finds its partition files by `split_hash`. Statistics and the
+    /// ontology are computed here, from Discovery only.
+    pub async fn seal(
+        self,
+        split: VaultSplitSpec,
+        with_inner_folds: bool,
+    ) -> Result<SealedSource, DataError> {
+        let live = matches!(self.raw.backend, Backend::Frozen(_)) && !self.config.snapshot;
+        let plane = Arc::new(Plane::new(
+            self.deps.memo_memory_bytes,
+            self.deps.memo.clone(),
+        ));
+        let (mut catalog, inner, place, counts) = if live {
+            self.seal_live(&split, with_inner_folds).await?
+        } else {
+            self.seal_files(&split, with_inner_folds).await?
+        };
+        // Nothing can read the raw source from here on, except the vault ticket of a live server.
+        let Self {
+            survey,
+            overrides,
+            raw,
+            config,
+            deps,
+            lineage,
+            ..
+        } = self;
+        drop(raw);
+
+        let split_hash = plan::split_hash(&split)?;
+        let fingerprint = catalog.dataset_fingerprint;
+        let report = VaultSplitReport {
+            split_hash,
+            vault_fingerprint: ContentHash::of_parts(
+                "localrsi.vault.v1",
+                &[&fingerprint.0, &split_hash.0],
+            ),
+            lineage,
+            isolation: place.isolation(),
+            discovery_rows: counts.discovery,
+            vault_rows: counts.vault,
+            quarantined_rows: counts.quarantined,
+        };
+
+        // Statistics: Discovery rows, through the guard.
+        let policy = SealPolicy::compile(&catalog, &split, inner.as_ref())?;
+        let discovery = place.backend(Partition::Discovery, &plane).await?;
+        let profiler = Profiler {
+            source: &discovery,
+            policy: &policy,
+            partition: Partition::Discovery,
+        };
+        let profile = profiler.profile(&catalog).await?;
+        let contained = profiler.contained(&survey, &catalog).await?;
+        add_statistics(&mut catalog, &profile);
+        let binary = binary_columns(&profile);
+        let graph = ontology::graph(
+            &catalog,
+            Some(&split),
+            &survey,
+            &contained,
+            &binary,
+            &overrides,
+        );
+        write_ontology(&config.run_dir, &catalog, &split, &graph).await?;
+
+        let policy = Arc::new(SealPolicy::compile(&catalog, &split, inner.as_ref())?);
+        let (catalog, graph) = (Arc::new(catalog), Arc::new(graph));
+        let source = |scope, backend| -> Arc<dyn DataSource> {
+            Arc::new(Guarded {
+                scope,
+                isolation: report.isolation,
+                catalog: Arc::clone(&catalog),
+                ontology: Arc::clone(&graph),
+                policy: Arc::clone(&policy),
+                backend,
+                plane: Arc::clone(&plane),
+                _staging: None,
+            })
+        };
+        let wrong_scope = || connect("a source has the wrong scope");
+        let handle = DiscoveryHandle::new(source(AccessScope::Discovery, discovery));
+        let handle = handle.ok_or_else(wrong_scope)?;
+        let mut folds = Vec::new();
+        let count = inner.as_ref().map_or(0, |inner| inner.folds.len());
+        for fold in (0..count).filter_map(|fold| u8::try_from(fold).ok()) {
+            let fit = place.backend(Partition::Fit { fold }, &plane).await?;
+            let holdout = place
+                .backend(Partition::InnerHoldout { fold }, &plane)
+                .await?;
+            let fit = DiscoveryHandle::new(source(AccessScope::Fit { fold }, fit));
+            let holdout =
+                InnerHoldoutHandle::new(source(AccessScope::InnerHoldout { fold }, holdout));
+            folds.push(FoldSources {
+                fit: fit.ok_or_else(wrong_scope)?,
+                holdout: holdout.ok_or_else(wrong_scope)?,
+            });
+        }
+        let (sandbox, closed) = (deps.sandbox, report.clone());
+        let memory = Arc::clone(&plane.memory);
+        let vault = GateTicket::new(report.clone(), move |_permit| async move {
+            // The first moment at which anything can read a vault row.
+            let vault = OpenVault {
+                backend: place.vault(memory).await?,
+                report: closed,
+                policy,
+                sandbox,
+            };
+            Ok(Box::new(vault) as Box<dyn localrsi_sql_vault::SealedVault>)
+        });
+        Ok(SealedSource {
+            report,
+            discovery: handle,
+            folds,
+            vault: Box::new(vault),
+            data_plane: DataPlane(plane),
+            profile,
+        })
+    }
+
+    /// Masks that depend on the split, then on a sample of Discovery values.
+    async fn masked(&self, split: &VaultSplitSpec) -> Result<SchemaCatalog, DataError> {
+        let mut catalog = self.catalog.clone();
+        let mutable = plan::withheld_by_split(&self.survey, split);
+        withhold(&mut catalog, mutable, &self.overrides);
+        let policy = SealPolicy::compile(&catalog, split, None)?;
+        let profiler = Profiler {
+            source: &self.raw.backend,
+            policy: &policy,
+            partition: Partition::Discovery,
+        };
+        let personal = profiler.personal_columns(&catalog).await?;
+        withhold(&mut catalog, personal, &self.overrides);
+        Ok(catalog)
+    }
+
+    fn inner(&self, split: &VaultSplitSpec, folds: bool) -> Result<Option<InnerSplit>, DataError> {
+        folds
+            .then(|| plan::inner_split(&self.survey, split))
+            .transpose()
+    }
+
+    /// Rows of all tables that the split divides.
+    fn divided_rows(&self, split: &VaultSplitSpec) -> u64 {
+        let divided = split
+            .tables
+            .iter()
+            .filter(|entry| !plan::is_static(&entry.class));
+        let rows = divided.filter_map(|entry| {
+            let at = self.survey.position(&entry.table)?;
+            Some(self.survey.tables[at].rows)
+        });
+        rows.sum()
+    }
+
+    async fn seal_files(
+        &self,
+        split: &VaultSplitSpec,
+        folds: bool,
+    ) -> Result<(SchemaCatalog, Option<InnerSplit>, Place, Counts), DataError> {
+        let root = root_of(&self.config.run_dir)?;
+        let split_hash = plan::split_hash(split)?;
+        let partitions = match Partitions::resume(root.clone(), split_hash, folds).await? {
+            Some(partitions) => {
+                let names = |catalog: &SchemaCatalog| {
+                    let tables = catalog.tables.iter().map(|table| table.table.clone());
+                    tables.collect::<Vec<_>>()
+                };
+                if names(&partitions.manifest.catalog) != names(&self.catalog) {
+                    return Err(connect(
+                        "the tables of the source changed since the run began",
+                    ));
+                }
+                partitions
+            }
+            None => {
+                let catalog = self.masked(split).await?;
+                let inner = self.inner(split, folds)?;
+                let policy = SealPolicy::compile(&catalog, split, inner.as_ref())?;
+                let mut sides = vec![Partition::Discovery, Partition::SealedVault];
+                for fold in 0..inner.as_ref().map_or(0, |inner| inner.folds.len()) {
+                    let fold = u8::try_from(fold).unwrap_or(u8::MAX);
+                    sides.extend([Partition::Fit { fold }, Partition::InnerHoldout { fold }]);
+                }
+                // The files are Parquet, whatever the source was.
+                let stored = SchemaCatalog {
+                    dialect: SqlDialect::DataFusion,
+                    ..catalog
+                };
+                let job = crate::partition::Job {
+                    source: &self.raw.backend,
+                    policy: &policy,
+                    catalog: &stored,
+                    split,
+                    inner: inner.as_ref(),
+                    sides: &sides,
+                    divided_rows: self.divided_rows(split),
+                };
+                Partitions::write(root, job).await?
+            }
+        };
+        let manifest = &partitions.manifest;
+        let counts = Counts {
+            discovery: manifest.placed(Partition::Discovery),
+            vault: manifest.placed(Partition::SealedVault),
+            quarantined: manifest.quarantined_rows,
+        };
+        let inner = manifest.inner.clone().filter(|_| folds);
+        Ok((
+            manifest.catalog.clone(),
+            inner,
+            Place::Files(Box::new(partitions)),
+            counts,
+        ))
+    }
+
+    async fn seal_live(
+        &self,
+        split: &VaultSplitSpec,
+        folds: bool,
+    ) -> Result<(SchemaCatalog, Option<InnerSplit>, Place, Counts), DataError> {
+        let server = self.raw.server.clone();
+        let server = server.ok_or_else(|| connect("the source is not a server"))?;
+        let catalog = self.masked(split).await?;
+        let inner = self.inner(split, folds)?;
+        let policy = SealPolicy::compile(&catalog, split, None)?;
+        let limits = QueryLimits {
+            timeout_ms: 3_600_000,
+            ..QueryLimits::default()
+        };
+        let mut placed = [0, 0];
+        for entry in split
+            .tables
+            .iter()
+            .filter(|entry| !plan::is_static(&entry.class))
+        {
+            let sides = [Partition::Discovery, Partition::SealedVault];
+            for (total, side) in placed.iter_mut().zip(sides) {
+                let rows = policy.seal_partition(&entry.table, side)?;
+                let statement = format!("SELECT COUNT(*) FROM ({}) AS t", rows.as_sql());
+                let answer = self.raw.backend.fetch(&statement, 1, &limits).await?;
+                *total += sql::count(&answer.batch, 0, 0);
+            }
+        }
+        let [discovery, vault] = placed;
+        let counts = Counts {
+            discovery,
+            vault,
+            quarantined: self.divided_rows(split).saturating_sub(discovery + vault),
+        };
+        let pool = Arc::new(Live::new(Arc::clone(&server)));
+        Ok((catalog, inner, Place::Live { server, pool }, counts))
+    }
+}
+
+struct Counts {
+    discovery: u64,
+    vault: u64,
+    quarantined: u64,
+}
+
+/// Where sealed rows are.
+enum Place {
+    Files(Box<Partitions>),
+    Live {
+        server: Arc<Server>,
+        pool: Arc<Live>,
+    },
+}
+
+impl Place {
+    const fn isolation(&self) -> VaultIsolation {
+        match self {
+            Self::Files(_) => VaultIsolation::Physical,
+            Self::Live { .. } => VaultIsolation::Rewriter,
+        }
+    }
+
+    /// For any side but the vault.
+    async fn backend(&self, partition: Partition, plane: &Plane) -> Result<Backend, DataError> {
+        match self {
+            Self::Files(partitions) => {
+                let engine = partitions
+                    .engine(partition, Arc::clone(&plane.memory))
+                    .await?;
+                Ok(Backend::Files(Arc::new(engine)))
+            }
+            Self::Live { pool, .. } => Ok(Backend::Live(Arc::clone(pool))),
+        }
+    }
+
+    async fn vault(self, memory: Arc<std::sync::atomic::AtomicU64>) -> Result<Backend, DataError> {
+        match self {
+            Self::Files(partitions) => {
+                let engine = partitions.engine(Partition::SealedVault, memory).await?;
+                Ok(Backend::Files(Arc::new(engine)))
+            }
+            // Connections of its own, to the address that was checked at the start.
+            Self::Live { server, .. } => Ok(Backend::Live(Arc::new(Live::new(server)))),
+        }
+    }
+}
+
+fn add_statistics(catalog: &mut SchemaCatalog, profiles: &[TableProfile]) {
+    for table in &mut catalog.tables {
+        let profile = profiles.iter().find(|profile| profile.table == table.table);
+        let Some(profile) = profile else {
+            continue;
+        };
+        table.row_estimate = profile.rows;
+        for column in &mut table.columns {
+            let statistics = profile
+                .columns
+                .iter()
+                .find(|entry| entry.name == column.name);
+            if let Some(statistics) = statistics {
+                column.null_fraction = statistics.null_fraction;
+                column.distinct_estimate = statistics.distinct;
+            }
+        }
+    }
+}
+
+/// `<run_dir>/ontology.yaml`, for review by the operator (FR-013).
+async fn write_ontology(
+    run_dir: &Path,
+    catalog: &SchemaCatalog,
+    split: &VaultSplitSpec,
+    graph: &OntologyGraph,
+) -> Result<(), DataError> {
+    let text = ontology::to_yaml(catalog, split, graph)?;
+    let path = run_dir.join("ontology.yaml");
+    tokio::task::spawn_blocking(move || {
+        // A live server has written nothing yet, so the directory may be missing.
+        let written = path.parent().map_or(Ok(()), create_dir);
+        let written = written.and_then(|()| replace_file(&path, text.as_bytes()));
+        written.map_err(|error| file_error("write", &path, &error))
+    })
+    .await
+    .map_err(lost_task)?
+}
+
+pub struct SealedSource {
+    pub report: VaultSplitReport,
+    pub discovery: DiscoveryHandle,
+    /// Four entries when `with_inner_folds` was set, else empty.
+    pub folds: Vec<FoldSources>,
+    /// Unopened. Moved into the gate by `localrsi-cli`.
+    pub vault: Box<dyn VaultTicket>,
+    pub data_plane: DataPlane,
+    /// Statistics of the visible columns, from Discovery rows (FR-011).
+    pub profile: Vec<TableProfile>,
+}
+
+pub struct FoldSources {
+    pub fit: DiscoveryHandle,
+    pub holdout: InnerHoldoutHandle,
+}
+
+/// Scope `Production`, for certified programs only.
+pub async fn open_production(
+    config: SourceConfig,
+    deps: FabricDeps,
+) -> Result<Arc<dyn DataSource>, DataError> {
+    open_production_with(config, deps, &Outside::default()).await
+}
+
+/// [`open_production`] with another resolver or another `duckdb` program.
+pub async fn open_production_with(
+    config: SourceConfig,
+    deps: FabricDeps,
+    outside: &Outside,
+) -> Result<Arc<dyn DataSource>, DataError> {
+    let mut raw = open_raw(&config, outside).await?;
+    not_empty(&raw.declared.tables)?;
+    let mut tables = std::mem::take(&mut raw.declared.tables);
+    let overrides = overrides_of(&config, &tables)?;
+    mask_by_name(&mut tables, &config, &overrides)?;
+    let structure = structure(&tables)?;
+    let mut parts = vec![&structure.0[..]];
+    parts.extend(raw.identity.iter().map(Vec::as_slice));
+    let mut catalog = SchemaCatalog {
+        schema_version: schema::CATALOG,
+        source_name: config.name.clone(),
+        dialect: raw.backend.dialect(),
+        tables,
+        dataset_fingerprint: ContentHash::of_parts("localrsi.dataset.v1", &parts),
+    };
+    let policy = SealPolicy::production(&catalog)?;
+    let profiler = Profiler {
+        source: &raw.backend,
+        policy: &policy,
+        partition: Partition::Unfiltered,
+    };
+    let personal = profiler.personal_columns(&catalog).await?;
+    withhold(&mut catalog, personal, &overrides);
+
+    // Keys as declared. Nothing is inferred, because a program brings its own query.
+    let surveyed = catalog.tables.iter().map(|table| Surveyed {
+        schema: table.clone(),
+        rows: 0,
+        keys: std::collections::BTreeMap::new(),
+        event_time: None,
+    });
+    let survey = Survey {
+        tables: surveyed.collect(),
+        links: Vec::new(),
+        anchor: None,
+    };
+    let graph = ontology::graph(
+        &catalog,
+        None,
+        &survey,
+        &Contained::new(),
+        &BTreeSet::new(),
+        &overrides,
+    );
+    let backend = match (raw.server, raw.backend) {
+        (Some(server), _) => Backend::Live(Arc::new(Live::new(server))),
+        (None, backend) => backend,
+    };
+    Ok(Arc::new(Guarded {
+        scope: AccessScope::Production,
+        // There is no vault here. The weakest level promises nothing.
+        isolation: VaultIsolation::Rewriter,
+        policy: Arc::new(SealPolicy::production(&catalog)?),
+        catalog: Arc::new(catalog),
+        ontology: Arc::new(graph),
+        backend,
+        plane: Arc::new(Plane::new(deps.memo_memory_bytes, None)),
+        _staging: raw.staging,
+    }))
+}
