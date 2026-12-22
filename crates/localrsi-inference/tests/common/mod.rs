@@ -176,13 +176,13 @@ impl Model {
     /// Chat requests since the last call.
     pub fn take_chats(&self) -> Vec<Seen> {
         let mut seen = std::mem::take(&mut *self.seen.lock().unwrap());
-        seen.retain(|seen| seen.path == "/v1/chat/completions");
+        seen.retain(|seen| seen.path.ends_with("/chat/completions"));
         seen
     }
 
     async fn answer(&self, seen: Seen) -> (Reply, Option<OwnedSemaphorePermit>) {
         self.seen.lock().unwrap().push(seen.clone());
-        if seen.path == "/v1/chat/completions" {
+        if seen.path.ends_with("/chat/completions") {
             let scripted = self.script.lock().unwrap().pop_front();
             if let Some(reply) = scripted {
                 return (reply, None);

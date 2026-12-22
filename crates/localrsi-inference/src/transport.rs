@@ -33,7 +33,8 @@ impl Method {
 pub(crate) struct HttpRequest {
     pub method: Method,
     pub path: String,
-    /// Values are visible ASCII. `Connection::new` checks the only one that is not ours, the key.
+    /// Values are ASCII without control characters. `Connection::new` checks the key, and
+    /// `ProviderConfig::check` what the operator chose.
     pub headers: Vec<(&'static str, String)>,
     pub body: Bytes,
 }
@@ -131,7 +132,7 @@ impl Transport {
                     let mut value =
                         reqwest::header::HeaderValue::from_maybe_shared(Bytes::from(value))
                             .map_err(|_| HttpError::Malformed("bad request header"))?;
-                    value.set_sensitive(name.eq_ignore_ascii_case("authorization"));
+                    value.set_sensitive(matches!(name, "Authorization" | "api-subscription-key"));
                     builder = builder.header(name, value);
                 }
                 let response = builder.body(request.body).send().await.map_err(tls_error)?;

@@ -20,6 +20,7 @@ use crate::{
     affinity::{SlotLease, SlotTable},
     assemble::{Assembler, Conclusion, Progress},
     breaker::{Breaker, Pass, Verdict},
+    budget::{Bill, CostSource, NanoUsd},
     config::RouterConfig,
     connection::Connection,
     failure::{Failure, millis},
@@ -111,6 +112,8 @@ pub(crate) struct Ticket {
     pub attempts: u32,
     pub kv_clock: u64,
     pub max_tokens: u32,
+    /// Charged for earlier tries.
+    pub charged: NanoUsd,
 }
 
 /// Everything a request holds. Released together, before the caller sees the last chunk.
@@ -119,6 +122,7 @@ pub(crate) struct Lease {
     pub pass: Pass,
     pub slot: Option<SlotLease>,
     pub adapter: Option<AdapterLease>,
+    pub bill: Bill,
 }
 
 pub(crate) enum Mode {
@@ -298,9 +302,17 @@ impl Turn {
     fn end(&mut self, result: Result<(), Failure>) {
         // Closes the connection. After a decode loop this is what stops the server.
         self.body = None;
-        let Some(lease) = self.lease.take() else {
+        let Some(Lease {
+            permit,
+            pass,
+            slot,
+            adapter,
+            bill,
+        }) = self.lease.take()
+        else {
             return;
         };
+        let held = (slot, adapter);
         let shared = self.shared.clone();
         let scrubber = &shared.connection.scrubber;
         let concluded = result.and_then(|()| {
@@ -323,34 +335,51 @@ impl Turn {
                     }
                     None => StopCause::Model(conclusion.reason),
                 };
-                self.report(&lease, stop, Some(&conclusion));
+                let usage = (!conclusion.estimated).then_some(conclusion.usage);
+                let cost = bill.settle(usage, self.assembler.cost);
+                self.report(&held, stop, Some(&conclusion), cost);
                 shared.admission.succeeded();
-                lease.pass.record(Verdict::Success);
+                pass.record(Verdict::Success);
                 self.ready.push_back(Ok(CompletionChunk::Finished {
                     reason: conclusion.reason,
                     usage: conclusion.usage,
                 }));
             }
             Err(failure) => {
-                self.report(&lease, StopCause::Failed, None);
-                shared.settle(&failure, &lease.permit, lease.pass);
+                let cost = if self.assembler.cost.is_some() {
+                    bill.settle(None, self.assembler.cost)
+                } else if self.first_token_ms.is_some() || failure.may_be_billed() {
+                    bill.charge_all()
+                } else {
+                    bill.release()
+                };
+                self.report(&held, StopCause::Failed, None, cost);
+                shared.settle(&failure, &permit, pass);
                 self.ready.push_back(Err(failure.into_error(scrubber)));
             }
         }
     }
 
-    fn report(&self, lease: &Lease, stop: StopCause, end: Option<&Conclusion>) {
+    fn report(
+        &self,
+        (slot, adapter): &(Option<SlotLease>, Option<AdapterLease>),
+        stop: StopCause,
+        end: Option<&Conclusion>,
+        (cost, cost_source): (NanoUsd, CostSource),
+    ) {
         let report = TurnReport {
             step_id: self.ticket.step,
-            adapter: lease.adapter.as_ref().map(|adapter| adapter.tag),
+            adapter: adapter.as_ref().map(|adapter| adapter.tag),
             stop,
             usage: end.map(|end| end.usage).unwrap_or_default(),
             usage_estimated: end.is_none_or(|end| end.estimated),
+            cost: self.ticket.charged.saturating_add(cost),
+            cost_source,
             attempts: self.ticket.attempts,
             first_token_ms: self.first_token_ms,
             total_ms: millis(self.ticket.begun.elapsed()),
             prefix: self.ticket.prefix,
-            slot: lease.slot.as_ref().map(|slot| slot.id),
+            slot: slot.as_ref().map(|slot| slot.id),
             reasoning_bytes: self.assembler.reasoning_bytes,
         };
         tracing::debug!(step = %report.step_id, stop = ?report.stop, attempts = report.attempts,
@@ -369,7 +398,14 @@ impl Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         if let Some(lease) = self.lease.take() {
-            self.report(&lease, StopCause::Cancelled, None);
+            // The provider may go on generating.
+            let cost = lease.bill.settle(None, self.assembler.cost);
+            self.report(
+                &(lease.slot, lease.adapter),
+                StopCause::Cancelled,
+                None,
+                cost,
+            );
         }
     }
 }

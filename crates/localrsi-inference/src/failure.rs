@@ -136,6 +136,19 @@ impl Failure {
         }
     }
 
+    /// Whether the provider may charge for a request that ended like this before any output. An
+    /// error status is an answer: nothing was generated.
+    pub fn may_be_billed(&self) -> bool {
+        matches!(
+            self,
+            Self::Reset(_)
+                | Self::Stalled { .. }
+                | Self::Protocol(_)
+                | Self::Deadline
+                | Self::Shutdown
+        )
+    }
+
     pub fn retry_after(&self) -> Option<Duration> {
         match self {
             Self::Status { retry_after, .. } => *retry_after,

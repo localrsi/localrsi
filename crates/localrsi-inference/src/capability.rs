@@ -337,6 +337,7 @@ impl Prober<'_> {
             slot: None,
             adapter: None,
             llama_adapters: &[],
+            provider: &self.connection.provider,
         };
         let body = chat_body(request, &target)
             .map_err(|_| Failure::Protocol("the test request is invalid".to_owned()))?;

@@ -4,6 +4,9 @@
 //! | :--- | :--- |
 //! | `router`, `turn` | One request, from admission to `Finished` |
 //! | `capability` | Which server is this, and what can it do (FR-036) |
+//! | `providers` | Cloud APIs by name: addresses, keys, headers |
+//! | `budget` | Dollar cap, prices, what each call cost |
+//! | `hybrid` | Cheap and frontier models in one run |
 //! | `endpoint` | Egress consent and address pinning (FR-038) |
 //! | `transport`, `http1` | TLS through `reqwest`; plain HTTP on loopback only |
 //! | `sse`, `wire`, `assemble` | Stream events to chunks |
@@ -29,6 +32,7 @@ mod admission;
 mod affinity;
 mod assemble;
 mod breaker;
+mod budget;
 mod capability;
 mod config;
 mod connection;
@@ -36,9 +40,11 @@ mod endpoint;
 mod failure;
 mod fake;
 mod http1;
+mod hybrid;
 #[doc(hidden)]
 pub mod link_check;
 mod loop_guard;
+mod providers;
 mod replay;
 mod retry;
 mod router;
@@ -53,10 +59,19 @@ pub use action::{InvalidAction, parse_action};
 pub use adapter::{AdapterStatus, adapter_hash};
 pub use affinity::prompt_prefix_hash;
 pub use breaker::CircuitState;
+pub use budget::{
+    BudgetExhausted, BudgetSnapshot, CallsByTier, CostPolicy, CostSource, CostTier,
+    DollarBudgetGovernor, InvalidAmount, ModelPricing, NanoUsd, Reservation, catalog_price,
+};
 pub use config::{BreakerPolicy, KvCacheType, LoopPolicy, RetryPolicy, RouterConfig, Timeouts};
 pub use failure::CircuitOpen;
 pub use fake::{Script, ScriptEvent, ScriptedBackend, ScriptedFailure, SeenRequest};
+pub use hybrid::{
+    Arm, ArmSnapshot, BanditPolicy, HybridPolicy, HybridRouter, HybridSnapshot, RouteReason,
+    Routed, Routing, Work,
+};
 pub use loop_guard::DecodeLoop;
+pub use providers::{ProviderConfig, ProviderPreset};
 pub use router::Router;
 pub use telemetry::{KvTelemetry, StopCause, TurnReport};
 pub use wire::Dialect;

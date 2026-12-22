@@ -10,6 +10,7 @@ use tokio::time::timeout;
 use crate::{
     endpoint::Endpoint,
     failure::{Failure, from_response},
+    providers::{Auth, Provider},
     retry,
     scrub::Scrubber,
     transport::{Body, HttpRequest, HttpResponse, Method, Transport},
@@ -24,6 +25,8 @@ const ERROR_TIME: Duration = Duration::from_secs(5);
 pub(crate) struct Connection {
     transport: Transport,
     root: String,
+    version: String,
+    pub provider: Provider,
     pub loopback: bool,
     pub scrubber: Arc<Scrubber>,
     pub context_tokens: u32,
@@ -50,6 +53,7 @@ impl Connection {
     pub fn new(
         endpoint: Endpoint,
         scrubber: Arc<Scrubber>,
+        provider: Provider,
         context_tokens: u32,
         connect: Duration,
         control: Duration,
@@ -67,6 +71,8 @@ impl Connection {
         }
         Ok(Self {
             root: endpoint.root.clone(),
+            version: endpoint.version.clone(),
+            provider,
             loopback: endpoint.is_loopback(),
             transport: Transport::new(endpoint, connect)
                 .map_err(|error| Failure::from(error).into_error(&scrubber))?,
@@ -84,14 +90,21 @@ impl Connection {
         body: Bytes,
     ) -> HttpRequest {
         if let Some(key) = &self.scrubber.key {
-            headers.push(("Authorization", format!("Bearer {}", key.expose())));
+            headers.push(match self.provider.auth {
+                Auth::Bearer => ("Authorization", format!("Bearer {}", key.expose())),
+                Auth::Header(name) => (name, key.expose().to_owned()),
+            });
         }
+        headers.extend(self.provider.headers.iter().cloned());
         if !body.is_empty() {
             headers.push(("Content-Type", "application/json".to_owned()));
         }
         HttpRequest {
             method,
-            path: format!("{}{path}", self.root),
+            path: match path.strip_prefix("/v1/") {
+                Some(rest) => format!("{}/{}/{rest}", self.root, self.version),
+                None => format!("{}{path}", self.root),
+            },
             headers,
             body,
         }
