@@ -2,7 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Draft for Phase 3 review |
+| Status | Reconciled in the Phase 3 review (`07-SPEC-REVIEW.md`) |
 | Owns | Workspace topology, crate dependency graph, concurrency and memory model, durable execution, sidecar protocol, cluster modes, Decision Program execution |
 | Implements | FR-033 to FR-050, FR-076, FR-079 to FR-090; NFR-001 to NFR-005, NFR-011, NFR-025 to NFR-030, NFR-032, NFR-033, NFR-035, NFR-038 (architecture part) |
 | Depends on | `01-PRD-FR-NFR.md` for scope and thresholds |
@@ -27,7 +27,7 @@ Findings that changed the design:
 | :--- | :--- | :--- |
 | A-1 | **[measured]** A first harness kept a full prompt per busy slot and decompressed messages into 1 MiB buffers. It peaked at 49 to 62 MB with 500 to 1,000 agents, which breaks NFR-001. With at most 8 prompts in memory and exact-size buffers, 1,000 agents peaked at 15.5 to 16.6 MB | ARC-20, ARC-21 |
 | A-2 | **[measured]** `fsync` took 5.4 ms at the median on the busy machine. A sync per step cannot meet a 5 ms p99 (NFR-011) | ARC-31: two durability classes. Process death never loses a commit; power loss is covered at the points where it matters |
-| A-3 | **[source]** `monty` says that an abort inside it ends the host process, and that `max_memory` is ignored unless its own allocator is installed | Agent-written transforms run in a worker process of the same binary (D-6, `04` SBX-01) |
+| A-3 | **[source]** `monty` says that an abort inside it ends the host process, and that `max_memory` is ignored unless its own allocator is installed | All `monty` code runs in supervised worker processes of the same binary (D-6, `04` SBX-01) |
 | A-4 | **[source]** DataFusion 56.0.0 requires `sqlparser` 0.63 and Arrow 60 | Both are pinned to DataFusion's versions. One SQL parser in the workspace |
 | A-5 | **[measured]** `serde_json` in its default mode reads some floats back one bit off, which changes hashes | `float_roundtrip` is mandatory (NFR-022, NFR-029) |
 | A-6 | **[measured]** A 7,000-token rollout batch is 48.4 KB on the wire | Confirms the 50 KB uplink figure for Mode A |
@@ -91,15 +91,15 @@ workers/                       # optional; started on first use through `uv`
 | Crate | Layer | Requirements | Implements (traits from `03`) |
 | :--- | :--- | :--- | :--- |
 | `types` | 0 | NFR-040 | Defines them |
-| `redact` | 1 | FR-030 | `Redactor`, `RedactionStream` |
+| `redact` | 1 | FR-027 to FR-030 | `Redactor`, `RedactionStream` |
 | `sql-vault` | 1 | FR-017 to FR-025 | `SealPolicy`, `SealedSql`, `MemoCache`; defines `SealedVault` |
-| `sandbox` | 1 | FR-031, FR-032 | `SandboxExecutor` (two) |
+| `sandbox` | 1 | FR-031, FR-032 | `SandboxExecutor` (`WorkerSandbox`, the only one) |
 | `verifier` | 1 | FR-051 to FR-060 | `Verifier`, `Analytics` |
 | `probe` | 1 | FR-001 to FR-006 | `HardwareProbe`, `TierPlanner` |
 | `specialize` | 1 | FR-061 to FR-078 | `TrainerBackend`, `RolloutPool` (local) |
 | `cluster` | 1 | FR-079 to FR-084 | `RolloutPool` (LAN) |
 | `tui` | 1 | FR-093 | None |
-| `data-fabric` | 2 | FR-007 to FR-016, FR-026 to FR-029 | `DataSource`, `SealedVault`, `SidecarHost` |
+| `data-fabric` | 2 | FR-007 to FR-016, FR-026 | `DataSource`, `SealedVault`, `SidecarHost` |
 | `inference` | 2 | FR-033 to FR-039 | `InferenceBackend` (router, fake, replay) |
 | `swarm` | 2 | FR-040 to FR-050, FR-085 to FR-090 | `RunStore`, `VaultLedger`, `MemoStore`, `PredictionLedger`, `ProjectStore`, `VaultGate` |
 | `cli` | 3 | FR-091, FR-092, FR-094 to FR-096 | `Clock`; composition root |
@@ -162,7 +162,7 @@ Exact edges, excluding `cli`, which depends on all twelve:
 | Process | Count | Started | Can reach |
 | :--- | :--- | :--- | :--- |
 | `localrsi` | 1 | By the user | Everything below, as described |
-| `localrsi __sandbox-worker` | 0 to 2 | First agent-written transform | Its stdin, stdout and stderr only |
+| `localrsi __sandbox-worker` | 0 to 2 | First transform, whether from an agent, a compiled program or the Vault Gate | Its stdin, stdout and stderr only |
 | Python worker | 0 or 1 | First training or tabular job | Its socket, its run directory, the GPU |
 | Model server | User-managed | By the user | Prompts it is sent |
 | Rollout worker (`localrsi cluster join`) | 0 to n | On other machines | Prompts and adapters |
@@ -187,7 +187,7 @@ Work is separated into lanes so that one kind of load cannot starve another:
 | CPU | Statistics, sealing above 8 KiB, redaction of blobs, `zstd` | Semaphore, `max(1, performance cores - 2)` | Leaves cores for the model server |
 | Solver | HiGHS | 1 | Large, single-threaded for determinism (OPT-04) |
 | Query | DataFusion, Postgres | 4 concurrent queries | 512 MiB memory pool per DataFusion query (SQL-54) |
-| Sandbox | `monty` workers | 2 processes | Killed on deadline without touching the host |
+| Sandbox | All `monty` code, in workers | 2 processes | Killed on a CPU, wall-time or memory limit, then replaced, without touching the host |
 
 SQL sealing of a typical query takes tens of microseconds, so it runs inline. Above 8 KiB it goes to the CPU lane.
 
@@ -263,7 +263,7 @@ The harness runs the real `localrsi-types` structs, the real `state.db` schema, 
 
 - **Slope:** from the worst reading, (16.6 - 11.6) MB / 900 agents = **5.6 KB per agent**, against a limit of 50 KB (NFR-002). The agent future itself is 696 bytes.
 - **Cross-check:** the machine was swapping, which can lower RSS. The macOS physical footprint, which includes compressed pages, was 15.8 MB in one run at 1,000 agents.
-- **Not measured: the full binary.** The harness does not link DataFusion, `tonic`, HiGHS or `monty`. Their code pages and static data add to the baseline. The budget leaves 11.2 MB for that. `SYS-1` MUST report the 0-agent baseline of the real binary first, because it is the largest unknown.
+- **Not measured: the full binary.** The harness does not link DataFusion, `tonic`, HiGHS or `monty`. Their code pages and static data add to the baseline. The budget leaves 11.2 MB for that. It is the largest unknown, so the Phase 3B gate measures it on a scaffold with every dependency linked, before Wave 1 (ARC-28). `SYS-1` reports it again for each release.
 - **What it does not show:** the real scheduler, router and TUI are not written yet, and runs lasted under a minute. NFR-001 and NFR-003 are settled only by `SYS-1` and `SYS-8` in `06`.
 - **Latency was not established.** Step overhead was 8 to 74 ms at the median on a machine whose bare `fsync` took 5.4 ms. NFR-011 needs a quiet machine.
 
@@ -298,6 +298,7 @@ NFR-035 (35 MB target, 40 MB limit) and NFR-005 (30 ms p95) were **not measured*
 | :--- | :--- |
 | ARC-26 | `--version` and `--help` return before the runtime, a database or a library is initialized. Every heavy library starts on first use |
 | ARC-27 | DataFusion, `sqlx`, `reqwest` and `object_store` are built without default features (`03`, section 3). The scaffold commit adds a CI job that fails above 40 MB, before any feature work depends on the present set |
+| ARC-28 | **Phase 3B gate.** The scaffold links the real `datafusion`, `highs`, `monty`, `tonic` and `sqlx`, and calls each once so the linker cannot drop it. It MUST show, on R-MAC and R-LINUX: stripped size at most 40 MB (target 35), cold start p95 under 30 ms, 0-agent RSS, and peak RSS under 50 MB with 1,000 fake agents. Wave 1 does not start until all pass or `07-SPEC-REVIEW.md` records a changed budget (section 7) |
 
 ---
 
@@ -308,7 +309,7 @@ NFR-035 (35 MB target, 40 MB limit) and NFR-005 (30 ms p95) were **not measured*
 ```text
 .localrsi/                         0700
   project.db                       programs, prediction ledger, adapters, paired nodes
-  vault-ledger.db                  M per Vault. Append-only. Never deleted by any command
+  vault-ledger.db                  M and looks per Vault. Append-only. Never deleted by any command
   memo.db                          disposable
   adapters/<hash>/                 LoRA safetensors
   cluster/                         CA and node certificates
@@ -317,6 +318,7 @@ NFR-035 (35 MB target, 40 MB limit) and NFR-005 (30 ms p95) were **not measured*
     lock                           held while a process writes this run
     partitions/{discovery,vault}/  file sources and snapshots
     receipt.json  report.md  transcripts.jsonl     written in phase Report
+    artifacts/                     exported models, model cards, checkpoints
 ```
 
 Files are `0600` (NFR-018). One database per run keeps a run movable and deletable, and keeps two runs from sharing a write lock. `transcripts.jsonl` is exported from `blobs` and is enough for `--replay` on another machine.
@@ -422,12 +424,14 @@ commit_step  blobs + outcome + settle budget + agent + events  ─┘ one transa
 The order is what makes the count honest:
 
 ```text
-1  freeze       state.db        barrier. One freeze per run, immutable
-2  charge       vault-ledger.db synced, before any read. Returns M_prior
+1  freeze       state.db        barrier. One freeze per run, immutable. Includes the Discovery screen
+2  charge       vault-ledger.db synced, before any read. Returns M_prior and the number of earlier looks
 3  evaluate     SealedVault::evaluate consumes the handle
-4  certify      vault falsifiers ► correction over M_run + M_prior ► direction and effect
+4  certify      vault falsifiers ► direction and minimum effect ► correction with D_k at level α_k
 5  store        certificates and summary, barrier
 ```
+
+`05`, section 5, defines the screen, `D_k` and `α_k`. A finalist that fails a falsifier, the direction or the minimum effect enters the correction with `p = 1` (MT-09). With no finalists, step 2 records `M_run`, step 3 is skipped, the Vault stays closed and no look is used.
 
 | Crash after | On resume |
 | :--- | :--- |
@@ -627,6 +631,8 @@ NFR-032 asks for 3.4 on four Macs, which requires `τ ≤ 0.417`. If training is
 
 ### 8.2 Mode B
 
+Started with `train --cluster jaccl`. It needs Thunderbolt 5 on every Mac, for example M4 Max or M3 Ultra. A 192 GB M2 Ultra has Thunderbolt 4 and uses Mode A.
+
 `mlx.distributed` runs one Python process per Mac. Each holds the full frozen base and the same adapter. Each computes gradients on its share of the batch, and `all_sum` adds the LoRA gradients once per step.
 
 ```text
@@ -641,7 +647,7 @@ Only gradients cross the link: `4 bytes × P`, or 61 MB per step for Qwen3-8B at
 | :--- | :--- |
 | ARC-65 | `cluster jaccl plan` MUST verify, and name each failure: macOS 26.2 or later; Thunderbolt 5 on every node; a cable between **every pair** (JACCL needs a full mesh); equal MLX versions; RDMA devices in `ibv_devices` on each node (TR-46) |
 | ARC-66 | The user enables RDMA by hand (TR-47). `localrsi` checks and explains, and never changes the setting |
-| ARC-67 | `cluster jaccl launch` writes the hostfile and runs `mlx.launch --backend jaccl --hostfile <file>` with an argument list, never through a shell |
+| ARC-67 | `train --cluster jaccl` (Mode B) and `cluster jaccl launch` (Mode C) run the same checks as `plan`, exit 5 if one fails, then write the hostfile and run `mlx.launch --backend jaccl --hostfile <file>` with an argument list, never through a shell |
 | ARC-68 | `MLX_METAL_FAST_SYNCH` stays unset. MLX documents possible deadlocks |
 | ARC-69 | All ranks compare a hash of the adapter every 50 steps (TR-48). A difference stops the job |
 | ARC-70 | Rank 0 is the ordinary `rlvr-mlx` worker and talks to the core. Other ranks have no socket and no data access. If any rank dies, all stop, and the job resumes from the last checkpoint, on fewer Macs if the user chooses |
@@ -655,11 +661,11 @@ Hostfile, one entry per Mac. `rdma[j]` is this Mac's device facing Mac `j`:
 ]
 ```
 
-Without Thunderbolt 5, the same job runs with `--backend ring` over any network. It is slower than Mode A in most cases and is offered only on request.
+MLX can also run this job with `--backend ring` over any network. That would usually be slower than Mode A, so v0.1 has no command for it. Without Thunderbolt 5, use Mode A.
 
 ### 8.3 Mode C
 
-A model too large for one Mac is sharded with exo, or with `mlx_lm` under JACCL. Both expose an OpenAI-compatible endpoint, so to `localrsi` the cluster is one `InferenceBackend` with kind `ClusterShard`. No other code changes.
+Started with `cluster jaccl launch`, or outside `localrsi` with exo. A model too large for one Mac is sharded with exo, or with `mlx_lm` under JACCL. Both expose an OpenAI-compatible endpoint, so to `localrsi` the cluster is one `InferenceBackend` with kind `ClusterShard`. No other code changes.
 
 ```text
 teacher (sharded) ─► trajectories ─► the same verifiers and reward ─► keep verified ones
@@ -687,7 +693,7 @@ A program is typed data. It has no expression language and no node that can call
 | Node | Input → output | Executed by |
 | :--- | :--- | :--- |
 | `sql` | → table | `DataSource` with scope `Production`; the guard runs again (FR-086) |
-| `transform` | table → table | `monty`, in process: the code has passed a worker first (SBX-02) |
+| `transform` | table → table | `monty`, in a sandbox worker process like all other `monty` code (SBX-01) |
 | `stat` | table → record | `Verifier::test` |
 | `linear` | one-row table → record | Dot product |
 | `rule` | record → `fired` | Conjunction of typed comparisons |
@@ -786,7 +792,7 @@ Changing, deleting or inserting an old record breaks the chain, and `verify_chai
 | `degraded` | Coverage below `min_coverage`, or a drift guard fired |
 | `schema_drift` | An input is missing or changed type. The program does not run |
 
-A degraded program still runs and says so. Certifying it again is a new `discover` run, and M accumulates in the ledger as for any other run.
+A degraded program still runs and says so. Certifying it again is a new `discover` run. If the Vault overlaps the earlier one, M accumulates and the run is a further look, with a smaller `α_k` and the full `M` as denominator (`05`, MT-13 and MT-14).
 
 ---
 
@@ -803,7 +809,7 @@ A degraded program still runs and says so. Certifying it again is a new `discove
 | Rollout node | No | No | No | Local server | Its own key |
 | `data-fabric` | Creates all | Creates | Creates | No | Connection string |
 
-`InnerHoldoutHandle` is a different type from `DiscoveryHandle`, and each constructor refuses the other's scope. For the isolation level of each source type, see `04` section 3.7: files and snapshots are physically separate, while live Postgres relies on the rewriter unless the operator supplies a restricted role. The level is in every certificate.
+`InnerHoldoutHandle` is a different type from `DiscoveryHandle`, and each constructor refuses the other's scope. For the isolation level of each source type, see `04` section 3.7. Files and snapshots are `physical`. Live Postgres is `rewriter` (guard subqueries with an `OFFSET 0` fence, and sanitized errors). A middle level, `database_role`, is reserved and not produced in v0.1. The CLI recommends `--snapshot` for live Postgres. The level is in every report and certificate.
 
 ---
 
@@ -848,23 +854,25 @@ Every run ends with a `RunReceipt` that contains configuration, seed, dataset fi
 
 ---
 
-## 13. Items for `07-SPEC-REVIEW.md`
+## 13. Review items and their outcome
 
-| # | Item | Position taken here | Needs a decision on |
-| :--- | :--- | :--- | :--- |
-| R-1 | `CLAUDE.md` calls `localrsi-sandbox` an *in-process* sandbox | Agent-written code runs in a worker process of the same binary. In-process is kept for certified programs | Changing the crate-map wording |
-| R-2 | Invariant 4 says no agent holds a connection *capable* of reading the Vault. On live Postgres the pool inside `data-fabric` is capable | Agents hold no connection at all. The level (`physical`, `database_role`, `rewriter`) is in each certificate, and `min_isolation` can require more | Whether live Postgres should default to `--snapshot` |
-| R-3 | `01` describes Tier 4B as inference only, while `05` (TR-48) and the project brief ask for data-parallel LoRA training over JACCL | Specified as Mode B. Training a *sharded* model stays excluded | Aligning `01` |
-| R-4 | `01` shows a rule as a text expression (`when: ...`) | Rules are typed comparisons. A text expression would need a parser and a security review of its own | Updating the sample in `01` |
-| R-5 | `04` section 3.7 makes the Vault's method `pub(crate)`, but the handle and the gate are in different crates | `SealedVault` is a public trait in `localrsi-sql-vault`. The dependency graph limits who can name it (ARC-03), and one-time use is enforced by `self: Box<Self>` | Accepting this form of VLT-31 |
-| R-6 | `04` NET-03 names `tokio-postgres`. NET-09 wants the password cleared on drop | `sqlx` 0.9.1 supports the same `host` plus `hostaddr` pinning and serves as the only SQL client in the workspace. It keeps the password for pool refills, so clearing covers only our own copy | Rewording both rules |
-| R-7 | `04` SBX-13 allows only Discovery data in the sandbox, but a claim with a transform must run on Vault rows in the gate | The gate runs the frozen code in a worker process, and output goes only to the verifier | Adding the exception to SBX-13 |
-| R-8 | Finding codes such as `F-0007` | Assigned at the freeze, because registration order depends on timing and would break replay | Confirming that codes may appear only from phase Freeze on |
-| R-9 | NFR-011 (5 ms p99) was not reachable on a busy machine with a sync per step | Ordinary commits are not synced; barriers are. Loss is limited to power failure | Accepting ARC-31, then measuring with `SYS-7` |
-| R-10 | HiGHS compiles from C++ source and needs CMake, a C++ compiler and libclang | Accepted for source builds. Release binaries and Homebrew need none of them | Whether `cargo install` in NFR-036 may have prerequisites |
-| R-11 | The crate map in `CLAUDE.md` lacks `watch` and `tui` | Both are commands of `localrsi-cli` | Updating the map |
-| R-12 | `rustls` 0.23.49 marks its `ring` provider as deprecated, because `ring` has no post-quantum key exchange | `ring` everywhere: smaller, and no second C library. One documented `#[expect(deprecated)]` in `cli` | Whether to move to `aws-lc-rs`. It would change features of `sqlx`, `reqwest`, `tonic`, `rcgen` and `object_store` together, and add to binary size |
-| R-13 | The memory and size of the real binary with every dependency linked are unknown (sections 5.2, 5.5) | The budget reserves 11.2 MB for the extra baseline, and libraries start on first use | Whether the scaffold commit must pass a 0-agent RSS and a binary size check before feature work starts. Recommended |
+Decided in the Phase 3 review. `07-SPEC-REVIEW.md`, section 2, lists every file each decision touched.
+
+| # | Item | Outcome |
+| :--- | :--- | :--- |
+| R-1 | `CLAUDE.md` called `localrsi-sandbox` an *in-process* sandbox | All `monty` code runs in worker processes of the same binary, certified programs and the gate included. There is no in-process executor. The crate map says so |
+| R-2 | Invariant 4 says no agent holds a connection *capable* of reading the Vault. On live Postgres the pool inside `data-fabric` is capable | Agents hold no connection at all. `--snapshot` is recommended for every live Postgres source and stays a flag. Direct access stays supported with the `OFFSET 0` fence. The level (`physical`, `database_role`, `rewriter`) is in each report and certificate, and `--min-isolation` can require more |
+| R-3 | `01` described Tier 4B as inference only | Mode B, data-parallel LoRA over JACCL, is in scope for Thunderbolt 5 Macs. Training a *sharded* model stays excluded. `01` is aligned |
+| R-4 | `01` showed a rule as a text expression (`when: ...`) | Rules are typed comparisons. The sample in `01` is replaced |
+| R-5 | `04` section 3.7 made the Vault's method `pub(crate)`, but the handle and the gate are in different crates | Accepted: `SealedVault` is a public trait in `localrsi-sql-vault`. The dependency graph limits who can name it (ARC-03), and one-time use is enforced by `self: Box<Self>`. VLT-31 says so |
+| R-6 | `04` named `tokio-postgres`, and NET-09 wanted the password cleared on drop | `sqlx` 0.9.1 is the only SQL client. It keeps the password for pool refills, so clearing covers only our own copy. Both rules are reworded |
+| R-7 | `04` SBX-13 allowed only Discovery data in the sandbox | Exception added: the gate runs the frozen code on Vault rows in a worker process, and output goes only to the verifier |
+| R-8 | Finding codes such as `F-0007` | Confirmed: assigned at the freeze, because registration order depends on timing and would break replay. Earlier phases show hypothesis IDs |
+| R-9 | NFR-011 (5 ms p99) was not reachable on a busy machine with a sync per step | ARC-31 accepted: ordinary commits are not synced, barriers are. `SYS-7` still has to confirm the 5 ms on a quiet machine |
+| R-10 | HiGHS compiles from C++ source | Accepted for source builds. NFR-036 lists the prerequisites of `cargo install`. Release binaries and Homebrew need none |
+| R-11 | The crate map in `CLAUDE.md` lacked `watch` and `tui` | Added |
+| R-12 | `rustls` 0.23.49 marks its `ring` provider as deprecated, because `ring` has no post-quantum key exchange | Keep `ring` in v0.1, with one documented `#[expect(deprecated)]` in `cli`. Revisit after v0.1: `aws-lc-rs` would change features of `sqlx`, `reqwest`, `tonic`, `rcgen` and `object_store` together, and add to binary size |
+| R-13 | The memory and size of the real binary with every dependency linked are unknown (sections 5.2, 5.5) | The Phase 3B gate measures both before Wave 1 (ARC-28) |
 
 ---
 

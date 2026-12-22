@@ -3,7 +3,7 @@
 | Field | Value |
 | :--- | :--- |
 | Product | `localrsi` v0.1.0 |
-| Status | Phase 2 baseline, input to the Phase 3 contract freeze |
+| Status | Reconciled in the Phase 3 review (`07-SPEC-REVIEW.md`) |
 | Owns | Product scope, CLI surface, capability matrix, every `FR-*` and `NFR-*` ID, numeric acceptance thresholds |
 | Defers to | `02` crate DAG, `03` trait signatures and wire schemas, `04` vault algorithms and threat model, `05` reward math and training hyperparameters, `06` benchmark protocols |
 | External facts checked | 2026-12-22, sources in section 9 |
@@ -24,12 +24,14 @@
 | :--- | :--- |
 | Discovery partition | The ~60% of data agents may query |
 | Sealed Vault | The ~40% of data that only the Vault Gate may read |
+| Inner holdout | A quarter of the Discovery partition, set aside during training to compute `r_vault`. Never part of the Sealed Vault |
+| Look | One opening of a Sealed Vault. The k-th look has error budget `α/2^k` (`05`, section 5) |
 | Scout | LLM agent that proposes and tests hypotheses on the Discovery partition |
 | Skeptic | LLM agent that tries to refute a Scout finding, also on the Discovery partition |
 | Vault Gate | Deterministic, zero-LLM code path that evaluates frozen finalists on the Sealed Vault |
 | Trajectory | One Scout or Skeptic state machine from start to terminal state |
 | Slot | One concurrently decoding sequence on an inference backend. 1,000 trajectories multiplex over far fewer slots |
-| M | Number of distinct hypotheses tested, used as the multiple-testing denominator |
+| M | Number of distinct hypotheses tested against one Vault, over all runs. It sets the Discovery screen and, after the first look, the multiple-testing denominator |
 | Receipt | Structured JSON record that ties an output to its inputs, code, seed and data by hash |
 | R-MAC | Reference Mac: Apple M3 Pro, 18 GB unified memory |
 | R-LINUX | Reference Linux host: x86_64, 8 or more physical cores, one 24 GB NVIDIA GPU |
@@ -86,7 +88,7 @@ One Rust binary that a data scientist runs on hardware they own. It explores a r
 | Needs labels or an evaluator | Labels | Evaluator | A question per answer | A question per answer | Dataset, goal and metric | Neither for `discover`; labels for `specialize` |
 | Search | Single optimization pass | MAP-Elites with islands | None | None | Solution tree | MAP-Elites with islands and a Skeptic pool |
 | Holdout discipline | Group-disjoint 80/10/10 splits, metric claims audited against execution receipts | User's responsibility | Not applicable | Not applicable | Validation metric from generated code | 60/40 Sealed Vault enforced below the agent layer |
-| Multiple-testing control | Not documented | Not documented | Not applicable | Not applicable | Not documented | BH with M counted across the whole swarm and prior runs on the same Vault |
+| Multiple-testing control | Not documented | Not documented | Not applicable | Not applicable | Not documented | Two-stage BH, with M counted across the whole swarm and prior runs on the same Vault |
 | Model improvement | SFT, prompt optimization, traditional ML baselines | None | None | None | None | GEPA, RFT/DPO, GRPO, self-play |
 | Runs locally | Experiments used Vertex AI and Gemini; local operation not documented | Yes, with any OpenAI-compatible model | Self-hostable | Yes | Yes, with a model provider | Local by default, no egress |
 | Availability | Early-access research preview; no software license found | Apache-2.0 | Apache-2.0 core | MIT, except `ee/` | MIT | Apache-2.0 |
@@ -129,9 +131,9 @@ One Rust binary that a data scientist runs on hardware they own. It explores a r
 | `cluster` | Coordinate several machines | Yes | Yes |
 | `tui` | Live view of a run | No | No |
 | `serve` | Local HTTP API | Only for completions | No |
-| `bench` | Run `B1` to `B5` | Depends on suite | Depends on suite |
+| `bench` | Run `B1` to `B5` and evaluate the release gate | Depends on suite | Depends on suite |
 
-`watch` and `tui` are subcommands of the same binary. They are absent from the `localrsi-cli` line in the `CLAUDE.md` crate map, which should be updated at contract freeze.
+These ten commands, their flags below and the exit codes in section 2.2 are the whole command line. `03`, section 5.12, has the same surface in `clap`. A command, flag or code missing from either one is a defect.
 
 ### 2.2 Conventions shared by every command
 
@@ -149,27 +151,38 @@ One Rust binary that a data scientist runs on hardware they own. It explores a r
 
 | Code | Meaning |
 | :--- | :--- |
-| 0 | Completed. Zero certified findings is a valid, successful result |
+| 0 | Completed. Zero certified findings, "baseline kept" and "no promotion" are valid, successful results |
 | 1 | Runtime failure |
 | 2 | Usage or configuration error |
-| 3 | Policy refusal: SQL, Vault, egress or license |
-| 4 | Data audit blocked the run |
-| 5 | Resource preflight refused the run |
+| 3 | Policy refusal: SQL, Vault, isolation level, egress or license |
+| 4 | Data audit blocked the run, or there is too little data |
+| 5 | Resource preflight refused the run: memory, host class, RDMA |
 | 6 | No usable inference backend |
+| 7 | `bench`: at least one gate failed |
+| 8 | `bench`: nothing failed, but a result is void or missing |
 | 10 | `watch` alert fired |
+
+Code 9 is unused.
 
 **Run directory**
 
 ```text
 .localrsi/
-  vault-ledger.db          # hypotheses charged against each Vault fingerprint
+  project.db               # programs, prediction ledger, adapters, paired nodes
+  vault-ledger.db          # hypotheses and looks charged against each Vault. No command deletes it
+  memo.db                  # disposable query cache
+  adapters/  cluster/      # LoRA files; certificates
   runs/<run_id>/
     state.db               # SQLite WAL, resumable
+    lock                   # held while a process writes this run
+    partitions/            # discovery/ and vault/, for files and --snapshot
     receipt.json           # hashes, seed, M, verdicts
     report.md              # certified and rejected findings
     transcripts.jsonl      # redacted model input and output, used by replay
-    artifacts/
+    artifacts/             # exported models, model cards, checkpoints
 ```
+
+`02`, section 6.1, owns this layout.
 
 Sample outputs below illustrate format only. They are not measured results.
 
@@ -204,7 +217,8 @@ Cluster     Async LAN supported. RDMA unavailable: needs Thunderbolt 5
 **Goal.** Start an unlabeled run on a live database in the evening and read certified findings in the morning.
 
 ```bash
-localrsi discover postgres://analyst@db/sales --trajectories 500 --seed 7
+localrsi discover postgres://analyst@db/sales --snapshot --trajectories 500 --seed 7   # recommended
+localrsi discover postgres://analyst@db/sales --trajectories 500 --seed 7              # direct, fenced
 localrsi discover ./warehouse/                      # directory of Parquet, CSV or JSONL
 localrsi discover ./analytics.duckdb
 localrsi discover --resume <run_id>
@@ -214,12 +228,22 @@ localrsi discover --replay <run_id>                 # no model calls
 | Flag | Default | Meaning |
 | :--- | :--- | :--- |
 | `--trajectories <n>` | `200` | 1 to 1,000 |
+| `--model <key>` | From `probe` | Swarm model |
 | `--split temporal\|entity\|auto` | `auto` | Vault split policy |
-| `--snapshot` | off for Postgres, always on for files | Materialize physically separate partitions |
+| `--snapshot` | off for Postgres, always on for files | Materialize physically separate partitions. **Recommended for every live Postgres source** |
+| `--min-isolation physical\|database-role\|rewriter` | `rewriter` | Exit 3 if the source cannot reach this level |
+| `--accept-split` | off | Accept a Discovery share outside 55% to 65% (FR-020) |
+| `--accept-writable-role` | off | Accept a role with write privileges (FR-026) |
+| `--ca-cert <file>` | none | Private certificate authority. Verification cannot be turned off |
 | `--ontology <file>` | inferred | Reviewed ontology |
 | `--focus <text>` | none | Optional area of interest |
 | `--max-hours <h>` | `8` | Wall-clock budget |
-| `--fdr <q>` | `0.05` | Target false discovery rate |
+| `--fdr <q>` | `0.05` | Error budget of this Vault over all its uses |
+| `--fdr-method bh\|by` | `bh` | `by` allows any dependence between findings |
+| `--fwer` | off | Holm correction instead of a false discovery rate |
+| `--max-finalists <n>` | `64` | Cap of the Discovery screen (`05`, section 5) |
+
+**Trust boundary on live Postgres.** With `--snapshot`, and always for files, agents query a copy that does not contain the Vault: isolation `physical`. Without it, one database holds both sides, and the separation is the query rewriter with its optimization fence and sanitized errors: isolation `rewriter`. Both are supported. A level between them, `database_role`, is reserved for a later version, so in v0.1 `--min-isolation database-role` is met only by `physical`. When a live Postgres run starts without `--snapshot`, the CLI prints this difference and recommends the flag. The level is printed in every report and recorded in every certificate.
 
 **Phases, in fixed order**
 
@@ -230,22 +254,23 @@ localrsi discover --replay <run_id>                 # no model calls
 | 3 | Ontology and profile | No | Nobody | Keys, entities, time columns, measures from Discovery data |
 | 4 | Scout swarm | Yes | Nobody | Candidate findings; every test increments M |
 | 5 | Skeptic pool and falsifiers | Yes | Nobody | Survivors |
-| 6 | Freeze finalists | No | Nobody | Hash-committed finalist list |
-| 7 | Vault Gate | **No** | Vault Gate only | BH-adjusted verdicts |
+| 6 | Screen and freeze finalists | No | Nobody | At most 64 finalists, chosen on Discovery and hash-committed |
+| 7 | Vault Gate | **No** | Vault Gate only | BH-adjusted verdicts for this look at the Vault |
 | 8 | Report | Optional prose | Nobody | `report.md`, `receipt.json` |
 
 After phase 6 no agent runs again in that run, so Vault results cannot steer the search.
 
 ```text
-Hypotheses tested    4,218   (M charged to this Vault: 4,218, prior runs: 0)
+Vault isolation     physical   (snapshot)
+Hypotheses tested    4,218     (M charged to this Vault: 4,218, prior runs: 0)
 Candidates              31
-Rejected by falsifier    8   ETL outage 3, Simpson 2, leakage 3
-Finalists frozen        23
-Certified                9   BH q = 0.05
-Rejected by Vault       14
+Rejected by falsifier    8     ETL outage 3, Simpson 2, leakage 3
+Finalists frozen        23     Discovery screen: p <= 0.0152, at most 64
+Certified                9     look 1: BH at 0.025, denominator 64
+Rejected by Vault       14     with denominator 4,218: 7 certified (information only)
 ```
 
-**Done when** each certified finding shows effect size, interval, raw and adjusted p-value, both partitions' sample sizes, the SQL, and the falsifiers it passed. Rejected candidates and finalists appear with the reason.
+**Done when** each certified finding shows effect size, interval, raw and adjusted p-value, both partitions' sample sizes, the SQL, the falsifiers it passed, and the Vault isolation level. Rejected candidates and finalists appear with the reason.
 
 **Failure paths**
 
@@ -267,11 +292,13 @@ localrsi specialize tickets.parquet --target category --audit-only
 localrsi specialize tickets.parquet --target category --route auto|gepa|rft|grpo|tabular
 ```
 
+Other flags: `--task <type>` overrides the inferred task type, `--model <key>` chooses the base, `--yes` accepts the inferred setup, and `--accept-license` accepts non-commercial weight terms (FR-067).
+
 | Step | What happens | Gate |
 | :--- | :--- | :--- |
 | 1. Intake | Infer task type, candidate group keys, time column | User confirms, or `--yes` |
 | 2. Audit | Duplicates, group overlap, target leakage, post-outcome features, imbalance, sparse classes | Blocking issue exits 4 |
-| 3. Split | 60% development (subdivided into train and validation), 40% Sealed Vault, group-disjoint or temporal | Split hash recorded |
+| 3. Split | 60% development, 40% Sealed Vault, group-disjoint or temporal. Development splits into Fit 60%, Calibration 20% and Validation 20% (`05`, SP-04) | Split hash recorded |
 | 4. Metric | Selected from task type and imbalance. Accuracy is never the primary metric under imbalance | Recorded before any model runs |
 | 5. Baseline | Majority or seasonal naive, plus the untuned model | Required for step 7 |
 | 6. Route | Deterministic rules below | Reason printed |
@@ -299,8 +326,13 @@ The 200-example threshold is a v0.1 default stored in config. `B3` reports perfo
 ```bash
 localrsi train --from-runs <run_id>... --tier auto
 localrsi train --from-runs <run_id> --tier 2 --model qwen3-8b
+localrsi train --from-runs <run_id> --cluster          # Tier 4, Mode A (same as --cluster lan)
+localrsi train --from-runs <run_id> --cluster jaccl    # Tier 4, Mode B, Thunderbolt 5 only
 localrsi train --resume <train_id>
+localrsi train --rollback                              # reactivate the previous adapter (FR-077)
 ```
+
+`--tier` takes `auto`, `0`, `1`, `2` or `3`. `--from-base` lets Tier 2 start without a certified Tier 1 adapter.
 
 | Tier | Method | Changes weights | Training signal | Entry condition |
 | :--- | :--- | :--- | :--- | :--- |
@@ -313,7 +345,7 @@ localrsi train --resume <train_id>
 
 Tiers 0 to 3 are algorithms with rising memory cost. Tiers 4 and 5 are topologies that run Tiers 1 to 3 on more machines.
 
-**Reward isolation.** The composite reward contains a term named `r_vault`. If the Sealed Vault computed it, each gradient step would leak Vault information into the policy and invalidate every later certification. During training `r_vault` MUST come from an inner holdout carved from the Discovery partition, or from synthetic databases with planted truth (FR-074).
+**Reward isolation.** The composite reward contains a term named `r_vault`. If the Sealed Vault computed it, each gradient step would leak Vault information into the policy and invalidate every later certification. During training `r_vault` MUST come from an inner holdout carved from the Discovery partition, or from synthetic databases with planted truth (FR-074). Training therefore sees three partitions, `Discovery / InnerHoldout / SealedVault`: agents work on Discovery minus the inner holdout (45% of all rows under an entity split), the reward process reads the inner holdout (15%), and the Sealed Vault (40%) stays closed. `discover` keeps the plain 60/40 split.
 
 **Promotion.** An adapter becomes active only if it beats the current one on held-out tasks (FR-077). Otherwise the run ends with "no promotion", exit 0.
 
@@ -334,20 +366,25 @@ localrsi watch --ledger churn.localrsi.yaml        # calibration history
 ```yaml
 schema_version: 1
 finding: F-0007
-source_receipt: blake3:<hash>
-inputs:
-  - { table: orders, columns: [customer_id, event_ts, status], schema_hash: "blake3:<hash>" }
-nodes:
-  - { id: base,  kind: sql,       query: "SELECT ..." }
-  - { id: feat,  kind: transform, engine: monty, code_hash: "blake3:<hash>" }
-  - { id: test,  kind: stat,      method: two_proportion_z }
-  - { id: alert, kind: rule,      when: "effect < -0.02 and p_value < 0.01" }
-prediction:
-  target: churn_rate_7d
-  interval: { method: split_conformal, coverage: 0.80 }
+source_receipt: <hash>
+certificate: <hash>
+body:
+  inputs:
+    - table: { schema: null, name: orders }
+      columns: [ { name: churned, logical_type: { type: int } } ]
+  nodes:
+    - { id: groups, kind: sql, query: "SELECT ..." }
+    - { id: test, kind: stat, input: groups, shape: grouped_counts, test: { method: two_proportion_z }, direction: less }
+    - id: alert
+      kind: rule
+      input: test
+      all:
+        - { field: effect, op: lt, value: -0.02 }
+        - { field: p_value, op: lt, value: 0.01 }
+      action: escalate
 ```
 
-The normative schema lives in spec `03`.
+This is shortened. `02`, section 9.1, has a complete example, and the normative schema is `CompiledProgram` in `03`. Rules are typed comparisons. There is no expression language.
 
 `watch` executes the program, writes each prediction to an append-only ledger **before** the outcome is known, and scores it once the outcome arrives. If realized coverage leaves the tolerance band, the program is marked `degraded` and its alerts say so.
 
@@ -361,15 +398,19 @@ The normative schema lives in spec `03`.
 localrsi cluster init                         # coordinator, prints a one-time join code
 localrsi cluster join <host:port> --code <c>  # on each worker
 localrsi cluster status
-localrsi train --tier 2 --cluster             # async LAN
+localrsi train --from-runs <id> --tier 2 --cluster         # Mode A
 localrsi cluster jaccl plan                   # check cabling and RDMA, print the hostfile
-localrsi cluster jaccl launch --model <m>
+localrsi train --from-runs <id> --tier 1 --cluster jaccl   # Mode B
+localrsi cluster jaccl launch --model <m>     # Mode C
 ```
 
 | Mode | Use it for | Needs |
 | :--- | :--- | :--- |
 | 4A. Async LAN | Rollouts in parallel; the model fits on each machine | 2 or more machines, 1 GbE or better |
-| 4B. JACCL over Thunderbolt 5 | One model sharded across machines | Thunderbolt 5 on every node, macOS 26.2 or later, RDMA enabled by the user, a direct cable between every pair |
+| 4B. JACCL over Thunderbolt 5 | Data-parallel LoRA training with `mlx.distributed`. Every machine holds the whole model; LoRA gradients cross the link | Thunderbolt 5 on every node (for example M4 Max or M3 Ultra), macOS 26.2 or later, RDMA enabled by the user, a direct cable between every pair |
+| 4C. Sharded inference | A model that fits no single machine, as teacher or swarm model | As 4B, or exo |
+
+A 192 GB Mac Studio is an M2 Ultra with Thunderbolt 4. It has no RDMA over Thunderbolt and always uses Mode 4A.
 
 Rollout workers generate text. SQL tool calls are executed by the coordinator, so workers never hold database credentials or partition files.
 
@@ -381,7 +422,7 @@ Rollout workers generate text. SQL tool calls are executed by the coordinator, s
 
 **`tui`** attaches to a running or finished run: `localrsi tui [run_id]`. Views are swarm, archive (MAP-Elites grid), hypotheses with M, Skeptic verdicts, and resources. Detaching never affects the run.
 
-**`serve`** starts a local API on `127.0.0.1:7878`:
+**`serve`** starts a local API on `127.0.0.1:7878`. `--bind <addr>` changes the address. Every route except `/healthz` needs the bearer token printed at start, on loopback too (FR-094):
 
 | Route | Purpose |
 | :--- | :--- |
@@ -390,7 +431,27 @@ Rollout workers generate text. SQL tool calls are executed by the coordinator, s
 | `GET /api/runs`, `GET /api/runs/{id}/receipt` | Read-only run data |
 | `GET /healthz` | Liveness |
 
-**`bench`** runs `localrsi bench b1` to `b5`, `bench all`, or `bench systems` (the model-free subset of `B4`, used in CI). Each writes a receipt and exits non-zero if a launch bar is missed.
+**`bench`** has these subcommands. `06`, section 7, defines what each one does.
+
+| Subcommand | Purpose |
+| :--- | :--- |
+| `lock` | Fetch, verify and lock datasets and models |
+| `b1`, `b2`, `b3`, `b4`, `b5` | Run one suite and write a receipt |
+| `all` | Every suite this machine can run, in dependency order |
+| `systems` | The model-free part of `b4`, used in CI |
+| `verify <receipt>` | Recompute a receipt's metrics from its raw trials |
+| `gate --release <tag>` | Go or no-go over all receipts. Runs no benchmark |
+
+| Flag | Applies to | Meaning |
+| :--- | :--- | :--- |
+| `--profile gate\|dev\|smoke` | `b1` to `b5`, `all` | Default `dev`. Only `gate` receipts count for a release |
+| `--resume` | `b1` to `b5`, `all` | Continue an interrupted attempt |
+| `--estimate` | `b1` to `b5`, `all` | Print token, time, disk and dollar ceilings, then exit |
+| `--dataset <key>`, `--model <key>` | `b2` | One dataset; one model |
+| `--track a\|b` | `b3` | One track |
+| `--part a\|b`, `--nodes <file>` | `b5` | One part; the machines to use |
+
+Exit code 7 means a gate failed, and 8 means a result is void or missing.
 
 ### 2.10 First-run experience
 
@@ -516,7 +577,8 @@ Each cell lists the largest supported models. Tier 0 works wherever section 3.4 
 | Cluster | Mode | Capability |
 | :--- | :--- | :--- |
 | 2 to 4 Macs, any Apple Silicon, 1 GbE or better | 4A | One trainer plus rollout workers. Tier set by the trainer, rollout model by the smallest worker |
-| 2 to 4 Macs, all Thunderbolt 5, full mesh | 4B | Sharded inference for models that fit no single node |
+| 2 to 4 Macs, all Thunderbolt 5, full mesh | 4B | Synchronous data-parallel LoRA training. Each node holds the whole model |
+| Same as 4B, or any Macs with exo | 4C | Sharded inference for models that fit no single node |
 
 **Adapter size.** A rank-16 LoRA over the q, k, v and o projections in fp16:
 
@@ -531,7 +593,7 @@ To keep broadcast under 2% when sending Qwen3-8B adapters to three peers in sequ
 
 ### 3.7 Tier 5
 
-Tier 5 rents GPUs in the user's own account for Tiers 1 to 3. It requires `--allow-egress transcripts`, a spend cap, and a printed manifest of what will be sent. It never runs automatically.
+Tier 5 rents GPUs in the user's own account for Tiers 1 to 3. It requires `--allow-egress transcripts`, a spend cap (`max_spend` in `localrsi.toml`), and a printed manifest of what will be sent. It never runs automatically. It is P2 (FR-078) and has no command or `--tier` value yet; adding one is a contract change (`03`, section 1).
 
 ---
 
@@ -572,13 +634,13 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | FR-017 | Accept exactly one read-only statement, parsed by `sqlparser-rs` | P0 | Allows `SELECT`, `WITH ... SELECT`, `VALUES` and set operations. Rejects parse failures and multiple statements. No regular expression is applied to SQL |
 | FR-018 | Reject dangerous constructs anywhere in the tree | P0 | Rejects DDL, DML, data-modifying CTEs, `SELECT INTO`, row locks, `COPY`, `SET`, `CALL`, `DO`, `EXECUTE`, `TABLESAMPLE` and system catalogs. Functions use an **allowlist**, so an unknown function is rejected |
 | FR-019 | Withhold PII columns | P0 | Expands `SELECT *` to permitted columns. Rejects whole-row expressions on tables with withheld columns. Rejects withheld columns in any clause, including `WHERE`, `ORDER BY` and join conditions |
-| FR-020 | Create a deterministic 60/40 split before any LLM call | P0 | Temporal: `event_ts < cutoff` is Discovery; the upper bound is pinned at run start so new rows cannot enter. Entity: `hash(entity_id, seed) % 100 < 60` is Discovery. Actual shares are recorded. A share outside 55% to 65% is exit 4 unless `--accept-split` is given |
+| FR-020 | Create a deterministic 60/40 split before any LLM call | P0 | Temporal: `event_ts < cutoff` is Discovery, minus an embargo when labels look forward (`04`, section 3.3); the upper bound is pinned at run start so new rows cannot enter. Entity: `hash(entity_id, seed) % 100 < 60` is Discovery. Training divides Discovery again into Fit and an inner holdout; the Sealed Vault does not change. Actual shares are recorded. A share outside 55% to 65% is exit 4 unless `--accept-split` is given |
 | FR-021 | Classify every table for splitting and fail closed | P0 | Each table is `temporal`, `entity`, `inherits` (through a foreign key) or `static`. Under a temporal split, a table with mutable snapshot columns, such as a customer's current status, is not `static`, because it reveals the future. An unclassifiable table is hidden from agents until the user classifies it |
-| FR-022 | Wrap every base table reference in the Discovery predicate | P0 | Holds for CTEs, subqueries, self-joins, windows, unions, aliases and quoted identifiers. On Postgres the wrapper includes an optimization fence so user predicates cannot run on Vault rows first. Database error text is replaced by an error class, because a cast error can quote a Vault value |
+| FR-022 | Wrap every base table reference in the Discovery predicate | P0 | Holds for CTEs, subqueries, self-joins, windows, unions, aliases and quoted identifiers. On Postgres the wrapper MUST include an `OFFSET 0` optimization fence so user predicates cannot run on Vault rows first. Database error text MUST be replaced by an error class, because a cast error can quote a Vault value. The isolation level (`physical`, `database_role` or `rewriter`) is in every report and certificate, and the CLI recommends `--snapshot` for live Postgres |
 | FR-023 | Give agents a handle that cannot reach the Vault | P0 | Agents hold a `DiscoveryHandle` that accepts SQL text and returns rows. No API converts it into a connection, pool or `SessionContext`. Compile-fail tests prove it. For files and `--snapshot`, partitions are separate directories and the Discovery context registers only its own |
 | FR-024 | Bound each query | P0 | `LIMIT` is injected or lowered to `max_rows` (default 10,000). Timeout defaults to 30 s and cancels server-side. Result size is capped at 16 MiB |
 | FR-025 | Memoize results | P0 | Key is `blake3(canonical AST, dataset fingerprint, partition, policy version)`. Whitespace, case and alias differences hit the cache. LRU by exact bytes, default 512 MiB. Vault results are never cached |
-| FR-026 | Verify the session is read-only at connect time | P0 | Refuses superusers. Sets the session read-only and confirms the server reports it. A role with write privileges requires `--accept-writable-role`, which is recorded in the receipt |
+| FR-026 | Verify the session is read-only at connect time | P0 | Implemented in `localrsi-data-fabric`, which owns the connection. Refuses superusers. Sets the session read-only and confirms the server reports it. A role with write privileges requires `--accept-writable-role`, which is recorded in the receipt |
 
 ### 4.4 Redaction and sandbox (`localrsi-redact`, `localrsi-sandbox`)
 
@@ -588,8 +650,8 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | FR-028 | Redact streams | P0 | redact | Any chunking of an input, including one byte at a time, gives output identical to a single pass |
 | FR-029 | Redact nested JSON iteratively | P0 | redact | 100,000 levels of nesting do not overflow the stack. Output is valid JSON |
 | FR-030 | Apply redaction at every boundary | P0 | redact | Transcripts, logs, receipts, TUI, HTTP responses and model requests accept only a `Redacted<T>` type. Passing a raw string does not compile |
-| FR-031 | Run generated transforms with hard limits | P0 | sandbox | No filesystem, network, environment, clock or subprocess access. Defaults: 2 s CPU, 128 MiB, 16 MiB output. Exceeding a limit returns a typed error to the agent |
-| FR-032 | Contain sandbox crashes | P0 | sandbox | A corpus of crashing and resource-exhausting programs never terminates the host. If in-process execution cannot meet this, the crate re-executes the `localrsi` binary as a hidden worker subcommand behind the same trait. The `monty` version is pinned exactly |
+| FR-031 | Run generated transforms with hard limits | P0 | sandbox | No filesystem, network, environment, clock or subprocess access. Defaults: 2 s CPU, 5 s wall time, 128 MiB, 16 MiB output. Exceeding a limit returns a typed error to the agent |
+| FR-032 | Contain sandbox crashes | P0 | sandbox | All `monty` code, from agents and from compiled programs, runs in a supervised worker process: the `localrsi` binary re-executed with a hidden subcommand. It is never run in the host process. A dead worker is replaced, and code that kills two workers is blocked. A corpus of crashing and resource-exhausting programs never terminates the host. The `monty` version is pinned exactly |
 
 ### 4.5 Inference router (`localrsi-inference`)
 
@@ -614,8 +676,8 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | FR-044 | Register every hypothesis before testing it | P0 | M is the count of distinct canonical hypotheses, including those that failed or were abandoned after testing. Duplicates do not raise M. No API returns a p-value without a registration |
 | FR-045 | Bound each trajectory | P0 | Defaults: 24 steps, 40 tool calls, 32K context. Exhaustion ends as `budget_exhausted` and still counts its hypotheses |
 | FR-046 | Challenge candidates with independent Skeptics | P0 | Each candidate gets at least 2 Skeptics that see the claim and SQL but not the Scout's reasoning. A refutation counts only if a deterministic check confirms it |
-| FR-047 | Freeze finalists, then gate them on the Vault | P0 | The finalist list, tests and directions are hashed before the Vault opens. The gate path contains no inference client, enforced by crate dependencies. Each finalist is evaluated once. No agent runs after the gate |
-| FR-048 | Charge repeated runs against the same Vault | P0 | The ledger is keyed by Vault fingerprint and accumulates M across runs. A second run with M₂ uses M₁ + M₂. Reports say when the ledger was new or missing. Vault results are never placed in later prompts |
+| FR-047 | Freeze finalists, then gate them on the Vault | P0 | At most 64 finalists pass a screen that uses Discovery results only (`05`, MT-12). The screen, finalist list, tests and directions are hashed before the Vault opens. The gate path contains no inference client, enforced by crate dependencies. Each finalist is evaluated once. No agent runs after the gate |
+| FR-048 | Charge repeated runs against the same Vault | P0 | `vault-ledger.db` accumulates M and the number of looks across runs on the same or an overlapping Vault. A second run with M₂ uses the denominator M₁ + M₂, and look k uses the level `α/2^k`. A run with no finalists adds its M, leaves the Vault closed and uses no look. Reports say when the ledger was new or missing. Vault results are never placed in later prompts |
 | FR-049 | Write the report and receipt | P0 | Contents match the "Done when" text in section 2.4. If generated prose fails grounding, a template replaces it. The receipt validates against its schema |
 | FR-050 | Operate unattended | P1 | Stops at time, token or trajectory budget and still completes phases 5 to 8. Keeps macOS awake with `caffeinate`. Pauses when free disk falls below 2 GB |
 
@@ -623,14 +685,14 @@ Every requirement needs at least one automated test whose name contains its ID, 
 
 | ID | Requirement | Pri | Acceptance criteria |
 | :--- | :--- | :--- | :--- |
-| FR-051 | Provide the statistical test library | P0 | Welch t, two-proportion z, chi-square, Fisher exact, Mann-Whitney U, Spearman, and permutation tests. Matches SciPy reference values to 1e-9 relative error, or 1e-6 for p below 1e-100. Every test returns effect size and interval |
-| FR-052 | Apply Benjamini-Hochberg with denominator M | P0 | Finalists are ranked among M, with untested-on-Vault hypotheses treated as p = 1. Matches a reference implementation on 1,000 random cases. `--fdr-method by` selects Benjamini-Yekutieli |
+| FR-051 | Provide the statistical test library | P0 | Welch t, two-proportion z, chi-square, Fisher exact, Mann-Whitney U, Spearman, and permutation tests. Matches SciPy reference values to 1e-9 relative error, or 1e-6 for p below 1e-100. Fisher exact and the Mann-Whitney tail are our own log-space code; `statrs::stats_tests` is banned (`05`, ST-22). Small cells use exact tests: Fisher when an expected 2×2 count is below 5, exact Mann-Whitney without ties when the smaller group has at most 25 values. Every test returns effect size and interval |
+| FR-052 | Control false discoveries in two stages, calibrated to M | P0 | Discovery screen, then Benjamini-Hochberg on Vault p-values (`05`, section 5). The first look at a Vault divides by `min(M, 64)`, later looks by the full cumulative M. Falsifier, sign and effect failures set p = 1 before the correction. The report also shows the count under denominator M. Matches a reference implementation on 1,000 random cases. `--fdr-method by` and `--fwer` select Benjamini-Yekutieli and Holm |
 | FR-053 | Detect ETL and ingestion artifacts | P0 | Checks row-count cliffs, null spikes and duplicate-key surges in the finding's window. Catches every ETL trap in the `B1` development set |
 | FR-054 | Detect Simpson's paradox | P0 | Tests up to 20 candidate strata, ranked by association with both variables. A sign reversal in the weighted majority of strata rejects the finding |
 | FR-055 | Detect leakage and weak baselines | P0 | Rejects features timestamped after the target, and models that fail to beat the majority or seasonal-naive baseline out of sample |
 | FR-056 | Ground every number in a report | P0 | Integers, decimals, percentages, scientific notation, scaled currency and ratios each reconcile to a receipt value at the printed precision. One ungrounded number blocks the text |
 | FR-057 | Attribute metric changes to mix and rate | P1 | Components sum to the total change within 1e-9 relative error. Handles segments that appear or vanish |
-| FR-058 | Solve small MILPs exactly | P1 | Solutions are checked in exact arithmetic after rounding. An infeasible rounded solution is repaired or reported, never returned as valid. FFI is confined to `ffi.rs` |
+| FR-058 | Solve small MILPs exactly | P1 | Rows are scaled by powers of two. Solutions are checked in exact integer arithmetic after rounding. An infeasible rounded solution is repaired with cuts or reported, never returned as valid. Uses the safe `highs` crate; if FFI of our own is ever needed, it stays in `ffi.rs` |
 | FR-059 | Produce conformal intervals | P0 | Calibrated only on data unused for fitting. Refuses with fewer than 100 calibration points. The API requires a calibration set of a distinct type |
 | FR-060 | Compute the composite reward | P0 | Uses only `r_sql`, `r_tool`, `r_grounding`, `r_skeptic` and `r_vault`. Same transcript, same reward, bit for bit. Each component is logged. A non-finite component is an error |
 
@@ -643,7 +705,7 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | FR-063 | Split without entity or time overlap | P0 | Zero groups shared across train, validation and Vault. A repeated entity with no `--group` triggers a prompt, or exit 4 with `--yes`. Stratifies when every class has at least 10 rows per split |
 | FR-064 | Choose a metric suited to imbalance | P0 | If the minority class is under 20%, the primary metric is PR-AUC or macro-F1. The metric is fixed in the receipt before training |
 | FR-065 | Route by the section 2.5 table | P0 | A pure function with a test for each row. The chosen rule is printed. `--route` overrides and is recorded |
-| FR-066 | Keep the baseline unless the improvement is certain | P0 | Ships the new model only if the 95% paired bootstrap interval on the Vault excludes zero. Otherwise returns the baseline and says so. The Vault is evaluated once per run |
+| FR-066 | Keep the baseline unless the improvement is certain | P0 | Ships the new model only if the 95% paired bootstrap interval on the Vault excludes zero. Later looks at the same Vault use a wider interval (`05`, SP-12). Otherwise returns the baseline and says so. The Vault is evaluated once per run |
 | FR-067 | Train tabular models | P0 | LightGBM always runs. TabPFN defaults to the v2 weights, whose attribution clause is met in the model card. Weights for 2.5 and later carry non-commercial terms and require `--accept-license`, which is recorded |
 | FR-068 | Export the artifact and a model card | P0 | The card covers data hash, split, audit, metric, baseline, result with interval, limitations and base-model license. LoRA exports load in the backend that will serve them |
 
@@ -653,10 +715,10 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | :--- | :--- | :--- | :--- |
 | FR-069 | Preflight memory before training | P0 | Runs one full step at the largest batch and sequence length. Refuses with exit 5 if peak memory exceeds 80% of the ceiling, and suggests a fitting configuration |
 | FR-070 | Tier 0: GEPA | P0 | Runs with no Python. Keeps a Pareto set of prompts scored on validation tasks. Stops on budget or plateau. Output is a versioned prompt file |
-| FR-071 | Tier 1: RFT, then optional DPO | P0 | Trains only on trajectories that passed all verifiers. DPO pairs share a prompt. The DPO reference is the same base with the adapter off, so no second model is loaded |
-| FR-072 | Tier 2: online GRPO | P0 | Rewards come only from FR-060. Runs on MLX and CUDA workers. Stops if KL, reward variance or the invalid-action rate passes limits set in spec `05` |
+| FR-071 | Tier 1: RFT, then optional DPO | P0 | Trains only on trajectories that passed all verifiers. DPO pairs share a prompt. The DPO reference is the same base with the RFT adapter frozen (`05`, section 10.3). Its log-probabilities are computed once and cached, so no second model is loaded |
+| FR-072 | Tier 2: online GRPO | P0 | Rewards come only from FR-060. Runs on MLX and CUDA workers. The MLX worker has its own GRPO and Dr. GRPO loss and never delegates it to `mlx-tune` (`05`, TR-32). Stops if KL, reward variance or the invalid-action rate passes limits set in spec `05` |
 | FR-073 | Tier 3: Investigator vs Skeptic self-play | P0 | Two adapters share one frozen base with alternating updates. Skeptic reward needs a verifier-confirmed refutation, so blanket rejection earns nothing. Synthetic databases with known truth make up at least 20% of tasks |
-| FR-074 | Keep the Sealed Vault out of training | P0 | `r_vault` in training uses an inner holdout from Discovery or synthetic data. The reward crate path cannot name the Vault handle type. A full training run records zero Vault reads |
+| FR-074 | Keep the Sealed Vault out of training | P0 | `r_vault` in training uses `Partition::InnerHoldout` or synthetic data. The reward crate path cannot name the `SealedVault` type. A full training run records zero Vault reads |
 | FR-075 | Protect the host during training | P0 | Splits work so that Metal command buffers stay under 2 s. Pauses on critical memory pressure or thermal state. A worker crash is caught, and training resumes from the last checkpoint with a smaller batch |
 | FR-076 | Checkpoint and resume | P0 | Saves adapter, optimizer, RNG and data position at least every 10 minutes. Writes are atomic. Resume after `kill -9` loses at most one interval |
 | FR-077 | Promote adapters only on evidence | P0 | Compares with the active adapter on held-out tasks from databases absent from training. Requires a 95% paired interval above zero. Rollback is one command |
@@ -670,7 +732,7 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | FR-080 | Broadcast adapters | P0 | Transfers are `blake3`-verified and applied atomically. Rounds are sized to meet NFR-033 on the measured link |
 | FR-081 | Bound staleness | P0 | Every rollout carries its adapter version. Rollouts older than the limit (default 2 versions) are dropped and counted |
 | FR-082 | Tolerate node loss and return | P0 | A lost worker's tasks are reassigned within 30 s. A returning node syncs the current adapter first. Coordinator loss is recoverable from its checkpoint |
-| FR-083 | Launch JACCL jobs | P1 | `plan` validates Thunderbolt 5, macOS version, RDMA state and full mesh, and names each missing cable. `launch` writes the hostfile and runs `mlx.launch --backend jaccl`. Refuses with exit 5 if any check fails |
+| FR-083 | Launch JACCL jobs | P1 | `cluster jaccl plan` validates Thunderbolt 5, macOS version, RDMA state and full mesh, and names each missing cable. `train --cluster jaccl` (Mode B, data-parallel LoRA) and `cluster jaccl launch` (Mode C, sharded inference) run the same checks, write the hostfile and call `mlx.launch --backend jaccl`. All refuse with exit 5 if any check fails |
 | FR-084 | Keep data on the coordinator | P0 | Workers receive prompts and adapters only. A capture of worker traffic contains no connection string, partition file or Vault value |
 
 ### 4.11 Compile and watch (`localrsi-swarm`)
@@ -691,7 +753,7 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | FR-091 | Follow the section 2.2 conventions | P0 | cli | Every command supports `--json` and `--seed`. Each exit code has a test. Errors state the cause and the next action |
 | FR-092 | Load layered configuration | P0 | cli | Precedence is flag, environment, project file, user file, default. Unknown keys are errors. Credentials in a config file are refused in favor of environment variables |
 | FR-093 | Show the live swarm | P0 | tui | Renders the section 2.9 views at 80×24 and larger. Detach and reattach do not affect the run. Works over SSH |
-| FR-094 | Serve the section 2.9 API | P1 | cli | Binds loopback by default. A non-loopback bind requires a bearer token. Run endpoints are read-only |
+| FR-094 | Serve the section 2.9 API | P1 | cli | Binds loopback by default. Every bind, loopback included, requires a random bearer token and checks `Host` (`04`, LOG-06). Run endpoints are read-only |
 | FR-095 | Run launch benchmarks | P0 | cli | One command per suite. Writes a receipt with hardware, versions, hashes and pass or fail per bar |
 | FR-096 | Replay a run | P0 | cli | `--replay` uses recorded transcripts and produces identical findings, M and verdicts. A mismatch names the first diverging step |
 
@@ -705,7 +767,7 @@ Thresholds are gated on R-MAC and R-LINUX. CI runs the model-free subset on ever
 
 | ID | Requirement | Pri | Target | Verification |
 | :--- | :--- | :--- | :--- | :--- |
-| NFR-001 | Process RSS with 1,000 live state machines | P0 | < 50 MB total | `B4`, fake backend, memo cache empty, no data source open |
+| NFR-001 | Process RSS with 1,000 live state machines | P0 | < 50 MB total | `B4`, fake backend, memo cache empty, no data source open. First measured at the Phase 3B gate |
 | NFR-002 | Marginal memory per agent | P0 | < 50 KB. NFR-001 is the tighter limit at 1,000 agents because it includes the binary's baseline | RSS slope between 100 and 1,000 agents |
 | NFR-003 | No unbounded growth | P0 | RSS slope below 1 MB per hour after warm-up | 8-hour soak before release, 30-minute soak nightly |
 | NFR-004 | Respect the memory plan | P0 | Inference within 85% and training within 80% of the ceiling. No swap growth attributable to `localrsi` | Sampled every second during `B2` and `B3` |
@@ -714,9 +776,9 @@ Thresholds are gated on R-MAC and R-LINUX. CI runs the model-free subset on ever
 
 | ID | Requirement | Pri | Target | Verification |
 | :--- | :--- | :--- | :--- | :--- |
-| NFR-005 | Cold start | P0 | p95 < 30 ms for `--version` and `discover --help` | 100 runs, excluding the first launch after install |
-| NFR-006 | Parse, validate and rewrite one query | P0 | p95 < 100 µs | Criterion, corpus of agent queries up to 2 KB |
-| NFR-007 | Redaction throughput | P0 | > 1.5 GB/s single-threaded | Criterion, 1 GB realistic transcript corpus |
+| NFR-005 | Cold start | P0 | p95 < 30 ms for `--version` and `discover --help` | 100 runs, excluding the first launch after install. First measured at the Phase 3B gate |
+| NFR-006 | Parse, validate and rewrite one query | P0 | Typical analytical queries up to 512 B: p95 < 100 µs. Stress queries of 513 B to 2 KB: p95 < 400 µs | Criterion, two corpora reported separately. The round-trip check of the rendered SQL is timed as its own row (`06`, SYS-3) |
+| NFR-007 | Redaction throughput | P0 | > 1.5 GB/s single-threaded on the ordinary/mixed corpus. The adversarial dense-keyword corpus is always published, with a floor of 0.3 GB/s and time linear in input size | Criterion, 1 GB transcript corpus plus the dense corpus. Linearity: doubling the input costs ≤ 2.2×, log-log slope ≤ 1.05 (`06`, section 5.3) |
 | NFR-008 | Database query reduction from memoization | P0 | ≥ 10× | `B4`, 1,000-trajectory recorded workload |
 | NFR-009 | `probe` without `--bench` | P1 | < 1.5 s | 20 runs |
 | NFR-010 | TUI rendering | P1 | 60 fps at 1,000 agents, < 5% of one core | Frame-time histogram |
@@ -738,8 +800,8 @@ Thresholds are gated on R-MAC and R-LINUX. CI runs the model-free subset on ever
 
 | ID | Requirement | Pri | Target | Verification |
 | :--- | :--- | :--- | :--- | :--- |
-| NFR-019 | False discovery rate on TrapBench-50 | P0 | < 5%, pooled over at least 5 seeds, reported with a 95% upper bound. One false finding in 20 is already 5.0%, so a single seed cannot settle this | `B1` |
-| NFR-020 | Trap catch and usefulness | P0 | ≥ 90% of traps caught (23 of 25 per seed), **and** ≥ 60% of genuine signals certified (15 of 25), so a system that certifies nothing fails | `B1` |
+| NFR-019 | False discovery rate on TrapBench-50 | P0 | < 5%, pooled over at least 5 seeds, reported with a 95% upper bound. One false finding in 20 is already 5.0%, so a single seed cannot settle this. `05`, section 5.4 shows that this and NFR-020 can both hold | `B1` |
+| NFR-020 | Trap catch and usefulness | P0 | Pooled over the same seeds: ≥ 90% of traps caught (113 of 125 at 5 seeds), **and** ≥ 60% of genuine signals certified (75 of 125), so a system that certifies nothing fails | `B1` |
 | NFR-021 | Numeric grounding | P0 | ≥ 99% of cited numbers before the block in FR-056, 100% after it | `B1` |
 | NFR-022 | P-value precision | P0 | Values down to 1e-300 survive compute, storage, JSON and display. Smaller values print as `< 1e-300`, never `0` | Round-trip property tests |
 | NFR-023 | Conformal calibration | P0 | Mean coverage of nominal 80% intervals between 78% and 84% on exchangeable data, 20 seeds, at least 500 calibration points | Simulation suite |
@@ -778,8 +840,8 @@ Conformal guarantees assume exchangeability, which time series often violate. Fo
 
 | ID | Requirement | Pri | Target | Verification |
 | :--- | :--- | :--- | :--- | :--- |
-| NFR-035 | One small binary | P0 | Target 35 MB stripped with default features, CI fails above 40 MB. `mistral.rs` is an opt-in feature outside this budget | Release build check |
-| NFR-036 | Simple install | P0 | `brew install`, `cargo binstall` and `cargo install` each work on a fresh machine | Release job in clean VMs |
+| NFR-035 | One small binary | P0 | Target 35 MB stripped with default features, CI fails above 40 MB. `mistral.rs` is an opt-in feature outside this budget | Release build check. First measured at the Phase 3B gate |
+| NFR-036 | Simple install | P0 | `brew install`, `cargo binstall` and `cargo install` each work on a fresh machine. The first two need nothing else. `cargo install` compiles HiGHS, so it needs CMake, a C++ compiler and libclang, and the README says so | Release job in clean VMs |
 | NFR-037 | Platforms | P0 | macOS 15 or later on arm64; Linux x86_64 with glibc 2.34 or later. Tier 4B needs macOS 26.2 | CI matrix |
 | NFR-038 | Core works without Python | P0 | `probe`, `discover`, Tier 0, `compile`, `watch`, `tui` and `serve` run with no Python. Workers are installed by `uv` on first use, after confirmation | Test image without Python |
 | NFR-039 | License hygiene | P0 | No default model, weight or dependency has non-commercial terms | License manifest check |
@@ -792,8 +854,8 @@ Conformal guarantees assume exchangeability, which time series often violate. Fo
 | Requirements | Crate | Phase | Benchmarks |
 | :--- | :--- | :--- | :--- |
 | FR-001 to FR-006 | `localrsi-probe` | 4A | `B2`, `B3` |
-| FR-007 to FR-016 | `localrsi-data-fabric` | 4A | `B1`, `B2` |
-| FR-017 to FR-026 | `localrsi-sql-vault` | 4A | `B1`, `B4` |
+| FR-007 to FR-016, FR-026 | `localrsi-data-fabric` | 4A | `B1`, `B2` |
+| FR-017 to FR-025 | `localrsi-sql-vault` | 4A | `B1`, `B4` |
 | FR-027 to FR-030 | `localrsi-redact` | 4A | `B4` |
 | FR-031, FR-032 | `localrsi-sandbox` | 4A | `B1` |
 | FR-033 to FR-039 | `localrsi-inference` | 4A | `B2` |
@@ -807,10 +869,12 @@ Conformal guarantees assume exchangeability, which time series often violate. Fo
 | Benchmark | Gating requirements |
 | :--- | :--- |
 | `B1` | NFR-012, NFR-019, NFR-020, NFR-021, NFR-029 |
-| `B2` | FR-042, FR-043, NFR-004 |
-| `B3` | FR-070 to FR-077, NFR-034 |
-| `B4` | NFR-001, NFR-002, NFR-005 to NFR-008, NFR-011 |
-| `B5` | NFR-032, NFR-033 |
+| `B2` | FR-042, FR-043, NFR-004, NFR-012 |
+| `B3` | FR-062 to FR-064, FR-066, FR-067, FR-070 to FR-074, FR-077, NFR-015, NFR-034 |
+| `B4` | FR-031, FR-032, NFR-001 to NFR-003, NFR-005 to NFR-008, NFR-011, NFR-016 |
+| `B5` | FR-080 to FR-083, NFR-032, NFR-033 |
+
+NFRs not listed here are checked by tests or CI jobs, as the Verification column in section 5 says. `06`, section 9, maps each gate.
 
 ---
 
@@ -830,7 +894,7 @@ Conformal guarantees assume exchangeability, which time series often violate. Fo
 | Neural reward models or LLM judges as reward | Violates deterministic reward | FR-060 |
 | Refitting on the Vault after certification | The published metric would describe a different model | Report the certified model |
 | Configurable Vault share | A fixed 60/40 keeps results comparable | – |
-| Sharded training over JACCL | v0.1 uses 4B for inference only | Mode 4A for training |
+| Sharding one training model across Macs | v0.1 trains only models that fit on each node. Mode 4B is data-parallel LoRA; sharding is for inference (4C) | Mode 4A or 4B for training |
 | General code evolution | OpenEvolve does this well | OpenEvolve |
 | Plugin system, MCP server, notification integrations | Adds surface before the core is proven | FR-090 command hook |
 
@@ -838,16 +902,16 @@ Conformal guarantees assume exchangeability, which time series often violate. Fo
 
 ## 8. Decisions Other Specs Must Match
 
-Each is decided here. A spec that needs something different raises it in `07-SPEC-REVIEW.md`.
+The Phase 3 review accepted all twelve. `07-SPEC-REVIEW.md`, section 2 records how each was applied. A later spec change that needs something different is raised there.
 
 | # | Decision | Rationale | Affects |
 | :--- | :--- | :--- | :--- |
-| D-1 | `r_vault` in training never reads the Sealed Vault | The rules file lists `r_vault` as a reward term. Taken literally, that would train on the holdout | `04`, `05` |
-| D-2 | M accumulates across runs on the same Vault | Otherwise a user can rerun until something passes | `03`, `04`, `05` |
-| D-3 | Files are split into physically separate partitions. Live Postgres uses the rewriter with an optimization fence and sanitized errors, or `--snapshot` | A plain subquery filter does not stop Postgres evaluating a predicate on hidden rows first | `04` |
-| D-4 | SQL functions use an allowlist, stricter than the deny list in the rules file | A deny list misses extension and user-defined functions | `04` |
+| D-1 | `r_vault` in training never reads the Sealed Vault | The reward has a term named `r_vault`. Computed on the real Vault, it would train on the holdout. It is computed on `Partition::InnerHoldout` | `03`, `04`, `05` |
+| D-2 | M and the number of looks accumulate across runs on the same Vault | Otherwise a user can rerun until something passes | `03`, `04`, `05` |
+| D-3 | Files are split into physically separate partitions. For live Postgres the CLI recommends `--snapshot`, which does the same. Direct access stays supported through the rewriter, with an `OFFSET 0` fence and sanitized errors | A plain subquery filter does not stop Postgres evaluating a predicate on hidden rows first | `04` |
+| D-4 | SQL functions use an allowlist. The rules file now says the same | A deny list misses extension and user-defined functions | `04` |
 | D-5 | Tables with mutable snapshot columns are not static under a temporal split | They carry future information into Discovery | `04` |
-| D-6 | The sandbox trait allows a subprocess implementation | The `CLAUDE.md` map says in-process, while Monty's documentation recommends worker subprocesses for untrusted code | `02`, `03` |
+| D-6 | All `monty` code runs in supervised worker processes, never in the host process | Monty's documentation recommends worker subprocesses for untrusted code, and an abort in the interpreter would end the whole swarm | `02`, `03`, `04` |
 | D-7 | `B1` gains a minimum of 60% genuine signals certified | FDR and trap catch alone reward certifying nothing | `06` |
 | D-8 | `B1` is pooled over at least 5 seeds | At most 25 genuine findings per seed is too coarse for a 5% bar | `06` |
 | D-9 | DuckDB is read through its CLI | Linking `libduckdb` threatens the binary budget | `02`, `03` |
@@ -859,11 +923,11 @@ Each is decided here. A spec that needs something different raises it in `07-SPE
 
 | Risk | Early check | Fallback |
 | :--- | :--- | :--- |
-| DataFusion, SQLite and HiGHS together exceed 35 MB | Measure in the Phase 3 scaffold, before feature work | Trim DataFusion features, then make HiGHS optional |
-| Baseline RSS leaves too little for 1,000 agents | Same scaffold | Initialize DataFusion lazily, only when a source opens |
-| Optimization fence slows large Postgres queries | Test on a 100-million-row table in Phase 4A | Recommend `--snapshot` |
+| DataFusion, SQLite and HiGHS together exceed 35 MB | Measure in the Phase 3B scaffold, before Wave 1 feature work (`07`, section 7) | Trim DataFusion features, then make HiGHS optional |
+| Baseline RSS leaves too little for 1,000 agents | Same scaffold, with 1,000 fake agents | Initialize DataFusion lazily, only when a source opens |
+| The `OFFSET 0` fence slows large Postgres queries | Test on a 100-million-row table in Phase 4A | `--snapshot`, which is already the recommendation |
 | MLX GRPO needs more memory than estimated | FR-069 preflight on R-MAC | Lower the tier for that hardware class |
-| `monty` is pre-1.0 and may change | Exact pin and conformance suite | Express transforms in DataFusion SQL |
+| `monty` is a young project and may change | Exact pin and conformance suite | Express transforms in DataFusion SQL |
 
 ---
 
