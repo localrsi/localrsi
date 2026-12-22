@@ -1,0 +1,37 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Multi-agent git worktrees & local Claude overrides
+/.trees/
+/.claude/settings.local.json
+/CLAUDE.local.md
+
+# Python ML/RLVR optional sidecars
+**/.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Model weights, datasets & ephemeral benchmark outputs
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.onnx
+/data/cache/
+/benchmarks/runs/
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
