@@ -1,0 +1,43 @@
+[project]
+name = "localrsi-rlvr-cuda"
+version = "0.1.0"
+description = "RLVR LoRA training on NVIDIA GPUs for localrsi: RFT, DPO, GRPO and Dr. GRPO"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "accelerate>=1.0; sys_platform == 'linux'",
+    "bitsandbytes>=0.45; sys_platform == 'linux'",
+    "blake3>=1.0",
+    "huggingface-hub>=0.30",
+    "numpy>=2.0",
+    "pyarrow>=18",
+    "safetensors>=0.5",
+    "torch>=2.6",
+    "transformers>=4.56",
+]
+
+[project.optional-dependencies]
+# Faster kernels. Without it the base is loaded by transformers, also in 4 bits.
+unsloth = ["unsloth>=2025.9; sys_platform == 'linux'"]
+
+[project.scripts]
+rlvr-cuda = "localrsi_rlvr_cuda.__main__:run"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.12"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["localrsi_rlvr_cuda"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003", "RUF012"]
