@@ -248,7 +248,7 @@ hydrate(agent):                               runs in a prompt-builder permit (8
 | **Left under 50 MB** | | **10.18** | **21.19** |
 
 - **What this proves.** Every collection is allocated at its bound or refuses to grow, so the accounted total cannot exceed 39.82 MB.
-- **What it does not prove.** Two parts are not arithmetic: the baseline of the real binary with all libraries linked, and allocator fragmentation. They must fit in the remainder. `02` item R-13 already asks for that measurement before feature work. Only `SYS-1` settles NFR-001.
+- **What it does not prove.** Two parts are not arithmetic: the baseline of the real binary with all libraries linked, and allocator fragmentation. They must fit in the remainder. Phase 3B measured the first on R-MAC: 18.27 MB with 0 agents, not 7.2 (`07`, section 7.4). The accounted total is then 50.9 MB at 128 lanes and 39.9 MB at 16, a little too high because the arena is counted twice. The measured peak under load was 30.03 MB. Only `SYS-1` settles NFR-001.
 - **Implicit hypotheses** (MT-04) can be far more numerous than claims. They are counted in SQLite and never held in memory.
 
 ### 2.4 Agent state machine

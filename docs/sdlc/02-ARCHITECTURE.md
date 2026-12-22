@@ -181,7 +181,7 @@ Work is separated into lanes so that one kind of load cannot starve another:
 
 | Lane | Runs | Limit | Why it is separate |
 | :--- | :--- | :--- | :--- |
-| Async workers | Agents, HTTP, gRPC, timers | 4 threads | Never blocked |
+| Async workers | Coordinator, effects of agents, HTTP, gRPC, timers | 4 threads | Never blocked. Agents are rows of an arena, not tasks (`08`, section 2) |
 | Store writer | All SQLite writes of a run | 1 connection on its own thread (`sqlx`) | SQLite has one writer; batching beats contention |
 | Store readers | Transcript and TUI reads | 2 read-only connections | WAL readers do not block the writer |
 | CPU | Statistics, sealing above 8 KiB, redaction of blobs, `zstd` | Semaphore, `max(1, performance cores - 2)` | Leaves cores for the model server |
@@ -193,7 +193,7 @@ SQL sealing of a typical query takes tens of microseconds, so it runs inline. Ab
 
 ### 4.3 An agent
 
-An agent is one `tokio` task. Its durable state is `AgentSnapshot` (80 bytes plus the transcript hashes). It holds no message text between steps.
+`08`, section 2, owns this. An agent is a 512-byte `AgentSlot` in an arena with one owner, the coordinator. It is not a `tokio` task: only its effects (model turn, query, transform, verification) are. Its durable state is `AgentSnapshot`. It holds no message text between steps. The states below are the durable ones; `08`, section 2.4, refines them.
 
 ```text
 Ready ──► AwaitingModel ──► AwaitingTool ──► Ready            Sql, Transform
@@ -201,7 +201,7 @@ Ready ──► AwaitingModel ──► AwaitingTool ──► Ready            
               └──► Finished | BudgetExhausted | Quarantined | Failed | Cancelled
 ```
 
-One step, from the agent's point of view:
+One model step:
 
 ```text
  1  acquire slot                                  inference semaphore, at most 128
@@ -218,14 +218,13 @@ Waiting agents hold neither a slot nor a budget reservation, because the slot co
 
 ### 4.4 Channels
 
-Every channel is bounded. A full channel slows its producer or drops data that can be reread.
+Every channel is bounded. A full channel slows its producer or drops data that can be reread. `08`, section 7.2, owns the channels around the coordinator.
 
 | Channel | Type | Capacity | When full |
 | :--- | :--- | :--- | :--- |
-| Agent → store writer | `mpsc` | 256 operations | Agent waits (backpressure) |
-| Store → agent | `oneshot` per operation | 1 | Not applicable |
-| Store → TUI, `serve` | `broadcast` | 1,024 events | Slow reader gets `Lagged` and rereads `run_events` from its last `seq`. The swarm never waits for a viewer |
-| Router → agent | `mpsc` | 32 chunks | HTTP read pauses |
+| Effects → coordinator, coordinator → store writer, writer → coordinator, operator → coordinator | `08`, section 7.2 | | |
+| Coordinator → TUI, `serve` | `broadcast` | 1,024 events | Slow reader gets `Lagged` and rereads `run_events` from its last `seq`. The swarm never waits for a viewer |
+| Router → turn executor | `mpsc` | 32 chunks | HTTP read pauses |
 | Coordinator → worker stream | `mpsc` | 64 messages | Task assignment pauses |
 | Worker process → core | Socket plus one decoded frame | 8 MiB | Socket fills and the worker blocks on write |
 
@@ -236,6 +235,8 @@ Every channel is bounded. A full channel slows its producer or drops data that c
 ### 5.1 Budget at 1,000 agents
 
 NFR-001 covers the engine with a fake backend, an empty memo cache and no open data source. Query execution, the memo cache and model memory have their own limits (section 5.3).
+
+`08`, section 2.3, replaces the table below with the account of the arena design: 39.82 MB at 128 lanes, without the libraries that this baseline leaves out. This table is the Phase 2 estimate that section 5.2 was measured against.
 
 | Component | Bound | Worst case (MB) | Basis |
 | :--- | :--- | :--- | :--- |
@@ -263,7 +264,7 @@ The harness runs the real `localrsi-types` structs, the real `state.db` schema, 
 
 - **Slope:** from the worst reading, (16.6 - 11.6) MB / 900 agents = **5.6 KB per agent**, against a limit of 50 KB (NFR-002). The agent future itself is 696 bytes.
 - **Cross-check:** the machine was swapping, which can lower RSS. The macOS physical footprint, which includes compressed pages, was 15.8 MB in one run at 1,000 agents.
-- **Not measured: the full binary.** The harness does not link DataFusion, `tonic`, HiGHS or `monty`. Their code pages and static data add to the baseline. The budget leaves 11.2 MB for that. It is the largest unknown, so the Phase 3B gate measures it on a scaffold with every dependency linked, before Wave 1 (ARC-28). `SYS-1` reports it again for each release.
+- **The full binary.** This harness did not link DataFusion, `tonic`, HiGHS or `monty`. Phase 3B measured the arena design of `08` inside the real binary on R-MAC: **18.27 MB** with 0 agents and **30.03 MB** at the peak with 1,000 agents over 10 minutes, the worst of 5 runs each (`07`, section 7.4). `SYS-1` reports it again for each release.
 - **What it does not show:** the real scheduler, router and TUI are not written yet, and runs lasted under a minute. NFR-001 and NFR-003 are settled only by `SYS-1` and `SYS-8` in `06`.
 - **Latency was not established.** Step overhead was 8 to 74 ms at the median on a machine whose bare `fsync` took 5.4 ms. NFR-011 needs a quiet machine.
 
@@ -287,12 +288,12 @@ seal(sql) ─► memo_key ─► memory LRU ─► memo.db ─► identical quer
 - **Key** (VLT-42): hash of canonical sealed SQL, dataset fingerprint, partition, policy ID, allowlist version and row limit. The partition is in the key, so a Fit result never answers a Discovery query.
 - **Accounting:** an entry costs its Arrow buffers' capacity plus 256 bytes. Insertion evicts from the cold end until the total fits. An entry above a quarter of the budget is not kept in memory.
 - **Never cached:** Vault and inner-holdout results, errors and timed-out queries.
-- **Coalescing:** the first caller runs the query and the others wait for its result. If it is cancelled, one waiter takes over.
+- **Coalescing:** a detached leader runs the query while at least one caller waits (`08`, section 7.1). A cancelled caller never takes the query away from the others.
 - **Disposable:** deleting `memo.db` costs time, never correctness. For live Postgres the fingerprint contains the snapshot ID, so a new snapshot misses.
 
 ### 5.5 Binary size and start-up
 
-NFR-035 (35 MB target, 40 MB limit) and NFR-005 (30 ms p95) were **not measured**. The rules that serve them:
+Phase 3B on R-MAC: **37.16 MB** against NFR-035 (35 MB target, 40 MB limit), and a p95 of **6.59 ms** against NFR-005 (30 ms). R-LINUX is pending. The release profile optimizes for size, except for crates with a CPU budget (`03`, section 3.1). The rules that serve both:
 
 | Rule | Requirement |
 | :--- | :--- |
@@ -342,13 +343,13 @@ Files are `0600` (NFR-018). One database per run keeps a run movable and deletab
 | Class | Survives | Used for |
 | :--- | :--- | :--- |
 | Ordinary commit | `kill -9`, panic, out-of-memory kill (NFR-025) | Steps, events, archive, receipts |
-| **Barrier** commit (synced) | The above, plus power loss and kernel panic | Phase changes, freeze, certification, adapter promotion, checkpoints, and `begin_step` with a price above zero |
+| **Barrier** commit (synced) | The above, plus power loss and kernel panic | Phase changes, epoch closes, freeze, certification, adapter promotion, checkpoints, and `begin_step` with a price above zero |
 | Vault ledger commit (`FULL`, plus `fullfsync` on macOS) | The above, plus loss of the drive cache | Every charge, before the first Vault read |
 
 | Rule | Requirement |
 | :--- | :--- |
-| ARC-30 | The store writer takes up to 256 queued operations and commits them together. Callers are answered only after the commit |
-| ARC-31 | If any operation in the group is a barrier, the writer sets `synchronous = FULL` for that transaction. A sync of the WAL also makes all earlier ordinary commits durable |
+| ARC-30 | The store writer commits up to 64 events or 50 ms of them together, and at once when it is idle and something waits. An effect starts only after the commit that announces it |
+| ARC-31 | If any operation in the group is a barrier, the writer sets `synchronous = FULL` for that transaction. A sync of the WAL also makes all earlier ordinary commits durable. The close of an epoch is a barrier too (ARC-42) |
 
 After power loss, the database is consistent and may miss the last ordinary steps. They run again. Money is still safe: a paid step's reservation was a barrier, so the lost attempt is charged in full.
 
@@ -366,7 +367,7 @@ status:  Running ⇄ Paused          budget, user, backend outage, low disk
 | Connect | Run row with configuration | Reconnect, compare the fingerprint |
 | Seal | `split_hash`, partition files | Find partitions by `split_hash`; rebuild if incomplete |
 | Profile | Profile receipt | Recompute from Discovery |
-| Scout | All Scouts terminal, or budget reached | Continue each agent from `next_step` |
+| Scout | All Scouts terminal, or budget reached. Skeptics already work on candidates meanwhile (FR-041) | Continue each agent from `next_step` |
 | Challenge | Two or more Skeptic verdicts and a battery report per candidate | Same |
 | Freeze | `freezes` row | Read it. A different freeze is refused |
 | Gate | Certificates and summary | Section 6.7 |
@@ -375,7 +376,7 @@ status:  Running ⇄ Paused          budget, user, backend outage, low disk
 | Rule | Requirement |
 | :--- | :--- |
 | ARC-32 | Phases only move forward, one at a time, by a compare-and-set on the stored phase |
-| ARC-33 | Inside `localrsi-swarm`, each phase is a type (`Stage<Scout>` and so on) whose only exit returns the next one. `Gate` is a field of `Stage<Gate>` only, so code in earlier phases cannot call it (FR-041) |
+| ARC-33 | Inside `localrsi-swarm`, each phase is a type (`Stage<Scout>` and so on) whose only exit returns the next one. `Gate` is a local variable of the phase driver and a parameter of `Stage<Gating>::certify`, so no stage holds it and code in earlier phases cannot call it (FR-041) |
 | ARC-34 | `BudgetExhausted` in Scout or Challenge moves on to Freeze with what exists (FR-050). In any other phase it pauses the run |
 | ARC-35 | `specialize` and `train` use the same phases. Scout is training and Challenge is validation. Unused phases are entered and left |
 
@@ -394,7 +395,7 @@ commit_step  blobs + outcome + settle budget + agent + events  ─┘ one transa
 | Stored state | Answer | Meaning |
 | :--- | :--- | :--- |
 | None | `Execute { attempt: 1 }` | Run the effect |
-| `started`, attempt n < 3 | `Execute { attempt: n + 1 }` | It was interrupted. The old reservation is charged in full |
+| `started`, attempt n < 3 | `Execute { attempt: n + 1 }` | The process died during it. The old reservation is charged in full. `attempt` counts deaths of the process or of a sandbox worker, not retries after a transient error |
 | `started`, attempt 3 | `Quarantined` | It killed the process three times. The agent stops; the swarm goes on |
 | `ok` or `error` | `Replay(outcome)` | Use the stored result |
 
@@ -475,7 +476,7 @@ interrupted:  reserved -= reservation;  settled += reservation
 
 | Rule | Requirement |
 | :--- | :--- |
-| ARC-42 | **Rounds.** Agents run freely inside a round of `migration_interval` steps. At its end the scheduler waits for in-flight steps, then applies archive offers and migrations sorted by `StepId`. Agents see archive content only as of the last round |
+| ARC-42 | **Epochs** (`08`, section 2.6). There is no barrier for in-flight steps. An epoch closes after a fixed number of applied turns, or on one of the recorded reasons in `epochs.closed_by`. At the close, the archive offers, rewards and migrations of its turns are applied in `StepId` order. A turn sees shared state as of the epoch that was closed when it started (`visible_epoch`), and counts in the epoch in which it ends (`applied_epoch`). Every close writes `state_hash` and `search_hash`, so a replay is checked epoch by epoch |
 | ARC-43 | Ties go to the smaller ID. Every random choice comes from `ChaCha8Rng` keyed by seed, agent and step |
 | ARC-44 | Nothing that depends on timing enters a hash: no timestamp, duration, cache outcome, event order or registration order. Finding codes (`F-0001`) are given at the freeze, by position in the sorted finalist list |
 | ARC-45 | A budget stop depends on timing, so it is recorded. `transcripts.jsonl` ends with each agent's last step, and replay stops each agent there. A `StepId` missing before that point is a mismatch, and the first one is named (FR-096) |
@@ -817,7 +818,7 @@ A degraded program still runs and says so. Certifying it again is a new `discove
 
 | Source of variation | Control |
 | :--- | :--- |
-| Thread timing | Shared state changes only at round boundaries, in `StepId` order (ARC-42) |
+| Thread timing | Shared state changes only when an epoch closes, in `StepId` order (ARC-42). What depends on the machine is an input that the control log records |
 | Random choices | `ChaCha8Rng` keyed by seed, agent and step (ARC-43) |
 | Hash map order | `BTreeMap` or sorted `Vec` in every hashed document |
 | Floating-point sums | Sorted input, compensated summation (NUM-04, NUM-05) |
@@ -872,7 +873,7 @@ Decided in the Phase 3 review. `07-SPEC-REVIEW.md`, section 2, lists every file 
 | R-10 | HiGHS compiles from C++ source | Accepted for source builds. NFR-036 lists the prerequisites of `cargo install`. Release binaries and Homebrew need none |
 | R-11 | The crate map in `CLAUDE.md` lacked `watch` and `tui` | Added |
 | R-12 | `rustls` 0.23.49 marks its `ring` provider as deprecated, because `ring` has no post-quantum key exchange | Keep `ring` in v0.1, with one documented `#[expect(deprecated)]` in `cli`. Revisit after v0.1: `aws-lc-rs` would change features of `sqlx`, `reqwest`, `tonic`, `rcgen` and `object_store` together, and add to binary size |
-| R-13 | The memory and size of the real binary with every dependency linked are unknown (sections 5.2, 5.5) | The Phase 3B gate measures both before Wave 1 (ARC-28) |
+| R-13 | The memory and size of the real binary with every dependency linked are unknown (sections 5.2, 5.5) | Measured on R-MAC in Phase 3B, within the limits (`07`, section 7.4). R-LINUX is pending |
 
 ---
 

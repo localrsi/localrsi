@@ -1,0 +1,39 @@
+[package]
+name = "localrsi-data-fabric"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+localrsi-types = { workspace = true }
+localrsi-redact = { workspace = true }
+localrsi-sql-vault = { workspace = true }
+arrow-array = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-schema = { workspace = true }
+async-trait = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+datafusion = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+object_store = { workspace = true }
+# Turns on TLS in the `reqwest` that `object_store` uses. Without it `aws-base` does not compile.
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde-saphyr = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true, features = ["postgres"] }
+sysinfo = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
