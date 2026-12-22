@@ -1,0 +1,39 @@
+[package]
+name = "localrsi-swarm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+localrsi-types = { workspace = true }
+localrsi-redact = { workspace = true }
+localrsi-sql-vault = { workspace = true }
+async-trait = { workspace = true }
+croner = { workspace = true }
+futures-util = { workspace = true }
+jiff = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+serde = { workspace = true }
+serde-saphyr = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true, features = ["sqlite-bundled"] }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+zstd = { workspace = true }
+
+[features]
+default = []
+postgres-store = ["sqlx/postgres"]
+
+[dev-dependencies]
+criterion = { workspace = true }
+proptest = { workspace = true }
+sqlparser = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

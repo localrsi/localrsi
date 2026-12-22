@@ -2,7 +2,7 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Phase 3 review complete. Contract freeze pending Phase 3B |
+| Status | Phase 3 review complete. Phase 3B passed on macOS arm64, contracts frozen. Open boxes in section 7 |
 | Date | 2026-12-22 |
 | Reviewed | `01` to `06`, `CLAUDE.md`, `.claude/rules/*` |
 | Method | Reading and editing only. Nothing was compiled, tested or measured in this review |
@@ -16,12 +16,12 @@
 | Question | Answer |
 | :--- | :--- |
 | Enter Phase 3B (scaffold)? | **GO** |
-| Freeze `crates/localrsi-types` now? | **NO-GO.** Freeze when every box in section 7 is ticked |
-| Start Wave 1 feature work? | **NO-GO** until the same point |
+| Freeze `crates/localrsi-types` now? | **Frozen on 2026-12-22** by the owner's instruction, once the macOS part of section 7 had passed |
+| Start Wave 1 feature work? | **Not yet.** The open boxes in section 7 have to be closed or waived by the owner: Linux x86_64, Postgres 16 with a server, `cargo deny` and `cargo audit`, the values of section 5 |
 
 **Why the scaffold can start.** Every conflict the specs had listed has a decision, and so do the further ones this review found. The specs, `CLAUDE.md` and the rules files now say the same thing. No open item blocks building the scaffold.
 
-**Why the contracts are not frozen yet.**
+**Why the contracts were not frozen at the time of the review.** Phase 3B has since answered both points (section 7).
 
 1. `03` was compiled and tested before this review. The review then changed Rust, SQL and manifest blocks by hand. `03` lists them under "Not covered by that table". They look right on reading, but no compiler or database has seen them.
 2. Binary size, cold start and memory of a binary with all real dependencies are unknown. If one misses its budget, dependencies or contracts may have to change, and that is cheap only before Wave 1.
@@ -65,14 +65,14 @@
 | R-10 | HiGHS needs a C++ toolchain | Accepted for `cargo install`, stated in NFR-036. Release binaries need nothing | `01` `02` |
 | R-11 | `watch` and `tui` missing from the crate map | Added | `CLAUDE.md` |
 | R-12 | `ring` is deprecated in `rustls` | Keep it for v0.1, revisit afterwards | `02` |
-| R-13 | Real binary never measured | Phase 3B gate, rule ARC-28 | `01` `02` `CLAUDE.md` `rust` `sdlc` |
+| R-13 | Real binary never measured | Measured on R-MAC, section 7.4. R-LINUX pending | `01` `02` `CLAUDE.md` `rust` `sdlc` |
 
 ### 2.3 From `04`, section 12
 
 | # | Conflict | Outcome | Files |
 | :--- | :--- | :--- | :--- |
 | Q-1 | Same as R-1 | See R-1 | |
-| Q-2 | `monty-alloc` as global allocator | **Open until Phase 3B.** Fallback: the parent's RSS watch alone | `03` `04` |
+| Q-2 | `monty-alloc` as global allocator | Keep it. Measured in Phase 3B (section 7.4): no measurable cost, and the RSS watch alone let 512 MB through | `03` `04` |
 | Q-3 | NFR-006 for 2 KB queries | Two bands: p95 < 100 µs up to 512 B, < 400 µs from 513 B to 2 KB | `01` `04` `06` `rust` |
 | Q-4 | NFR-007 on dense text | Two corpora: > 1.5 GB/s on ordinary/mixed text; linear and ≥ 0.3 GB/s on dense text, always published | `01` `04` `06` `CLAUDE.md` `rust` |
 | Q-5 | Same as R-2 | See R-2 | |
@@ -228,10 +228,10 @@ This review picked these to close a gap. Each can be changed in one place before
 
 | Risk | First evidence | If it goes wrong |
 | :--- | :--- | :--- |
-| Binary above 40 MB | Phase 3B | Trim DataFusion features, then make HiGHS optional |
-| Baseline memory above the 11.2 MB reserved for it | Phase 3B | Initialize libraries later, or change NFR-001 openly |
-| `monty-alloc` unsuitable as global allocator | Phase 3B | RSS watch only, which reacts more slowly |
-| Edited contract blocks do not compile | Phase 3B | Fix in `03` first, then in code |
+| Binary above 40 MB. The scaffold has 37.2 MB, so Wave 1 and Wave 2 have 2.8 MB left | Every merge: `measure_scaffold.py size` | Return crates to `opt-level = "z"`: `monty` first, then the Arrow kernels. All 14 together are 6.5 MB. Making HiGHS optional saves under 1 MB |
+| Baseline memory: 18.3 MB with 0 agents. Every bound at once adds up to 50.9 MB at 128 lanes (`08` §2.3) | `SYS-1` | Lower the lane limit or the redaction hold-back, initialize libraries later, or change NFR-001 openly |
+| Known vulnerabilities behind the optional feature `embedded-lora`: `zip` 7.4.0 through `candle-core` and `mistralrs`, 8 advisories, one critical (RUSTSEC-2026-0369). The default binary does not contain it | `cargo audit` | Do not ship the feature until `candle-core` uses `zip` 9 |
+| `monty` depends on `heapless` 0.7.17 through `postcard`: 9 advisories for unsound code, none marked as a vulnerability. It runs in worker processes only | `cargo audit` | Update `monty` when it moves on |
 | Trap catch rate too low for FDR < 5% | `B1` development seeds, before the scored run | Improve the falsifiers. Do not loosen the correction |
 | SQL rewrite misses 100 µs at 512 B | Phase 4A | Optimize, or change the band through review |
 | Slow fenced queries on large live tables | Phase 4A, 100-million-row table | `--snapshot` |
@@ -249,30 +249,30 @@ One thread builds the scaffold from `03`. No feature work. The contracts are fro
 
 ### 7.1 Contracts compile
 
-- [ ] All blocks of `03` extracted into the workspace. `Cargo.lock` committed, with the resolved `aho-corasick` version
-- [ ] `cargo fmt --all -- --check` passes
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` passes for all 13 crates
-- [ ] `cargo test --workspace` passes, none ignored, including the contract tests and `Cli::command().debug_assert()`
-- [ ] `cargo doc -p localrsi-types` passes with warnings as errors
-- [ ] The first four checks also pass on Linux x86_64, which has never been tried
-- [ ] Any fix is made in `03` and in the code in the same commit
-- [ ] The "Not covered by that table" list in `03` is deleted, and the table above it is updated
+- [x] All blocks of `03` extracted into the workspace. `Cargo.lock` committed, with the resolved `aho-corasick` version (1.1.5)
+- [x] `cargo fmt --all -- --check` passes
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` passes for all 13 crates
+- [x] `cargo test --workspace` passes, none ignored, including the contract tests and `Cli::command().debug_assert()`: 77 passed, 0 failed, 0 ignored
+- [x] `cargo doc -p localrsi-types` passes with warnings as errors
+- [ ] The first four checks also pass on Linux x86_64, which has never been tried. **Pending**
+- [x] Any fix is made in `03` and in the code in the same commit
+- [x] The "Not covered by that table" list in `03` is deleted, and the table above it is updated
 
 ### 7.2 Graph and bans
 
-- [ ] CI check of ARC-04 passes: 13 crates, 28 edges, no cycle, no forbidden path
-- [ ] CI check passes for `statrs::stats_tests`, and for `GRPOTrainer` in `workers/rlvr-mlx`
-- [ ] `cargo tree -d` shows one `sqlparser` and one `arrow` version
-- [ ] `cargo deny` and `cargo audit` pass
+- [x] Check of ARC-04 passes: 13 crates, 28 edges, no cycle, no forbidden path (`scripts/check_workspace_invariants.py`, run by hand; there is no CI yet)
+- [x] Check passes for `statrs::stats_tests`, and for `GRPOTrainer` in `workers/rlvr-mlx` (same script; that directory does not exist yet)
+- [x] `cargo tree -d` shows one `sqlparser` (0.63.0) and one `arrow` (60.2.0) version
+- [ ] `cargo deny` and `cargo audit` pass. **`cargo audit` fails**: 8 advisories, all for `zip` in the optional `embedded-lora` tree (section 6.2). `cargo deny` did not finish fetching its database, and the license policy (`deny.toml`) is not written
 
 ### 7.3 Storage
 
-- [ ] Migrations and every named statement of `03` §7 run on SQLite and Postgres 16, including the failure cases
-- [ ] New cases pass: `fail_step`; `cached_tokens`; a charge with 0 finalists adds M but no look; a second look gets the right `uses_prior`
+- [ ] Migrations and every named statement of `03` §7 run on SQLite and Postgres 16, including the failure cases. **SQLite: done**, 28 of 28 statements, 23 tests. **Postgres 16: pending**, only syntax and equality with the SQLite schema were checked
+- [x] New cases pass on SQLite: `fail_step`; `cached_tokens`; a charge with 0 finalists adds M but no look; a second look gets the right `uses_prior`
 
 ### 7.4 Size, start and memory
 
-The scaffold links the real `datafusion`, `highs`, `monty`, `tonic` and `sqlx` and calls each once, so the linker cannot drop it. Release profile, quiet machine, R-MAC and R-LINUX.
+The scaffold links the real `datafusion`, `highs`, `monty`, `tonic` and `sqlx` and calls each once, so the linker cannot drop it. Release profile, quiet machine, R-MAC and R-LINUX. `scripts/measure_scaffold.py` takes every value below.
 
 | Measurement | Limit | How |
 | :--- | :--- | :--- |
@@ -281,13 +281,33 @@ The scaffold links the real `datafusion`, `highs`, `monty`, `tonic` and `sqlx` a
 | RSS with 0 agents, stores open | Recorded. Above 18 MB, the 50 MB plan in `02` §5.1 no longer adds up | 5 runs, worst value |
 | Peak RSS with 1,000 fake agents | < 50 MB | The harness design of `02` §5.2 inside the real binary, 10 minutes, 5 runs, worst value |
 
-- [ ] All four recorded on both hosts and within limits
-- [ ] The same four recorded with and without `monty-alloc` as global allocator, and Q-2 decided
-- [ ] A worker that aborts, one that exceeds 128 MiB and one that loops forever are each killed and replaced while the host keeps running
+**Measured on R-MAC** (M3 Pro, 18 GB, macOS 27.3, Rust 1.97.1), 2026-12-22. MB is 10^6 bytes.
+
+| Measurement | With `monty-alloc` (shipped) | Without it | Verdict |
+| :--- | :--- | :--- | :--- |
+| Stripped binary | **37.16 MB** (37,163,200 bytes) | 37.03 MB | Within the limit. **Misses the 35 MB target** |
+| Cold start `--version`, p50 / p95 / max | **5.81 / 6.59 / 10.34 ms** | 6.02 / 6.68 / 9.1 ms | Pass |
+| Cold start `discover --help`, p50 / p95 / max | **5.92 / 6.58 / 12.4 ms** | 6.22 / 6.9 / 12.69 ms | Pass |
+| RSS, 0 agents, worst of 5 | **18.27 MB** (footprint 9.06) | 18.24 MB | Recorded. **Above 18 MB**, see below |
+| Peak RSS, 1,000 agents, 60 s, one run alone | 26.9 MB | 27.05 MB | |
+| Peak RSS, 1,000 agents, 10 minutes, worst of 5 | **30.03 MB** (29.67, 30.03, 29.77, 29.75, 29.84) | Not run | Pass |
+| Peak RSS, 1,000 agents, every heavy library used first | 45.5 MB | 45.61 MB | Not a gate |
+
+- **The gate runs** went side by side, not one after another. Each process has its own peak RSS. After about 100 s they stood at 27.0 to 27.8 MB, next to 26.9 MB for the 60 s run alone, so running together did not change the picture. Each made at least 984,654 state transitions, and the stores were checked against the counters at the end.
+- **RSS was still rising slowly at the end.** Mean RSS grew by 0.35 to 0.52 MB from the second to the last third of each run, about 200 s apart. Ten minutes at this rate of steps cannot tell warm-up and fragmentation from a leak. NFR-003 (below 1 MB per hour) is **not shown** by this gate. The 30-minute soak and `SYS-8` have to settle it.
+- **How the size was reached.** The first build had **88.03 MB**. The fallback of section 6.2 could not close that gap: HiGHS is under 1 MB of it. The cause was generic Arrow, DataFusion and `sqlparser` code at `opt-level = 3`. Three DataFusion features that no requirement needs were removed (`03`, section 3.3), and the release profile is now `opt-level = "z"` with full LTO, which gave 30.64 MB. Then 14 crates with a CPU budget went back to level 3, which gave 37.16 MB.
+- **Why not `z` everywhere.** For a 512 B query, `sqlparser` alone (parse, render, parse) took 126 to 212 µs at p95 with `z` and 67 to 79 µs with level 3. NFR-006 allows 100 µs for the whole rewrite. `monty` was 2.75 times slower with `z`. DataFusion itself is at `z`; the effect on query time was **not measured** and belongs to `bench systems`.
+- **0 agents above 18 MB.** The worst run was 0.27 MB over the line. With 18.27 MB in place of 7.2 MB, the sum of `02` §5.1 is 49.9 MB and that of `08` §2.3 is 50.9 MB at 128 lanes. So the measured peak passes by a wide margin, but adding up every bound of `08` at once no longer proves it at 128 lanes. At 16 lanes that sum is 39.9 MB. Half of the 18.27 MB is outside the physical footprint, mostly code pages that the kernel can drop.
+
+**Q-2: decided. `monty-alloc` stays the global allocator.** It costs 0.13 MB of size and nothing measurable in start or memory. Without it, a transform that built 500 MB under the 128 MiB limit *succeeded* with a peak of 512 MB, because it ended between two looks of the parent. With it, the same code stopped at 112 MB. Two tests in `sandbox_worker.rs` now fail if the allocator is missing. The RSS watch stays as the second layer.
+
+- [ ] All four recorded on both hosts and within limits. **R-MAC: done. R-LINUX: pending**
+- [ ] The same four recorded with and without `monty-alloc` as global allocator, and Q-2 decided. **Decided on R-MAC. The 10-minute runs were made with it only, and R-LINUX is pending**
+- [x] A worker that aborts, one that exceeds 128 MiB and one that loops forever are each killed and replaced while the host keeps running. 8 of 8 tests against the stripped release binary (`LOCALRSI_BIN`)
 
 If a limit is missed, stop. Apply the fallback in section 6.2, or change the budget in `01` and record it here. Wave 1 does not start on a missed limit.
 
 ### 7.5 Sign-off
 
 - [ ] The owner has confirmed or changed the values in section 5
-- [ ] `03` status is set to "Frozen", and later changes follow `03` §1
+- [x] `03` status is set to "Frozen", and later changes follow `03` §1

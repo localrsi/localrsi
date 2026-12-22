@@ -1,0 +1,19 @@
+[package]
+name = "localrsi-redact"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+localrsi-types = { workspace = true }
+aho-corasick = { workspace = true }
+memchr = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+proptest = { workspace = true }
+
+[lints]
+workspace = true

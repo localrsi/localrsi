@@ -1,0 +1,264 @@
+syntax = "proto3";
+
+package localrsi.cluster.v1;
+
+// Plaintext listener, open only while a join code is valid (10 minutes, one use).
+// Every field is public or authenticated: MACs are blake3 keyed with the 128-bit join secret.
+service Pairing {
+  rpc Pair(PairRequest) returns (PairResponse);
+}
+
+message PairRequest {
+  string node_name = 1;
+  bytes csr_der = 2;          // the node's private key never leaves the node
+  bytes nonce = 3;            // 16 random bytes
+  bytes mac = 4;              // keyed_hash(secret, "join" || nonce || node_name || csr_der)
+}
+
+message PairResponse {
+  bytes node_id = 1;          // 16 bytes
+  bytes certificate_der = 2;  // client and server auth, signed by the cluster CA
+  bytes ca_certificate_der = 3;
+  uint32 cluster_port = 4;
+  bytes mac = 5;              // keyed_hash(secret, "accept" || nonce || fields 1 to 4)
+}
+
+// mTLS listener. Both sides present a certificate signed by the cluster CA.
+service Cluster {
+  // One long-lived stream per worker. Closing it marks the worker Lost.
+  rpc Session(stream WorkerMessage) returns (stream CoordinatorMessage);
+  // Idempotent on batch_id.
+  rpc SubmitBatch(RolloutBatch) returns (BatchAck);
+  // Resumable from any chunk index.
+  rpc FetchAdapter(FetchAdapterRequest) returns (stream AdapterChunk);
+  // Long poll, at most 10 s. An empty answer means no work.
+  rpc ClaimTurn(ClaimTurnRequest) returns (ClaimTurnResponse);
+  // Every 2 s while leases are held.
+  rpc HeartbeatLease(HeartbeatLeaseRequest) returns (HeartbeatLeaseResponse);
+  // Idempotent on (step_id, token).
+  rpc SubmitTurnResult(SubmitTurnResultRequest) returns (SubmitTurnResultResponse);
+  // The worker returns turns it will not finish.
+  rpc RevokeLease(RevokeLeaseRequest) returns (RevokeLeaseResponse);
+}
+
+message WorkerMessage {
+  oneof message {
+    WorkerHello hello = 1;    // first message only
+    Heartbeat heartbeat = 2;  // every 2 s
+    TaskFailed task_failed = 3;
+    CalibrationReply calibration = 4;
+  }
+}
+
+message WorkerHello {
+  string hardware_json = 1;   // localrsi_types::hardware::HardwareProfile
+  uint32 slots = 2;
+  uint64 adapter_version = 3;
+  bytes base_weights_hash = 4;
+  bytes tokenizer_hash = 5;
+  string backend_version = 6;
+}
+
+message Heartbeat {
+  uint64 adapter_version = 1;
+  uint32 free_slots = 2;
+  float tokens_per_second = 3;
+}
+
+message TaskFailed {
+  bytes step_id = 1;
+  string error_json = 2;      // localrsi_types::error::ErrorReport
+}
+
+// Turns are pulled with `ClaimTurn`, so field 1 (a pushed task) is reserved.
+message CoordinatorMessage {
+  reserved 1;
+  oneof message {
+    AdapterBroadcast adapter = 2;
+    Cancel cancel = 3;
+    Drain drain = 4;          // finish current tasks, then close
+    CalibrationRequest calibration = 5;
+  }
+}
+
+// Sent after WorkerHello and after every backend restart: 8 fixed sequences. The worker gets
+// no task before it answers.
+message CalibrationRequest {
+  repeated TokenSequence sequences = 1;
+}
+
+message TokenSequence {
+  repeated uint32 tokens = 1;   // packed
+}
+
+message CalibrationReply {
+  repeated TokenLogprobs sequences = 1;
+}
+
+message TokenLogprobs {
+  repeated float logprobs = 1;  // packed, one per token after the first
+}
+
+// Revokes a lease.
+message Cancel {
+  bytes step_id = 1;
+  LeaseToken token = 2;
+}
+
+message Drain {}
+
+message RolloutTask {
+  bytes step_id = 1;
+  string model = 2;
+  uint64 adapter_version = 3;
+  repeated Message messages = 4;
+  Sampling sampling = 5;
+  uint32 lease_ms = 6;        // reassigned when this passes without a result
+}
+
+message Message {
+  string role = 1;
+  string content = 2;         // redacted before it is constructed
+  optional string tool_call_id = 3;
+}
+
+message Sampling {
+  double temperature = 1;
+  double top_p = 2;
+  uint32 max_tokens = 3;
+  repeated string stop = 4;
+  optional uint64 seed = 5;
+}
+
+message RolloutBatch {
+  uint32 schema_version = 1;
+  bytes batch_id = 2;
+  bytes job_id = 3;
+  uint64 adapter_version = 4;
+  optional bytes adapter_hash = 5;
+  bytes tokenizer_hash = 6;
+  repeated Rollout rollouts = 7;
+  uint64 generation_ms = 8;
+  // node_id is taken from the client certificate, never from the message.
+}
+
+message Rollout {
+  bytes step_id = 1;
+  bytes prompt_tokens_hash = 2;
+  repeated uint32 tokens = 3;   // packed
+  repeated float logprobs = 4;  // packed, natural log, same length as tokens
+  FinishReason finish = 5;
+}
+
+enum FinishReason {
+  FINISH_REASON_UNSPECIFIED = 0;  // rejected
+  FINISH_REASON_STOP = 1;
+  FINISH_REASON_LENGTH = 2;
+  FINISH_REASON_TOOL_CALL = 3;
+}
+
+message BatchAck {
+  bool accepted = 1;            // false: stale adapter or unknown task
+  uint64 oldest_accepted = 2;
+}
+
+message AdapterBroadcast {
+  uint32 schema_version = 1;
+  bytes job_id = 2;
+  string adapter_json = 3;      // localrsi_types::inference::LoraAdapterRef
+  uint32 chunk_bytes = 4;       // 1 MiB
+  uint32 chunks = 5;
+  uint64 oldest_accepted = 6;
+}
+
+message FetchAdapterRequest {
+  bytes adapter_hash = 1;
+  uint32 first_chunk = 2;
+}
+
+message AdapterChunk {
+  uint32 index = 1;
+  bytes data = 2;
+}
+
+// Fencing token. Compared for equality with the current token of the step.
+message LeaseToken {
+  uint64 run_epoch = 1;
+  uint64 lease_epoch = 2;
+}
+
+message ClaimTurnRequest {
+  uint32 free_lanes = 1;
+  uint64 adapter_version = 2;
+  repeated fixed64 prefixes = 3;   // at most 64, newest first
+}
+
+message ClaimTurnResponse {
+  repeated LeasedTurn turns = 1;   // at most free_lanes
+}
+
+message LeasedTurn {
+  RolloutTask task = 1;            // task.lease_ms is 6000
+  LeaseToken token = 2;
+  optional string json_schema = 3;
+  bool token_logprobs = 4;
+  uint64 deadline_ms = 5;          // duration, not a time of day
+}
+
+message HeldLease {
+  bytes step_id = 1;
+  LeaseToken token = 2;
+  uint32 tokens_generated = 3;
+}
+
+message HeartbeatLeaseRequest {
+  repeated HeldLease leases = 1;
+}
+
+message HeartbeatLeaseResponse {
+  repeated LeaseVerdict verdicts = 1;   // same order as the request
+}
+
+enum LeaseVerdict {
+  LEASE_VERDICT_UNSPECIFIED = 0;   // treated as FENCED
+  LEASE_VERDICT_HELD = 1;
+  LEASE_VERDICT_FENCED = 2;        // stop and discard
+}
+
+message SubmitTurnResultRequest {
+  bytes step_id = 1;
+  LeaseToken token = 2;
+  bytes content_hash = 3;          // of_parts("localrsi.blob.v1", [text])
+  oneof result {
+    TurnOutput output = 4;
+    string error_json = 5;         // localrsi_types::error::ErrorReport
+  }
+}
+
+message TurnOutput {
+  string text = 1;                 // redacted by the worker and again by the coordinator
+  FinishReason finish = 2;
+  uint32 prompt_tokens = 3;
+  uint32 cached_prompt_tokens = 4;
+  uint32 completion_tokens = 5;
+  uint64 adapter_version = 6;      // must equal the version of the task
+  optional Rollout trace = 7;      // when token_logprobs was set
+}
+
+message SubmitTurnResultResponse {
+  SubmitVerdict verdict = 1;
+}
+
+enum SubmitVerdict {
+  SUBMIT_VERDICT_UNSPECIFIED = 0;
+  SUBMIT_VERDICT_ACCEPTED = 1;
+  SUBMIT_VERDICT_DUPLICATE = 2;
+  SUBMIT_VERDICT_FENCED = 3;
+}
+
+message RevokeLeaseRequest {
+  repeated HeldLease leases = 1;
+  string reason = 2;
+}
+
+message RevokeLeaseResponse {}

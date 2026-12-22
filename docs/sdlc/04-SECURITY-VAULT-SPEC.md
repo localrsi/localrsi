@@ -1020,7 +1020,7 @@ Decided in the Phase 3 review (`07-SPEC-REVIEW.md`, section 2).
 | # | Item | Outcome |
 | :--- | :--- | :--- |
 | Q-1 | `CLAUDE.md` called the sandbox "in-process" | Corrected. All `monty` code runs in worker processes (SBX-01, SBX-02) |
-| Q-2 | `monty-alloc` must be the global allocator of the `localrsi` binary, and its README says it is not meant for direct use outside its workspace | **Open until Phase 3B**, which prototypes it and measures NFR-001 and NFR-005 with it. Fallback: the parent's RSS watch of SBX-03 alone, which reacts more slowly |
+| Q-2 | `monty-alloc` must be the global allocator of the `localrsi` binary, and its README says it is not meant for direct use outside its workspace | **Keep it.** Measured in Phase 3B (`07` section 7.4): 0.13 MB of size, no measurable cost in start or memory. With the parent's RSS watch alone, a transform reached 512 MB under the 128 MiB limit and succeeded |
 | Q-3 | NFR-006 may fail for 2 KB queries | Two bands: 100 µs up to 512 B, 400 µs up to 2 KB (section 4.6) |
 | Q-4 | NFR-007 holds on ordinary text but not on anchor-dense text | Two corpora: 1.5 GB/s on ordinary/mixed text; linear time and at least 0.3 GB/s on dense text (section 6.8) |
 | Q-5 | On live PostgreSQL the split rests on the rewriter, not on physical separation (VLT-34) | Supported. The level is in every report and certificate, and `--snapshot` is recommended |

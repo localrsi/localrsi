@@ -1,0 +1,136 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# --- internal -------------------------------------------------------------
+localrsi-types = { path = "crates/localrsi-types" }
+localrsi-redact = { path = "crates/localrsi-redact" }
+localrsi-sql-vault = { path = "crates/localrsi-sql-vault" }
+localrsi-data-fabric = { path = "crates/localrsi-data-fabric" }
+localrsi-sandbox = { path = "crates/localrsi-sandbox" }
+localrsi-verifier = { path = "crates/localrsi-verifier" }
+localrsi-probe = { path = "crates/localrsi-probe" }
+localrsi-inference = { path = "crates/localrsi-inference" }
+localrsi-swarm = { path = "crates/localrsi-swarm" }
+localrsi-specialize = { path = "crates/localrsi-specialize" }
+localrsi-cluster = { path = "crates/localrsi-cluster" }
+localrsi-tui = { path = "crates/localrsi-tui" }
+
+# --- foundation -----------------------------------------------------------
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+serde-saphyr = "3.1.0"
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+bytes = "1.12.2"
+blake3 = "1.8.9"
+sha2 = "0.11.3"
+rand = { version = "0.10.5", default-features = false }
+rand_chacha = { version = "0.10.1", default-features = false }
+getrandom = "0.4.4"
+
+# --- async runtime --------------------------------------------------------
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "process", "signal", "fs"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+futures-core = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+
+# --- data plane (version-coupled: move these four together) ---------------
+arrow-array = "60.2.0"
+arrow-schema = "60.2.0"
+arrow-ipc = { version = "60.2.0", features = ["zstd"] }
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "parquet", "datetime_expressions", "math_expressions", "string_expressions", "unicode_expressions", "recursive_protection"] }
+sqlparser = "=0.63.0"
+object_store = { version = "0.14.3", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }
+
+# --- durable state --------------------------------------------------------
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "migrate", "macros"] }
+lru = "0.19.2"
+zstd = "0.14.5"
+croner = { version = "5.1.0", default-features = false, features = ["std", "jiff"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+
+# --- compute --------------------------------------------------------------
+monty = "=1.5.0"
+monty-types = "=1.5.0"
+monty-alloc = { version = "=1.5.0", features = ["exit-code"] }
+statrs = { version = "0.19.1", default-features = false }
+highs = "2.4.0"
+aho-corasick = "1.1"
+memchr = "2.8.4"
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLDevice"] }
+rustix = { version = "1.1.7", features = ["process"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+
+# --- network --------------------------------------------------------------
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+tonic = { version = "0.14.11", features = ["tls-ring"] }
+tonic-prost = "0.14.11"
+prost = "0.14.6"
+rcgen = { version = "0.14.12", default-features = false, features = ["pem", "ring", "x509-parser"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+safetensors = "0.8.0"
+mistralrs = { version = "0.8.1", default-features = false, features = ["ring"] }
+
+# --- interface ------------------------------------------------------------
+clap = { version = "4.6.10", features = ["derive", "env"] }
+ratatui = "0.30.2"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "env-filter", "json"] }
+
+# --- build / dev only -----------------------------------------------------
+tonic-prost-build = "0.14.11"
+protox = "0.9.1"
+criterion = { version = "0.8.2", default-features = false }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[profile.release]
+# Size first: with `opt-level = 3` and thin LTO the scaffold had 88 MB (NFR-035, `07` section 7.4).
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+# A panic ends the process. Every state change is durable before its effect (CP-11), so the next
+# start recovers it like a `kill -9`.
+panic = "abort"
+
+# Speed first where a requirement limits CPU time. `sqlparser` at "z" misses NFR-006 on its own.
+[profile.release.package]
+sqlparser = { opt-level = 3 }
+localrsi-sql-vault = { opt-level = 3 }
+# NFR-007
+localrsi-redact = { opt-level = 3 }
+aho-corasick = { opt-level = 3 }
+memchr = { opt-level = 3 }
+# Statistics and the MILP
+localrsi-verifier = { opt-level = 3 }
+highs-sys = { opt-level = 3 }
+# NFR-011: each step is hashed, compressed and committed
+blake3 = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
+libsqlite3-sys = { opt-level = 3 }
+# SBX-04: transforms have 2 s of CPU time
+monty = { opt-level = 3 }
+# Kernels under every query
+arrow-arith = { opt-level = 3 }
+arrow-ord = { opt-level = 3 }
+arrow-select = { opt-level = 3 }

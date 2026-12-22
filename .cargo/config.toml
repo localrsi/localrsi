@@ -1,0 +1,8 @@
+# A profile in a user's own `~/.cargo/config.toml` overrides the workspace manifest. These four
+# decide the size of the release binary (NFR-035), so the repository repeats them here, where they
+# win over the home directory.
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

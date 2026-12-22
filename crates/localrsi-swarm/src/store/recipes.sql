@@ -1,0 +1,173 @@
+-- name: acquire_lease
+UPDATE runs SET lease_owner = :owner, lease_epoch = lease_epoch + 1, lease_expires_ms = :expires, updated_ms = :now
+WHERE run_id = :run AND (lease_expires_ms <= :now OR lease_owner = :owner)
+RETURNING lease_epoch;
+
+-- name: fence
+-- First statement of every write transaction. No row means LeaseLost.
+UPDATE runs SET updated_ms = :now WHERE run_id = :run AND lease_epoch = :epoch RETURNING m_run, last_seq;
+
+-- name: advance_phase
+UPDATE runs SET phase = :to WHERE run_id = :run AND phase = :from RETURNING phase;
+
+-- name: reserve
+-- No row means BudgetExhausted.
+UPDATE runs SET spend_reserved = spend_reserved + :spend, tokens_reserved = tokens_reserved + :tokens
+WHERE run_id = :run
+  AND (max_spend_microusd IS NULL OR spend_settled + spend_reserved + :spend <= max_spend_microusd)
+  AND (max_tokens IS NULL OR tokens_settled + tokens_reserved + :tokens <= max_tokens)
+RETURNING spend_reserved;
+
+-- name: open_step
+-- the visible epoch and the policy tag. For a tool step the epoch and both hashes are
+-- NULL and adapter_version is 0. `specialize` and `train` have no epochs and pass NULL.
+INSERT INTO steps (step_id, run_id, agent_id, step_index, kind, input_hash, state, reserved_spend, reserved_tokens, started_ms,
+                   visible_epoch, base_weights_hash, adapter_hash, adapter_version)
+VALUES (:step, :run, :agent, :step_index, :kind, :input_hash, 'started', :spend, :tokens, :now,
+        :visible_epoch, :base_weights_hash, :adapter_hash, :adapter_version);
+
+-- name: charge_abandoned
+-- A step found in 'started' was interrupted. Its reservation is assumed spent.
+UPDATE runs SET spend_settled = spend_settled + s.reserved_spend, spend_reserved = spend_reserved - s.reserved_spend,
+                tokens_settled = tokens_settled + s.reserved_tokens, tokens_reserved = tokens_reserved - s.reserved_tokens
+FROM (SELECT run_id AS rid, reserved_spend, reserved_tokens FROM steps WHERE step_id = :step AND state = 'started') AS s
+WHERE runs.run_id = s.rid
+RETURNING spend_settled;
+
+-- name: retry_step
+UPDATE steps SET attempt = attempt + 1, reserved_spend = :spend, reserved_tokens = :tokens, started_ms = :now
+WHERE step_id = :step AND state = 'started' AND attempt < :max_attempts
+RETURNING attempt;
+
+-- name: quarantine_step
+UPDATE steps SET state = 'quarantined', finished_ms = :now, reserved_spend = 0, reserved_tokens = 0
+WHERE step_id = :step AND state = 'started' AND attempt >= :max_attempts
+RETURNING agent_id;
+
+-- name: settle_run
+UPDATE runs SET spend_settled = spend_settled + :actual_spend, spend_reserved = spend_reserved - s.reserved_spend,
+                tokens_settled = tokens_settled + :actual_tokens, tokens_reserved = tokens_reserved - s.reserved_tokens
+FROM (SELECT run_id AS rid, reserved_spend, reserved_tokens FROM steps WHERE step_id = :step AND state = 'started') AS s
+WHERE runs.run_id = s.rid
+RETURNING spend_settled;
+
+-- name: finish_step
+-- cached_tokens and tool_deadline are written.
+UPDATE steps SET state = 'ok', output_hash = :output_hash, prompt_tokens = :prompt_tokens, cached_tokens = :cached_tokens,
+                 completion_tokens = :completion_tokens, spend = :actual_spend, tool_deadline = :tool_deadline,
+                 finished_ms = :now
+WHERE step_id = :step AND state = 'started'
+RETURNING step_id;
+
+-- name: fail_step
+-- For StepOutcome::Err. Runs after settle_run, or after charge_abandoned when the usage is
+-- unknown. :error is the JSON of ErrorReport.
+UPDATE steps SET state = 'error', error_json = :error, prompt_tokens = :prompt_tokens, cached_tokens = :cached_tokens,
+                 completion_tokens = :completion_tokens, spend = :actual_spend, tool_deadline = :tool_deadline,
+                 finished_ms = :now
+WHERE step_id = :step AND state = 'started'
+RETURNING step_id;
+
+-- name: apply_turn
+-- A turn may end long after its model step, so the epoch is written separately, once.
+UPDATE steps SET applied_epoch = :epoch
+WHERE step_id = :step AND kind = 'model' AND state <> 'started' AND applied_epoch IS NULL
+RETURNING step_id;
+
+-- name: append_event
+UPDATE runs SET last_seq = last_seq + 1 WHERE run_id = :run;
+INSERT INTO run_events (run_id, seq, at_ms, event, body_json)
+SELECT run_id, last_seq, :now, :event, :body FROM runs WHERE run_id = :run;
+
+-- name: append_control
+INSERT INTO control_log (run_id, lsn, at_ms, epoch, kind, body_json, chain)
+VALUES (:run, :lsn, :at, :epoch, :kind, :body, :chain);
+
+-- name: close_epoch
+INSERT INTO epochs (run_id, epoch, closed_lsn, closed_by, turns, active_target, routes_up, islands_held, state_hash, search_hash)
+VALUES (:run, :epoch, :lsn, :closed_by, :turns, :active_target, :routes_up, :islands_held, :state_hash, :search_hash);
+
+-- name: register_hypothesis
+INSERT INTO hypotheses (hypothesis_id, run_id, ordinal, claim_hash, claim_json, claim_version, status)
+SELECT :hypothesis, run_id, m_run + 1, :claim_hash, :claim, :claim_version, 'registered' FROM runs WHERE run_id = :run
+ON CONFLICT DO NOTHING
+RETURNING ordinal;
+
+-- name: register_implicit
+-- Once per unseen group, after register_hypothesis, in the same transaction.
+INSERT INTO hypotheses (hypothesis_id, run_id, ordinal, status)
+SELECT :hypothesis, run_id, m_run + 1, 'implicit' FROM runs WHERE run_id = :run
+ON CONFLICT DO NOTHING
+RETURNING ordinal;
+
+-- name: count_hypothesis
+-- After every insert above that returned a row. Otherwise read the existing ordinal.
+UPDATE runs SET m_run = m_run + 1 WHERE run_id = :run RETURNING m_run;
+
+-- name: offer_elite
+-- complexity_band is part of the key.
+INSERT INTO archive_cells (run_id, island, entity, measure_family, method, effect_band, complexity_band, schema_version, elite, score)
+VALUES (:run, :island, :entity, :family, :method, :band, :complexity, 2, :elite, :score)
+ON CONFLICT (run_id, island, entity, measure_family, method, effect_band, complexity_band) DO UPDATE SET
+    visits = archive_cells.visits + 1,
+    elite = CASE WHEN excluded.score > archive_cells.score
+                   OR (excluded.score = archive_cells.score AND excluded.elite < archive_cells.elite)
+                 THEN excluded.elite ELSE archive_cells.elite END,
+    score = CASE WHEN excluded.score > archive_cells.score THEN excluded.score ELSE archive_cells.score END
+RETURNING elite;
+
+-- name: vacate_cell
+-- No row means the elite was replaced already.
+DELETE FROM archive_cells
+WHERE run_id = :run AND island = :island AND entity = :entity AND measure_family = :family AND method = :method
+  AND effect_band = :band AND complexity_band = :complexity AND elite = :elite
+RETURNING score;
+
+-- name: list_test
+-- vault-ledger.db. Once per hypothesis, in the transaction of charge_vault and before it.
+INSERT INTO vault_tests (freeze_hash, hypothesis_id) VALUES (:freeze, :hypothesis);
+
+-- name: charge_vault
+-- Its own transaction, taken with BEGIN IMMEDIATE. Durable before the first vault read.
+WITH prior AS (
+    SELECT COALESCE(SUM(c.m_run), 0) AS m, COUNT(*) FILTER (WHERE c.finalists > 0) AS uses FROM vault_charges AS c
+    WHERE c.lineage = :lineage
+      AND NOT (c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
+               AND (c.range_end_ms < :range_start OR c.range_start_ms > :range_end))
+)
+INSERT INTO vault_charges (freeze_hash, run_id, vault_fingerprint, lineage, range_start_ms, range_end_ms,
+                           m_run, finalists, m_prior, uses_prior, ledger_new, charged_ms)
+SELECT :freeze, :run, :vault, :lineage, :range_start, :range_end, :m_run, :finalists, prior.m, prior.uses,
+       CASE WHEN EXISTS (SELECT 1 FROM vault_charges AS c WHERE c.lineage = :lineage) THEN 0 ELSE 1 END,
+       :now
+FROM prior WHERE TRUE
+ON CONFLICT (freeze_hash) DO NOTHING;
+
+-- name: read_charge
+SELECT m_run, m_prior, uses_prior, ledger_new FROM vault_charges WHERE freeze_hash = :freeze;
+
+-- name: evict_memo
+DELETE FROM sql_memo WHERE memo_key IN (
+    SELECT memo_key FROM (
+        SELECT memo_key, SUM(size_bytes) OVER (ORDER BY last_used DESC, memo_key) AS running FROM sql_memo
+    ) AS ranked WHERE running > :budget);
+
+-- name: calibration
+SELECT COUNT(*) AS scored, AVG(covered) AS coverage, AVG(absolute_error) AS mean_absolute_error
+FROM (SELECT o.covered, o.absolute_error FROM prediction_outcomes AS o
+      JOIN predictions AS p ON p.prediction_id = o.prediction_id
+      WHERE p.program_id = :program ORDER BY p.seq DESC LIMIT :window) AS recent;
+
+-- name: promote_adapter
+UPDATE adapters SET state = 'retired'
+WHERE state = 'active' AND base_model = (SELECT base_model FROM adapters WHERE adapter_hash = :adapter);
+UPDATE adapters SET state = 'active', promotion_receipt = :receipt WHERE adapter_hash = :adapter RETURNING version;
+
+-- name: stale_batches
+UPDATE rollout_batches SET state = 'stale'
+WHERE run_id = :run AND state = 'accepted' AND adapter_version < :oldest_accepted;
+
+-- name: consume_batch
+-- In the transaction that writes the checkpoint. No row means it was used or is stale.
+UPDATE rollout_batches SET state = 'consumed', consumed_step = :optimizer_step
+WHERE batch_id = :batch AND state = 'accepted' RETURNING rollouts;

@@ -670,7 +670,7 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | ID | Requirement | Pri | Acceptance criteria |
 | :--- | :--- | :--- | :--- |
 | FR-040 | Schedule 1 to 1,000 trajectories durably | P0 | Each transition commits to SQLite before its effect is visible. `--resume` continues after `kill -9`. SQLite work runs on blocking threads |
-| FR-041 | Run the section 2.4 phases in fixed order | P0 | A single command with only a data source completes all phases with the fake backend. Phase order is enforced by types, so the Vault Gate cannot run before the freeze |
+| FR-041 | Run the section 2.4 phases in fixed order | P0 | A single command with only a data source completes all phases with the fake backend. Skeptics are pipelined: they may refute a candidate while Scouts still run, and `Challenge` finishes what is left (`08`, section 6.1). No Scout and no Skeptic touches the Vault. Phase order is enforced by types, so the Vault Gate cannot run before the freeze |
 | FR-042 | Partition the search into islands | P0 | Default 8 islands over different tables, entities and measures. Migration is seeded. With 300 tables, every table is assigned to at least one island |
 | FR-043 | Maintain a MAP-Elites archive | P0 | Cells are keyed by entity, measure family, method and effect-size band. A cell keeps its best candidate by Discovery score. The archive has a fixed maximum size |
 | FR-044 | Register every hypothesis before testing it | P0 | M is the count of distinct canonical hypotheses, including those that failed or were abandoned after testing. Duplicates do not raise M. No API returns a p-value without a registration |

@@ -2,41 +2,29 @@
 
 | Field | Value |
 | :--- | :--- |
-| Status | Reconciled in the Phase 3 review. Frozen once the Phase 3B gate in `07-SPEC-REVIEW.md` §7 compiles and tests it |
+| Status | **Frozen** on 2026-12-22, after the macOS arm64 part of the Phase 3B gate (`07-SPEC-REVIEW.md` §7). Linux x86_64 CI is pending. Changes follow section 1 |
 | Owns | Every type and trait in `localrsi-types`, the public surface of each crate, SQL schemas, wire formats, Cargo manifests |
 | Implements | NFR-040, and the interface part of every FR |
 | Depends on | `02-ARCHITECTURE.md` for how the parts work together. `04` and `05` for algorithms |
 
 **How to use this document.** Copy the blocks. Each one starts with its file path. Sections 3 to 5 are the scaffold commit for `localrsi-types` and the workspace. A crate's team then implements the traits listed for it in section 6 and keeps the surface in section 5.
 
-**What was checked.** All blocks were extracted from this file into an empty directory on 2026-12-22 and run with Rust 1.97.1 on macOS arm64:
+**What was checked.** The workspace on branch `feat/phase3b-scaffold` holds every block of this file. It was run on 2026-12-22 with Rust 1.97.1 on macOS 27.3 arm64:
 
 | Check | Result |
 | :--- | :--- |
+| Blocks with a path against the files, and the public surfaces of section 5 against the sources: `scripts/contracts.py check` | 48 files equal, no item missing |
 | `cargo fmt --all -- --check` | Pass |
 | `cargo clippy --workspace --all-targets -- -D warnings`, all 13 crates with every external dependency | Pass |
-| `cargo test` for `localrsi-types` (11 unit, 9 contract) and `localrsi-cluster` (1 wire size) | Pass, none ignored |
-| `cargo doc -p localrsi-types` with warnings as errors | Pass |
-| Dependency graph read from `cargo metadata` | 13 crates, 28 internal edges, no cycle |
-| Migrations and every named transaction in section 7, including the failure cases | 40 of 40 on SQLite 3.54, 40 of 40 on Postgres 16.15 |
-| Public surfaces in section 5 against the compiled signatures | Equal |
+| `cargo test --workspace` | 77 passed, 0 failed, 0 ignored. `types` 20 (11 unit, 9 contract), `swarm` 30, `cli` 17, `sql-vault` 3, `redact` 2, `cluster` 2, `inference`, `probe` and `verifier` 1 each |
+| `cargo doc -p localrsi-types --no-deps` with warnings as errors | Pass |
+| Dependency graph, forbidden paths, banned imports: `scripts/check_workspace_invariants.py` | 13 crates, 28 internal edges, no cycle, no violation |
+| `cargo tree -d` | One `sqlparser` (0.63.0), one `arrow` (60.2.0) |
+| Migrations and all 28 named statements of section 7 on SQLite, including the failure cases | 23 tests pass |
+| The same on Postgres | **Static only.** Same tables, columns, constraints, indexes and triggers as SQLite, and every statement parses. The version before the Phase 3 review passed 40 of 40 on Postgres 16.15. The present one has not run on a server |
+| Release binary: size, start, memory, sandbox supervision | `07`, section 7.4 |
 
-The crates in that check have stub bodies. It shows that the contracts compile, fit together and round-trip. It says nothing about the implementations. Linux was not checked.
-
-**Not covered by that table.** The Phase 3 review changed the blocks below by reading only. They have **not** been compiled, linted or run since. Phase 3B repeats every row above before the freeze.
-
-| Block | Change |
-| :--- | :--- |
-| Workspace and `localrsi-redact` manifests | `aho-corasick` added |
-| `error.rs` | `SandboxError::LimitUnsupported` removed, `SandboxLimitKind::Wall` added |
-| `data.rs` | `Partition::Vault` renamed to `Partition::SealedVault` |
-| `sandbox.rs` | `SandboxIsolation` removed, `memory_bytes` is not optional, `wall_ms` added |
-| `verify.rs` | `DiscoveryScreen` added; `look`, `alpha_look` and `denominator` in certificates and summary; `uses_prior` in `CertificationInput` |
-| `swarm.rs`, contract tests | `SwarmConfig::max_finalists` |
-| `store.rs` | `VaultClaim::finalists` |
-| Sections 5.3 and 5.12, `main.rs` | `InProcessSandbox` removed; `cli.rs` with the command line and `Exit` added |
-| Section 7 migrations and statements, both dialects | `vault_certificates`, `vault_charges`, `finish_step`, `fail_step`, `charge_vault` |
-| `QueryFailure`, `VaultIsolation`, `Analytics::solve_milp`, `TrainMethod::Dpo`, `SealPolicy::seal` | Doc comments only |
+The crates have stub bodies. This shows that the contracts compile, fit together and round-trip. It says nothing about the implementations. **Pending:** Linux x86_64, and Postgres 16 with a server.
 
 ---
 
@@ -90,6 +78,10 @@ The crates in that check have stub bodies. It shows that the contracts compile, 
 | `localrsi.prediction_record.v1` | Previous hash, draft |
 | `localrsi.node_cert.v1` | Certificate DER |
 | `localrsi.blob.v1` | Uncompressed bytes |
+| `localrsi.prefix.v1`, `localrsi.nonce.v1`, `localrsi.card.v1` | Cumulative prompt prefix (CP-30); injection marker (CP-21); blackboard card |
+| `localrsi.transcript.v1` | Previous rolling head, blob hash |
+| `localrsi.control.v1` | Previous chain hash, `lsn`, `at`, kind, body |
+| `localrsi.state.v1`, `localrsi.search.v1` | `SwarmState`; the part of it that steering produces (`08`, section 2.6) |
 | `localrsi.{run,agent,step,hypothesis,program,prediction,training_job,node,rollout_batch}.v1` | See `id.rs` |
 
 ---
@@ -153,7 +145,7 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 arrow-array = "60.2.0"
 arrow-schema = "60.2.0"
 arrow-ipc = { version = "60.2.0", features = ["zstd"] }
-datafusion = { version = "56.0.0", default-features = false, features = ["sql", "parquet", "compression", "datetime_expressions", "math_expressions", "nested_expressions", "regex_expressions", "string_expressions", "unicode_expressions", "recursive_protection"] }
+datafusion = { version = "56.0.0", default-features = false, features = ["sql", "parquet", "datetime_expressions", "math_expressions", "string_expressions", "unicode_expressions", "recursive_protection"] }
 sqlparser = "=0.63.0"
 object_store = { version = "0.14.3", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }
 
@@ -162,7 +154,7 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 lru = "0.19.2"
 zstd = "0.14.5"
 croner = { version = "5.1.0", default-features = false, features = ["std", "jiff"] }
-jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-platform"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 
 # --- compute --------------------------------------------------------------
 monty = "=1.5.0"
@@ -209,9 +201,36 @@ unimplemented = "deny"
 dbg_macro = "deny"
 
 [profile.release]
-lto = "thin"
+# Size first: with `opt-level = 3` and thin LTO the scaffold had 88 MB (NFR-035, `07` section 7.4).
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+# A panic ends the process. Every state change is durable before its effect (CP-11), so the next
+# start recovers it like a `kill -9`.
+panic = "abort"
+
+# Speed first where a requirement limits CPU time. `sqlparser` at "z" misses NFR-006 on its own.
+[profile.release.package]
+sqlparser = { opt-level = 3 }
+localrsi-sql-vault = { opt-level = 3 }
+# NFR-007
+localrsi-redact = { opt-level = 3 }
+aho-corasick = { opt-level = 3 }
+memchr = { opt-level = 3 }
+# Statistics and the MILP
+localrsi-verifier = { opt-level = 3 }
+highs-sys = { opt-level = 3 }
+# NFR-011: each step is hashed, compressed and committed
+blake3 = { opt-level = 3 }
+zstd-sys = { opt-level = 3 }
+libsqlite3-sys = { opt-level = 3 }
+# SBX-04: transforms have 2 s of CPU time
+monty = { opt-level = 3 }
+# Kernels under every query
+arrow-arith = { opt-level = 3 }
+arrow-ord = { opt-level = 3 }
+arrow-select = { opt-level = 3 }
 ```
 
 ### 3.2 Crates
@@ -317,6 +336,7 @@ bytes = { workspace = true }
 monty = { workspace = true }
 monty-types = { workspace = true }
 serde_json = { workspace = true }
+sysinfo = { workspace = true }
 tokio = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -411,6 +431,8 @@ datafusion = { workspace = true }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
 object_store = { workspace = true }
+# Turns on TLS in the `reqwest` that `object_store` uses. Without it `aws-base` does not compile.
+reqwest = { workspace = true }
 serde = { workspace = true }
 serde-saphyr = { workspace = true }
 serde_json = { workspace = true }
@@ -503,6 +525,7 @@ postgres-store = ["sqlx/postgres"]
 [dev-dependencies]
 criterion = { workspace = true }
 proptest = { workspace = true }
+sqlparser = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]
@@ -673,7 +696,7 @@ A crate that adds a `criterion` benchmark also adds `[[bench]]` with `harness = 
 | `tokio`, `tokio-util` | All with async work | Runtime; `CancellationToken` | |
 | `futures-core`, `futures-util` | Stream users | `Stream` in trait signatures; combinators | The full `futures` crate |
 | `arrow-array`, `arrow-schema`, `arrow-ipc` | Data path | Column data without copies; same version as DataFusion | The `arrow` umbrella crate pulls in more |
-| `datafusion` | `data-fabric` | SQL over Parquet, CSV, JSONL and S3. Default features off, for size (NFR-035) | DuckDB: `libduckdb` is too large (D-9) |
+| `datafusion` | `data-fabric` | SQL over Parquet, CSV, JSONL and S3. Default features off, for size (NFR-035). Left out because nothing may use them: `regex_expressions` and `nested_expressions` (`04` section 2 bans `regexp_*` and `array_agg`), and `compression` (FR-007 names plain files; Parquet has its own codecs) | DuckDB: `libduckdb` is too large (D-9) |
 | `sqlparser` | `sql-vault` | The AST guard. Pinned to DataFusion's version so that guard and engine parse alike. No `visitor` feature: SQL-06 asks for exhaustive matches | Regular expressions: forbidden |
 | `object_store` | `data-fabric` | S3. `aws-base` with `ring` avoids a second crypto provider | `aws` feature: adds `aws-lc-rs`, and `rustls` then panics without a chosen provider |
 | `sqlx` | `data-fabric` (Postgres), `swarm` (SQLite, optional Postgres) | One client for sources and stores. Pins `hostaddr` while TLS checks `host`. SQLite runs on its own thread | `rusqlite`: conflicts on `libsqlite3-sys` with `sqlx`. `tokio-postgres`: a second Postgres stack |
@@ -681,14 +704,14 @@ A crate that adds a `criterion` benchmark also adds `[[bench]]` with `harness = 
 | `zstd` | `swarm` | Blob compression | `flate2`: weaker at the same speed |
 | `croner`, `jiff` | `swarm` | Cron with time zones and daylight-saving rules (FR-088) | `chrono` and `chrono-tz`: larger |
 | `monty`, `monty-types` | `sandbox` | The sandbox itself. 1.5.0 is the newest that builds on Rust 1.97 | CPython, WASM: large or slow to start |
-| `monty-alloc` | `cli` | Without it, the memory limit is silently ignored (SBX-03) | |
+| `monty-alloc` | `cli` | Without it, the memory limit is silently ignored (SBX-03). Confirmed in Phase 3B (`07` section 7.4, Q-2) | The parent's RSS watch alone: 512 MB passed a limit of 128 MiB |
 | `statrs` | `verifier` | `statrs::distribution` and `statrs::function` only. Where they lose precision in the tails, `05` gives the formula. **The module `statrs::stats_tests` is banned** (`fishers_exact` and `mannwhitneyu` return wrong values, `05` E-1 and E-2); CI fails if the path appears in any crate | `libm` only: more code to verify |
 | `highs` | `verifier` | Safe binding to HiGHS for the MILP | `highs-sys`: would need our own `unsafe` |
-| `aho-corasick` | `redact` | Only `packed::Searcher` (Teddy) for the 30 anchors of 4 or more bytes, measured at 5.69 GB/s (`04` RED-11). It matches literals in one forward pass and is not a regular expression engine. Version to be confirmed by `Cargo.lock` in Phase 3B | `regex`: forbidden. A table-driven DFA over every byte: 0.51 GB/s |
+| `aho-corasick` | `redact` | Only `packed::Searcher` (Teddy) for the 30 anchors of 4 or more bytes, measured at 5.69 GB/s (`04` RED-11). It matches literals in one forward pass and is not a regular expression engine. `Cargo.lock` resolves it to 1.1.5 | `regex`: forbidden. A table-driven DFA over every byte: 0.51 GB/s |
 | `memchr` | `redact` | `memmem` for the 3-byte anchors (`04` RED-12) | Adding them to the Teddy set: drops it to 1.31 GB/s |
 | `objc2-metal` | `probe`, macOS | Reads `recommendedMaxWorkingSetSize` in safe Rust | `metal`: superseded by `objc2-metal`. Our own FFI |
 | `rustix` | `sandbox` | `setrlimit` without `unsafe` | `libc` |
-| `sysinfo` | `probe`, `data-fabric` | RAM, cores, worker memory | Parsing `sysctl` and `/proc` |
+| `sysinfo` | `probe`, `data-fabric`, `sandbox` | RAM, cores, worker memory. The sandbox parent polls worker RSS (SBX-03) | Parsing `sysctl` and `/proc` |
 | `reqwest` | `inference` | Streaming HTTP. `rustls-no-provider` leaves the crypto choice to `cli` | `hyper` directly |
 | `rustls` | `cli` | Installs `ring` as the one process-wide provider at start | |
 | `tonic`, `tonic-prost`, `prost` | `cluster` | gRPC with streaming and mutual TLS | Own protocol |
@@ -732,6 +755,7 @@ One subsection per file, in dependency order.
 
 pub mod cluster;
 pub mod columns;
+pub mod control;
 pub mod data;
 pub mod error;
 pub mod hardware;
@@ -1391,8 +1415,10 @@ pub const HARDWARE_PROFILE: u32 = 1;
 pub const TIER_PLAN: u32 = 1;
 pub const SWARM_CONFIG: u32 = 1;
 pub const HYPOTHESIS: u32 = 1;
-pub const ARCHIVE_CELL: u32 = 1;
-pub const SWARM_EVENT: u32 = 1;
+/// 2: `CellKey::complexity_band`. Version 1 reads as band 0.
+pub const ARCHIVE_CELL: u32 = 2;
+/// 2: the six control-plane variants of `SwarmEventKind`.
+pub const SWARM_EVENT: u32 = 2;
 pub const RUN_RECEIPT: u32 = 1;
 pub const COMPILED_PROGRAM: u32 = 1;
 pub const PREDICTION: u32 = 1;
@@ -1405,6 +1431,9 @@ pub const CLUSTER_NODE: u32 = 1;
 pub const ROLLOUT_BATCH: u32 = 1;
 pub const ADAPTER_BROADCAST: u32 = 1;
 pub const SIDECAR_PROTOCOL: u32 = 1;
+pub const SWARM_SNAPSHOT: u32 = 1;
+pub const CONTROL_COMMAND: u32 = 1;
+pub const QUERY_FINGERPRINT: u32 = 1;
 
 pub const fn check(document: &'static str, found: u32, current: u32) -> Result<(), SchemaError> {
     if found >= 1 && found <= current {
@@ -1462,6 +1491,14 @@ pub struct ErrorReport {
     /// Stable snake_case identifier of the error variant, e.g. `sql_guard.not_read_only`.
     pub code: String,
     pub message: Redacted<String>,
+}
+
+/// A body that a later wave writes. Every capability error carries it, always `Permanent`, so a
+/// stub can never pass for a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum LocalRsiError {
+    #[error("`{feature}` is not implemented in this build")]
+    NotImplemented { feature: &'static str },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -1549,6 +1586,8 @@ pub struct SqlGuardError {
 #[derive(Debug, Error)]
 pub enum DataError {
     #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
+    #[error(transparent)]
     Guard(#[from] SqlGuardError),
     #[error("cannot reach data source: {reason}")]
     Connect { reason: Redacted<String> },
@@ -1587,6 +1626,8 @@ pub enum QueryFailure {
 
 #[derive(Debug, Error)]
 pub enum RedactError {
+    #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
     #[error("input is not valid JSON at byte {offset}")]
     InvalidJson { offset: u64 },
     #[error("stream was already finished")]
@@ -1596,6 +1637,8 @@ pub enum RedactError {
 /// Spec `04` §7.4 outcomes.
 #[derive(Debug, Error)]
 pub enum SandboxError {
+    #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
     #[error("transform does not parse: {message}")]
     Syntax { message: Redacted<String> },
     #[error("transform raised {exception}: {message}")]
@@ -1633,6 +1676,8 @@ pub enum SandboxLimitKind {
 #[derive(Debug, Error)]
 pub enum VerifyError {
     #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
+    #[error(transparent)]
     Num(#[from] NumError),
     #[error("insufficient data for {test}: need {needed}, have {found}")]
     InsufficientData {
@@ -1662,6 +1707,8 @@ pub enum VerifyError {
 
 #[derive(Debug, Error)]
 pub enum InferenceError {
+    #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
     #[error("backend is unreachable: {0}")]
     Connect(#[source] Cause),
     #[error("backend returned HTTP {status}: {message}")]
@@ -1693,6 +1740,8 @@ pub enum InferenceError {
 
 #[derive(Debug, Error)]
 pub enum ProbeError {
+    #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
     #[error("required hardware fact `{fact}` is unavailable: {reason}")]
     Unavailable { fact: String, reason: String },
 }
@@ -1709,6 +1758,8 @@ pub enum BudgetResource {
 
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
     #[error("database error: {0}")]
     Backend(#[source] Cause),
     #[error("database is busy")]
@@ -1733,6 +1784,8 @@ pub enum StoreError {
 
 #[derive(Debug, Error)]
 pub enum SidecarError {
+    #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
     #[error("sidecar failed to start: {reason}")]
     Spawn { reason: String },
     #[error("sidecar handshake rejected: {reason}")]
@@ -1756,6 +1809,8 @@ pub enum SidecarError {
 #[derive(Debug, Error)]
 pub enum TrainerError {
     #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
+    #[error(transparent)]
     Sidecar(#[from] SidecarError),
     #[error("training does not fit: needs {needed_bytes} bytes, ceiling is {limit_bytes}")]
     DoesNotFit { needed_bytes: u64, limit_bytes: u64 },
@@ -1769,6 +1824,8 @@ pub enum TrainerError {
 
 #[derive(Debug, Error)]
 pub enum ClusterError {
+    #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
     #[error("node is unreachable: {0}")]
     Transport(#[source] Cause),
     #[error("node was refused: {reason}")]
@@ -1785,6 +1842,8 @@ pub enum ClusterError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProgramError {
+    #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
     #[error("program graph has a cycle through `{node}`")]
     Cycle { node: String },
     #[error("node `{node}` references unknown input `{input}`")]
@@ -1800,6 +1859,8 @@ pub enum ProgramError {
 /// Umbrella error for orchestration crates (`swarm`, `specialize`, `cli`).
 #[derive(Debug, Error)]
 pub enum SwarmError {
+    #[error(transparent)]
+    NotImplemented(#[from] LocalRsiError),
     #[error(transparent)]
     Data(#[from] DataError),
     #[error(transparent)]
@@ -1862,7 +1923,8 @@ impl Classify for DataError {
             Self::Execute { .. }
             | Self::ResultTooLarge { .. }
             | Self::Split { .. }
-            | Self::Arrow(_) => ErrorClass::Permanent,
+            | Self::Arrow(_)
+            | Self::NotImplemented(_) => ErrorClass::Permanent,
         }
     }
 }
@@ -1936,7 +1998,7 @@ impl Classify for ClusterError {
                 ErrorClass::Transient
             }
             Self::Refused { .. } | Self::JoinCode => ErrorClass::Security,
-            Self::RdmaUnavailable { .. } => ErrorClass::Permanent,
+            Self::RdmaUnavailable { .. } | Self::NotImplemented(_) => ErrorClass::Permanent,
         }
     }
 }
@@ -1951,7 +2013,9 @@ impl Classify for SwarmError {
             Self::Store(inner) => inner.class(),
             Self::Trainer(inner) => inner.class(),
             Self::Cluster(inner) => inner.class(),
-            Self::Program(_) | Self::Config { .. } => ErrorClass::Permanent,
+            Self::Program(_) | Self::Config { .. } | Self::NotImplemented(_) => {
+                ErrorClass::Permanent
+            }
             Self::Cancelled => ErrorClass::Cancelled,
         }
     }
@@ -2452,6 +2516,28 @@ pub struct VaultRewriteResult {
     pub row_limit: u32,
 }
 
+/// Identity and shape of a query, computed while it is sealed and before it runs.
+/// Contains no split predicate, cutoff or salt, so it may be compared and stored freely.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryFingerprint {
+    pub schema_version: u32,
+    pub sealed_hash: ContentHash,
+    pub memo_key: ContentHash,
+    /// Sorted.
+    pub tables: Vec<TableRef>,
+    /// Rendered from the AST before the split predicate is added. Aliases are `t1`, `c1` and so
+    /// on, comments are gone. This is the SQL a Skeptic sees.
+    pub canonical_sql: Redacted<String>,
+    /// Hash of the sorted `(column, operator, type)` triples, without literals.
+    pub predicate_shape: u64,
+    /// Hash of the sorted grouping columns.
+    pub grouping: u64,
+    /// SimHash over AST tokens. Literals are rounded to 2 significant digits or their month.
+    pub sketch: u64,
+    /// `(tables - 1) + predicate atoms + grouping columns + 2 * subqueries`.
+    pub complexity: u16,
+}
+
 /// Untrusted SQL plus its limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlRequest {
@@ -2536,6 +2622,8 @@ pub trait DataSource: Send + Sync {
     fn schema(&self) -> &VisibleSchema;
     fn ontology(&self) -> &OntologyGraph;
     async fn query(&self, request: &SqlRequest) -> Result<QueryResult, DataError>;
+    /// Seals without executing. The same text gives the same fingerprint as `query` would use.
+    async fn fingerprint(&self, request: &SqlRequest) -> Result<QueryFingerprint, DataError>;
 }
 
 /// The only data capability an agent can hold (FR-023).
@@ -2568,6 +2656,10 @@ impl DiscoveryHandle {
 
     pub async fn query(&self, request: &SqlRequest) -> Result<QueryResult, DataError> {
         self.0.query(request).await
+    }
+
+    pub async fn fingerprint(&self, request: &SqlRequest) -> Result<QueryFingerprint, DataError> {
+        self.0.fingerprint(request).await
     }
 }
 
@@ -3734,7 +3826,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::InferenceError,
-    id::{ContentHash, StepId},
+    id::{AgentId, ContentHash, StepId},
     num::{FiniteF64, MicroUsd},
     redact::Redacted,
 };
@@ -3877,6 +3969,16 @@ pub struct SamplingParams {
     pub seed: Option<u64>,
 }
 
+/// Placement only. Never hashed, and never changes the generated text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementHint {
+    /// Turns of one agent prefer one node.
+    pub affinity: AgentId,
+    /// Cumulative prefix hashes, most shared first.
+    pub prefix: [u64; 4],
+    pub warm: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompletionRequest {
     pub schema_version: u32,
@@ -3891,6 +3993,8 @@ pub struct CompletionRequest {
     pub token_logprobs: bool,
     pub adapter: Option<LoraAdapterRef>,
     pub deadline_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<PlacementHint>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -4003,6 +4107,13 @@ pub trait InferenceBackend: Send + Sync {
 
     /// Frees the adapter once no request uses it.
     async fn unload_adapter(&self, adapter: ContentHash) -> Result<(), InferenceError>;
+
+    /// Restarts a server that this process started. The default is for servers of the user.
+    async fn restart(&self) -> Result<(), InferenceError> {
+        Err(InferenceError::Unsupported {
+            capability: "restart".to_owned(),
+        })
+    }
 }
 ```
 
@@ -4147,6 +4258,37 @@ pub trait HardwareProbe: Send + Sync {
 pub trait TierPlanner: Send + Sync {
     fn plan(&self, profile: &HardwareProfile, catalog: &[ModelDescriptor]) -> TierPlan;
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalState {
+    Nominal,
+    Fair,
+    Serious,
+    Critical,
+}
+
+/// `None` means the platform cannot report the value, and rules based on it are off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HostSample {
+    pub rss_bytes: Option<u64>,
+    /// Memo cache, query pools, Arrow results and in-process models.
+    pub data_plane_bytes: u64,
+    pub available_bytes: Option<u64>,
+    pub swap_used_bytes: Option<u64>,
+    pub free_disk_bytes: Option<u64>,
+    pub thermal: Option<ThermalState>,
+    pub on_battery: Option<bool>,
+    pub battery_percent: Option<u8>,
+}
+
+/// Implemented by `localrsi-cli` from `localrsi-probe` and the data plane.
+pub trait HostPort: Send + Sync {
+    /// Blocking, below 5 ms. Called through `spawn_blocking`.
+    fn sample(&self) -> HostSample;
+    /// Limits the in-memory memo tier to this share of its budget, 0 to 100, and evicts.
+    fn limit_memo(&self, percent: u8);
+}
 ```
 
 ### 4.13 `swarm.rs`: run configuration, hypotheses, archive, events, receipt
@@ -4159,6 +4301,7 @@ pub trait TierPlanner: Send + Sync {
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    control::{BreakerState, CommandAck, CommandActor, ControlCommand},
     data::{QueryLimits, VaultIsolation},
     error::{BudgetResource, ErrorReport},
     hardware::HardwareProfile,
@@ -4228,6 +4371,48 @@ impl Default for BudgetSpec {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BanditKind {
+    #[default]
+    DiscountedUcb,
+    Thompson,
+    /// Equal shares. Ablation baseline.
+    Equal,
+}
+
+/// Search policy (spec `08`). Part of the configuration hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControlPolicy {
+    pub bandit: BanditKind,
+    /// `false` runs every agent to `max_steps`.
+    pub pruning: bool,
+    pub novelty_gate: bool,
+    pub blackboard: bool,
+    /// `false` starts all Skeptics in `Challenge`.
+    pub eager_skeptics: bool,
+}
+
+impl Default for ControlPolicy {
+    fn default() -> Self {
+        Self {
+            bandit: BanditKind::DiscountedUcb,
+            pruning: true,
+            novelty_gate: true,
+            blackboard: true,
+            eager_skeptics: true,
+        }
+    }
+}
+
+impl ControlPolicy {
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Everything that determines a discovery run's result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwarmConfig {
@@ -4236,7 +4421,7 @@ pub struct SwarmConfig {
     /// 1..=1000.
     pub trajectories: u32,
     pub islands: u32,
-    /// Agent steps between seeded migrations of elites across islands.
+    /// Average applied turns per island between two migrations (spec `08`, 4.5).
     pub migration_interval: u32,
     pub skeptics_per_candidate: u32,
     pub archive_max_cells: u32,
@@ -4254,6 +4439,9 @@ pub struct SwarmConfig {
     pub egress: EgressClass,
     pub model: String,
     pub focus: Option<Redacted<String>>,
+    /// Left out of the JSON when default, so it does not change existing configuration hashes.
+    #[serde(default, skip_serializing_if = "ControlPolicy::is_default")]
+    pub control: ControlPolicy,
 }
 
 /// Configuration of any durable run. Hashed into [`RunId`].
@@ -4405,6 +4593,9 @@ pub struct CellKey {
     /// `floor(5 * |standardized|)` when `Effect::standardized` is set, `floor(20 * |value|)`
     /// for effects bounded by 1, `floor(5 * |ln value|)` for odds ratios; clamped to 0..=9.
     pub effect_band: u8,
+    /// 0..=3, from the number of joins, predicates, groupings and subqueries (spec `08`, 4.2).
+    #[serde(default)]
+    pub complexity_band: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -4419,6 +4610,22 @@ pub struct ArchiveCell {
 }
 
 // ---------------------------------------------------------------- events
+
+/// Why an agent ended before it answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    RungPruned,
+    NoveltyStall,
+    InvalidActions,
+    Security,
+    /// Its only parent was refuted.
+    Invalidated,
+    RunBudget,
+    PhaseEnded,
+    Operator,
+    Shutdown,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwarmEvent {
@@ -4484,6 +4691,36 @@ pub enum SwarmEventKind {
     ProgramCompiled {
         program_id: ProgramId,
         finding: String,
+    },
+    AgentStopped {
+        agent_id: AgentId,
+        reason: StopReason,
+    },
+    EpochClosed {
+        epoch: u32,
+        turns: u32,
+        search_hash: ContentHash,
+    },
+    /// The elite was refuted. A `CellImproved` follows if another candidate takes the cell.
+    CellVacated {
+        key: CellKey,
+        elite: HypothesisId,
+    },
+    Migrated {
+        from: u32,
+        to: u32,
+        elites: Vec<HypothesisId>,
+    },
+    BackendChanged {
+        route: u32,
+        breaker: BreakerState,
+        lanes: u32,
+    },
+    OperatorCommand {
+        command_id: u64,
+        actor: CommandActor,
+        command: ControlCommand,
+        ack: CommandAck,
     },
 }
 
@@ -5147,6 +5384,16 @@ pub struct ClusterNode {
     pub last_heartbeat: UnixMillis,
 }
 
+/// The policy that produced a turn. Stored with each model step and copied into each rollout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PolicyTag {
+    pub base_weights_hash: ContentHash,
+    /// `None` is the base model.
+    pub adapter_hash: Option<ContentHash>,
+    /// 0 is the base model. Grows by one per broadcast.
+    pub adapter_version: u64,
+}
+
 /// One model turn to generate remotely.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RolloutTask {
@@ -5271,7 +5518,216 @@ pub fn prediction_schema() -> Schema {
 }
 ```
 
-### 4.18 `sidecar.rs`: frames, messages and worker host
+### 4.18 `control.rs`: live view and operator commands
+
+**`crates/localrsi-types/src/control.rs`**
+
+```rust
+//! Live view of a run and the commands that steer it (spec `08`, sections 7.4 and 10).
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    id::RunId,
+    num::MicroUsd,
+    swarm::{RunPhase, RunStatus},
+    time::UnixMillis,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "command", rename_all = "snake_case")]
+pub enum ControlCommand {
+    Pause,
+    Resume,
+    /// `factor_milli` in 1_000..=4_000, `epochs` in 1..=64.
+    BoostIsland {
+        island: u32,
+        factor_milli: u32,
+        epochs: u32,
+    },
+    /// `None` lasts until the island is boosted.
+    MuteIsland {
+        island: u32,
+        epochs: Option<u32>,
+    },
+    SetLlmConcurrency {
+        lanes: u32,
+    },
+    TriggerEarlyFreeze,
+    DrainGracefully,
+    DumpDiagnostics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandActor {
+    Tui,
+    Signal,
+    Governor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandEnvelope {
+    pub schema_version: u32,
+    /// Chosen by the sender. A repeated ID returns the first answer.
+    pub command_id: u64,
+    pub actor: CommandActor,
+    pub command: ControlCommand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandRefusal {
+    WrongPhase,
+    UnknownIsland,
+    OutOfRange,
+    LastIsland,
+    Frozen,
+    Busy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "ack", rename_all = "snake_case")]
+pub enum CommandAck {
+    Applied { lsn: u64 },
+    Scheduled { lsn: u64, epoch: u32 },
+    Refused { reason: CommandRefusal },
+}
+
+/// Implemented by `localrsi-swarm`, called by `localrsi-tui` and the signal handler.
+#[async_trait]
+pub trait ControlPort: Send + Sync {
+    /// Returns after the command is durable, or at once if it is refused as `Busy`.
+    async fn submit(&self, envelope: CommandEnvelope) -> CommandAck;
+}
+
+/// All states of an agent. The durable `AgentPhase` is coarser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum AgentActivity {
+    #[default]
+    Parked,
+    Ready,
+    Leased,
+    Generating,
+    AwaitSql,
+    AwaitTransform,
+    AwaitVerify,
+    Backoff,
+    AtRung,
+    Held,
+    Finished,
+    Pruned,
+    BudgetExhausted,
+    Quarantined,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakerState {
+    #[default]
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryLevel {
+    #[default]
+    Normal,
+    Soft,
+    Hard,
+    Emergency,
+}
+
+/// 8 bytes per arena slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentCell {
+    pub activity: AgentActivity,
+    pub skeptic: bool,
+    pub island: u8,
+    pub rung: u8,
+    pub step: u16,
+    pub route: u8,
+    pub class: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct IslandView {
+    pub island: u32,
+    pub live: u32,
+    pub active: u32,
+    pub cells: u32,
+    /// Thousandths of all compute.
+    pub share_milli: u32,
+    pub mean_reward_milli: u32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RouteView {
+    pub route: u32,
+    pub model: String,
+    pub breaker: BreakerState,
+    pub lanes: u32,
+    pub lanes_busy: u32,
+    pub tokens_per_second: u32,
+    /// Cached share of prompt tokens over the last 64 turns, in thousandths.
+    pub cache_hit_milli: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PoolView {
+    pub sql_running: u32,
+    pub sql_waiting: u32,
+    pub sql_coalesced: u64,
+    pub sandbox_running: u32,
+    pub verifier_running: u32,
+}
+
+/// Newest durable state, for display. Under 40 KB. Contains no vault value and no prompt text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmSnapshot {
+    pub schema_version: u32,
+    pub run_id: RunId,
+    /// Last `run_events.seq` included.
+    pub seq: u64,
+    pub at: UnixMillis,
+    pub phase: RunPhase,
+    pub status: RunStatus,
+    pub epoch: u32,
+    pub m_run: u64,
+    pub candidates: u32,
+    pub survived: u32,
+    pub refuted: u32,
+    pub near_rejections: u64,
+    pub tokens: u64,
+    pub spend: MicroUsd,
+    /// 0 to 1_000. Spec `08`, section 4.5.
+    pub diversity_milli: u32,
+    pub governed_bytes: u64,
+    pub memory: MemoryLevel,
+    pub islands: Vec<IslandView>,
+    pub routes: Vec<RouteView>,
+    pub pools: PoolView,
+    /// One entry per arena slot in use, in slot order.
+    pub agents: Vec<AgentCell>,
+}
+
+/// Never blocks the swarm: the implementation clones an `Arc` and holds no lock afterwards.
+pub trait SnapshotSource: Send + Sync {
+    fn latest(&self) -> Arc<SwarmSnapshot>;
+}
+```
+
+### 4.19 `sidecar.rs`: frames, messages and worker host
 
 **`crates/localrsi-types/src/sidecar.rs`**
 
@@ -5628,7 +6084,7 @@ mod tests {
 }
 ```
 
-### 4.19 `store.rs`: durable state
+### 4.20 `store.rs`: durable state
 
 **`crates/localrsi-types/src/store.rs`**
 
@@ -5853,6 +6309,8 @@ pub trait RunStore: Send + Sync {
         lease: &Lease,
         frozen: &FrozenFinalists,
     ) -> Result<ContentHash, StoreError>;
+    /// The commitment stored by `freeze`, with its hash checked. `None` before the freeze.
+    async fn frozen(&self, run_id: RunId) -> Result<Option<FrozenFinalists>, StoreError>;
     /// All certificates of a freeze and their summary receipt, in one durable transaction.
     async fn put_certification(
         &self,
@@ -5914,6 +6372,9 @@ pub struct VaultClaim {
     /// comparison. With 0 the vault stays closed. The charge still adds `m_run` to M, but it
     /// is not a use.
     pub finalists: u64,
+    /// Every hypothesis of the run, sorted. Its length MUST equal `m_run`. A specializer
+    /// comparison has one entry, `HypothesisId::derive(&[&freeze_hash.0])`.
+    pub tests: Vec<HypothesisId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -5937,6 +6398,8 @@ pub trait VaultLedger: Send + Sync {
     /// Durable (fsync) before it returns, and called before the first vault read.
     /// Idempotent on `freeze_hash`: a repeat returns the stored charge unchanged.
     async fn charge(&self, claim: &VaultClaim) -> Result<VaultCharge, StoreError>;
+    /// Reads a charge without making one.
+    async fn find(&self, freeze_hash: ContentHash) -> Result<Option<VaultCharge>, StoreError>;
 }
 
 /// Append-only, hash-chained prediction history (FR-089).
@@ -6073,7 +6536,13 @@ pub mod net {
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 use async_trait::async_trait;
-use localrsi_types::{data::*, error::*, id::ContentHash, verify::*};
+use localrsi_types::{
+    data::*,
+    error::*,
+    id::{ContentHash, RunId},
+    store::{RunStore, VaultLedger},
+    verify::*,
+};
 
 /// Bumped whenever the function, type or operator allowlist changes. Part of every memo key.
 pub const ALLOWLIST_VERSION: u32 = 1;
@@ -6125,6 +6594,7 @@ impl SealPolicy {
 #[derive(Debug, Clone)]
 pub struct SealedSql {
     receipt: VaultRewriteResult,
+    fingerprint: QueryFingerprint,
 }
 
 impl SealedSql {
@@ -6136,6 +6606,11 @@ impl SealedSql {
     #[must_use]
     pub fn receipt(&self) -> &VaultRewriteResult {
         &self.receipt
+    }
+
+    #[must_use]
+    pub fn fingerprint(&self) -> &QueryFingerprint {
+        &self.fingerprint
     }
 }
 
@@ -6180,7 +6655,49 @@ pub trait SealedVault: Send + Sync {
         frozen: &FrozenComparison,
     ) -> Result<LabeledHoldout, DataError>;
 }
+
+/// A right to open the Vault later. Holds a location, not a resource:
+/// no file, connection, pool or `SessionContext` exists until `open` succeeds.
+#[async_trait]
+pub trait VaultTicket: Send + Sync {
+    fn report(&self) -> &VaultSplitReport;
+
+    /// Reads the run, the freeze and the charge from disk and compares them. The caller cannot
+    /// supply them, so a bug in the caller cannot open the Vault early.
+    async fn open(
+        self: Box<Self>,
+        run: RunId,
+        runs: &dyn RunStore,
+        ledger: &dyn VaultLedger,
+    ) -> Result<Box<dyn SealedVault>, DataError>;
+}
+
+/// Singleflight for identical sealed queries, as a pure state machine (spec `08`, section 7.1).
+pub mod flight {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Flight {
+        Flying { generation: u64, waiters: u32 },
+        Cancelling { generation: u64 },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FlightEvent {
+        /// `fresh` comes from a counter that never repeats.
+        Join { fresh: u64 },
+        Leave { generation: u64 },
+        Landed { generation: u64 },
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum FlightAction { None, Wait { generation: u64 }, Start { generation: u64 }, Cancel { generation: u64 } }
+
+    /// `None` means that no entry exists for the key.
+    #[must_use]
+    pub fn step(flight: Option<Flight>, event: FlightEvent) -> (Option<Flight>, FlightAction);
+}
 ```
+
+`VaultTicket::open` succeeds only if the stored phase is `Gate`, a freeze exists, its body hashes to `freeze_hash`, its `split_hash` and `vault_fingerprint` equal the ticket's, and a charge exists for it with the same `m_run`.
 
 ### 5.3 `localrsi-sandbox`
 
@@ -6265,6 +6782,9 @@ pub struct TablePlanner;
 /// The PRD §3.2 model catalog, compiled in.
 #[must_use]
 pub fn catalog() -> Vec<ModelDescriptor>;
+
+/// For `HostPort::sample`. Blocking, below 5 ms. Values it cannot read are `None`.
+pub fn sample_host() -> HostSample;
 ```
 
 ### 5.6 `localrsi-data-fabric`
@@ -6278,7 +6798,7 @@ pub fn catalog() -> Vec<ModelDescriptor>;
 )]
 use std::{path::PathBuf, sync::Arc};
 
-use localrsi_sql_vault::SealedVault;
+use localrsi_sql_vault::VaultTicket;
 use localrsi_types::{
     data::*, error::*, redact::Redactor, sandbox::SandboxExecutor, sidecar::*, store::MemoStore,
     swarm::SplitPreference, time::Clock,
@@ -6357,8 +6877,21 @@ pub struct SealedSource {
     pub discovery: DiscoveryHandle,
     /// Four entries when `with_inner_folds` was set, else empty.
     pub folds: Vec<FoldSources>,
-    /// Moved into the gate by `localrsi-cli`.
-    pub vault: Box<dyn SealedVault>,
+    /// Unopened. Moved into the gate by `localrsi-cli`.
+    pub vault: Box<dyn VaultTicket>,
+    pub data_plane: DataPlane,
+}
+
+/// Memory account of queries and the memo cache.
+#[derive(Clone)]
+pub struct DataPlane {
+    /* private */
+}
+
+impl DataPlane {
+    #[must_use]
+    pub fn resident_bytes(&self) -> u64;
+    pub fn limit_memo(&self, percent: u8);
 }
 
 pub struct FoldSources {
@@ -6443,10 +6976,21 @@ pub fn replay(transcripts: &Path) -> Result<Arc<dyn InferenceBackend>, Inference
 )]
 use std::{path::Path, sync::Arc};
 
-use localrsi_sql_vault::SealedVault;
+use localrsi_sql_vault::VaultTicket;
 use localrsi_types::{
-    data::*, error::*, id::RunId, inference::InferenceBackend, program::*, redact::Redactor,
-    sandbox::SandboxExecutor, store::*, swarm::*, time::*, verify::*,
+    control::*,
+    data::*,
+    error::*,
+    hardware::HostPort,
+    id::RunId,
+    inference::{InferenceBackend, LoraAdapterRef},
+    program::*,
+    redact::Redactor,
+    sandbox::SandboxExecutor,
+    store::*,
+    swarm::*,
+    time::*,
+    verify::*,
 };
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -6475,25 +7019,55 @@ pub struct Gate {
 }
 
 impl Gate {
+    /// Opens nothing. The vault is opened inside `certify` and `compare`, after the charge.
     #[must_use]
     pub fn new(
-        vault: Box<dyn SealedVault>,
+        ticket: Box<dyn VaultTicket>,
         stores: Stores,
         lease: Lease,
         verifier: Arc<dyn Verifier>,
     ) -> Self;
 }
 
+/// One place that can generate text.
+pub struct Route {
+    pub backend: Arc<dyn InferenceBackend>,
+    pub adapter: Option<LoraAdapterRef>,
+    /// Upper bound: `min(TierPlan::slots, measured knee)`, or the worker's lanes.
+    pub max_lanes: u32,
+    /// Relative cost of a decoded token, in thousandths, from the probe receipt (CP-63).
+    pub cost_milli: u32,
+    /// `false` keeps Skeptics off this route.
+    pub falsify: bool,
+}
+
 pub struct SwarmDeps {
     pub stores: Stores,
     pub lease: Lease,
     pub discovery: DiscoveryHandle,
-    pub backend: Arc<dyn InferenceBackend>,
+    /// 1 to 8, in a fixed order.
+    pub routes: Vec<Route>,
     pub sandbox: Arc<dyn SandboxExecutor>,
     pub verifier: Arc<dyn Verifier>,
     pub redactor: Arc<dyn Redactor>,
     pub clock: Arc<dyn Clock>,
+    pub host: Arc<dyn HostPort>,
+    /// 32 bytes from the operating system. Used when the run is created, then read from the log.
+    pub nonce_key: [u8; 32],
     pub events: broadcast::Sender<SwarmEvent>,
+    pub snapshots: SnapshotWriter,
+    pub commands: CommandInbox,
+}
+
+/// Both halves are created by the composition root.
+pub fn snapshot_channel(run_id: RunId) -> (SnapshotWriter, Arc<dyn SnapshotSource>);
+pub fn command_channel() -> (Arc<dyn ControlPort>, CommandInbox);
+
+pub struct SnapshotWriter {
+    /* private: watch::Sender<Arc<SwarmSnapshot>> */
+}
+pub struct CommandInbox {
+    /* private */
 }
 
 /// Phases `Profile` to `Report`. Resumes from the stored phase. `gate` is dropped unused if the
@@ -6644,7 +7218,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use localrsi_types::{
     cluster::*, error::ClusterError, hardware::HardwareProfile, id::TrainingJobId,
-    inference::InferenceBackend, store::ProjectStore, time::Clock,
+    inference::{InferenceBackend, ModelDescriptor}, store::ProjectStore, time::Clock,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -6673,6 +7247,11 @@ impl Coordinator {
 
     /// Revokes a node's certificate and drops its connection.
     pub async fn revoke(&self, name: &str) -> Result<(), ClusterError>;
+
+    /// All ready workers as one backend. `run_epoch` is `Lease::epoch` of the run.
+    #[must_use]
+    pub fn turn_backend(&self, model: ModelDescriptor, run_epoch: u64)
+    -> Arc<dyn InferenceBackend>;
 }
 
 /// `cluster join`: pairs, then stores the certificate in `identity_dir`.
@@ -6721,15 +7300,27 @@ pub mod jaccl {
 )]
 use std::sync::Arc;
 
-use localrsi_types::{id::RunId, store::RunStore, swarm::SwarmEvent};
+use localrsi_types::{
+    control::{ControlPort, SnapshotSource},
+    id::RunId,
+    store::RunStore,
+    swarm::SwarmEvent,
+};
 use tokio::sync::broadcast;
 
+/// Attached to the process that owns the run.
+pub struct LiveView {
+    pub events: broadcast::Receiver<SwarmEvent>,
+    pub snapshots: Arc<dyn SnapshotSource>,
+    pub control: Arc<dyn ControlPort>,
+}
+
 /// Draws until the user quits. Catches up from `runs.events` after a `Lagged` receive, so it
-/// never slows the swarm. With `events = None` it follows a run of another process.
+/// never slows the swarm. With `live = None` it follows a run of another process from the store, read-only.
 pub async fn run(
     run_id: RunId,
     runs: Arc<dyn RunStore>,
-    events: Option<broadcast::Receiver<SwarmEvent>>,
+    live: Option<LiveView>,
 ) -> std::io::Result<()>;
 ```
 
@@ -6775,7 +7366,11 @@ impl From<Exit> for ExitCode {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "localrsi", version, about = "Local discovery and self-improvement")]
+#[command(
+    name = "localrsi",
+    version,
+    about = "Local discovery and self-improvement"
+)]
 pub struct Cli {
     #[command(flatten)]
     pub global: GlobalArgs,
@@ -7087,7 +7682,9 @@ pub enum BenchCommand {
     /// Model-free part of `b4`, used in CI.
     Systems,
     /// Recompute a receipt's metrics from its raw trials.
-    Verify { receipt: PathBuf },
+    Verify {
+        receipt: PathBuf,
+    },
     /// Go or no-go over all receipts. Runs no benchmark.
     Gate {
         #[arg(long)]
@@ -7096,25 +7693,22 @@ pub enum BenchCommand {
 }
 ```
 
-The hidden `__sandbox-worker` argument is handled in `main` before `clap`, so it is not part of this surface.
+Two hidden first arguments are handled in `main` before `clap`, so they are not part of this surface: `__sandbox-worker` (SBX-12), and `__scaffold-gate`, which links every heavy dependency and runs the memory load of `07` section 7.4. The second one is removed with the scaffold stubs.
 
 ### Wiring
 
-`crates/localrsi-cli/src/main.rs`, for `discover`. It type-checks against the surfaces above and shows the one place where the Vault changes hands.
+`crates/localrsi-cli/src/discover.rs` type-checks against the surfaces above and shows the one place where the Vault changes hands. It is an example of the wiring, not a frozen contract. `main.rs` installs the one TLS provider for `sqlx`, `reqwest`, `object_store` and `tonic` (without it the first TLS connection panics), and declares `monty_alloc::LimitedAllocator` as the global allocator, which makes the memory limit effective in the sandbox worker (SBX-03).
 
-**`crates/localrsi-cli/src/main.rs`**
+**`crates/localrsi-cli/src/discover.rs`**
 
 ```rust
-//! Composition root. The only crate that names concrete implementations.
-#![forbid(unsafe_code)]
+//! `discover`, from `Connect` to `Report`.
 
-#[allow(dead_code)] // Used by the command dispatch, which this excerpt leaves out.
-mod cli;
-
-use std::{num::NonZeroUsize, path::PathBuf, process::ExitCode, sync::Arc};
+use std::{num::NonZeroUsize, path::PathBuf, sync::Arc};
 
 use localrsi_data_fabric as fabric;
 use localrsi_types::{
+    hardware::{HostPort, HostSample},
     id::{ContentHash, RunId},
     redact::Redactor,
     sandbox::SandboxExecutor,
@@ -7126,10 +7720,6 @@ use localrsi_types::{
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
-/// Makes the `monty` memory limit effective in the sandbox worker (SBX-03).
-#[global_allocator]
-static ALLOCATOR: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
-
 struct SystemClock;
 
 impl Clock for SystemClock {
@@ -7139,9 +7729,25 @@ impl Clock for SystemClock {
     }
 }
 
-/// `discover`, from `Connect` to `Report`.
-#[allow(dead_code)] // Called by the command dispatch, which this excerpt leaves out.
-async fn discover(
+/// Process and system values come from `localrsi-probe`, data-plane bytes from the fabric.
+struct HostMonitor {
+    data_plane: fabric::DataPlane,
+}
+
+impl HostPort for HostMonitor {
+    fn sample(&self) -> HostSample {
+        HostSample {
+            data_plane_bytes: self.data_plane.resident_bytes(),
+            ..localrsi_probe::sample_host()
+        }
+    }
+
+    fn limit_memo(&self, percent: u8) {
+        self.data_plane.limit_memo(percent);
+    }
+}
+
+pub async fn discover(
     config: SwarmConfig,
     source: fabric::SourceConfig,
     model: localrsi_types::inference::ModelDescriptor,
@@ -7215,7 +7821,10 @@ async fn discover(
         },
     )
     .await?;
-    // The vault moves into the gate here. No other value in this function can reach it.
+    let mut nonce_key = [0u8; 32];
+    getrandom::fill(&mut nonce_key)?;
+    // The ticket moves into the gate here. No other value in this function can reach the vault,
+    // and nothing is open yet.
     let gate = localrsi_swarm::Gate::new(
         sealed.vault,
         stores.clone(),
@@ -7223,10 +7832,16 @@ async fn discover(
         verifier.clone(),
     );
     let (events, observer) = broadcast::channel::<SwarmEvent>(1024);
+    let (snapshots, snapshot_source) = localrsi_swarm::snapshot_channel(run_id);
+    let (control, commands) = localrsi_swarm::command_channel();
     let tui = tokio::spawn(localrsi_tui::run(
         run_id,
         stores.runs.clone(),
-        Some(observer),
+        Some(localrsi_tui::LiveView {
+            events: observer,
+            snapshots: snapshot_source,
+            control,
+        }),
     ));
     let receipt = localrsi_swarm::discover(
         config,
@@ -7234,12 +7849,24 @@ async fn discover(
             stores,
             lease,
             discovery: sealed.discovery,
-            backend,
+            routes: vec![localrsi_swarm::Route {
+                backend,
+                adapter: None,
+                max_lanes: 16,
+                cost_milli: 1_000,
+                falsify: true,
+            }],
             sandbox,
             verifier,
             redactor,
             clock,
+            host: Arc::new(HostMonitor {
+                data_plane: sealed.data_plane,
+            }),
+            nonce_key,
             events,
+            snapshots,
+            commands,
         },
         gate,
         cancel,
@@ -7247,37 +7874,6 @@ async fn discover(
     .await?;
     tui.await??;
     Ok(receipt)
-}
-
-/// One provider for `sqlx`, `reqwest`, `object_store` and `tonic`. Without this call, the first
-/// TLS connection panics.
-#[expect(
-    deprecated,
-    reason = "ring has no post-quantum key exchange; see 02-ARCHITECTURE.md, item R-12"
-)]
-fn install_crypto_provider() -> bool {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_ok()
-}
-
-fn main() -> ExitCode {
-    // The sandbox worker starts before the logger, the runtime and the TLS provider (SBX-12).
-    let sandbox_worker = std::env::args_os()
-        .nth(1)
-        .is_some_and(|argument| argument == "__sandbox-worker");
-    if sandbox_worker {
-        // 128 MiB for the interpreter plus headroom for decoding Arrow input.
-        if monty_alloc::set_hard_limit(Some(192 << 20)).is_err() {
-            return ExitCode::FAILURE;
-        }
-        return localrsi_sandbox::worker_main();
-    }
-    if !install_crypto_provider() {
-        return ExitCode::FAILURE;
-    }
-    // Next: `clap` parsing, the redacting logger, the runtime, then a function like `discover`.
-    ExitCode::SUCCESS
 }
 ```
 
@@ -7291,6 +7887,9 @@ fn main() -> ExitCode {
 | `Redactor`, `RedactionStream` | `redact` | `data-fabric`, `inference`, `swarm` | The real one; it is pure |
 | `DataSource` | `data-fabric` | Through `DiscoveryHandle`, `InnerHoldoutHandle`; program runner | In-memory batches keyed by SQL |
 | `SealedVault` (`sql-vault`) | `data-fabric` | `swarm::Gate` only | Prepared `VaultEvidence` |
+| `VaultTicket` (`sql-vault`) | `data-fabric` | `swarm::Gate` only | A ticket over prepared evidence that counts openings |
+| `ControlPort`, `SnapshotSource` | `swarm` | `tui`, `cli` | A recording port; a fixed snapshot |
+| `HostPort` | `cli` | `swarm` | Fixed samples |
 | `SandboxExecutor` | `sandbox` | `swarm`, `data-fabric` | Identity transform |
 | `Verifier`, `Analytics` | `verifier` | `swarm`, `specialize` | The real one; it is pure |
 | `VaultGate` | `swarm` | `specialize`, `cli` | Fixed certification |
@@ -7322,13 +7921,16 @@ Because `specialize` and `cluster` see stores, sidecars and backends only as tra
 | `archive_cells` | `state.db` | MAP-Elites cell | Yes |
 | `verification_receipts` | `state.db` | Receipt | Insert only |
 | `freezes`, `vault_certificates` | `state.db` | Commitment; certificate | **Append-only** |
+| `control_log`, `epochs` | `state.db` | Input event of the reducer; closed epoch | **Append-only** |
+| `blackboard_cards` | `state.db` | Shared card | Until the freeze |
 | `training_checkpoints`, `rollout_batches` | `state.db` | Checkpoint; batch | Insert only; state |
 | `vault_charges` | `vault-ledger.db` | Charge against a Vault | **Append-only** |
+| `vault_tests` | `vault-ledger.db` | Hypothesis that a charge stands for | **Append-only** |
 | `sql_memo` | `memo.db` | Cached Discovery result | Disposable |
 | `programs`, `adapters`, `cluster_nodes` | `project.db` | Program; adapter; paired node | Yes |
 | `predictions`, `prediction_outcomes` | `project.db` | Prediction; outcome | **Append-only** |
 
-"Append-only" is enforced by triggers.
+"Append-only" is enforced by triggers. Once a run has a freeze, triggers also refuse new rows in `agents`, `steps`, `hypotheses`, `archive_cells` and `blackboard_cards` (CP-77).
 
 ### 7.2 SQLite
 
@@ -7554,6 +8156,125 @@ CREATE TRIGGER hypotheses_no_delete BEFORE DELETE ON hypotheses
 BEGIN SELECT RAISE(ABORT, 'a registered hypothesis always counts toward M'); END;
 ```
 
+**`crates/localrsi-swarm/migrations/state/0002_control_plane.sql`**
+
+```sql
+-- Spec 08. No released version has written `archive_cells`, so it is replaced, not converted.
+DROP TABLE archive_cells;
+CREATE TABLE archive_cells (
+    run_id           BLOB    NOT NULL REFERENCES runs (run_id),
+    island           INTEGER NOT NULL CHECK (island >= 0),
+    entity           TEXT    NOT NULL,
+    measure_family   TEXT    NOT NULL,
+    method           TEXT    NOT NULL,
+    effect_band      INTEGER NOT NULL CHECK (effect_band BETWEEN 0 AND 9),
+    complexity_band  INTEGER NOT NULL CHECK (complexity_band BETWEEN 0 AND 3),
+    schema_version   INTEGER NOT NULL CHECK (schema_version >= 2),
+    elite            BLOB    NOT NULL REFERENCES hypotheses (hypothesis_id),
+    score            REAL    NOT NULL,
+    visits           INTEGER NOT NULL DEFAULT 1 CHECK (visits >= 1),
+    PRIMARY KEY (run_id, island, entity, measure_family, method, effect_band, complexity_band)
+) STRICT, WITHOUT ROWID;
+
+ALTER TABLE agents ADD COLUMN archetype TEXT NOT NULL DEFAULT 'hypothesis_scout' CHECK (archetype IN
+    ('hypothesis_scout', 'feature_engineer', 'anomaly_hunter', 'causal_prober', 'skeptic'));
+ALTER TABLE agents ADD COLUMN rung INTEGER NOT NULL DEFAULT 0 CHECK (rung BETWEEN 0 AND 2);
+ALTER TABLE agents ADD COLUMN stop_reason TEXT CHECK (stop_reason IN
+    ('rung_pruned', 'novelty_stall', 'invalid_actions', 'security', 'invalidated', 'run_budget',
+     'phase_ended', 'operator', 'shutdown'));
+
+ALTER TABLE steps ADD COLUMN visible_epoch INTEGER CHECK (visible_epoch >= 0);
+ALTER TABLE steps ADD COLUMN applied_epoch INTEGER CHECK (applied_epoch > visible_epoch);
+ALTER TABLE steps ADD COLUMN tool_deadline INTEGER NOT NULL DEFAULT 0 CHECK (tool_deadline IN (0, 1));
+-- PolicyTag of a model step.
+ALTER TABLE steps ADD COLUMN base_weights_hash BLOB CHECK (length(base_weights_hash) = 32);
+ALTER TABLE steps ADD COLUMN adapter_hash BLOB CHECK (length(adapter_hash) = 32);
+ALTER TABLE steps ADD COLUMN adapter_version INTEGER NOT NULL DEFAULT 0 CHECK (adapter_version >= 0);
+CREATE INDEX steps_by_epoch ON steps (run_id, applied_epoch, step_id) WHERE applied_epoch IS NOT NULL;
+
+-- The input of the reducer. Replaying it rebuilds the state.
+CREATE TABLE control_log (
+    run_id     BLOB    NOT NULL REFERENCES runs (run_id),
+    lsn        INTEGER NOT NULL CHECK (lsn >= 1),
+    at_ms      INTEGER NOT NULL,
+    epoch      INTEGER NOT NULL CHECK (epoch >= 1),
+    kind       TEXT    NOT NULL,
+    body_json  TEXT    NOT NULL CHECK (json_valid(body_json)),
+    chain      BLOB    NOT NULL CHECK (length(chain) = 32),
+    PRIMARY KEY (run_id, lsn)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE epochs (
+    run_id         BLOB    NOT NULL REFERENCES runs (run_id),
+    epoch          INTEGER NOT NULL CHECK (epoch >= 1),
+    closed_lsn     INTEGER NOT NULL CHECK (closed_lsn >= 1),
+    closed_by      TEXT    NOT NULL CHECK (closed_by IN ('turns', 'time', 'idle', 'phase', 'operator', 'memory')),
+    turns          INTEGER NOT NULL CHECK (turns >= 0),
+    -- Inputs that come from the machine (CP-19a).
+    active_target  INTEGER NOT NULL CHECK (active_target >= 0),
+    routes_up      INTEGER NOT NULL CHECK (routes_up >= 0),
+    islands_held   INTEGER NOT NULL CHECK (islands_held >= 0),
+    state_hash     BLOB    NOT NULL CHECK (length(state_hash) = 32),
+    search_hash    BLOB    NOT NULL CHECK (length(search_hash) = 32),
+    PRIMARY KEY (run_id, epoch)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE blackboard_cards (
+    run_id           BLOB    NOT NULL REFERENCES runs (run_id),
+    card_id          BLOB    NOT NULL CHECK (length(card_id) = 16),
+    partition        TEXT    NOT NULL CHECK (partition IN ('discovery', 'fit')),
+    kind             TEXT    NOT NULL CHECK (kind IN
+                         ('etl_outage', 'confounder', 'leaky_column', 'dead_join', 'null_area', 'verified')),
+    body_json        TEXT    NOT NULL CHECK (json_valid(body_json) AND length(body_json) <= 512),
+    receipt_hash     BLOB    NOT NULL REFERENCES verification_receipts (receipt_hash),
+    island           INTEGER NOT NULL CHECK (island >= 0),
+    support          INTEGER NOT NULL CHECK (support >= 1),
+    created_epoch    INTEGER NOT NULL CHECK (created_epoch >= 1),
+    confirmed_epoch  INTEGER NOT NULL CHECK (confirmed_epoch >= created_epoch),
+    evicted_epoch    INTEGER,
+    PRIMARY KEY (run_id, card_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER control_log_no_update BEFORE UPDATE ON control_log
+BEGIN SELECT RAISE(ABORT, 'control_log is append-only'); END;
+CREATE TRIGGER control_log_no_delete BEFORE DELETE ON control_log
+BEGIN SELECT RAISE(ABORT, 'control_log is append-only'); END;
+CREATE TRIGGER epochs_no_update BEFORE UPDATE ON epochs
+BEGIN SELECT RAISE(ABORT, 'epochs is append-only'); END;
+CREATE TRIGGER epochs_no_delete BEFORE DELETE ON epochs
+BEGIN SELECT RAISE(ABORT, 'epochs is append-only'); END;
+
+-- After the freeze nothing new may enter the search (CP-77). Status updates of existing
+-- hypotheses stay possible. An upsert of an existing row also fires BEFORE INSERT, hence the
+-- second condition.
+CREATE TRIGGER hypotheses_closed BEFORE INSERT ON hypotheses
+WHEN EXISTS (SELECT 1 FROM freezes WHERE run_id = NEW.run_id)
+ AND NOT EXISTS (SELECT 1 FROM hypotheses WHERE hypothesis_id = NEW.hypothesis_id)
+BEGIN SELECT RAISE(ABORT, 'the run is frozen: M is final'); END;
+CREATE TRIGGER agents_closed BEFORE INSERT ON agents
+WHEN EXISTS (SELECT 1 FROM freezes WHERE run_id = NEW.run_id)
+ AND NOT EXISTS (SELECT 1 FROM agents WHERE agent_id = NEW.agent_id)
+BEGIN SELECT RAISE(ABORT, 'the run is frozen: no new agent'); END;
+CREATE TRIGGER steps_closed BEFORE INSERT ON steps
+WHEN EXISTS (SELECT 1 FROM freezes WHERE run_id = NEW.run_id)
+BEGIN SELECT RAISE(ABORT, 'the run is frozen: no new step'); END;
+CREATE TRIGGER archive_closed BEFORE INSERT ON archive_cells
+WHEN EXISTS (SELECT 1 FROM freezes WHERE run_id = NEW.run_id)
+BEGIN SELECT RAISE(ABORT, 'the run is frozen: archive is final'); END;
+CREATE TRIGGER cards_closed BEFORE INSERT ON blackboard_cards
+WHEN EXISTS (SELECT 1 FROM freezes WHERE run_id = NEW.run_id)
+BEGIN SELECT RAISE(ABORT, 'the run is frozen: blackboard is closed'); END;
+
+-- A freeze of a discovery run needs a quiet run and the exact count (CP-84). A specializer
+-- comparison has no hypotheses and is not checked here.
+CREATE TRIGGER freezes_need_quiet BEFORE INSERT ON freezes
+WHEN (SELECT command FROM runs WHERE run_id = NEW.run_id) = 'discover'
+ AND (EXISTS (SELECT 1 FROM steps WHERE run_id = NEW.run_id AND state = 'started')
+      OR NEW.m_run <> (SELECT COUNT(*) FROM hypotheses WHERE run_id = NEW.run_id)
+      OR NEW.m_run <> (SELECT m_run FROM runs WHERE run_id = NEW.run_id))
+BEGIN SELECT RAISE(ABORT, 'open steps or wrong M at the freeze'); END;
+```
+
 **`crates/localrsi-swarm/migrations/vault_ledger/0001_init.sql`**
 
 ```sql
@@ -7583,6 +8304,29 @@ CREATE TRIGGER vault_charges_no_update BEFORE UPDATE ON vault_charges
 BEGIN SELECT RAISE(ABORT, 'vault_charges is append-only'); END;
 CREATE TRIGGER vault_charges_no_delete BEFORE DELETE ON vault_charges
 BEGIN SELECT RAISE(ABORT, 'vault_charges is append-only'); END;
+```
+
+**`crates/localrsi-swarm/migrations/vault_ledger/0002_manifest.sql`**
+
+```sql
+-- Which tests a charge stands for. Written in the transaction of the charge, before it.
+CREATE TABLE vault_tests (
+    freeze_hash    BLOB NOT NULL CHECK (length(freeze_hash) = 32)
+                   REFERENCES vault_charges (freeze_hash) DEFERRABLE INITIALLY DEFERRED,
+    hypothesis_id  BLOB NOT NULL CHECK (length(hypothesis_id) = 16),
+    PRIMARY KEY (freeze_hash, hypothesis_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER vault_charges_counted BEFORE INSERT ON vault_charges
+WHEN NEW.m_run <> (SELECT COUNT(*) FROM vault_tests WHERE freeze_hash = NEW.freeze_hash)
+BEGIN SELECT RAISE(ABORT, 'm_run differs from the manifest'); END;
+CREATE TRIGGER vault_tests_closed BEFORE INSERT ON vault_tests
+WHEN EXISTS (SELECT 1 FROM vault_charges WHERE freeze_hash = NEW.freeze_hash)
+BEGIN SELECT RAISE(ABORT, 'this freeze is already charged'); END;
+CREATE TRIGGER vault_tests_no_update BEFORE UPDATE ON vault_tests
+BEGIN SELECT RAISE(ABORT, 'vault_tests is append-only'); END;
+CREATE TRIGGER vault_tests_no_delete BEFORE DELETE ON vault_tests
+BEGIN SELECT RAISE(ABORT, 'vault_tests is append-only'); END;
 ```
 
 **`crates/localrsi-swarm/migrations/memo/0001_init.sql`**
@@ -7695,7 +8439,7 @@ Feature `postgres-store`. The same tables in one schema, derived by this mapping
 | `json_valid(x)` | `x IS NULL OR x::json IS NOT NULL`. The column stays `TEXT`: `jsonb` would reorder keys and change hashes |
 | `INTEGER PRIMARY KEY` | `BIGINT GENERATED ALWAYS AS IDENTITY` |
 | `STRICT`, `WITHOUT ROWID` | Removed |
-| `RAISE(ABORT, ...)` triggers | One trigger function |
+| `RAISE(ABORT, ...)` triggers | `reject_mutation()` for append-only tables; one function per guard in migration 2 |
 
 **`crates/localrsi-swarm/migrations/postgres/0001_init.sql`**
 
@@ -7704,7 +8448,8 @@ Feature `postgres-store`. The same tables in one schema, derived by this mapping
 -- Generated from the SQLite DDL by the type mapping in docs/sdlc/03-CRATE-CONTRACTS.md.
 
 CREATE SCHEMA localrsi;
-SET LOCAL search_path = localrsi;
+-- `sqlx` records the migration in the same transaction, in a table of the `public` schema.
+SET LOCAL search_path = localrsi, public;
 
 CREATE FUNCTION reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION '% is append-only', TG_TABLE_NAME; END $$;
@@ -8036,6 +8781,176 @@ CREATE TRIGGER prediction_outcomes_no_delete BEFORE DELETE ON prediction_outcome
 FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 ```
 
+**`crates/localrsi-swarm/migrations/postgres/0002_control_plane.sql`**
+
+```sql
+-- `state/0002_control_plane.sql` and `vault_ledger/0002_manifest.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+DROP TABLE archive_cells;
+CREATE TABLE archive_cells (
+    run_id           BYTEA    NOT NULL REFERENCES runs (run_id),
+    island           BIGINT NOT NULL CHECK (island >= 0),
+    entity           TEXT    NOT NULL,
+    measure_family   TEXT    NOT NULL,
+    method           TEXT    NOT NULL,
+    effect_band      BIGINT NOT NULL CHECK (effect_band BETWEEN 0 AND 9),
+    complexity_band  BIGINT NOT NULL CHECK (complexity_band BETWEEN 0 AND 3),
+    schema_version   BIGINT NOT NULL CHECK (schema_version >= 2),
+    elite            BYTEA    NOT NULL REFERENCES hypotheses (hypothesis_id),
+    score            DOUBLE PRECISION    NOT NULL,
+    visits           BIGINT NOT NULL DEFAULT 1 CHECK (visits >= 1),
+    PRIMARY KEY (run_id, island, entity, measure_family, method, effect_band, complexity_band)
+);
+
+ALTER TABLE agents ADD COLUMN archetype TEXT NOT NULL DEFAULT 'hypothesis_scout' CHECK (archetype IN
+    ('hypothesis_scout', 'feature_engineer', 'anomaly_hunter', 'causal_prober', 'skeptic'));
+ALTER TABLE agents ADD COLUMN rung BIGINT NOT NULL DEFAULT 0 CHECK (rung BETWEEN 0 AND 2);
+ALTER TABLE agents ADD COLUMN stop_reason TEXT CHECK (stop_reason IN
+    ('rung_pruned', 'novelty_stall', 'invalid_actions', 'security', 'invalidated', 'run_budget',
+     'phase_ended', 'operator', 'shutdown'));
+
+ALTER TABLE steps ADD COLUMN visible_epoch BIGINT CHECK (visible_epoch >= 0);
+ALTER TABLE steps ADD COLUMN applied_epoch BIGINT CHECK (applied_epoch > visible_epoch);
+ALTER TABLE steps ADD COLUMN tool_deadline BIGINT NOT NULL DEFAULT 0 CHECK (tool_deadline IN (0, 1));
+-- PolicyTag of a model step.
+ALTER TABLE steps ADD COLUMN base_weights_hash BYTEA CHECK (octet_length(base_weights_hash) = 32);
+ALTER TABLE steps ADD COLUMN adapter_hash BYTEA CHECK (octet_length(adapter_hash) = 32);
+ALTER TABLE steps ADD COLUMN adapter_version BIGINT NOT NULL DEFAULT 0 CHECK (adapter_version >= 0);
+CREATE INDEX steps_by_epoch ON steps (run_id, applied_epoch, step_id) WHERE applied_epoch IS NOT NULL;
+
+-- The input of the reducer. Replaying it rebuilds the state.
+CREATE TABLE control_log (
+    run_id     BYTEA    NOT NULL REFERENCES runs (run_id),
+    lsn        BIGINT NOT NULL CHECK (lsn >= 1),
+    at_ms      BIGINT NOT NULL,
+    epoch      BIGINT NOT NULL CHECK (epoch >= 1),
+    kind       TEXT    NOT NULL,
+    body_json  TEXT    NOT NULL CHECK (body_json IS NULL OR body_json::json IS NOT NULL),
+    chain      BYTEA    NOT NULL CHECK (octet_length(chain) = 32),
+    PRIMARY KEY (run_id, lsn)
+);
+
+CREATE TABLE epochs (
+    run_id         BYTEA    NOT NULL REFERENCES runs (run_id),
+    epoch          BIGINT NOT NULL CHECK (epoch >= 1),
+    closed_lsn     BIGINT NOT NULL CHECK (closed_lsn >= 1),
+    closed_by      TEXT    NOT NULL CHECK (closed_by IN ('turns', 'time', 'idle', 'phase', 'operator', 'memory')),
+    turns          BIGINT NOT NULL CHECK (turns >= 0),
+    -- Inputs that come from the machine (CP-19a).
+    active_target  BIGINT NOT NULL CHECK (active_target >= 0),
+    routes_up      BIGINT NOT NULL CHECK (routes_up >= 0),
+    islands_held   BIGINT NOT NULL CHECK (islands_held >= 0),
+    state_hash     BYTEA    NOT NULL CHECK (octet_length(state_hash) = 32),
+    search_hash    BYTEA    NOT NULL CHECK (octet_length(search_hash) = 32),
+    PRIMARY KEY (run_id, epoch)
+);
+
+CREATE TABLE blackboard_cards (
+    run_id           BYTEA    NOT NULL REFERENCES runs (run_id),
+    card_id          BYTEA    NOT NULL CHECK (octet_length(card_id) = 16),
+    partition        TEXT    NOT NULL CHECK (partition IN ('discovery', 'fit')),
+    kind             TEXT    NOT NULL CHECK (kind IN
+                         ('etl_outage', 'confounder', 'leaky_column', 'dead_join', 'null_area', 'verified')),
+    body_json        TEXT    NOT NULL CHECK ((body_json IS NULL OR body_json::json IS NOT NULL) AND length(body_json) <= 512),
+    receipt_hash     BYTEA    NOT NULL REFERENCES verification_receipts (receipt_hash),
+    island           BIGINT NOT NULL CHECK (island >= 0),
+    support          BIGINT NOT NULL CHECK (support >= 1),
+    created_epoch    BIGINT NOT NULL CHECK (created_epoch >= 1),
+    confirmed_epoch  BIGINT NOT NULL CHECK (confirmed_epoch >= created_epoch),
+    evicted_epoch    BIGINT,
+    PRIMARY KEY (run_id, card_id)
+);
+
+-- Which tests a charge stands for. Written in the transaction of the charge, before it.
+CREATE TABLE vault_tests (
+    freeze_hash    BYTEA NOT NULL CHECK (octet_length(freeze_hash) = 32)
+                   REFERENCES vault_charges (freeze_hash) DEFERRABLE INITIALLY DEFERRED,
+    hypothesis_id  BYTEA NOT NULL CHECK (octet_length(hypothesis_id) = 16),
+    PRIMARY KEY (freeze_hash, hypothesis_id)
+);
+
+CREATE TRIGGER control_log_no_update BEFORE UPDATE ON control_log
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER control_log_no_delete BEFORE DELETE ON control_log
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER epochs_no_update BEFORE UPDATE ON epochs
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER epochs_no_delete BEFORE DELETE ON epochs
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER vault_tests_no_update BEFORE UPDATE ON vault_tests
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER vault_tests_no_delete BEFORE DELETE ON vault_tests
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+
+-- A trigger condition cannot hold a subquery here, so the conditions are in the functions. Each
+-- pins its search path, because a function body is resolved when it runs.
+CREATE FUNCTION reject_after_freeze() RETURNS trigger LANGUAGE plpgsql SET search_path = localrsi AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM freezes WHERE run_id = NEW.run_id) THEN
+        RAISE EXCEPTION 'the run is frozen: % is closed', TG_TABLE_NAME;
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE FUNCTION reject_new_hypothesis() RETURNS trigger LANGUAGE plpgsql SET search_path = localrsi AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM freezes WHERE run_id = NEW.run_id)
+       AND NOT EXISTS (SELECT 1 FROM hypotheses WHERE hypothesis_id = NEW.hypothesis_id) THEN
+        RAISE EXCEPTION 'the run is frozen: M is final';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE FUNCTION reject_new_agent() RETURNS trigger LANGUAGE plpgsql SET search_path = localrsi AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM freezes WHERE run_id = NEW.run_id)
+       AND NOT EXISTS (SELECT 1 FROM agents WHERE agent_id = NEW.agent_id) THEN
+        RAISE EXCEPTION 'the run is frozen: no new agent';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE FUNCTION require_quiet_run() RETURNS trigger LANGUAGE plpgsql SET search_path = localrsi AS $$
+BEGIN
+    IF (SELECT command FROM runs WHERE run_id = NEW.run_id) = 'discover'
+       AND (EXISTS (SELECT 1 FROM steps WHERE run_id = NEW.run_id AND state = 'started')
+            OR NEW.m_run <> (SELECT COUNT(*) FROM hypotheses WHERE run_id = NEW.run_id)
+            OR NEW.m_run <> (SELECT m_run FROM runs WHERE run_id = NEW.run_id)) THEN
+        RAISE EXCEPTION 'open steps or wrong M at the freeze';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE FUNCTION require_manifest() RETURNS trigger LANGUAGE plpgsql SET search_path = localrsi AS $$
+BEGIN
+    IF NEW.m_run <> (SELECT COUNT(*) FROM vault_tests WHERE freeze_hash = NEW.freeze_hash) THEN
+        RAISE EXCEPTION 'm_run differs from the manifest';
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE FUNCTION reject_charged_test() RETURNS trigger LANGUAGE plpgsql SET search_path = localrsi AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM vault_charges WHERE freeze_hash = NEW.freeze_hash) THEN
+        RAISE EXCEPTION 'this freeze is already charged';
+    END IF;
+    RETURN NEW;
+END $$;
+
+CREATE TRIGGER hypotheses_closed BEFORE INSERT ON hypotheses
+FOR EACH ROW EXECUTE FUNCTION reject_new_hypothesis();
+CREATE TRIGGER agents_closed BEFORE INSERT ON agents
+FOR EACH ROW EXECUTE FUNCTION reject_new_agent();
+CREATE TRIGGER steps_closed BEFORE INSERT ON steps
+FOR EACH ROW EXECUTE FUNCTION reject_after_freeze();
+CREATE TRIGGER archive_closed BEFORE INSERT ON archive_cells
+FOR EACH ROW EXECUTE FUNCTION reject_after_freeze();
+CREATE TRIGGER cards_closed BEFORE INSERT ON blackboard_cards
+FOR EACH ROW EXECUTE FUNCTION reject_after_freeze();
+CREATE TRIGGER freezes_need_quiet BEFORE INSERT ON freezes
+FOR EACH ROW EXECUTE FUNCTION require_quiet_run();
+CREATE TRIGGER vault_charges_counted BEFORE INSERT ON vault_charges
+FOR EACH ROW EXECUTE FUNCTION require_manifest();
+CREATE TRIGGER vault_tests_closed BEFORE INSERT ON vault_tests
+FOR EACH ROW EXECUTE FUNCTION reject_charged_test();
+```
+
 ### 7.4 Transactions
 
 These statements carry the guarantees of `02`, section 6. `localrsi-swarm` keeps them as named constants. Parameters are written `:name`; `sqlx` binds them by position.
@@ -8064,8 +8979,12 @@ WHERE run_id = :run
 RETURNING spend_reserved;
 
 -- name: open_step
-INSERT INTO steps (step_id, run_id, agent_id, step_index, kind, input_hash, state, reserved_spend, reserved_tokens, started_ms)
-VALUES (:step, :run, :agent, :step_index, :kind, :input_hash, 'started', :spend, :tokens, :now);
+-- the visible epoch and the policy tag. For a tool step the epoch and both hashes are
+-- NULL and adapter_version is 0. `specialize` and `train` have no epochs and pass NULL.
+INSERT INTO steps (step_id, run_id, agent_id, step_index, kind, input_hash, state, reserved_spend, reserved_tokens, started_ms,
+                   visible_epoch, base_weights_hash, adapter_hash, adapter_version)
+VALUES (:step, :run, :agent, :step_index, :kind, :input_hash, 'started', :spend, :tokens, :now,
+        :visible_epoch, :base_weights_hash, :adapter_hash, :adapter_version);
 
 -- name: charge_abandoned
 -- A step found in 'started' was interrupted. Its reservation is assumed spent.
@@ -8093,23 +9012,40 @@ WHERE runs.run_id = s.rid
 RETURNING spend_settled;
 
 -- name: finish_step
--- Runs after settle_run. No row from either means the step was already committed: compare outcomes.
+-- cached_tokens and tool_deadline are written.
 UPDATE steps SET state = 'ok', output_hash = :output_hash, prompt_tokens = :prompt_tokens, cached_tokens = :cached_tokens,
-                 completion_tokens = :completion_tokens, spend = :actual_spend, finished_ms = :now
+                 completion_tokens = :completion_tokens, spend = :actual_spend, tool_deadline = :tool_deadline,
+                 finished_ms = :now
 WHERE step_id = :step AND state = 'started'
 RETURNING step_id;
 
 -- name: fail_step
--- StepOutcome::Err. Runs after settle_run, in place of finish_step.
+-- For StepOutcome::Err. Runs after settle_run, or after charge_abandoned when the usage is
+-- unknown. :error is the JSON of ErrorReport.
 UPDATE steps SET state = 'error', error_json = :error, prompt_tokens = :prompt_tokens, cached_tokens = :cached_tokens,
-                 completion_tokens = :completion_tokens, spend = :actual_spend, finished_ms = :now
+                 completion_tokens = :completion_tokens, spend = :actual_spend, tool_deadline = :tool_deadline,
+                 finished_ms = :now
 WHERE step_id = :step AND state = 'started'
+RETURNING step_id;
+
+-- name: apply_turn
+-- A turn may end long after its model step, so the epoch is written separately, once.
+UPDATE steps SET applied_epoch = :epoch
+WHERE step_id = :step AND kind = 'model' AND state <> 'started' AND applied_epoch IS NULL
 RETURNING step_id;
 
 -- name: append_event
 UPDATE runs SET last_seq = last_seq + 1 WHERE run_id = :run;
 INSERT INTO run_events (run_id, seq, at_ms, event, body_json)
 SELECT run_id, last_seq, :now, :event, :body FROM runs WHERE run_id = :run;
+
+-- name: append_control
+INSERT INTO control_log (run_id, lsn, at_ms, epoch, kind, body_json, chain)
+VALUES (:run, :lsn, :at, :epoch, :kind, :body, :chain);
+
+-- name: close_epoch
+INSERT INTO epochs (run_id, epoch, closed_lsn, closed_by, turns, active_target, routes_up, islands_held, state_hash, search_hash)
+VALUES (:run, :epoch, :lsn, :closed_by, :turns, :active_target, :routes_up, :islands_held, :state_hash, :search_hash);
 
 -- name: register_hypothesis
 INSERT INTO hypotheses (hypothesis_id, run_id, ordinal, claim_hash, claim_json, claim_version, status)
@@ -8129,15 +9065,27 @@ RETURNING ordinal;
 UPDATE runs SET m_run = m_run + 1 WHERE run_id = :run RETURNING m_run;
 
 -- name: offer_elite
-INSERT INTO archive_cells (run_id, island, entity, measure_family, method, effect_band, schema_version, elite, score)
-VALUES (:run, :island, :entity, :family, :method, :band, 1, :elite, :score)
-ON CONFLICT (run_id, island, entity, measure_family, method, effect_band) DO UPDATE SET
+-- complexity_band is part of the key.
+INSERT INTO archive_cells (run_id, island, entity, measure_family, method, effect_band, complexity_band, schema_version, elite, score)
+VALUES (:run, :island, :entity, :family, :method, :band, :complexity, 2, :elite, :score)
+ON CONFLICT (run_id, island, entity, measure_family, method, effect_band, complexity_band) DO UPDATE SET
     visits = archive_cells.visits + 1,
     elite = CASE WHEN excluded.score > archive_cells.score
                    OR (excluded.score = archive_cells.score AND excluded.elite < archive_cells.elite)
                  THEN excluded.elite ELSE archive_cells.elite END,
     score = CASE WHEN excluded.score > archive_cells.score THEN excluded.score ELSE archive_cells.score END
 RETURNING elite;
+
+-- name: vacate_cell
+-- No row means the elite was replaced already.
+DELETE FROM archive_cells
+WHERE run_id = :run AND island = :island AND entity = :entity AND measure_family = :family AND method = :method
+  AND effect_band = :band AND complexity_band = :complexity AND elite = :elite
+RETURNING score;
+
+-- name: list_test
+-- vault-ledger.db. Once per hypothesis, in the transaction of charge_vault and before it.
+INSERT INTO vault_tests (freeze_hash, hypothesis_id) VALUES (:freeze, :hypothesis);
 
 -- name: charge_vault
 -- Its own transaction, taken with BEGIN IMMEDIATE. Durable before the first vault read.
@@ -8192,7 +9140,9 @@ WHERE batch_id = :batch AND state = 'accepted' RETURNING rollouts;
 | `begin_step`, found `started` | `charge_abandoned`, then `reserve` and `retry_step`; or `quarantine_step` at the attempt limit |
 | `commit_step` | Blobs, `settle_run`, `finish_step` for `StepOutcome::Ok` or `fail_step` for `StepOutcome::Err`, agent row, `agent_messages`, `append_event` per event |
 | `register_hypothesis` | `register_hypothesis`, `count_hypothesis`, then `register_implicit` and `count_hypothesis` per new group |
-| `VaultLedger::charge` | `charge_vault`, `read_charge` |
+| `ControlStore::commit` (internal to `localrsi-swarm`) | `append_control` per event, then the rows, then `append_event` per event |
+| Close of an epoch | Archive and card rows, agent rows, `close_epoch`; barrier |
+| `VaultLedger::charge` | `read_charge`. Without a row: `list_test` per hypothesis, `charge_vault`, `read_charge` |
 | `put_checkpoint` after a GRPO step | Insert checkpoint, `consume_batch` per batch |
 | `promote_adapter` | `promote_adapter` |
 
@@ -8240,6 +9190,14 @@ service Cluster {
   rpc SubmitBatch(RolloutBatch) returns (BatchAck);
   // Resumable from any chunk index.
   rpc FetchAdapter(FetchAdapterRequest) returns (stream AdapterChunk);
+  // Long poll, at most 10 s. An empty answer means no work.
+  rpc ClaimTurn(ClaimTurnRequest) returns (ClaimTurnResponse);
+  // Every 2 s while leases are held.
+  rpc HeartbeatLease(HeartbeatLeaseRequest) returns (HeartbeatLeaseResponse);
+  // Idempotent on (step_id, token).
+  rpc SubmitTurnResult(SubmitTurnResultRequest) returns (SubmitTurnResultResponse);
+  // The worker returns turns it will not finish.
+  rpc RevokeLease(RevokeLeaseRequest) returns (RevokeLeaseResponse);
 }
 
 message WorkerMessage {
@@ -8271,9 +9229,10 @@ message TaskFailed {
   string error_json = 2;      // localrsi_types::error::ErrorReport
 }
 
+// Turns are pulled with `ClaimTurn`, so field 1 (a pushed task) is reserved.
 message CoordinatorMessage {
+  reserved 1;
   oneof message {
-    RolloutTask task = 1;
     AdapterBroadcast adapter = 2;
     Cancel cancel = 3;
     Drain drain = 4;          // finish current tasks, then close
@@ -8299,8 +9258,10 @@ message TokenLogprobs {
   repeated float logprobs = 1;  // packed, one per token after the first
 }
 
+// Revokes a lease.
 message Cancel {
   bytes step_id = 1;
+  LeaseToken token = 2;
 }
 
 message Drain {}
@@ -8378,6 +9339,88 @@ message AdapterChunk {
   uint32 index = 1;
   bytes data = 2;
 }
+
+// Fencing token. Compared for equality with the current token of the step.
+message LeaseToken {
+  uint64 run_epoch = 1;
+  uint64 lease_epoch = 2;
+}
+
+message ClaimTurnRequest {
+  uint32 free_lanes = 1;
+  uint64 adapter_version = 2;
+  repeated fixed64 prefixes = 3;   // at most 64, newest first
+}
+
+message ClaimTurnResponse {
+  repeated LeasedTurn turns = 1;   // at most free_lanes
+}
+
+message LeasedTurn {
+  RolloutTask task = 1;            // task.lease_ms is 6000
+  LeaseToken token = 2;
+  optional string json_schema = 3;
+  bool token_logprobs = 4;
+  uint64 deadline_ms = 5;          // duration, not a time of day
+}
+
+message HeldLease {
+  bytes step_id = 1;
+  LeaseToken token = 2;
+  uint32 tokens_generated = 3;
+}
+
+message HeartbeatLeaseRequest {
+  repeated HeldLease leases = 1;
+}
+
+message HeartbeatLeaseResponse {
+  repeated LeaseVerdict verdicts = 1;   // same order as the request
+}
+
+enum LeaseVerdict {
+  LEASE_VERDICT_UNSPECIFIED = 0;   // treated as FENCED
+  LEASE_VERDICT_HELD = 1;
+  LEASE_VERDICT_FENCED = 2;        // stop and discard
+}
+
+message SubmitTurnResultRequest {
+  bytes step_id = 1;
+  LeaseToken token = 2;
+  bytes content_hash = 3;          // of_parts("localrsi.blob.v1", [text])
+  oneof result {
+    TurnOutput output = 4;
+    string error_json = 5;         // localrsi_types::error::ErrorReport
+  }
+}
+
+message TurnOutput {
+  string text = 1;                 // redacted by the worker and again by the coordinator
+  FinishReason finish = 2;
+  uint32 prompt_tokens = 3;
+  uint32 cached_prompt_tokens = 4;
+  uint32 completion_tokens = 5;
+  uint64 adapter_version = 6;      // must equal the version of the task
+  optional Rollout trace = 7;      // when token_logprobs was set
+}
+
+message SubmitTurnResultResponse {
+  SubmitVerdict verdict = 1;
+}
+
+enum SubmitVerdict {
+  SUBMIT_VERDICT_UNSPECIFIED = 0;
+  SUBMIT_VERDICT_ACCEPTED = 1;
+  SUBMIT_VERDICT_DUPLICATE = 2;
+  SUBMIT_VERDICT_FENCED = 3;
+}
+
+message RevokeLeaseRequest {
+  repeated HeldLease leases = 1;
+  string reason = 2;
+}
+
+message RevokeLeaseResponse {}
 ```
 
 **`crates/localrsi-cluster/build.rs`**
@@ -8434,8 +9477,8 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use localrsi_types::{
-    async_trait, cluster, data::*, error::*, hardware, id::*, inference::*, num::*, program::*,
-    redact::*, sandbox::*, sidecar, specialize, store, swarm::*, time::*, verify::*,
+    async_trait, cluster, control, data::*, error::*, hardware, id::*, inference::*, num::*,
+    program::*, redact::*, sandbox::*, sidecar, specialize, store, swarm::*, time::*, verify::*,
 };
 
 fn assert_send_sync<T: Send + Sync + ?Sized>() {}
@@ -8461,6 +9504,9 @@ fn every_trait_is_object_safe_and_shareable() {
     assert_send_sync::<dyn store::PredictionLedger>();
     assert_send_sync::<dyn store::MemoStore>();
     assert_send_sync::<dyn store::ProjectStore>();
+    assert_send_sync::<dyn control::ControlPort>();
+    assert_send_sync::<dyn control::SnapshotSource>();
+    assert_send_sync::<dyn hardware::HostPort>();
     fn assert_send<T: Send + ?Sized>() {}
     assert_send::<dyn sidecar::SidecarSession>();
     assert_send::<dyn RedactionStream>();
@@ -8489,6 +9535,9 @@ impl DataSource for Source {
         Err(DataError::Execute {
             kind: QueryFailure::EngineRejected,
         })
+    }
+    async fn fingerprint(&self, _: &SqlRequest) -> Result<QueryFingerprint, DataError> {
+        Err(LocalRsiError::NotImplemented { feature: "test" }.into())
     }
 }
 
@@ -8704,6 +9753,7 @@ fn run_config_and_event_round_trip() {
             egress: EgressClass::None,
             model: "qwen3-8b".into(),
             focus: None,
+            control: ControlPolicy::default(),
         }),
     };
     assert_eq!(
@@ -8795,6 +9845,7 @@ Each implementing crate adds the tests of its own spec. In addition:
 | `HardwareProfile`, `ResearchTier`, `TierPlan` | `hardware.rs` |
 | `SwarmConfig`, `HypothesisCandidate`, `ArchiveCell`, `SwarmEvent` | `swarm.rs` |
 | `CompiledProgram` | `program.rs` |
+| Control plane of `08`: `ControlPort`, `ControlCommand`, `SwarmSnapshot`, `SnapshotSource` | `control.rs` |
 | `SpecializeConfig`, `DatasetAuditReport`, `SpecializePlan`, `TrainerBackend`, `TrainingCheckpoint` | `specialize.rs` |
 | `ClusterNode`, `RolloutBatch`, `AdapterBroadcast` | `cluster.rs` |
 | Tables: runs, hypotheses, archive cells, SQL memo, verification receipts, prediction ledger | Section 7 |
