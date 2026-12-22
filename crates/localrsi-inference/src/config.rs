@@ -4,6 +4,8 @@ use std::{path::PathBuf, time::Duration};
 
 use tokio_util::sync::CancellationToken;
 
+use crate::{budget::CostPolicy, providers::ProviderConfig};
+
 /// Everything `connect` does not take. `RouterConfig::default()` is what `connect` uses.
 #[derive(Debug, Clone)]
 pub struct RouterConfig {
@@ -18,6 +20,9 @@ pub struct RouterConfig {
     /// How the operator started the server. No known server reports its KV type, so without this
     /// a 4-bit cache is never assumed.
     pub kv_cache: KvCacheType,
+    /// `None` recognizes a cloud API by the host of the endpoint.
+    pub provider: Option<ProviderConfig>,
+    pub cost: CostPolicy,
     /// Cancels every request of this router. Each open stream then ends with `Deadline`, the one
     /// error of class `Cancelled`.
     pub shutdown: CancellationToken,
@@ -33,6 +38,8 @@ impl Default for RouterConfig {
             breaker: BreakerPolicy::default(),
             loop_guard: LoopPolicy::default(),
             kv_cache: KvCacheType::Undeclared,
+            provider: None,
+            cost: CostPolicy::default(),
             shutdown: CancellationToken::new(),
         }
     }

@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use crate::{
     action,
+    budget::NanoUsd,
     config::LoopPolicy,
     failure::{Failure, from_response, saturate},
     loop_guard::{DecodeLoop, LoopGuard},
@@ -62,6 +63,8 @@ pub(crate) struct Assembler {
     done: bool,
     pub decode_loop: Option<DecodeLoop>,
     usage: Option<TokenUsage>,
+    /// Dollars, as the provider reported them.
+    pub cost: Option<NanoUsd>,
     /// Frames with a token. Servers send one or a few tokens per frame.
     frames: u32,
     text_bytes: u64,
@@ -97,6 +100,7 @@ impl Assembler {
             done: false,
             decode_loop: None,
             usage: None,
+            cost: None,
             frames: 0,
             text_bytes: 0,
             bad_frames: 0,
@@ -194,6 +198,7 @@ impl Assembler {
     ) -> Result<Progress, Failure> {
         let cached = frame.timings.and_then(|timings| timings.cache_n);
         if let Some(usage) = frame.usage {
+            self.cost = usage.cost().or(self.cost);
             let prompt = usage.prompt_tokens.unwrap_or(0);
             // `prompt_tokens: 0` in early frames means "not known yet".
             if prompt > 0 {

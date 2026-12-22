@@ -15,7 +15,7 @@ use localrsi_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{adapter::Handle, affinity::role_name};
+use crate::{adapter::Handle, affinity::role_name, budget::NanoUsd, providers::Provider};
 
 /// The server program behind an endpoint, found by asking it. [`BackendKind`] has no entry for
 /// SGLang; its descriptor says `Vllm`, whose rules it shares.
@@ -67,6 +67,7 @@ pub(crate) struct Target<'a> {
     pub adapter: Option<&'a Handle>,
     /// Adapters that `llama-server` has loaded. It applies them unless told not to.
     pub llama_adapters: &'a [u32],
+    pub provider: &'a Provider,
 }
 
 #[derive(Serialize)]
@@ -75,7 +76,10 @@ struct Body<'a> {
     messages: Vec<Message<'a>>,
     temperature: f64,
     top_p: f64,
-    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<Value>,
@@ -99,6 +103,9 @@ struct Body<'a> {
     lora: Vec<LoraScale>,
     #[serde(skip_serializing_if = "Option::is_none")]
     adapters: Option<&'a str>,
+    /// OpenRouter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<&'a Value>,
 }
 
 #[derive(Serialize)]
@@ -145,6 +152,10 @@ pub(crate) fn chat_body(
         Some(Handle::LlamaId(id)) => Some(*id),
         _ => None,
     };
+    let (limit, renamed) = (
+        request.sampling.max_tokens,
+        target.provider.max_completion_tokens,
+    );
     let body = Body {
         model,
         messages: request
@@ -161,7 +172,8 @@ pub(crate) fn chat_body(
             .collect(),
         temperature: request.sampling.temperature.get(),
         top_p: request.sampling.top_p.get(),
-        max_tokens: request.sampling.max_tokens,
+        max_tokens: (!renamed).then_some(limit),
+        max_completion_tokens: renamed.then_some(limit),
         stream: target.stream,
         stream_options: target.stream.then(|| json!({ "include_usage": true })),
         stop: &request.sampling.stop,
@@ -188,6 +200,7 @@ pub(crate) fn chat_body(
             Some(Handle::Directory(path)) => Some(path),
             _ => None,
         },
+        provider: target.provider.routing.as_ref(),
     };
     serde_json::to_vec(&body).map_err(|_| unsupported("this request"))
 }
@@ -288,6 +301,18 @@ pub(crate) struct Usage {
     prompt_tokens_details: Option<PromptDetails>,
     /// DeepSeek.
     prompt_cache_hit_tokens: Option<u64>,
+    /// OpenRouter: US dollars taken from the account. `Value`, because a strange cost must not
+    /// lose the token counts.
+    cost: Option<Value>,
+    /// The upstream provider bills the user's own key, on top of `cost`.
+    is_byok: Option<bool>,
+    cost_details: Option<CostDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct CostDetails {
+    upstream_inference_cost: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -302,6 +327,17 @@ impl Usage {
         details
             .and_then(|details| details.cached_tokens)
             .or(self.prompt_cache_hit_tokens)
+    }
+
+    /// `None` also for a negative or non-finite cost: then the price list decides.
+    pub fn cost(&self) -> Option<NanoUsd> {
+        let dollars = |value: &Value| NanoUsd::from_usd(value.as_f64()?);
+        let cost = dollars(self.cost.as_ref()?)?;
+        if self.is_byok != Some(true) {
+            return Some(cost);
+        }
+        let upstream = self.cost_details.as_ref()?.upstream_inference_cost.as_ref();
+        Some(cost.saturating_add(dollars(upstream?)?))
     }
 }
 
@@ -373,6 +409,7 @@ pub(crate) mod tests {
             } else {
                 &[]
             },
+            provider: &Provider::default(),
         };
         serde_json::from_slice(&chat_body(&request(), &target).unwrap()).unwrap()
     }
@@ -458,7 +495,33 @@ pub(crate) mod tests {
             slot: None,
             adapter: None,
             llama_adapters: &[],
+            provider: &Provider::default(),
         };
         assert!(chat_body(&request, &target).is_err());
+    }
+
+    #[test]
+    fn a_reported_cost_is_taken_only_if_it_makes_sense() {
+        for (usage, nano) in [
+            (r#"{"cost":0.00014}"#, Some(140_000)),
+            (r#"{"cost":0}"#, Some(0)),
+            // Not on the user's own key: the detail repeats what is in `cost`.
+            (
+                r#"{"cost":0.5,"is_byok":false,"cost_details":{"upstream_inference_cost":0.5}}"#,
+                Some(500_000_000),
+            ),
+            (
+                r#"{"cost":0.95,"is_byok":true,"cost_details":{"upstream_inference_cost":19}}"#,
+                Some(19_950_000_000),
+            ),
+            (r#"{"cost":0.95,"is_byok":true}"#, None),
+            (r#"{"cost":-1}"#, None),
+            (r#"{"cost":"free"}"#, None),
+            (r#"{"cost":null}"#, None),
+            ("{}", None),
+        ] {
+            let parsed: Usage = serde_json::from_str(usage).unwrap();
+            assert_eq!(parsed.cost(), nano.map(NanoUsd), "{usage}");
+        }
     }
 }

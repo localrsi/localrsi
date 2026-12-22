@@ -10,7 +10,11 @@ use localrsi_types::{
     inference::{FinishReason, TokenUsage},
 };
 
-use crate::{failure::millis, loop_guard::DecodeLoop};
+use crate::{
+    budget::{CostSource, NanoUsd},
+    failure::millis,
+    loop_guard::DecodeLoop,
+};
 
 /// Turns in the rolling windows and in [`Router::recent_turns`](crate::Router::recent_turns).
 pub(crate) const RECENT: usize = 64;
@@ -40,6 +44,10 @@ pub struct TurnReport {
     /// The server sent no usage record. Completion tokens are then counted from the stream, and
     /// prompt tokens are a quarter of the prompt's bytes.
     pub usage_estimated: bool,
+    /// All tries of this turn together.
+    pub cost: NanoUsd,
+    /// For the last try.
+    pub cost_source: CostSource,
     /// Requests sent for this turn, retries included.
     pub attempts: u32,
     pub first_token_ms: Option<u64>,

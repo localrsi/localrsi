@@ -20,11 +20,13 @@ use crate::{
     adapter::{Handle, Registry, served_name, verify},
     affinity::{SlotTable, prefix_of},
     assemble::Assembler,
+    budget::{Billing, BudgetExhausted, CostSource, DollarBudgetGovernor, NanoUsd},
     capability::{self, LlamaAdapter, Logprobs, llama_adapters},
     config::RouterConfig,
     connection::Connection,
     endpoint::{Endpoint, is_ollama_cloud_model},
     failure::{Failure, millis},
+    providers::{Provider, ProviderConfig, ProviderPreset},
     retry,
     scrub::Scrubber,
     sse,
@@ -47,6 +49,7 @@ pub struct Router {
     logprobs: Logprobs,
     shared: Arc<Shared>,
     adapters: Arc<Registry>,
+    billing: Billing,
     /// Fixed when `llama-server` starts.
     llama: Vec<LlamaAdapter>,
 }
@@ -91,6 +94,13 @@ impl Router {
             .endpoint
             .as_deref()
             .ok_or_else(|| unsupported("a model without an endpoint"))?;
+        let provider = config.provider.clone().unwrap_or_else(|| {
+            ProviderConfig::new(ProviderPreset::detect(url).unwrap_or(ProviderPreset::Local))
+        });
+        if provider.preset.is_cloud() {
+            // Whatever the descriptor says, this needs consent, and no test may cost money.
+            model.backend = BackendKind::RemoteApi;
+        }
         let endpoint = Endpoint::open(url, model.backend, options.egress).await?;
         // Known only after the server is known to be Ollama, but no prompt may leave before.
         let hosted =
@@ -101,6 +111,11 @@ impl Router {
                 allowed: options.egress,
             });
         }
+        if let (Some(name), None) = (provider.preset.api_key_env(), &options.api_key) {
+            return Err(unsupported(format!("this provider without a key ({name})")));
+        }
+        let billing = Billing::new(&config.cost, provider.preset, &model)?;
+        let provider = Provider::new(&provider, &billing)?;
         let scrubber = Arc::new(Scrubber {
             redactor: options.redactor,
             key: options.api_key,
@@ -108,6 +123,7 @@ impl Router {
         let mut connection = Connection::new(
             endpoint,
             scrubber.clone(),
+            provider,
             model.context_tokens,
             config.timeouts.connect,
             config.timeouts.control,
@@ -155,6 +171,7 @@ impl Router {
             logprobs: measured.logprobs,
             shared: Shared::new(connection, config, slots, table),
             adapters: Arc::default(),
+            billing,
             llama,
             descriptor: model,
         })
@@ -168,6 +185,12 @@ impl Router {
     #[must_use]
     pub fn circuit(&self) -> CircuitState {
         self.shared.breaker.state()
+    }
+
+    /// The dollars of this router and of all others that share its governor.
+    #[must_use]
+    pub fn governor(&self) -> &Arc<DollarBudgetGovernor> {
+        &self.billing.governor
     }
 
     /// Requests that hold a slot now.
@@ -264,6 +287,10 @@ impl Router {
         let deadline = begun + Duration::from_millis(request.deadline_ms).min(DEADLINE_MAX);
         let late = |_| Failure::Deadline;
         let step = request.step_id;
+        let redactor = shared.connection.scrubber.redactor.as_ref();
+        let broke = |reason: BudgetExhausted| Failure::Refused(reason.into_error(redactor));
+        let most = self.billing.upper_bound(&request);
+        self.billing.governor.check(most).map_err(broke)?;
         // Slot first: a waiting request must not hold a second copy of its prompt.
         let permit = timeout_at(deadline, shared.admission.acquire(step));
         let mut permit = Some(permit.await.map_err(late)?);
@@ -300,6 +327,7 @@ impl Router {
             slot: slot.as_ref().map(|slot| slot.id),
             adapter: adapter.as_ref().map(|adapter| &*adapter.handle),
             llama_adapters: &llama,
+            provider: &shared.connection.provider,
         };
         let body = chat_body(&request, &target).map_err(Failure::Refused)?;
         let (max_tokens, trace) = (request.sampling.max_tokens, request.token_logprobs);
@@ -309,6 +337,7 @@ impl Router {
         let headers = self.affinity_headers(agent, prefix);
 
         let mut attempts = 0;
+        let mut charged = NanoUsd::ZERO;
         loop {
             let held = match permit.take() {
                 Some(permit) => permit,
@@ -328,6 +357,8 @@ impl Router {
                     return Err(failure);
                 }
             }
+            // Last, so that no failure above holds or costs anything.
+            let bill = self.billing.reserve(step, most).map_err(broke)?;
             attempts += 1;
             let kv_clock = shared.telemetry(|telemetry| telemetry.kv_clock());
             let first_token = if stream {
@@ -372,12 +403,14 @@ impl Router {
                         attempts,
                         kv_clock,
                         max_tokens,
+                        charged,
                     };
                     let lease = Lease {
                         permit: held,
                         pass,
                         slot: slot.take(),
                         adapter,
+                        bill,
                     };
                     let assembler = Assembler::new(
                         &shared.connection.scrubber,
@@ -398,6 +431,12 @@ impl Router {
                 }
                 Err(failure) => failure,
             };
+            let (cost, source) = if failure.may_be_billed() {
+                bill.charge_all()
+            } else {
+                bill.release()
+            };
+            charged = charged.saturating_add(cost);
             shared.settle(&failure, &held, pass);
             // Others may use the slot during the wait.
             drop(held);
@@ -412,7 +451,7 @@ impl Router {
                 failure.retryable() && body.is_some() && Instant::now() + *wait < deadline
             });
             let Some(wait) = wait else {
-                self.report_failure(step, tag, prefix, attempts, begun);
+                self.report_failure(step, tag, prefix, attempts, begun, (charged, source));
                 return Err(failure);
             };
             tracing::debug!(step = %step, attempts, wait_ms = millis(wait), "retry");
@@ -427,6 +466,7 @@ impl Router {
         prefix: [u64; 4],
         attempts: u32,
         begun: Instant,
+        (cost, cost_source): (NanoUsd, CostSource),
     ) {
         let version = |hash| self.adapters.status().into_iter().find(|a| a.hash == hash);
         let report = TurnReport {
@@ -435,6 +475,8 @@ impl Router {
             stop: StopCause::Failed,
             usage: localrsi_types::inference::TokenUsage::default(),
             usage_estimated: true,
+            cost,
+            cost_source,
             attempts,
             first_token_ms: None,
             total_ms: millis(begun.elapsed()),

@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use localrsi_redact::net::{AddressClass, classify, select};
 use localrsi_types::{
     error::InferenceError,
-    inference::{BackendKind, EgressClass},
+    inference::{BackendKind, EgressClass, ModelDescriptor},
 };
 use reqwest::Url;
 
@@ -20,8 +20,10 @@ pub(crate) struct Endpoint {
     pub address: SocketAddr,
     /// `Host` header: the port is included unless it is the default.
     pub authority: String,
-    /// Path before `/v1`, without a final slash. Usually empty.
+    /// Path before the version, without a final slash. Usually empty.
     pub root: String,
+    /// Last path segment when it looks like `v2`, else `v1`.
+    pub version: String,
 }
 
 fn refused(reason: &str) -> InferenceError {
@@ -72,6 +74,13 @@ impl Endpoint {
         let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
             return Err(refused("the URL has no host"));
         };
+        if kind == BackendKind::RemoteApi && allowed < EgressClass::Transcripts {
+            // No address can excuse it, and the name lookup would already tell the network.
+            return Err(InferenceError::EgressDenied {
+                needed: EgressClass::Transcripts,
+                allowed,
+            });
+        }
         let literal = host
             .trim_start_matches('[')
             .trim_end_matches(']')
@@ -111,7 +120,11 @@ impl Endpoint {
         if !local && !https {
             return Err(refused("plain HTTP is allowed on loopback only"));
         }
-        let root = url.path().trim_end_matches('/');
+        let path = url.path().trim_end_matches('/');
+        let (root, version) = match path.rsplit_once('/') {
+            Some((root, last)) if is_version(last) => (root, last),
+            _ => (path, "v1"),
+        };
         Ok(Self {
             https,
             host: host.to_owned(),
@@ -120,9 +133,21 @@ impl Endpoint {
                 Some(port) => format!("{host}:{port}"),
                 None => host.to_owned(),
             },
-            root: root.strip_suffix("/v1").unwrap_or(root).to_owned(),
+            root: root.to_owned(),
+            version: version.to_owned(),
         })
     }
+}
+
+fn is_version(segment: &str) -> bool {
+    segment
+        .strip_prefix('v')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Text sent to this model leaves the machine and may cost money, even through a local port.
+pub(crate) fn is_remote_model(model: &ModelDescriptor) -> bool {
+    model.backend == BackendKind::RemoteApi || is_ollama_cloud_model(&model.backend_model)
 }
 
 /// `ollama` runs some models on its own servers although the endpoint is loopback.
@@ -215,6 +240,20 @@ mod tests {
             (remote.root.as_str(), remote.authority.as_str()),
             ("/openai", "api.example.com")
         );
+        for (path, root, version) in [
+            ("/v2/", "", "v2"),
+            ("/api/v1", "/api", "v1"),
+            ("/inference/v10", "/inference", "v10"),
+            ("/vault", "/vault", "v1"),
+            ("/v", "/v", "v1"),
+        ] {
+            let url = format!("http://127.0.0.1:1{path}");
+            let endpoint = check(&url, LlamaCpp, None, &[]).await.unwrap();
+            assert_eq!(
+                (endpoint.root.as_str(), endpoint.version.as_str()),
+                (root, version)
+            );
+        }
     }
 
     #[tokio::test]
@@ -269,6 +308,19 @@ mod tests {
         .unwrap();
         assert_eq!(calls.get(), 1);
         assert_eq!(endpoint.address.ip(), "8.8.8.8".parse::<IpAddr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn fr_038_a_remote_api_without_consent_is_not_even_resolved() {
+        let error = Endpoint::check(
+            "https://openrouter.ai/api/v1",
+            BackendKind::RemoteApi,
+            EgressClass::Weights,
+            async |_, _| panic!("resolved"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, InferenceError::EgressDenied { .. }));
     }
 
     #[tokio::test]
