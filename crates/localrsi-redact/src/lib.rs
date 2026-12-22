@@ -1,138 +1,128 @@
-//! Streaming secret and PII scanner, plus address classification.
+//! Streaming secret scanner, plus address classification.
 //!
-//! Scaffold: the scanner fails closed. Until it is written, any non-empty input is withheld as a
-//! whole, so no caller can mistake unscanned text for clean text.
+//! Text goes through two stages (spec `04` §6.2): a SIMD search for anchors, then a small
+//! deterministic recognizer at each one. Every byte is visited a bounded number of times, for any
+//! input, and no regular expression is involved.
+//!
+//! | Module | Content |
+//! | :--- | :--- |
+//! | `anchors` | Stage 1 |
+//! | `recognize` | Stage 2: what is a secret, and where it starts |
+//! | `discard` | Where a secret ends |
+//! | `engine`, `stream` | One scanner for whole buffers and chunks |
+//! | `json` | Token-level JSON rewrite |
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-use std::{borrow::Cow, net::IpAddr};
+use std::borrow::Cow;
 
-use localrsi_types::{error::RedactError, redact::*, schema};
+use localrsi_types::{error::RedactError, redact::*};
 
-const WITHHELD: &str = "[REDACTED:overflow]";
+mod anchors;
+mod bytes;
+mod discard;
+mod engine;
+mod json;
+pub mod net;
+mod recognize;
+mod stream;
+
+// Lets unit tests share the corpora of the integration tests.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+#[cfg(test)]
+extern crate self as localrsi_redact;
+
+use engine::{Engine, Hits};
 
 /// Stateless; one instance is shared by the whole process. Implements [`Redactor`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ByteRedactor;
 
-fn report(bytes_scanned: usize) -> RedactionReport {
-    let hits = if bytes_scanned == 0 {
-        vec![]
-    } else {
-        vec![RedactionHit {
-            class: SecretClass::Overflow,
-            count: 1,
-        }]
-    };
-    RedactionReport {
-        schema_version: schema::REDACTION_REPORT,
-        bytes_scanned: bytes_scanned as u64,
-        hits,
+/// Borrows when nothing was replaced.
+fn redact_text<'a>(input: &'a str, hits: &mut Hits) -> Cow<'a, str> {
+    let bytes = input.as_bytes();
+    let mut engine = Engine::default();
+    let mut out = Vec::new();
+    let pass = engine.run(bytes, 0, true, &mut out);
+    if engine.hits.is_empty() {
+        return Cow::Borrowed(input);
     }
+    hits.merge(engine.hits);
+    out.extend_from_slice(&bytes[pass.flushed..pass.consumed]);
+    // Cuts are next to ASCII bytes (RED-06), so this never takes the lossy path.
+    Cow::Owned(
+        String::from_utf8(out)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
+    )
 }
 
 impl Redactor for ByteRedactor {
     fn redact_str<'a>(&self, input: &'a str) -> (Cow<'a, str>, RedactionReport) {
-        let text = if input.is_empty() { input } else { WITHHELD };
-        (Cow::Borrowed(text), report(input.len()))
+        let mut hits = Hits::default();
+        let text = redact_text(input, &mut hits);
+        (text, hits.report(input.len() as u64))
     }
 
     fn redact_json(&self, raw: &str) -> Result<(String, RedactionReport), RedactError> {
-        Ok((format!("\"{WITHHELD}\""), report(raw.len())))
+        let (text, hits) = json::redact(raw)?;
+        Ok((text, hits.report(raw.len() as u64)))
     }
 
     fn stream(&self) -> Box<dyn RedactionStream> {
-        Box::new(WithheldStream { bytes: 0 })
-    }
-}
-
-struct WithheldStream {
-    bytes: usize,
-}
-
-impl RedactionStream for WithheldStream {
-    fn push(&mut self, chunk: &[u8], _: &mut Vec<u8>) -> Result<(), RedactError> {
-        self.bytes = self.bytes.saturating_add(chunk.len());
-        Ok(())
-    }
-
-    fn finish(self: Box<Self>, out: &mut Vec<u8>) -> RedactionReport {
-        if self.bytes > 0 {
-            out.extend_from_slice(WITHHELD.as_bytes());
-        }
-        report(self.bytes)
-    }
-}
-
-/// Spec `04` §8 address rules. Pure classification: this module never resolves or connects.
-pub mod net {
-    use super::IpAddr;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum AddressClass {
-        Public,
-        Loopback,
-        Private,
-        /// Link-local or cloud metadata. Always refused.
-        LinkLocal,
-        /// Unspecified, multicast, broadcast or reserved. Always refused.
-        Reserved,
-    }
-
-    /// Unwraps IPv4 embedded in IPv6 before classifying (NET-05).
-    ///
-    /// Scaffold: fails closed. Every address is `Reserved`, which is always refused.
-    #[must_use]
-    pub fn classify(_address: IpAddr) -> AddressClass {
-        AddressClass::Reserved
-    }
-
-    /// The address to pin, or `None` if **any** candidate is refused (NET-04).
-    #[must_use]
-    pub fn select(candidates: &[IpAddr]) -> Option<IpAddr> {
-        let refused = |address: &IpAddr| {
-            matches!(
-                classify(*address),
-                AddressClass::LinkLocal | AddressClass::Reserved
-            )
-        };
-        if candidates.iter().any(refused) {
-            return None;
-        }
-        candidates.first().copied()
+        Box::new(stream::Stream::default())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{bytes::visits, common};
 
-    #[test]
-    fn unscanned_text_never_passes_through() {
-        let secret = "password=hunter2";
-        let (text, found) = ByteRedactor.redact_str(secret);
-        assert!(!text.contains("hunter2") && !found.is_clean());
-        assert!(
-            !ByteRedactor
-                .redact_json(secret)
-                .unwrap()
-                .0
-                .contains("hunter2")
-        );
-        let mut stream = ByteRedactor.stream();
-        let mut out = Vec::new();
-        stream.push(b"password=hun", &mut out).unwrap();
-        stream.push(b"ter2", &mut out).unwrap();
-        assert!(!stream.finish(&mut out).is_clean());
-        assert_eq!(out, WITHHELD.as_bytes());
+    /// RED-02, NFR-016: visits per input byte stay below `limit` and do not grow with the input.
+    /// `chunk` is `None` for a whole buffer.
+    fn check_visits(chunk: Option<usize>, limit: f64) {
+        // Longer than the hold limit, so overflowing runs are covered as well.
+        let sizes = [70_000, 140_000];
+        let [small, large] = sizes.map(|bytes| {
+            let mut families = common::adversarial(bytes);
+            families.push(("dense", common::dense(bytes)));
+            families.push(("transcript", common::transcript(bytes)));
+            families
+        });
+        for ((name, small), (_, large)) in small.iter().zip(&large) {
+            let cost = |text: &str| {
+                visits::take();
+                match chunk {
+                    None => drop(common::whole(text)),
+                    Some(chunk) => drop(common::stream(text.as_bytes().chunks(chunk))),
+                }
+                visits::take() as f64 / text.len() as f64
+            };
+            let (small, large) = (cost(small), cost(large));
+            println!("{name:<22} {small:>6.1} {large:>6.1}");
+            assert!(small <= limit && large <= limit, "{name}: {small} {large}");
+            // Twice the input is at most 2.2 times the work, as NFR-016 asks of time.
+            assert!(large <= 1.1 * small, "{name}: {small} {large}");
+        }
     }
 
     #[test]
-    fn no_address_is_accepted_yet() {
-        assert_eq!(net::select(&["8.8.8.8".parse().unwrap()]), None);
-        assert_eq!(net::select(&[]), None);
+    fn red_02_nfr_016_visits_are_linear_for_whole_buffers() {
+        check_visits(None, 20.0);
+    }
+
+    #[test]
+    fn red_02_nfr_016_visits_are_linear_for_chunks() {
+        check_visits(Some(4096), 30.0);
+    }
+
+    /// Every push searches the 12 held bytes again, once per lane.
+    #[test]
+    fn red_02_nfr_016_visits_are_linear_for_single_bytes() {
+        check_visits(Some(1), 150.0);
     }
 }

@@ -1,4 +1,12 @@
 //! Hardware facts and the tier planner.
+//!
+//! | Module | Content |
+//! | :--- | :--- |
+//! | [`facts`] | Raw platform output to [`HardwareProfile`]. Pure, so every machine is a fixture |
+//! | `collect`, `backends` | The commands, files and loopback ports that are read |
+//! | `planner`, `catalog` | PRD section 3: slots, tiers and models. Pure |
+//! | `cluster` | Mode A or B for a set of machines |
+//! | `sample` | Periodic host values for the governor |
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -6,84 +14,43 @@
 )]
 
 use async_trait::async_trait;
-use localrsi_types::{
-    error::{LocalRsiError, ProbeError},
-    hardware::*,
-    inference::ModelDescriptor,
-    schema,
-};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use localrsi_types::{error::ProbeError, hardware::*};
+
+mod backends;
+mod catalog;
+mod cluster;
+mod collect;
+pub mod facts;
+mod planner;
+mod sample;
+#[cfg(test)]
+mod tests;
+
+pub use catalog::catalog;
+pub use cluster::{ClusterAdvice, advise_cluster};
+pub use planner::{TablePlanner, training_preflight};
+pub use sample::sample_host;
 
 /// Implements [`HardwareProbe`].
+///
+/// Reads only. It never changes a system setting and connects to loopback ports only.
 #[derive(Debug, Default)]
 pub struct SystemProbe;
 
 #[async_trait]
 impl HardwareProbe for SystemProbe {
     async fn profile(&self) -> Result<HardwareProfile, ProbeError> {
-        Err(LocalRsiError::NotImplemented {
-            feature: "SystemProbe::profile",
-        }
-        .into())
+        collect::collect().await.profile()
     }
 }
 
-/// Implements [`TierPlanner`].
-#[derive(Debug, Default)]
-pub struct TablePlanner;
+/// Returns a fixed profile, for tests and for planning a machine that is not this one.
+#[derive(Debug, Clone)]
+pub struct FixedProbe(pub HardwareProfile);
 
-impl TierPlanner for TablePlanner {
-    /// Scaffold: grants nothing. An empty plan admits no model, slot or training tier.
-    fn plan(&self, _: &HardwareProfile, _: &[ModelDescriptor]) -> TierPlan {
-        TierPlan {
-            schema_version: schema::TIER_PLAN,
-            swarm_model: None,
-            context_tokens: 0,
-            kv_4bit: false,
-            slots: 0,
-            inference_budget_bytes: 0,
-            training_budget_bytes: 0,
-            assignments: vec![],
-            blocked: vec![],
-        }
-    }
-}
-
-/// The PRD §3.2 model catalog, compiled in.
-///
-/// Scaffold: empty.
-#[must_use]
-pub fn catalog() -> Vec<ModelDescriptor> {
-    vec![]
-}
-
-/// For [`HostPort::sample`]. Blocking, below 5 ms. Values it cannot read are `None`.
-///
-/// Scaffold: memory only. Disk, temperature and battery are not read yet.
-#[must_use]
-pub fn sample_host() -> HostSample {
-    let mut sample = HostSample::default();
-    if let Ok(mut system) = System::new() {
-        system.refresh_memory();
-        sample.available_bytes = Some(system.available_memory());
-        sample.swap_used_bytes = Some(system.used_swap());
-        if let Ok(pid) = sysinfo::get_current_pid() {
-            let memory = ProcessRefreshKind::nothing().with_memory();
-            system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, memory);
-            sample.rss_bytes = system.process(pid).map(sysinfo::Process::memory);
-        }
-    }
-    sample
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_sample_has_the_memory_of_this_process() {
-        let sample = sample_host();
-        let rss = sample.rss_bytes.unwrap();
-        assert!(rss > 1 << 20 && sample.available_bytes.unwrap() > 0);
+#[async_trait]
+impl HardwareProbe for FixedProbe {
+    async fn profile(&self) -> Result<HardwareProfile, ProbeError> {
+        Ok(self.0.clone())
     }
 }
