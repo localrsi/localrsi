@@ -4,6 +4,9 @@ use localrsi_types::{
     control::AgentActivity,
     id::{AgentId, ContentHash, HypothesisId, StepId},
 };
+use serde::{Deserialize, Serialize};
+
+use super::event::TurnKey;
 
 /// The TUI shows the same 16 states.
 pub(crate) type SlotState = AgentActivity;
@@ -13,9 +16,9 @@ pub(crate) const SLOTS: usize = 1024;
 /// End marker of the intrusive lists.
 pub(crate) const NONE: u32 = u32::MAX;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[repr(u8)]
-#[allow(dead_code, reason = "assigned by the island policy, which is Wave 1")]
 pub(crate) enum Archetype {
     HypothesisScout,
     FeatureEngineer,
@@ -28,10 +31,6 @@ pub(crate) enum Archetype {
 /// Line 0 holds everything the scheduler reads.
 #[repr(C, align(64))]
 #[derive(Clone)]
-#[allow(
-    dead_code,
-    reason = "the layout is fixed now; the scheduler that reads it is Wave 1"
-)]
 pub(crate) struct AgentSlot {
     // line 0: identity, state, queue links
     pub(crate) agent_id: AgentId,
@@ -96,7 +95,20 @@ pub(crate) struct AgentSlot {
     pub(crate) seed_entity: u32,
     pub(crate) seed_measure: u32,
     pub(crate) seed_family: u8,
-    pub(crate) reserved2: [u8; 47],
+    /// Insertion numbers of the cards it was shown, 0 = none (CP-52). These and the counters
+    /// below use the bytes that section 2.2 reserves here.
+    pub(crate) cards: [u16; 12],
+    pub(crate) invalid_total: u8,
+    pub(crate) invalid_run: u8,
+    pub(crate) novelty_total: u8,
+    /// Archive cells it filled first.
+    pub(crate) cells_filled: u8,
+    /// Used by failed tries of the open step, settled together with the last one.
+    pub(crate) wasted_spend: u32,
+    pub(crate) wasted_tokens: u32,
+    /// Weighted cost of the turn's model step, kept until the turn is complete.
+    pub(crate) turn_cost: u32,
+    pub(crate) reserved2: [u8; 4],
     // lines 6 and 7: newest message hashes, so a commit needs no read
     pub(crate) tail: [ContentHash; 4],
 }
@@ -160,9 +172,103 @@ impl AgentSlot {
             seed_entity: NONE,
             seed_measure: NONE,
             seed_family: 0,
-            reserved2: [0; 47],
+            cards: [0; 12],
+            invalid_total: 0,
+            invalid_run: 0,
+            novelty_total: 0,
+            cells_filled: 0,
+            wasted_spend: 0,
+            wasted_tokens: 0,
+            turn_cost: 0,
+            reserved2: [0; 4],
             tail: [zero; 4],
         }
+    }
+}
+
+/// Bits of [`AgentSlot::flags`].
+pub(crate) mod flag {
+    /// A stop waits for the effect in flight (T-26).
+    pub(crate) const STOPPING: u16 = 1 << 0;
+    /// A hold waits for the turn in flight (T-29).
+    pub(crate) const HOLDING: u16 = 1 << 1;
+    /// The prefix is expected in cache (section 3.3).
+    pub(crate) const WARM: u16 = 1 << 2;
+    /// The model step is open, so a grant reuses it (CP-121).
+    pub(crate) const STEP_OPEN: u16 = 1 << 3;
+    /// The turn runs a claim. `claims[0]` is its row.
+    pub(crate) const CLAIM: u16 = 1 << 4;
+    /// The claim has a transform after its query.
+    pub(crate) const TRANSFORM: u16 = 1 << 5;
+    /// The claim was let through as an audit sample (CP-51).
+    pub(crate) const AUDIT: u16 = 1 << 6;
+    /// Interrupted by a crash. Such steps run one at a time (CP-122).
+    pub(crate) const SUSPECT: u16 = 1 << 7;
+    /// The first allotment has happened, so parents are bound.
+    pub(crate) const STARTED: u16 = 1 << 8;
+    /// Where a `Backoff` came from: 0 model, 1 sql, 2 transform, 3 verify.
+    pub(crate) const ORIGIN_SHIFT: u16 = 9;
+    pub(crate) const ORIGIN: u16 = 3 << ORIGIN_SHIFT;
+    /// A security error happened. The agent stops at the next close.
+    pub(crate) const SECURITY: u16 = 1 << 11;
+    /// The rung is used up and its place in the ranking is taken.
+    pub(crate) const RANKED: u16 = 1 << 12;
+    /// Moved up from `P3` by aging (CP-35).
+    pub(crate) const AGED: u16 = 1 << 13;
+    /// Its lane waited for it.
+    pub(crate) const LINGERED: u16 = 1 << 14;
+    /// The process or a worker died during the open step, so its row needs the next attempt.
+    pub(crate) const DIED: u16 = 1 << 15;
+}
+
+impl AgentSlot {
+    pub(crate) const fn has(&self, bit: u16) -> bool {
+        self.flags & bit != 0
+    }
+
+    pub(crate) const fn set(&mut self, bit: u16, on: bool) {
+        if on {
+            self.flags |= bit;
+        } else {
+            self.flags &= !bit;
+        }
+    }
+
+    pub(crate) const fn is_skeptic(&self) -> bool {
+        matches!(self.archetype, Archetype::Skeptic)
+    }
+
+    /// Never used, or given back after its agent ended.
+    pub(crate) const fn is_vacant(&self) -> bool {
+        self.agent_id.0[0] == 0 && u128::from_ne_bytes(self.agent_id.0) == 0
+    }
+
+    pub(crate) const fn key(&self, slot: u32) -> TurnKey {
+        TurnKey {
+            slot,
+            generation: self.generation,
+            turn: self.turn,
+        }
+    }
+
+    /// Where a `Backoff` continues. `None` is the model step.
+    pub(crate) const fn origin(&self) -> Option<SlotState> {
+        match (self.flags & flag::ORIGIN) >> flag::ORIGIN_SHIFT {
+            1 => Some(SlotState::AwaitSql),
+            2 => Some(SlotState::AwaitTransform),
+            3 => Some(SlotState::AwaitVerify),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn set_origin(&mut self, state: SlotState) {
+        let code = match state {
+            SlotState::AwaitSql => 1,
+            SlotState::AwaitTransform => 2,
+            SlotState::AwaitVerify => 3,
+            _ => 0,
+        };
+        self.flags = (self.flags & !flag::ORIGIN) | (code << flag::ORIGIN_SHIFT);
     }
 }
 

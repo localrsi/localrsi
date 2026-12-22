@@ -1,0 +1,1668 @@
+//! Whole runs of the public path, `discover`, on real SQLite files. The model, the data, the
+//! sandbox, the verifier and the Vault behind the ticket are fakes that answer from memory.
+
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+};
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use localrsi_sql_vault::{GateTicket, SealedVault};
+use localrsi_types::{
+    columns::prediction_schema,
+    control::{CommandAck, CommandActor, CommandEnvelope, CommandRefusal, ControlCommand},
+    data::*,
+    error::*,
+    hardware::{HostPort, HostSample, ThermalState},
+    id::{ContentHash, HypothesisId, RunId},
+    inference::*,
+    num::{FiniteF64, MicroUsd, PValue},
+    program::{PredictionSpec, ProgramInput},
+    sandbox::{SandboxLimits, TransformSpec},
+    schema,
+    store::NewRun,
+    swarm::*,
+    time::{Clock, UnixMillis},
+    verify::*,
+};
+use tempfile::TempDir;
+use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
+
+use super::content::Dice;
+use crate::{
+    Gate, Route, Stores, command_channel, compile_program,
+    discover::{Deps, drive},
+    frame::{
+        Batches, Cell, Frame,
+        tests::{frame, words},
+    },
+    gate::freeze_hash,
+    open_sqlite,
+    program::{Executed, Runner, complete, program_from_yaml, program_to_yaml, run as execute},
+    runtime::{
+        brief::tests::{redacted, result as test_result},
+        engine::{Engines, Shared},
+        pool::Priority,
+        prompt::Levels,
+    },
+    search::island::tests::source,
+    snapshot_channel,
+    store::access::receipt_hash,
+};
+
+const TABLES: usize = 6;
+const HOLDOUT: u64 = 0x5A;
+
+pub(crate) struct WallClock;
+
+impl Clock for WallClock {
+    fn now(&self) -> UnixMillis {
+        UnixMillis(std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64)
+    }
+}
+
+struct CalmHost;
+
+impl HostPort for CalmHost {
+    fn sample(&self) -> HostSample {
+        HostSample {
+            rss_bytes: Some(20 << 20),
+            data_plane_bytes: 0,
+            available_bytes: Some(8 << 30),
+            swap_used_bytes: Some(0),
+            free_disk_bytes: Some(100 << 30),
+            thermal: Some(ThermalState::Nominal),
+            on_battery: None,
+            battery_percent: None,
+        }
+    }
+
+    fn limit_memo(&self, _percent: u8) {}
+}
+
+fn hash(text: &str) -> ContentHash {
+    ContentHash::of_parts("test", &[text.as_bytes()])
+}
+
+/// Two groups whose means differ in some of the measurements, and in most of those on both sides.
+fn moments(sql: ContentHash, holdout: bool) -> [Moments; 2] {
+    let real = Dice::of(1, 1, &sql.0).chance(5_000);
+    let repeats = Dice::of(1, HOLDOUT, &sql.0).chance(7_500);
+    let mean = |mean: f64| Moments {
+        n: 400,
+        mean: FiniteF64::new(mean).unwrap(),
+        variance: FiniteF64::new(1.0).unwrap(),
+    };
+    let difference = if real && (!holdout || repeats) {
+        0.8
+    } else {
+        0.01
+    };
+    [mean(10.0 + difference), mean(10.0)]
+}
+
+pub(crate) fn receipt(sql: ContentHash, partition: Partition, rows: u64) -> QueryReceipt {
+    QueryReceipt {
+        schema_version: schema::QUERY_RECEIPT,
+        sealed_hash: sql,
+        split_hash: hash("split"),
+        partition,
+        result_hash: ContentHash::of_parts("result", &[&sql.0]),
+        rows,
+        bytes: 100,
+        truncated: false,
+        elapsed_us: 100,
+        cache: CacheOutcome::Miss,
+    }
+}
+
+/// Batches cannot be made in this crate, so the receipt stands for the rows.
+pub(crate) fn rows(receipt: QueryReceipt) -> QueryResult {
+    QueryResult {
+        schema: Arc::new(prediction_schema()),
+        batches: vec![],
+        receipt,
+    }
+}
+
+pub(crate) struct FakeData {
+    pub(crate) schema: VisibleSchema,
+    pub(crate) ontology: OntologyGraph,
+    pub(crate) queries: AtomicU32,
+    pub(crate) breach: Option<Broken>,
+}
+
+/// What a source must never do, from its 20th query on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Broken {
+    /// A statement that writes has come through the guard.
+    Write,
+    VaultRows,
+}
+
+impl FakeData {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::build(None))
+    }
+
+    fn build(breach: Option<Broken>) -> Self {
+        let chain: Vec<_> = (1..TABLES).map(|table| (table, table / 2, 0.9)).collect();
+        let (schema, ontology) = source(TABLES, 4, &chain);
+        Self {
+            schema,
+            ontology,
+            queries: AtomicU32::new(0),
+            breach,
+        }
+    }
+}
+
+#[async_trait]
+impl DataSource for FakeData {
+    fn scope(&self) -> AccessScope {
+        AccessScope::Discovery
+    }
+
+    fn isolation(&self) -> VaultIsolation {
+        VaultIsolation::Physical
+    }
+
+    fn catalog(&self) -> &SchemaCatalog {
+        panic!("no agent may ask for the full catalog")
+    }
+
+    fn schema(&self) -> &VisibleSchema {
+        &self.schema
+    }
+
+    fn ontology(&self) -> &OntologyGraph {
+        &self.ontology
+    }
+
+    async fn query(&self, request: &SqlRequest) -> Result<QueryResult, DataError> {
+        let asked = self.queries.fetch_add(1, Ordering::Relaxed);
+        let sealed = hash(request.sql.get());
+        match self.breach.filter(|_| asked >= 20) {
+            Some(Broken::Write) => {
+                let kind = QueryFailure::WriteAttempt;
+                return Err(DataError::Execute { kind });
+            }
+            Some(Broken::VaultRows) => return Ok(rows(receipt(sealed, Partition::SealedVault, 2))),
+            None => {}
+        }
+        if Dice::of(1, 2, &sealed.0).chance(500) {
+            return Err(DataError::Execute {
+                kind: QueryFailure::DivisionByZero,
+            });
+        }
+        tokio::task::yield_now().await;
+        Ok(rows(receipt(sealed, Partition::Discovery, 2)))
+    }
+
+    async fn fingerprint(&self, request: &SqlRequest) -> Result<QueryFingerprint, DataError> {
+        let sql = request.sql.get();
+        let sealed_hash = hash(sql);
+        let tables = self.schema.tables.iter().map(|table| &table.table);
+        Ok(QueryFingerprint {
+            schema_version: schema::QUERY_FINGERPRINT,
+            sealed_hash,
+            memo_key: ContentHash::of_parts("memo", &[&sealed_hash.0]),
+            tables: tables
+                .filter(|table| sql.contains(&table.name))
+                .cloned()
+                .collect(),
+            canonical_sql: request.sql.clone(),
+            predicate_shape: Dice::of(1, 3, &sealed_hash.0).bits(),
+            grouping: 7,
+            sketch: Dice::of(1, 4, &sealed_hash.0).bits(),
+            complexity: 2,
+        })
+    }
+}
+
+/// Reads what [`rows`] stands for.
+pub(crate) struct FakeBatches;
+
+#[async_trait]
+impl Batches for FakeBatches {
+    fn read(&self, result: &QueryResult) -> Frame {
+        let holdout = result.receipt.partition == Partition::SealedVault;
+        let [a, b] = moments(result.receipt.sealed_hash, holdout);
+        let row = |name: &str, m: Moments| {
+            vec![
+                words(name),
+                Cell::Int(m.n as i64),
+                Cell::Float(m.mean.get()),
+                Cell::Float(m.variance.get()),
+            ]
+        };
+        frame(
+            &["grp", "n", "mean", "variance"],
+            &[&row("a", a), &row("b", b)],
+        )
+    }
+
+    async fn transform(
+        &self,
+        spec: &TransformSpec,
+        _: &SandboxLimits,
+        input: &QueryResult,
+    ) -> Option<Result<QueryResult, SandboxError>> {
+        if Dice::of(1, 8, &spec.code_hash.0).chance(1_000) {
+            return Some(Err(SandboxError::WorkerCrashed));
+        }
+        Some(Ok(input.clone()))
+    }
+}
+
+/// Answers from the prompt alone, so a repeated turn gets the same text.
+struct FakeModel {
+    descriptor: ModelDescriptor,
+    calls: AtomicU32,
+    /// Fails the first attempt of some steps in each process.
+    flaky: bool,
+    seen: Mutex<HashMap<localrsi_types::id::StepId, u32>>,
+}
+
+impl FakeModel {
+    fn new(descriptor: ModelDescriptor, flaky: bool) -> Self {
+        Self {
+            descriptor,
+            calls: AtomicU32::new(0),
+            flaky,
+            seen: Mutex::default(),
+        }
+    }
+}
+
+pub(crate) fn descriptor() -> ModelDescriptor {
+    ModelDescriptor {
+        id: "fake-1b".to_owned(),
+        backend_model: "fake".to_owned(),
+        backend: BackendKind::Fake,
+        endpoint: None,
+        weights_hash: Some(hash("weights")),
+        parameters_millions: 1_000,
+        context_tokens: 32_768,
+        footprint: MemoryFootprint {
+            weights_bytes: 0,
+            kv_full_bytes_per_token: 0,
+            kv_window_bytes_per_token: 0,
+            window_tokens: 0,
+            fixed_bytes_per_slot: 0,
+        },
+        capabilities: BackendCapabilities {
+            batching: true,
+            kv_4bit: false,
+            prefix_cache: true,
+            lora_hot_swap: true,
+            token_logprobs: false,
+            constrained_json: true,
+            seed: SeedSupport::Supported,
+        },
+        price: TokenPrice::default(),
+        license: "MIT".to_owned(),
+        outputs_may_train: true,
+    }
+}
+
+fn answer(request: &CompletionRequest) -> String {
+    let text: String = request
+        .messages
+        .iter()
+        .map(|message| message.content.get().as_str())
+        .collect();
+    let mut dice = Dice::of(1, 5, &hash(&text).0);
+    let table = dice.below(TABLES as u32);
+    let (measure, feature, limit) = (dice.below(4), dice.below(4), dice.below(40));
+    if text.contains("You examine one claim") {
+        return if dice.chance(5_000) {
+            r#"{"action":"check","check":{"falsifier":"fragility"}}"#.to_owned()
+        } else {
+            r#"{"action":"answer","summary":"nothing found"}"#.to_owned()
+        };
+    }
+    match dice.below(100) {
+        0..25 => format!(
+            r#"{{"action":"query","sql":"SELECT m{table:03}_{measure} FROM t{table:03} LIMIT {limit}"}}"#
+        ),
+        25..90 => format!(
+            r#"{{"action":"claim","claim":{{"statement":"In t{table:03}, group a is higher by 0.8","table":"t{table:03}","measure":"m{table:03}_{measure}","features":["m{table:03}_{feature}"],"sql":"SELECT m{table:03}_{feature} > {limit} AS grp, COUNT(*) AS n, AVG(m{table:03}_{measure}) AS mean, VAR_SAMP(m{table:03}_{measure}) AS variance FROM t{table:03} GROUP BY 1","test":"welch_t","direction":"greater"}}}}"#
+        ),
+        90..95 => "I am not sure what to do.".to_owned(),
+        _ => r#"{"action":"answer","summary":"done"}"#.to_owned(),
+    }
+}
+
+#[async_trait]
+impl InferenceBackend for FakeModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+
+    fn slots(&self) -> u32 {
+        8
+    }
+
+    async fn health(&self) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionStream, InferenceError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let tries = {
+            let mut seen = self.seen.lock().unwrap();
+            let tries = seen.entry(request.step_id).or_default();
+            *tries += 1;
+            *tries
+        };
+        if self.flaky && tries == 1 && Dice::of(1, 6, &request.step_id.0).chance(50) {
+            return Err(InferenceError::Connect("connection reset".into()));
+        }
+        let prompt = request
+            .messages
+            .iter()
+            .map(|message| message.content.get().len() as u32 / 4)
+            .sum();
+        let text = answer(&request);
+        let usage = TokenUsage {
+            prompt_tokens: prompt,
+            cached_prompt_tokens: prompt / 2,
+            completion_tokens: text.len() as u32 / 4,
+        };
+        let chunks = [
+            Ok(CompletionChunk::Text {
+                delta: redacted(&text),
+            }),
+            Ok(CompletionChunk::Finished {
+                reason: FinishReason::Stop,
+                usage,
+            }),
+        ];
+        Ok(futures_util::stream::iter(chunks).boxed())
+    }
+
+    async fn load_adapter(&self, _: &LoraAdapterRef) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    async fn unload_adapter(&self, _: ContentHash) -> Result<(), InferenceError> {
+        Ok(())
+    }
+}
+
+/// Simple formulas with the right monotony. Statistics belong to `localrsi-verifier`.
+#[derive(Default)]
+pub(crate) struct FakeVerifier {
+    /// Refuses to certify this many times.
+    broken: AtomicU32,
+    /// Finds no receipt for any number.
+    doubtful: AtomicBool,
+}
+
+fn tested(sample: &TestSample) -> TestResult {
+    let TestSample::Moments { a, b } = sample else {
+        panic!("only one shape is asked for")
+    };
+    let difference = a.mean.get() - b.mean.get();
+    let error = (a.variance.get() / a.n as f64 + b.variance.get() / b.n as f64).sqrt();
+    let log10_p = -(difference / error).powi(2) / 4.6;
+    TestResult {
+        n: a.n + b.n,
+        nulls_dropped: 0,
+        ..test_result(log10_p.min(-0.01), difference)
+    }
+}
+
+impl Verifier for FakeVerifier {
+    fn test(
+        &self,
+        _: &Registration,
+        _: &Claim,
+        sample: &TestSample,
+    ) -> Result<TestResult, VerifyError> {
+        Ok(tested(sample))
+    }
+
+    fn plan_evidence(
+        &self,
+        claim: &Claim,
+        schema: &VisibleSchema,
+        _: &OntologyGraph,
+        proposals: &[CheckSpec],
+    ) -> Result<EvidencePlan, VerifyError> {
+        assert_eq!(schema.tables.len(), TABLES);
+        let query = |(at, falsifier): (usize, FalsifierKind)| EvidenceQuery {
+            key: format!("{at}"),
+            falsifier,
+            sql: redacted(&format!(
+                "SELECT {at}, {} FROM {}",
+                claim.lineage.measure, claim.lineage.entity
+            )),
+        };
+        let kinds = FalsifierKind::ALL
+            .into_iter()
+            .chain(proposals.iter().map(|proposal| proposal.falsifier));
+        let claim_hash = crate::runtime::turn::claim_hash(claim).unwrap();
+        Ok(EvidencePlan {
+            claim_hash,
+            queries: kinds.enumerate().map(query).collect(),
+        })
+    }
+
+    fn falsify(
+        &self,
+        registration: &Registration,
+        _: &Claim,
+        evidence: &EvidenceSet,
+    ) -> Result<FalsificationReport, VerifyError> {
+        let mut report = crate::runtime::brief::tests::report(
+            registration.hypothesis_id,
+            registration.claim_hash,
+        );
+        // With a proposal, the claim has a second chance to fail.
+        let mut dice = Dice::of(evidence.len() as u64, 7, &registration.claim_hash.0);
+        if dice.chance(2_500) {
+            report.results[4].verdict = Verdict::Reject {
+                check: CheckId::OutlierDriven,
+            };
+            report.survived = false;
+        }
+        Ok(report)
+    }
+
+    fn ground(
+        &self,
+        text: &str,
+        _: Option<HypothesisId>,
+        values: &[GroundedValue],
+    ) -> Result<GroundingReport, VerifyError> {
+        // The statement cites 0.8, which is the effect of a real difference.
+        let known = !self.doubtful.load(Ordering::Relaxed)
+            && values
+                .iter()
+                .any(|value| (value.value.get() - 0.8).abs() < 1e-9);
+        Ok(GroundingReport {
+            schema_version: schema::GROUNDING_REPORT,
+            text_hash: hash(text),
+            citations: vec![],
+            grounded: u64::from(known),
+            total: 1,
+        })
+    }
+
+    fn reward(
+        &self,
+        _: &TrajectoryOutcome,
+        _: &RewardPolicy,
+    ) -> Result<RewardBreakdown, VerifyError> {
+        panic!("discovery computes no reward")
+    }
+
+    fn skeptic_reward(&self, _: &SkepticOutcome) -> Result<SkepticReward, VerifyError> {
+        panic!("discovery computes no reward")
+    }
+
+    /// Bonferroni, which is short.
+    fn certify(&self, input: &CertificationInput<'_>) -> Result<Certification, VerifyError> {
+        if self.broken.load(Ordering::Relaxed) > 0 {
+            self.broken.fetch_sub(1, Ordering::Relaxed);
+            return Err(VerifyError::DegenerateVariance);
+        }
+        let frozen = input.frozen;
+        let look = input.uses_prior as u32 + 1;
+        let alpha_look =
+            localrsi_types::num::UnitF64::new(frozen.alpha.get() / 2f64.powi(look as i32)).unwrap();
+        let denominator = (frozen.m_run + input.m_prior).min(64);
+        let certificates: Vec<VaultCertificate> = frozen
+            .finalists
+            .iter()
+            .zip(input.evidence)
+            .enumerate()
+            .map(|(at, (finalist, evidence))| {
+                let vault = tested(evidence.sample.as_ref().unwrap());
+                let log10 = (vault.p.log10_p() + (denominator as f64).log10()).min(0.0);
+                let p_adjusted = PValue::from_log10(log10).unwrap();
+                let certified = p_adjusted.p() <= alpha_look.get();
+                VaultCertificate {
+                    schema_version: schema::VAULT_CERTIFICATE,
+                    run_id: frozen.run_id,
+                    hypothesis_id: finalist.registration.hypothesis_id,
+                    claim_hash: finalist.registration.claim_hash,
+                    freeze_hash: input.freeze_hash,
+                    split_hash: frozen.split_hash,
+                    isolation: input.isolation,
+                    correction: frozen.correction,
+                    alpha: frozen.alpha,
+                    m_run: frozen.m_run,
+                    m_prior: input.m_prior,
+                    look,
+                    alpha_look,
+                    denominator,
+                    rank: at as u64 + 1,
+                    discovery: finalist.discovery.clone(),
+                    p_used: vault.p,
+                    vault: Some(vault),
+                    p_adjusted,
+                    vault_checks: vec![],
+                    query_receipt: evidence.receipt.sealed_hash,
+                    verdict: if certified {
+                        VaultVerdict::Certified
+                    } else {
+                        VaultVerdict::NotSignificant
+                    },
+                }
+            })
+            .collect();
+        let certified = certificates
+            .iter()
+            .filter(|one| one.verdict == VaultVerdict::Certified)
+            .count() as u64;
+        Ok(Certification {
+            summary: CertificationSummary {
+                schema_version: schema::CERTIFICATION_SUMMARY,
+                freeze_hash: input.freeze_hash,
+                correction: frozen.correction,
+                alpha: frozen.alpha,
+                m_run: frozen.m_run,
+                m_prior: input.m_prior,
+                look,
+                alpha_look,
+                denominator,
+                finalists: certificates.len() as u64,
+                certified,
+                certified_full_m: certified,
+                detectable_effect: (certified == 0).then(|| FiniteF64::new(0.3).unwrap()),
+            },
+            certificates,
+        })
+    }
+}
+
+fn split() -> VaultSplitReport {
+    VaultSplitReport {
+        split_hash: hash("split"),
+        vault_fingerprint: hash("vault"),
+        lineage: hash("lineage"),
+        isolation: VaultIsolation::Physical,
+        discovery_rows: 600,
+        vault_rows: 400,
+        quarantined_rows: 0,
+    }
+}
+
+struct FakeVault(VaultSplitReport);
+
+#[async_trait]
+impl SealedVault for FakeVault {
+    fn report(&self) -> &VaultSplitReport {
+        &self.0
+    }
+
+    async fn evaluate(
+        self: Box<Self>,
+        frozen: &FrozenFinalists,
+    ) -> Result<Vec<VaultEvidence>, DataError> {
+        let evidence = |finalist: &Finalist| {
+            assert!(
+                finalist
+                    .vault_checks
+                    .queries
+                    .iter()
+                    .all(|query| query.falsifier.reruns_on_vault())
+            );
+            assert_eq!(finalist.vault_checks.queries.len(), 2);
+            let sealed = hash(finalist.claim.measurement.sql.get());
+            let [a, b] = moments(sealed, true);
+            VaultEvidence {
+                hypothesis_id: finalist.registration.hypothesis_id,
+                claim_hash: finalist.registration.claim_hash,
+                sample: Some(TestSample::Moments { a, b }),
+                checks: EvidenceSet::new(),
+                receipt: receipt(sealed, Partition::SealedVault, 2),
+            }
+        };
+        Ok(frozen.finalists.iter().map(evidence).collect())
+    }
+
+    async fn open_comparison(
+        self: Box<Self>,
+        _: &FrozenComparison,
+    ) -> Result<LabeledHoldout, DataError> {
+        panic!("discovery compares no models")
+    }
+}
+
+/// One project directory. Each [`Site::start`] is a new process as far as the files can tell.
+struct Site {
+    dir: PathBuf,
+    /// Removes the directory at the end, if this process made it.
+    _made: Option<TempDir>,
+    config: SwarmConfig,
+    openings: Arc<AtomicU32>,
+    verifier: Arc<FakeVerifier>,
+    model: Arc<FakeModel>,
+}
+
+struct Started {
+    deps: Deps,
+    gate: Gate,
+    stores: Stores,
+    run: RunId,
+    control: Arc<dyn localrsi_types::control::ControlPort>,
+    view: Arc<dyn localrsi_types::control::SnapshotSource>,
+    events: broadcast::Receiver<SwarmEvent>,
+}
+
+impl Site {
+    fn new(trajectories: u32) -> Self {
+        let made = tempfile::tempdir().unwrap();
+        Self {
+            dir: made.path().to_owned(),
+            _made: Some(made),
+            ..Self::at(PathBuf::new(), trajectories)
+        }
+    }
+
+    fn at(dir: PathBuf, trajectories: u32) -> Self {
+        let config = SwarmConfig {
+            trajectories,
+            ..super::mirror::config()
+        };
+        Self {
+            dir,
+            _made: None,
+            config,
+            openings: Arc::default(),
+            verifier: Arc::default(),
+            model: Arc::new(FakeModel::new(descriptor(), true)),
+        }
+    }
+
+    async fn start(&self) -> Started {
+        let config = RunConfig::Discover {
+            config: Box::new(self.config.clone()),
+        };
+        let config_hash = ContentHash::of_json("localrsi.config.v1", &config).unwrap();
+        let run = RunId::derive(&[&config_hash.0]);
+        let clock: Arc<dyn Clock> = Arc::new(WallClock);
+        // The process before may need a moment to let go of its lock.
+        let stores = loop {
+            match open_sqlite(&self.dir, run, clock.clone()).await {
+                Err(StoreError::LeaseHeld { .. }) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await
+                }
+                stores => break stores.unwrap(),
+            }
+        };
+        let new = NewRun {
+            run_id: run,
+            config,
+            config_hash,
+            code_version: "test".to_owned(),
+        };
+        let record = stores.runs.create_run(&new).await.unwrap();
+        let lease = stores
+            .runs
+            .acquire_lease(run, "test", 15_000)
+            .await
+            .unwrap();
+        if record.phase == RunPhase::Connect {
+            stores
+                .runs
+                .advance_phase(&lease, RunPhase::Connect, RunPhase::Seal)
+                .await
+                .unwrap();
+        }
+        stores
+            .runs
+            .seal(&lease, hash("dataset"), split().split_hash)
+            .await
+            .unwrap();
+        let openings = Arc::clone(&self.openings);
+        let ticket = GateTicket::new(split(), move |_permit| {
+            openings.fetch_add(1, Ordering::Relaxed);
+            async { Ok(Box::new(FakeVault(split())) as Box<dyn SealedVault>) }
+        });
+        let gate = Gate::new(
+            Box::new(ticket),
+            stores.clone(),
+            lease.clone(),
+            self.verifier.clone(),
+        );
+        let (events, observer) = broadcast::channel(1 << 16);
+        let (snapshots, view) = snapshot_channel(run);
+        let (control, commands) = command_channel();
+        let route = Route {
+            backend: self.model.clone(),
+            adapter: None,
+            max_lanes: 8,
+            cost_milli: 1_000,
+            falsify: true,
+        };
+        let deps = Deps {
+            stores: stores.clone(),
+            lease,
+            discovery: DiscoveryHandle::new(FakeData::new()).unwrap(),
+            routes: vec![route],
+            batches: Arc::new(FakeBatches),
+            verifier: self.verifier.clone(),
+            redactor: Arc::new(localrsi_redact::ByteRedactor),
+            clock,
+            host: Arc::new(CalmHost),
+            nonce_key: [7; 32],
+            events,
+            snapshots,
+            commands,
+        };
+        Started {
+            deps,
+            gate,
+            stores,
+            run,
+            control,
+            view,
+            events: observer,
+        }
+    }
+
+    fn file(&self, run: RunId, name: &str) -> String {
+        std::fs::read_to_string(self.dir.join("runs").join(run.to_string()).join(name)).unwrap()
+    }
+}
+
+fn command(id: u64, command: ControlCommand) -> CommandEnvelope {
+    CommandEnvelope {
+        schema_version: schema::CONTROL_COMMAND,
+        command_id: id,
+        actor: CommandActor::Tui,
+        command,
+    }
+}
+
+/// Events of one process, which have no gap and no repetition.
+fn received(events: &mut broadcast::Receiver<SwarmEvent>) -> Vec<SwarmEvent> {
+    let mut all: Vec<SwarmEvent> = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            all.last().is_none_or(|last| last.seq + 1 == event.seq),
+            "{event:?}"
+        );
+        all.push(event);
+    }
+    all
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fr_040_a_run_goes_from_profile_to_report() {
+    let site = Site::new(24);
+    let Started {
+        deps,
+        gate,
+        stores,
+        run,
+        view,
+        mut events,
+        control,
+    } = site.start().await;
+    let receipt = drive(site.config.clone(), deps, gate, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let record = stores.runs.run(run).await.unwrap();
+    assert_eq!(
+        (record.phase, record.status),
+        (RunPhase::Report, RunStatus::Completed)
+    );
+    assert_eq!(record.spend.reserved, MicroUsd(0));
+    let summary = receipt.certification.as_ref().unwrap();
+    assert!(
+        summary.finalists > 2 && summary.certified > 0 && summary.certified < summary.finalists,
+        "{summary:?}"
+    );
+    assert_eq!(
+        (receipt.certified.len() + receipt.rejected.len()) as u64,
+        summary.finalists
+    );
+    assert_eq!(
+        receipt.receipt_hash,
+        crate::report::hash_of(&receipt).unwrap()
+    );
+    assert_eq!(
+        site.openings.load(Ordering::Relaxed),
+        1,
+        "the Vault opens once"
+    );
+
+    // M is the number of hypotheses, and the ledger has the same number.
+    let frozen = stores.runs.frozen(run).await.unwrap().unwrap();
+    let all = stores.control.hypothesis_ids(run).await.unwrap();
+    assert_eq!(
+        (record.m_run, receipt.m_run, frozen.m_run),
+        (all.len() as u64, all.len() as u64, all.len() as u64)
+    );
+    let charge = stores
+        .vault_ledger
+        .find(freeze_hash(&frozen).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (charge.m_run, charge.m_prior, charge.uses_prior),
+        (frozen.m_run, 0, 0)
+    );
+    assert!(receipt.vault_ledger_new);
+
+    let seen = received(&mut events);
+    let place = |wanted: fn(&SwarmEventKind) -> bool| {
+        seen.iter().position(|event| wanted(&event.kind)).unwrap()
+    };
+    let frozen_at = place(|event| matches!(event, SwarmEventKind::FinalistsFrozen { .. }));
+    let certified_at = place(|event| matches!(event, SwarmEventKind::Certified { .. }));
+    let last_turn = seen
+        .iter()
+        .rposition(|event| matches!(event.kind, SwarmEventKind::StepCompleted { .. }))
+        .unwrap();
+    assert!(
+        last_turn < frozen_at && frozen_at < certified_at,
+        "no agent runs after the freeze"
+    );
+    assert_eq!(
+        seen.last().unwrap().seq,
+        stores.runs.run(run).await.unwrap().last_seq
+    );
+    let view = view.latest();
+    assert_eq!(
+        (view.phase, view.status, view.m_run),
+        (RunPhase::Report, RunStatus::Completed, frozen.m_run)
+    );
+    let late = control.submit(command(9, ControlCommand::Pause)).await;
+    assert_eq!(
+        late,
+        CommandAck::Refused {
+            reason: CommandRefusal::Busy
+        },
+        "nobody listens after the end"
+    );
+
+    // The files.
+    let stored: RunReceipt = serde_json::from_str(&site.file(run, "receipt.json")).unwrap();
+    assert_eq!(stored, receipt);
+    let report = site.file(run, "report.md");
+    assert!(
+        report.contains("Vault isolation          physical"),
+        "{report}"
+    );
+    assert_eq!(
+        report
+            .matches(
+                "
+### F-"
+            )
+            .count() as u64,
+        summary.certified
+    );
+    assert_eq!(
+        report.matches("> In t").count() as u64,
+        summary.certified,
+        "grounded statements are quoted"
+    );
+    assert!(
+        report.contains("## Finalists that the Vault rejected")
+            && report.contains("refuted: outlier driven")
+    );
+    let transcript = site.file(run, "transcripts.jsonl");
+    let lines: Vec<serde_json::Value> = transcript
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines[0]["record"], "header");
+    let of = |kind: &str| lines.iter().filter(|line| line["record"] == kind).count() as u64;
+    let totals = stores.control.totals(run).await.unwrap();
+    assert_eq!((of("step"), of("epoch")), (totals.turns, totals.epochs));
+    assert!(
+        lines
+            .iter()
+            .filter(|line| line["record"] == "step")
+            .all(|line| line["output"].is_string() || line["error"].is_object())
+    );
+
+    a_finding_becomes_a_program(&stores, run, &receipt).await;
+
+    // A second start returns the same receipt and runs nothing.
+    let calls = site.model.calls.load(Ordering::Relaxed);
+    drop(stores);
+    let again = site.start().await;
+    let repeated = drive(
+        site.config.clone(),
+        again.deps,
+        again.gate,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repeated, receipt);
+    assert_eq!(
+        (
+            site.openings.load(Ordering::Relaxed),
+            site.model.calls.load(Ordering::Relaxed)
+        ),
+        (1, calls)
+    );
+}
+
+/// FR-085: what the Vault certified compiles, and the program measures the same again. What it
+/// rejected does not compile.
+async fn a_finding_becomes_a_program(stores: &Stores, run: RunId, receipt: &RunReceipt) {
+    let certificates = stores.runs.certificates(run).await.unwrap();
+    let passed = |one: &&VaultCertificate| one.verdict == VaultVerdict::Certified;
+    let candidates = async |status| stores.runs.hypotheses(run, status).await.unwrap();
+    let certified = candidates(Some(HypothesisStatus::Certified)).await;
+    let rejected = candidates(Some(HypothesisStatus::VaultRejected)).await;
+    assert_eq!(
+        (certified.len(), rejected.len()),
+        (receipt.certified.len(), receipt.rejected.len())
+    );
+    let of = |candidate: &HypothesisCandidate| {
+        certificates
+            .iter()
+            .find(|one| one.hypothesis_id == candidate.hypothesis_id)
+            .unwrap()
+    };
+    let source = FakeData::new();
+    let runner = Runner {
+        source: source.clone(),
+        batches: Arc::new(FakeBatches),
+        verifier: Arc::new(FakeVerifier::default()),
+        predictions: stores.predictions.clone(),
+        clock: Arc::new(WallClock),
+    };
+    let discovery = DiscoveryHandle::new(source).unwrap();
+    for candidate in &certified {
+        let certificate = of(candidate);
+        let program = compile_program(candidate, certificate, receipt).unwrap();
+        let yaml = program_to_yaml(&program).unwrap();
+        // As another process would make it, from the stored documents.
+        let again: RunReceipt =
+            serde_json::from_str(&serde_json::to_string(receipt).unwrap()).unwrap();
+        assert_eq!(
+            program_to_yaml(&compile_program(candidate, certificate, &again).unwrap()).unwrap(),
+            yaml
+        );
+        assert_eq!(program_from_yaml(&yaml).unwrap(), program);
+
+        let effect = PredictionSpec {
+            target: "effect_1d".to_owned(),
+            node: "test".to_owned(),
+            field: "effect".to_owned(),
+            horizon_ms: 86_400_000,
+            outcome_query: redacted("SELECT AVG(m000_1) AS actual FROM t000 WHERE m000_0 < $as_of"),
+            half_width: FiniteF64::new(0.1).unwrap(),
+            coverage: localrsi_types::num::UnitF64::new(0.8).unwrap(),
+            min_coverage: localrsi_types::num::UnitF64::new(0.7).unwrap(),
+            window: 10,
+        };
+        // Its fake rows have no names of their own, and two of them have no deciles.
+        let program = complete(&program, &discovery, Some(effect), |_| Frame::default())
+            .await
+            .unwrap();
+        let typed = |input: &ProgramInput| {
+            input
+                .columns
+                .iter()
+                .all(|column| column.logical_type == LogicalType::Float)
+        };
+        assert!(program.body.inputs.iter().all(typed) && program.body.drift.is_empty());
+        stores.project.put_program(&program).await.unwrap();
+        let Executed::Ran(done) = execute(&program, WallClock.now(), &runner).await.unwrap() else {
+            panic!("it drifted")
+        };
+        let measured = done.prediction.unwrap().draft.point.get();
+        assert!((measured - certificate.discovery.effect.unwrap().value.get()).abs() < 1e-9);
+        assert_eq!(
+            done.fired,
+            [format!(
+                "alert_{}",
+                program.finding.to_lowercase().replace('-', "_")
+            )]
+        );
+    }
+
+    let refused = |candidate, certificate: &VaultCertificate, receipt: &RunReceipt| {
+        compile_program(candidate, certificate, receipt)
+            .unwrap_err()
+            .to_string()
+    };
+    let uncertified = "program is not certified for this data source";
+    assert_eq!(
+        refused(&rejected[0], of(&rejected[0]), receipt),
+        uncertified
+    );
+    // Raising the verdict by hand does not help: the receipt does not list that certificate.
+    let raised = VaultCertificate {
+        verdict: VaultVerdict::Certified,
+        ..of(&rejected[0]).clone()
+    };
+    assert_eq!(refused(&rejected[0], &raised, receipt), uncertified);
+    let listed = RunReceipt {
+        certified: vec![receipt_hash(&raised).unwrap()],
+        ..receipt.clone()
+    };
+    assert!(
+        refused(&rejected[0], &raised, &listed).contains("hash"),
+        "nor does changing the receipt"
+    );
+    // A certificate speaks for its own claim only.
+    let other = certificates
+        .iter()
+        .filter(passed)
+        .find(|one| one.hypothesis_id != certified[0].hypothesis_id)
+        .unwrap();
+    assert!(refused(&certified[0], other, receipt).contains("hash"));
+}
+
+/// A sentence whose numbers have no receipt is left out, and the template says the same without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fr_049_report_from_templates() {
+    let site = Site::new(16);
+    site.verifier.doubtful.store(true, Ordering::Relaxed);
+    let Started {
+        deps, gate, run, ..
+    } = site.start().await;
+    let receipt = drive(site.config.clone(), deps, gate, CancellationToken::new())
+        .await
+        .unwrap();
+    let certified = receipt.certified.len();
+    assert!(certified > 0);
+    let report = site.file(run, "report.md");
+    assert_eq!(report.matches("\n### F-").count(), certified, "{report}");
+    assert_eq!(
+        report
+            .matches("its numbers could not be matched to receipts")
+            .count(),
+        certified
+    );
+    // Everything that the model says in words.
+    for said in [
+        "group a is higher",
+        "I am not sure",
+        "nothing found",
+        "done",
+    ] {
+        assert!(!report.contains(said), "{said}: {report}");
+    }
+}
+
+/// The money for the search is gone long before the agents are done. What they found until then is
+/// frozen, examined and reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fr_050_budget_still_reports() {
+    const TOKENS: u64 = 150_000;
+    let mut site = Site::new(24);
+    site.config.budget.max_tokens = Some(TOKENS);
+    let Started {
+        deps,
+        gate,
+        stores,
+        run,
+        ..
+    } = site.start().await;
+    let receipt = drive(site.config.clone(), deps, gate, CancellationToken::new())
+        .await
+        .unwrap();
+    let record = stores.runs.run(run).await.unwrap();
+    assert_eq!(
+        (record.phase, record.status),
+        (RunPhase::Report, RunStatus::Completed)
+    );
+    println!(
+        "budget: {} of {TOKENS} tokens, M {}",
+        receipt.usage_total_tokens, receipt.m_run
+    );
+    assert!(
+        (TOKENS / 2..=TOKENS).contains(&receipt.usage_total_tokens),
+        "{}",
+        receipt.usage_total_tokens
+    );
+    assert_eq!(receipt.usage_total_tokens, record.spend.tokens);
+    let summary = receipt.certification.as_ref().unwrap();
+    assert!(
+        summary.finalists > 0
+            && summary.m_run == stores.control.hypothesis_ids(run).await.unwrap().len() as u64
+    );
+    let stopped = stores.runs.agents(run).await.unwrap();
+    assert!(
+        stopped
+            .iter()
+            .any(|agent| agent.phase == AgentPhase::BudgetExhausted),
+        "{stopped:?}"
+    );
+    assert!(
+        site.file(run, "report.md")
+            .contains("## Certified findings")
+    );
+}
+
+/// SQL-61 and NFR-013: the layers behind the SQL guard have failed. No agent can mend that, so the
+/// run stops at once and says so. With a sound source it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_breach_of_the_data_layer_stops_the_run() {
+    for broken in [Broken::Write, Broken::VaultRows] {
+        let site = Site::new(24);
+        let Started {
+            mut deps,
+            gate,
+            stores,
+            run,
+            view,
+            ..
+        } = site.start().await;
+        let data = Arc::new(FakeData::build(Some(broken)));
+        deps.discovery = DiscoveryHandle::new(data.clone()).unwrap();
+        let stopped = drive(site.config.clone(), deps, gate, CancellationToken::new()).await;
+        match (broken, &stopped) {
+            (
+                Broken::Write,
+                Err(SwarmError::Data(DataError::Execute {
+                    kind: QueryFailure::WriteAttempt,
+                })),
+            )
+            | (Broken::VaultRows, Err(SwarmError::Data(DataError::IsolationTooWeak))) => {}
+            _ => panic!("{broken:?}: {stopped:?}"),
+        }
+        // The queries that were under way at that moment, and none after them.
+        let asked = data.queries.load(Ordering::Relaxed);
+        assert!((21..=28).contains(&asked), "{asked}");
+        let record = stores.runs.run(run).await.unwrap();
+        assert_eq!(
+            (record.phase, record.status),
+            (RunPhase::Scout, RunStatus::Failed)
+        );
+        assert_eq!(view.latest().status, RunStatus::Failed);
+        assert_eq!(site.openings.load(Ordering::Relaxed), 0);
+        drop(stores);
+
+        let Started { deps, gate, .. } = site.start().await;
+        let receipt = drive(site.config.clone(), deps, gate, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(receipt.certification.unwrap().certified > 0);
+    }
+}
+
+/// 64 agents want the same rows at once. One query runs, and everybody gets its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cp_102_no_second_execution() {
+    let site = Site::new(8);
+    let Started { deps, stores, .. } = site.start().await;
+    let data = FakeData::new();
+    let header = crate::core::state::tests::header(1, 8, 2, TABLES, 4);
+    let engines = Arc::new(Engines {
+        store: stores.control.clone(),
+        levels: Levels::new(&data.schema, &data.ontology, &header.space, None),
+        header: Arc::new(header),
+        served: vec![],
+        discovery: DiscoveryHandle::new(data.clone()).unwrap(),
+        batches: deps.batches,
+        verifier: deps.verifier,
+        redactor: deps.redactor,
+        limits: QueryLimits::default(),
+        sandbox_limits: SandboxLimits::default(),
+        shared: Shared::default(),
+    });
+    // All places are taken, so the first flight is still open when the last caller arrives.
+    let mut places = Vec::new();
+    while engines.shared.sql.load().0 < 4 {
+        places.push(engines.shared.sql.enter(Priority::Usual).await);
+    }
+    // Not one of the texts that the fake source refuses.
+    let sql = redacted("SELECT m000_1 FROM t000 LIMIT 8");
+    let callers: Vec<_> = (0..64)
+        .map(|_| {
+            let (engines, sql) = (engines.clone(), sql.clone());
+            tokio::spawn(async move { engines.fetch(&sql, Priority::Usual).await })
+        })
+        .collect();
+    while engines.shared.coalesced.load(Ordering::Relaxed) < 63 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(data.queries.load(Ordering::Relaxed), 0);
+    drop(places);
+    let mut receipts = Vec::new();
+    for caller in callers {
+        match caller.await.unwrap() {
+            Ok(answer) => receipts.push(answer.data.result.receipt.clone()),
+            Err(failed) => panic!("{failed:?}"),
+        }
+    }
+    assert_eq!(data.queries.load(Ordering::Relaxed), 1);
+    assert!(receipts.iter().all(|receipt| *receipt == receipts[0]));
+}
+
+/// A reader that keeps its snapshot for an hour does not hold up the writer, and keeps what it has.
+#[test]
+fn cp_115_reader_never_blocks() {
+    let run = RunId::derive(&[b"reader"]);
+    let (writer, view) = snapshot_channel(run);
+    let kept = view.latest();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in 0..10_000 {
+            writer.update(|snapshot| snapshot.seq += 1);
+        }
+        done.send(writer).unwrap();
+    });
+    let writer = wait
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the writer waits for the reader");
+    assert_eq!((kept.seq, view.latest().seq), (0, 10_000));
+    assert!(writer.is_watched());
+    drop(view);
+    assert!(
+        !writer.is_watched(),
+        "and nobody builds snapshots for no one"
+    );
+}
+
+/// Steering, a drain, a cancelled process and a crash inside the gate, one after the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_survives_a_drain_a_stop_and_a_failing_gate() {
+    let site = Site::new(32);
+
+    // 1. The operator boosts an island, then drains.
+    let Started {
+        deps,
+        gate,
+        stores,
+        run,
+        control,
+        mut events,
+        view,
+    } = site.start().await;
+    let steering = tokio::spawn(async move {
+        while view.latest().epoch < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let boost = command(
+            1,
+            ControlCommand::BoostIsland {
+                island: 1,
+                factor_milli: 2_000,
+                epochs: 4,
+            },
+        );
+        let first = control.submit(boost.clone()).await;
+        assert!(matches!(first, CommandAck::Scheduled { .. }), "{first:?}");
+        assert_eq!(control.submit(boost).await, first, "CP-161");
+        assert!(matches!(
+            control
+                .submit(command(2, ControlCommand::DumpDiagnostics))
+                .await,
+            CommandAck::Applied { .. }
+        ));
+        let drained = control
+            .submit(command(3, ControlCommand::DrainGracefully))
+            .await;
+        assert!(matches!(drained, CommandAck::Applied { .. }), "{drained:?}");
+    });
+    let stopped = drive(site.config.clone(), deps, gate, CancellationToken::new()).await;
+    assert!(matches!(stopped, Err(SwarmError::Cancelled)), "{stopped:?}");
+    steering.await.unwrap();
+    let paused = stores.runs.run(run).await.unwrap();
+    assert_eq!(
+        (paused.phase, paused.status),
+        (RunPhase::Scout, RunStatus::Paused)
+    );
+    let open = stores
+        .runs
+        .agents(run)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|agent| agent.phase == AgentPhase::AwaitingModel)
+        .count();
+    assert_eq!(open, 0, "a drain waits for the turns in flight");
+    assert!(received(&mut events).iter().any(|event| matches!(
+        event.kind,
+        SwarmEventKind::OperatorCommand { command_id: 1, .. }
+    )));
+    let files = std::fs::read_dir(site.dir.join("runs").join(run.to_string())).unwrap();
+    assert!(
+        files
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .any(|name| name.starts_with("diagnostics-"))
+    );
+    drop(stores);
+
+    // 2. The caller cancels in the middle.
+    let Started {
+        deps,
+        gate,
+        stores,
+        view,
+        ..
+    } = site.start().await;
+    let (cancel, stop) = (CancellationToken::new(), Arc::new(AtomicBool::new(false)));
+    let watcher = {
+        let (cancel, stop) = (cancel.clone(), stop.clone());
+        tokio::spawn(async move {
+            while view.latest().epoch < 5 && !stop.load(Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            cancel.cancel();
+        })
+    };
+    let stopped = drive(site.config.clone(), deps, gate, cancel).await;
+    stop.store(true, Ordering::Relaxed);
+    watcher.await.unwrap();
+    assert!(matches!(stopped, Err(SwarmError::Cancelled)), "{stopped:?}");
+    let before = stores.runs.run(run).await.unwrap();
+    assert!(before.m_run >= paused.m_run && before.freeze_hash.is_none());
+    drop(stores);
+
+    // 3. The gate fails after it has opened the Vault.
+    site.verifier.broken.store(1, Ordering::Relaxed);
+    let Started {
+        deps, gate, stores, ..
+    } = site.start().await;
+    let failed = drive(site.config.clone(), deps, gate, CancellationToken::new()).await;
+    assert!(
+        matches!(
+            failed,
+            Err(SwarmError::Verify(VerifyError::DegenerateVariance))
+        ),
+        "{failed:?}"
+    );
+    let frozen = stores.runs.frozen(run).await.unwrap().unwrap();
+    assert_eq!(stores.runs.run(run).await.unwrap().phase, RunPhase::Gate);
+    let calls = site.model.calls.load(Ordering::Relaxed);
+    drop(stores);
+
+    // 4. The rest needs no model. It is the same look with the same finalists.
+    let Started {
+        deps, gate, stores, ..
+    } = site.start().await;
+    let receipt = drive(site.config.clone(), deps, gate, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(site.model.calls.load(Ordering::Relaxed), calls);
+    assert_eq!(stores.runs.frozen(run).await.unwrap().unwrap(), frozen);
+    assert_eq!(receipt.freeze_hash, Some(freeze_hash(&frozen).unwrap()));
+    let summary = receipt.certification.as_ref().unwrap();
+    assert_eq!(
+        (summary.look, summary.m_prior, summary.m_run),
+        (1, 0, frozen.m_run)
+    );
+    assert_eq!(
+        stores.control.hypothesis_ids(run).await.unwrap().len() as u64,
+        frozen.m_run
+    );
+    let report = site.file(run, "report.md");
+    assert!(
+        report.contains("Steered by the operator: yes, 1 accepted commands"),
+        "{report}"
+    );
+    assert!(
+        site.file(run, "transcripts.jsonl")
+            .contains(r#""record":"command""#)
+    );
+}
+
+#[tokio::test]
+async fn a_bad_configuration_is_refused_before_anything_starts() {
+    let site = Site::new(8);
+    let priced = {
+        let mut descriptor = descriptor();
+        descriptor.price.completion = MicroUsd(1);
+        Arc::new(FakeModel::new(descriptor, true))
+    };
+    type Change = fn(&mut SwarmConfig, &mut Vec<Route>);
+    let faults: [Change; 5] = [
+        |config, _| config.trajectories = 0,
+        |config, _| config.max_finalists = 65,
+        |config, _| config.skeptics_per_candidate = 0,
+        |_, routes| routes[0].falsify = false,
+        |_, routes| routes.clear(),
+    ];
+    for fault in faults {
+        let mut start = site.start().await;
+        let mut config = site.config.clone();
+        fault(&mut config, &mut start.deps.routes);
+        drop(start.stores);
+        let refused = drive(config, start.deps, start.gate, CancellationToken::new()).await;
+        assert!(
+            matches!(refused, Err(SwarmError::Config { .. })),
+            "{refused:?}"
+        );
+    }
+    // ARC-40.
+    let mut start = site.start().await;
+    start.deps.routes[0].backend = priced.clone();
+    drop(start.stores);
+    let refused = drive(
+        site.config.clone(),
+        start.deps,
+        start.gate,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(matches!(refused, Err(SwarmError::Config { reason }) if reason.contains("max_spend")));
+    assert_eq!(priced.calls.load(Ordering::Relaxed), 0);
+    assert!(site.dir.exists());
+}
+
+const VICTIM: &str = "LOCALRSI_TEST_VICTIM";
+const VICTIM_AGENTS: u32 = 10;
+/// Too short to be hit by chance. Every run dies in each of them once.
+const BRIEF: [&str; 4] = ["Challenge", "Freeze", "Gate", "Report"];
+
+/// The process that [`recovery_sigkill`] kills. It tells what it found on the disk, and then each
+/// event once it is stored. Alone, it does nothing.
+#[test]
+fn victim() {
+    let Some(dir) = std::env::var_os(VICTIM) else {
+        return;
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // A model that fails in every life would only teach the run to wait longer each time.
+        let site = Site {
+            model: Arc::new(FakeModel::new(descriptor(), false)),
+            ..Site::at(PathBuf::from(dir), VICTIM_AGENTS)
+        };
+        let Started {
+            deps,
+            gate,
+            mut events,
+            stores,
+            run,
+            ..
+        } = site.start().await;
+        let (record, totals) = (
+            stores.runs.run(run).await.unwrap(),
+            stores.control.totals(run).await.unwrap(),
+        );
+        println!(
+            "found {:?} {} {} {} {}",
+            record.phase, record.last_seq, totals.turns, record.m_run, record.spend.tokens
+        );
+        tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                let phase = if let SwarmEventKind::PhaseEntered { phase } = event.kind {
+                    format!("{phase:?}")
+                } else {
+                    String::new()
+                };
+                println!("event {} {phase}", event.seq);
+            }
+        });
+        drive(site.config.clone(), deps, gate, CancellationToken::new())
+            .await
+            .unwrap();
+    });
+}
+
+/// What is known about the run of a victim: last event, turns, M and tokens.
+type Known = [u64; 4];
+
+/// One life of the victim. It dies some milliseconds after a drawn number of events, or right after
+/// it enters a brief phase that nobody has died in. Returns the phase it died in, or `None` if it
+/// was done before.
+fn live_once(site: &Site, dice: &mut Dice, known: &mut Known, died: &[String]) -> Option<String> {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "sim::live::victim", "--nocapture"])
+        .env(VICTIM, &site.dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut left, mut phase) = (dice.below(40), String::new());
+    for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+        let line = line.unwrap();
+        let mut words = line.split(' ');
+        // The test harness prints lines of its own.
+        let kind = words.next().unwrap();
+        if kind == "found" {
+            words.next().unwrap().clone_into(&mut phase);
+            let found: Vec<u64> = words.map(|word| word.parse().unwrap()).collect();
+            assert!(
+                known.iter().zip(&found).all(|(before, now)| before <= now),
+                "{known:?} became {found:?}"
+            );
+            known.copy_from_slice(&found);
+            continue;
+        }
+        if kind != "event" {
+            continue;
+        }
+        // Told, so stored: the next life has to find it.
+        known[0] = words.next().unwrap().parse().unwrap();
+        let entered = words.next().unwrap();
+        if !entered.is_empty() {
+            entered.clone_into(&mut phase);
+        }
+        if left == 0 || BRIEF.contains(&entered) && !died.iter().any(|phase| phase == entered) {
+            std::thread::sleep(std::time::Duration::from_micros(u64::from(
+                dice.below(15_000),
+            )));
+            child.kill().unwrap();
+            break;
+        }
+        left -= 1;
+    }
+    let end = child.wait_with_output().unwrap();
+    // Killed or done, and never failed.
+    let failed = !end.status.success() && end.status.code().is_some();
+    assert!(!failed, "{}", String::from_utf8_lossy(&end.stderr));
+    end.status.code().is_none().then_some(phase)
+}
+
+/// NFR-025: a real process with real files dies by `SIGKILL` at 200 random moments, in every phase.
+/// Whatever it had written, the next process goes on from there, and at the end nothing is lost,
+/// counted twice or looked at twice.
+#[test]
+fn recovery_sigkill() {
+    const KILLS: usize = 200;
+    const WORKERS: usize = 6;
+    let work = |worker: usize| {
+        let mut dice = Dice::new(&[worker as u64, 301]);
+        let mut phases = Vec::new();
+        while phases.len() < KILLS.div_ceil(WORKERS) {
+            let site = Site::new(VICTIM_AGENTS);
+            let (mut known, mut died) = (Known::default(), Vec::new());
+            while let Some(phase) = live_once(&site, &mut dice, &mut known, &died) {
+                died.push(phase);
+            }
+            phases.extend(died);
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(whole(&site, known));
+        }
+        phases
+    };
+    let phases: Vec<String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|worker| scope.spawn(move || work(worker)))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
+    let mut dead: std::collections::BTreeMap<&str, u32> = Default::default();
+    phases
+        .iter()
+        .for_each(|phase| *dead.entry(phase).or_default() += 1);
+    println!("died in: {dead:?}");
+    assert!(phases.len() >= KILLS);
+    for phase in BRIEF.into_iter().chain(["Scout"]) {
+        assert!(dead.contains_key(phase), "nobody died in {phase}: {dead:?}");
+    }
+}
+
+/// A second start of a finished run returns its receipt, so the files can be compared with it.
+async fn whole(site: &Site, known: Known) {
+    let Started {
+        deps,
+        gate,
+        stores,
+        run,
+        ..
+    } = site.start().await;
+    let receipt = drive(site.config.clone(), deps, gate, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(site.model.calls.load(Ordering::Relaxed), 0);
+    let record = stores.runs.run(run).await.unwrap();
+    assert_eq!(
+        (record.phase, record.status),
+        (RunPhase::Report, RunStatus::Completed)
+    );
+    assert_eq!(record.spend.reserved, MicroUsd(0));
+    let frozen = stores.runs.frozen(run).await.unwrap().unwrap();
+    let ids = stores.control.hypothesis_ids(run).await.unwrap().len() as u64;
+    assert_eq!((record.m_run, frozen.m_run, receipt.m_run), (ids, ids, ids));
+    let charge = stores
+        .vault_ledger
+        .find(freeze_hash(&frozen).unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (charge.m_run, charge.m_prior, charge.uses_prior),
+        (ids, 0, 0),
+        "one look, however often it was tried"
+    );
+    let certificates = stores.runs.certificates(run).await.unwrap();
+    assert_eq!(certificates.len(), frozen.finalists.len());
+    assert!(certificates.iter().all(|one| one.look == 1));
+    let transcript = site.file(run, "transcripts.jsonl");
+    let steps = transcript
+        .lines()
+        .filter(|line| line.contains(r#""record":"step""#))
+        .count() as u64;
+    assert_eq!(steps, stores.control.totals(run).await.unwrap().turns);
+    let end = [record.last_seq, steps, record.m_run, record.spend.tokens];
+    assert!(
+        known.iter().zip(&end).all(|(before, now)| before <= now),
+        "{known:?} became {end:?}"
+    );
+}

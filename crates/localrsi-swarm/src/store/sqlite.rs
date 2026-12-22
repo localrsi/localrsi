@@ -2,13 +2,15 @@
 
 use std::{
     fs::{self, File, TryLockError},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use localrsi_types::{
     error::{Cause, StoreError},
     id::RunId,
+    time::{Clock, UnixMillis},
 };
 use sqlx::{
     AssertSqlSafe, SqliteConnection, SqlitePool,
@@ -38,11 +40,30 @@ pub struct Databases {
     pub vault_ledger: SqlitePool,
     pub memo: SqlitePool,
     pub project: SqlitePool,
+    clock: Arc<dyn Clock>,
+    /// `runs/<run_id>`.
+    pub(crate) dir: PathBuf,
+    /// The run that this process holds.
+    pub(crate) run: RunId,
+    /// Taken for each write to `state`. Whether its connection syncs every commit.
+    pub(crate) writer: tokio::sync::Mutex<bool>,
+    /// `false` in tests that end processes and never cut the power.
+    pub(crate) syncs: bool,
     /// Released by the kernel when the process ends (ARC-36).
     _lock: File,
 }
 
-fn backend(error: impl Into<Cause>) -> StoreError {
+/// For tools that open the files without a composition root. `open_sqlite` injects its caller's.
+struct HostClock;
+
+impl Clock for HostClock {
+    fn now(&self) -> UnixMillis {
+        let elapsed = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+        UnixMillis(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+    }
+}
+
+pub(crate) fn backend(error: impl Into<Cause>) -> StoreError {
     StoreError::Backend(error.into())
 }
 
@@ -59,21 +80,43 @@ impl Databases {
         let ledger = settings(&project_dir.join("vault-ledger.db"), 512)
             .synchronous(SqliteSynchronous::Full)
             .pragma("fullfsync", "1");
-        let writer = settings(&state_file, 2048).pragma("wal_autocheckpoint", "0");
+        // `fullfsync` matters only while `synchronous` is `FULL`, which `Databases::begin` sets.
+        let writer = settings(&state_file, 2048)
+            .pragma("wal_autocheckpoint", "0")
+            .pragma("fullfsync", "1");
+        // As above, for the transactions of `Databases::begin_project`.
+        let project = settings(&project_dir.join("project.db"), 512).pragma("fullfsync", "1");
         Ok(Self {
             state: open(writer, 1, Some(&STATE)).await?,
             readers: open(settings(&state_file, 2048).read_only(true), 2, None).await?,
             checkpoints: open(settings(&state_file, 512), 1, None).await?,
             vault_ledger: open(ledger, 1, Some(&VAULT_LEDGER)).await?,
             memo: open(settings(&project_dir.join("memo.db"), 512), 1, Some(&MEMO)).await?,
-            project: open(
-                settings(&project_dir.join("project.db"), 512),
-                1,
-                Some(&PROJECT),
-            )
-            .await?,
+            project: open(project, 1, Some(&PROJECT)).await?,
+            clock: Arc::new(HostClock),
+            dir: run_dir,
+            run: run_id,
+            writer: tokio::sync::Mutex::new(false),
+            syncs: true,
             _lock: lock,
         })
+    }
+
+    /// Replaces the host clock. Audit columns, leases and due times read this one.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_sync(mut self) -> Self {
+        self.syncs = false;
+        self
+    }
+
+    pub(crate) fn now(&self) -> UnixMillis {
+        self.clock.now()
     }
 
     /// After each epoch close. Copies what no reader blocks from the WAL of `state.db` into the

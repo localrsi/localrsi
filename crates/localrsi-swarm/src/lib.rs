@@ -7,7 +7,7 @@
 use std::{path::Path, sync::Arc};
 
 use async_trait::async_trait;
-use localrsi_sql_vault::VaultTicket;
+pub use gate::Gate;
 use localrsi_types::{
     control::*,
     data::*,
@@ -25,20 +25,28 @@ use localrsi_types::{
     time::*,
     verify::*,
 };
+pub use program::{complete_program, program_from_yaml, program_to_yaml};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 mod core;
+mod discover;
+mod frame;
+mod gate;
 #[doc(hidden)]
 pub mod link_check;
+mod program;
+mod report;
+mod runtime;
+mod scheduler;
+mod search;
+#[cfg(test)]
+mod sim;
 #[doc(hidden)]
 pub mod soak;
+mod sql;
 #[doc(hidden)]
 pub mod store;
-
-const fn todo(feature: &'static str) -> LocalRsiError {
-    LocalRsiError::NotImplemented { feature }
-}
 
 /// Every durable store of one run.
 #[derive(Clone)]
@@ -48,6 +56,8 @@ pub struct Stores {
     pub memo: Arc<dyn MemoStore>,
     pub predictions: Arc<dyn PredictionLedger>,
     pub project: Arc<dyn ProjectStore>,
+    /// The coordinator's own view of `runs`.
+    control: Arc<dyn store::control::ControlStore>,
 }
 
 /// Opens `runs/<run_id>/state.db`, `vault-ledger.db`, `memo.db` and `project.db` below
@@ -55,58 +65,18 @@ pub struct Stores {
 pub async fn open_sqlite(
     project_dir: &Path,
     run_id: RunId,
-    _clock: Arc<dyn Clock>,
+    clock: Arc<dyn Clock>,
 ) -> Result<Stores, StoreError> {
-    let databases = Arc::new(store::sqlite::Databases::open(project_dir, run_id).await?);
+    let databases = store::sqlite::Databases::open(project_dir, run_id).await?;
+    let databases = Arc::new(databases.with_clock(clock));
     Ok(Stores {
         runs: databases.clone(),
         vault_ledger: databases.clone(),
         memo: databases.clone(),
         predictions: databases.clone(),
-        project: databases,
+        project: databases.clone(),
+        control: databases,
     })
-}
-
-/// Implements [`VaultGate`]. The only owner of the vault.
-pub struct Gate {
-    _ticket: Box<dyn VaultTicket>,
-    _stores: Stores,
-    _lease: Lease,
-    _verifier: Arc<dyn Verifier>,
-}
-
-impl Gate {
-    /// Opens nothing. The vault is opened inside `certify` and `compare`, after the charge.
-    #[must_use]
-    pub fn new(
-        ticket: Box<dyn VaultTicket>,
-        stores: Stores,
-        lease: Lease,
-        verifier: Arc<dyn Verifier>,
-    ) -> Self {
-        Self {
-            _ticket: ticket,
-            _stores: stores,
-            _lease: lease,
-            _verifier: verifier,
-        }
-    }
-}
-
-#[async_trait]
-impl VaultGate for Gate {
-    async fn certify(&self, _frozen: &FrozenFinalists) -> Result<Certification, SwarmError> {
-        Err(todo("Gate::certify").into())
-    }
-
-    async fn compare(
-        &self,
-        _frozen: &FrozenComparison,
-        _candidate: &dyn Predictor,
-        _baseline: &dyn Predictor,
-    ) -> Result<PairedComparison, SwarmError> {
-        Err(todo("Gate::compare").into())
-    }
 }
 
 /// One place that can generate text.
@@ -175,12 +145,7 @@ const COMMAND_CAPACITY: usize = 16;
 
 pub fn command_channel() -> (Arc<dyn ControlPort>, CommandInbox) {
     let (sender, receiver) = mpsc::channel(COMMAND_CAPACITY);
-    (
-        Arc::new(CommandSender(sender)),
-        CommandInbox {
-            _receiver: receiver,
-        },
-    )
+    (Arc::new(CommandSender(sender)), CommandInbox { receiver })
 }
 
 pub struct SnapshotWriter {
@@ -188,6 +153,11 @@ pub struct SnapshotWriter {
 }
 
 impl SnapshotWriter {
+    /// Without a reader no snapshot is built (CP-114).
+    pub(crate) fn is_watched(&self) -> bool {
+        self.sender.receiver_count() > 0
+    }
+
     /// Readers keep the snapshot they have; the next `latest` returns the new one.
     pub(crate) fn update(&self, change: impl FnOnce(&mut SwarmSnapshot)) {
         self.sender
@@ -204,10 +174,10 @@ impl SnapshotSource for LatestSnapshot {
     }
 }
 
-type PendingCommand = (CommandEnvelope, oneshot::Sender<CommandAck>);
+pub(crate) type PendingCommand = (CommandEnvelope, oneshot::Sender<CommandAck>);
 
 pub struct CommandInbox {
-    _receiver: mpsc::Receiver<PendingCommand>,
+    receiver: mpsc::Receiver<PendingCommand>,
 }
 
 struct CommandSender(mpsc::Sender<PendingCommand>);
@@ -229,21 +199,22 @@ impl ControlPort for CommandSender {
 /// Phases `Profile` to `Report`. Resumes from the stored phase. `gate` is dropped unused if the
 /// run ends early, and is not reachable from any agent task.
 pub async fn discover(
-    _config: SwarmConfig,
-    _deps: SwarmDeps,
-    _gate: Gate,
-    _cancel: CancellationToken,
+    config: SwarmConfig,
+    deps: SwarmDeps,
+    gate: Gate,
+    cancel: CancellationToken,
 ) -> Result<RunReceipt, SwarmError> {
-    Err(todo("swarm::discover").into())
+    discover::drive(config, deps.into(), gate, cancel).await
 }
 
-/// Fails unless the certificate's verdict is `Certified`.
+/// Fails unless the certificate's verdict is `Certified`. The input types are unknown at this
+/// point: see [`complete_program`].
 pub fn compile_program(
-    _candidate: &HypothesisCandidate,
-    _certificate: &VaultCertificate,
-    _receipt: &RunReceipt,
+    candidate: &HypothesisCandidate,
+    certificate: &VaultCertificate,
+    receipt: &RunReceipt,
 ) -> Result<CompiledProgram, ProgramError> {
-    Err(todo("swarm::compile_program").into())
+    program::compile(candidate, certificate, receipt)
 }
 
 pub struct ProgramDeps {
@@ -264,23 +235,30 @@ pub struct ProgramRun {
 }
 
 /// Checks schema drift, scores due predictions, executes the graph, records a new prediction.
+///
+/// Schema drift is an error that names the columns. A program that predicts must be in the project
+/// (`ProjectStore::put_program`), because its predictions refer to it.
 pub async fn run_program(
-    _program: &CompiledProgram,
-    _as_of: UnixMillis,
-    _deps: &ProgramDeps,
+    program: &CompiledProgram,
+    as_of: UnixMillis,
+    deps: &ProgramDeps,
 ) -> Result<ProgramRun, SwarmError> {
-    Err(todo("swarm::run_program").into())
+    match program::run(program, as_of, &deps.into()).await? {
+        program::Executed::Ran(run) => Ok(*run),
+        program::Executed::Drifted(reason) => Err(SwarmError::Config { reason }),
+    }
 }
 
 /// `watch`: `run_program` on a cron schedule until cancelled. A missed run executes once on
 /// wake, and an overlapping run is skipped and logged (FR-088). `time_zone` is an IANA name.
 pub async fn watch(
-    _program: CompiledProgram,
-    _cron: &str,
-    _time_zone: &str,
-    _deps: ProgramDeps,
-    _project: Arc<dyn ProjectStore>,
-    _cancel: CancellationToken,
+    program: CompiledProgram,
+    cron: &str,
+    time_zone: &str,
+    deps: ProgramDeps,
+    project: Arc<dyn ProjectStore>,
+    cancel: CancellationToken,
 ) -> Result<(), SwarmError> {
-    Err(todo("swarm::watch").into())
+    let watch = program::Watch::new(program, cron, time_zone)?;
+    program::watch(watch, &(&deps).into(), &*project, &cancel).await
 }
