@@ -1,0 +1,705 @@
+{
+ "heartbeat": {
+  "accelerator_bytes": 0,
+  "busy": true,
+  "resident_bytes": 57606144
+ },
+ "hellos": [
+  {
+   "kind": "rlvr_mlx",
+   "libraries": [
+    "numpy=2.0.0"
+   ],
+   "pid": 1,
+   "token": "0000000000000000000000000000000000000000000000000000000000000000",
+   "worker_version": "0.1.0"
+  },
+  {
+   "kind": "ml_zoo",
+   "libraries": [
+    "numpy=2.0.0"
+   ],
+   "pid": 1,
+   "token": "0000000000000000000000000000000000000000000000000000000000000000",
+   "worker_version": "0.1.0"
+  }
+ ],
+ "replies": [
+  {
+   "report": {
+    "limit_bytes": 4294967296,
+    "max_command_buffer_ms": 0,
+    "peak_bytes": 3470596,
+    "step_ms": 18,
+    "suggested_batch_size": null
+   },
+   "type": "preflight"
+  },
+  {
+   "type": "done"
+  },
+  {
+   "event": {
+    "event": "progress",
+    "metrics": {
+     "abstention_rate": null,
+     "active_memory_bytes": 225308,
+     "invalid_action_rate": null,
+     "kl": null,
+     "kl_beta": null,
+     "loss": 4.290680256154802,
+     "reward_mean": null,
+     "reward_std": null,
+     "token_entropy": 3.1413572099473743,
+     "tokens_per_second": 5756.5879130743415,
+     "zero_variance_groups": null
+    },
+    "step": 1
+   },
+   "type": "train"
+  },
+  {
+   "event": {
+    "checkpoint": {
+     "adapter": {
+      "adapter_hash": "8645889ac0eb640a1c9c99eb65637bfcba28efc6ad61fb420684be0becfa26f9",
+      "base_model": "tiny",
+      "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "path": "runs/r/checkpoints/abababababab-step-00000001/adapters.safetensors",
+      "rank": 4,
+      "schema_version": 1,
+      "size_bytes": 2472,
+      "target_modules": [
+       "q_proj",
+       "v_proj"
+      ],
+      "version": 1
+     },
+     "data_cursor": 4,
+     "job_id": "abababababababababababababababab",
+     "metrics": {
+      "abstention_rate": null,
+      "active_memory_bytes": 225308,
+      "invalid_action_rate": null,
+      "kl": null,
+      "kl_beta": null,
+      "loss": 4.290680256154802,
+      "reward_mean": null,
+      "reward_std": null,
+      "token_entropy": 3.1413572099473743,
+      "tokens_per_second": 5756.5879130743415,
+      "zero_variance_groups": null
+     },
+     "optimizer_hash": "c0e129d5c291347bfb2664f0ff49d1fb393bb53221a673c225d6a259956d5d3d",
+     "path": "checkpoints/abababababab-step-00000001",
+     "rng_hash": "d540a34c6380d1bbc172a55e70d05af1a82bd761549575f948693b8ccac2be48",
+     "schema_version": 1,
+     "skeptic_adapter": null,
+     "step": 1
+    },
+    "event": "checkpoint"
+   },
+   "type": "train"
+  },
+  {
+   "event": {
+    "event": "progress",
+    "metrics": {
+     "abstention_rate": null,
+     "active_memory_bytes": 233508,
+     "invalid_action_rate": null,
+     "kl": null,
+     "kl_beta": null,
+     "loss": 4.366636057694753,
+     "reward_mean": null,
+     "reward_std": null,
+     "token_entropy": 3.155763308207194,
+     "tokens_per_second": 9719.310623226664,
+     "zero_variance_groups": null
+    },
+    "step": 2
+   },
+   "type": "train"
+  },
+  {
+   "event": {
+    "checkpoint": {
+     "adapter": {
+      "adapter_hash": "8650deb411e61ac167d0feb75c89356af995d8f32a59a27497f5ab2a619b301d",
+      "base_model": "tiny",
+      "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "path": "runs/r/checkpoints/abababababab-step-00000002/adapters.safetensors",
+      "rank": 4,
+      "schema_version": 1,
+      "size_bytes": 2472,
+      "target_modules": [
+       "q_proj",
+       "v_proj"
+      ],
+      "version": 2
+     },
+     "data_cursor": 0,
+     "job_id": "abababababababababababababababab",
+     "metrics": {
+      "abstention_rate": null,
+      "active_memory_bytes": 233508,
+      "invalid_action_rate": null,
+      "kl": null,
+      "kl_beta": null,
+      "loss": 4.366636057694753,
+      "reward_mean": null,
+      "reward_std": null,
+      "token_entropy": 3.155763308207194,
+      "tokens_per_second": 9719.310623226664,
+      "zero_variance_groups": null
+     },
+     "optimizer_hash": "62b5d7c70c3ba51da751a0403abd20ed51e04a4969178916db4a4d935a3d8b42",
+     "path": "checkpoints/abababababab-step-00000002",
+     "rng_hash": "114143374cdb83a02316fa9d0ddd020e8836687a0db47566d1fd50051f72ec34",
+     "schema_version": 1,
+     "skeptic_adapter": null,
+     "step": 2
+    },
+    "event": "finished"
+   },
+   "type": "train"
+  },
+  {
+   "event": {
+    "event": "progress",
+    "metrics": {
+     "abstention_rate": null,
+     "active_memory_bytes": 227396,
+     "invalid_action_rate": null,
+     "kl": null,
+     "kl_beta": null,
+     "loss": 0.6931470930576324,
+     "reward_mean": null,
+     "reward_std": null,
+     "token_entropy": 3.1536695692274304,
+     "tokens_per_second": 8388.00442627459,
+     "zero_variance_groups": null
+    },
+    "step": 1
+   },
+   "type": "train"
+  },
+  {
+   "event": {
+    "checkpoint": {
+     "adapter": {
+      "adapter_hash": "f7ab1a819bcbddd69a25781de58d9447d165bf6f10efbc302b9c8073eb3fb494",
+      "base_model": "tiny",
+      "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "path": "runs/r/checkpoints/abababababab-step-00000001/adapters.safetensors",
+      "rank": 4,
+      "schema_version": 1,
+      "size_bytes": 2472,
+      "target_modules": [
+       "q_proj",
+       "v_proj"
+      ],
+      "version": 1
+     },
+     "data_cursor": 0,
+     "job_id": "abababababababababababababababab",
+     "metrics": {
+      "abstention_rate": null,
+      "active_memory_bytes": 227396,
+      "invalid_action_rate": null,
+      "kl": null,
+      "kl_beta": null,
+      "loss": 0.6931470930576324,
+      "reward_mean": null,
+      "reward_std": null,
+      "token_entropy": 3.1536695692274304,
+      "tokens_per_second": 8388.00442627459,
+      "zero_variance_groups": null
+     },
+     "optimizer_hash": "54017821ddcfb8595d4785821d70018b3c7903ee06ddb91f7bcbbf3b9d3972a0",
+     "path": "checkpoints/abababababab-step-00000001",
+     "rng_hash": "1627f9003058e610b4473dc87d7ac5f14d34f3432d81c4e2b6ec68f5698b2884",
+     "schema_version": 1,
+     "skeptic_adapter": null,
+     "step": 1
+    },
+    "event": "finished"
+   },
+   "type": "train"
+  },
+  {
+   "event": {
+    "event": "progress",
+    "metrics": {
+     "abstention_rate": null,
+     "active_memory_bytes": 233500,
+     "invalid_action_rate": null,
+     "kl": null,
+     "kl_beta": null,
+     "loss": 4.288090357413659,
+     "reward_mean": null,
+     "reward_std": null,
+     "token_entropy": 3.144116523938301,
+     "tokens_per_second": 11395.491941803986,
+     "zero_variance_groups": null
+    },
+    "step": 3
+   },
+   "type": "train"
+  },
+  {
+   "event": {
+    "checkpoint": {
+     "adapter": {
+      "adapter_hash": "3b3725acafbd896a66d4ecf8557593536bf80e30dc50e48767ae723e8171b14a",
+      "base_model": "tiny",
+      "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "path": "runs/r/checkpoints/abababababab-step-00000003/adapters.safetensors",
+      "rank": 4,
+      "schema_version": 1,
+      "size_bytes": 2472,
+      "target_modules": [
+       "q_proj",
+       "v_proj"
+      ],
+      "version": 3
+     },
+     "data_cursor": 4,
+     "job_id": "abababababababababababababababab",
+     "metrics": {
+      "abstention_rate": null,
+      "active_memory_bytes": 233500,
+      "invalid_action_rate": null,
+      "kl": null,
+      "kl_beta": null,
+      "loss": 4.288090357413659,
+      "reward_mean": null,
+      "reward_std": null,
+      "token_entropy": 3.144116523938301,
+      "tokens_per_second": 11395.491941803986,
+      "zero_variance_groups": null
+     },
+     "optimizer_hash": "c193c9564444a43edcf305412b8b536b1b09a236756393ef67f96f6e58129e35",
+     "path": "checkpoints/abababababab-step-00000003",
+     "rng_hash": "ccf16dcfe4f03be0ccdee4161fb5dfa486140b9e213af1116629a8ea4c1a6bb5",
+     "schema_version": 1,
+     "skeptic_adapter": null,
+     "step": 3
+    },
+    "event": "checkpoint"
+   },
+   "type": "train"
+  },
+  {
+   "event": {
+    "event": "progress",
+    "metrics": {
+     "abstention_rate": null,
+     "active_memory_bytes": 233508,
+     "invalid_action_rate": null,
+     "kl": null,
+     "kl_beta": null,
+     "loss": 4.147691193081084,
+     "reward_mean": null,
+     "reward_std": null,
+     "token_entropy": 3.1619847615559897,
+     "tokens_per_second": 10392.926466195953,
+     "zero_variance_groups": null
+    },
+    "step": 4
+   },
+   "type": "train"
+  },
+  {
+   "event": {
+    "checkpoint": {
+     "adapter": {
+      "adapter_hash": "ae0214d3c8cf61ecddf91c305472f03872e3402084ce552879c6037a6df5c8b5",
+      "base_model": "tiny",
+      "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "path": "runs/r/checkpoints/abababababab-step-00000004/adapters.safetensors",
+      "rank": 4,
+      "schema_version": 1,
+      "size_bytes": 2472,
+      "target_modules": [
+       "q_proj",
+       "v_proj"
+      ],
+      "version": 4
+     },
+     "data_cursor": 0,
+     "job_id": "abababababababababababababababab",
+     "metrics": {
+      "abstention_rate": null,
+      "active_memory_bytes": 233508,
+      "invalid_action_rate": null,
+      "kl": null,
+      "kl_beta": null,
+      "loss": 4.147691193081084,
+      "reward_mean": null,
+      "reward_std": null,
+      "token_entropy": 3.1619847615559897,
+      "tokens_per_second": 10392.926466195953,
+      "zero_variance_groups": null
+     },
+     "optimizer_hash": "4f39051cd4905647028127f8fd1632754d1f2555ee1d2a35e88a6be96a65c6f1",
+     "path": "checkpoints/abababababab-step-00000004",
+     "rng_hash": "42e1cc8a8a6907721e5e3c7f8f6166ab6a9afe04d8a3cd0dc66865d587e10b66",
+     "schema_version": 1,
+     "skeptic_adapter": null,
+     "step": 4
+    },
+    "event": "finished"
+   },
+   "type": "train"
+  },
+  {
+   "event": {
+    "event": "progress",
+    "metrics": {
+     "abstention_rate": null,
+     "active_memory_bytes": 205704,
+     "invalid_action_rate": null,
+     "kl": 0.0,
+     "kl_beta": 0.02,
+     "loss": -0.01840612106025219,
+     "reward_mean": 0.5,
+     "reward_std": 0.0,
+     "token_entropy": 3.149966600206163,
+     "tokens_per_second": 12062.419393085109,
+     "zero_variance_groups": null
+    },
+    "step": 1
+   },
+   "type": "train"
+  },
+  {
+   "event": {
+    "checkpoint": {
+     "adapter": {
+      "adapter_hash": "667e8276ddc865bbbd9ec9a76697926a1bcf5001014fcf494ef53ce4ae728e12",
+      "base_model": "tiny",
+      "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "path": "runs/r/checkpoints/abababababab-step-00000001/adapters.safetensors",
+      "rank": 4,
+      "schema_version": 1,
+      "size_bytes": 2472,
+      "target_modules": [
+       "q_proj",
+       "v_proj"
+      ],
+      "version": 1
+     },
+     "data_cursor": 0,
+     "job_id": "abababababababababababababababab",
+     "metrics": {
+      "abstention_rate": null,
+      "active_memory_bytes": 205704,
+      "invalid_action_rate": null,
+      "kl": 0.0,
+      "kl_beta": 0.02,
+      "loss": -0.01840612106025219,
+      "reward_mean": 0.5,
+      "reward_std": 0.0,
+      "token_entropy": 3.149966600206163,
+      "tokens_per_second": 12062.419393085109,
+      "zero_variance_groups": null
+     },
+     "optimizer_hash": "7cff6c9b0b232a6934c2be0b602aed383add74896ca315c60e42e63bf799b96d",
+     "path": "checkpoints/abababababab-step-00000001",
+     "rng_hash": "1627f9003058e610b4473dc87d7ac5f14d34f3432d81c4e2b6ec68f5698b2884",
+     "schema_version": 1,
+     "skeptic_adapter": null,
+     "step": 1
+    },
+    "event": "finished"
+   },
+   "type": "train"
+  },
+  {
+   "error": {
+    "class": "permanent",
+    "code": "zoo.data",
+    "message": "there are not enough rows with a label",
+    "schema_version": 1
+   },
+   "type": "failed"
+  },
+  {
+   "artifact": "92f0eb0b1d53d22e5aaafb820b39a96425bfb24b3a53af58f619eadb839cb219",
+   "path": "tabular/92f0eb0b1d53d22e5aaafb820b39a96425bfb24b3a53af58f619eadb839cb219.zoo",
+   "type": "fitted"
+  }
+ ],
+ "requests": [
+  {
+   "op": "preflight",
+   "train": {
+    "base_model": "tiny",
+    "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "dataset_hash": null,
+    "hyper": {
+     "batch_size": 2,
+     "checkpoint_every_ms": 600000,
+     "gradient_accumulation": 2,
+     "learning_rate": 0.01,
+     "max_sequence_tokens": 64,
+     "max_steps": 8
+    },
+    "init_adapter": null,
+    "job_id": "abababababababababababababababab",
+    "lora": {
+     "alpha": 4.0,
+     "rank": 4,
+     "target_modules": [
+      "q_proj",
+      "v_proj"
+     ]
+    },
+    "max_spend": null,
+    "memory_limit_bytes": 4294967296,
+    "method": {
+     "grpo": {
+      "clip_ratio": 0.2,
+      "group_size": 4,
+      "kl_beta": 0.02,
+      "kl_target": 0.01,
+      "reward": {
+       "abstain": 0.1,
+       "false_claim": 0.1,
+       "process_share": 0.2,
+       "security": 0.2
+      },
+      "synthetic_share": 0.2,
+      "temperature": 0.9,
+      "token_budget": 32
+     },
+     "method": "grpo"
+    },
+    "schema_version": 1,
+    "seed": 5
+   }
+  },
+  {
+   "op": "train",
+   "resume": null,
+   "train": {
+    "base_model": "tiny",
+    "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "dataset_hash": null,
+    "hyper": {
+     "batch_size": 2,
+     "checkpoint_every_ms": 0,
+     "gradient_accumulation": 2,
+     "learning_rate": 0.01,
+     "max_sequence_tokens": 64,
+     "max_steps": 8
+    },
+    "init_adapter": null,
+    "job_id": "abababababababababababababababab",
+    "lora": {
+     "alpha": 4.0,
+     "rank": 4,
+     "target_modules": [
+      "q_proj",
+      "v_proj"
+     ]
+    },
+    "max_spend": null,
+    "memory_limit_bytes": 4294967296,
+    "method": {
+     "method": "rft"
+    },
+    "schema_version": 1,
+    "seed": 5
+   }
+  },
+  {
+   "op": "train",
+   "resume": null,
+   "train": {
+    "base_model": "tiny",
+    "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "dataset_hash": null,
+    "hyper": {
+     "batch_size": 2,
+     "checkpoint_every_ms": 600000,
+     "gradient_accumulation": 2,
+     "learning_rate": 0.01,
+     "max_sequence_tokens": 64,
+     "max_steps": 8
+    },
+    "init_adapter": {
+     "adapter_hash": "8650deb411e61ac167d0feb75c89356af995d8f32a59a27497f5ab2a619b301d",
+     "base_model": "tiny",
+     "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "path": "runs/r/checkpoints/abababababab-step-00000002/adapters.safetensors",
+     "rank": 4,
+     "schema_version": 1,
+     "size_bytes": 2472,
+     "target_modules": [
+      "q_proj",
+      "v_proj"
+     ],
+     "version": 2
+    },
+    "job_id": "abababababababababababababababab",
+    "lora": {
+     "alpha": 4.0,
+     "rank": 4,
+     "target_modules": [
+      "q_proj",
+      "v_proj"
+     ]
+    },
+    "max_spend": null,
+    "memory_limit_bytes": 4294967296,
+    "method": {
+     "beta": 0.1,
+     "method": "dpo"
+    },
+    "schema_version": 1,
+    "seed": 5
+   }
+  },
+  {
+   "op": "train",
+   "resume": {
+    "adapter": {
+     "adapter_hash": "8650deb411e61ac167d0feb75c89356af995d8f32a59a27497f5ab2a619b301d",
+     "base_model": "tiny",
+     "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+     "path": "runs/r/checkpoints/abababababab-step-00000002/adapters.safetensors",
+     "rank": 4,
+     "schema_version": 1,
+     "size_bytes": 2472,
+     "target_modules": [
+      "q_proj",
+      "v_proj"
+     ],
+     "version": 2
+    },
+    "data_cursor": 0,
+    "job_id": "abababababababababababababababab",
+    "metrics": {
+     "abstention_rate": null,
+     "active_memory_bytes": 233508,
+     "invalid_action_rate": null,
+     "kl": null,
+     "kl_beta": null,
+     "loss": 4.366636057694753,
+     "reward_mean": null,
+     "reward_std": null,
+     "token_entropy": 3.155763308207194,
+     "tokens_per_second": 9719.310623226664,
+     "zero_variance_groups": null
+    },
+    "optimizer_hash": "62b5d7c70c3ba51da751a0403abd20ed51e04a4969178916db4a4d935a3d8b42",
+    "path": "checkpoints/abababababab-step-00000002",
+    "rng_hash": "114143374cdb83a02316fa9d0ddd020e8836687a0db47566d1fd50051f72ec34",
+    "schema_version": 1,
+    "skeptic_adapter": null,
+    "step": 2
+   },
+   "train": {
+    "base_model": "tiny",
+    "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "dataset_hash": null,
+    "hyper": {
+     "batch_size": 2,
+     "checkpoint_every_ms": 0,
+     "gradient_accumulation": 2,
+     "learning_rate": 0.01,
+     "max_sequence_tokens": 64,
+     "max_steps": 8
+    },
+    "init_adapter": null,
+    "job_id": "abababababababababababababababab",
+    "lora": {
+     "alpha": 4.0,
+     "rank": 4,
+     "target_modules": [
+      "q_proj",
+      "v_proj"
+     ]
+    },
+    "max_spend": null,
+    "memory_limit_bytes": 4294967296,
+    "method": {
+     "method": "rft"
+    },
+    "schema_version": 1,
+    "seed": 5
+   }
+  },
+  {
+   "op": "train",
+   "resume": null,
+   "train": {
+    "base_model": "tiny",
+    "base_weights_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "dataset_hash": null,
+    "hyper": {
+     "batch_size": 2,
+     "checkpoint_every_ms": 600000,
+     "gradient_accumulation": 2,
+     "learning_rate": 0.01,
+     "max_sequence_tokens": 64,
+     "max_steps": 8
+    },
+    "init_adapter": null,
+    "job_id": "abababababababababababababababab",
+    "lora": {
+     "alpha": 4.0,
+     "rank": 4,
+     "target_modules": [
+      "q_proj",
+      "v_proj"
+     ]
+    },
+    "max_spend": null,
+    "memory_limit_bytes": 4294967296,
+    "method": {
+     "grpo": {
+      "clip_ratio": 0.2,
+      "group_size": 4,
+      "kl_beta": 0.02,
+      "kl_target": 0.01,
+      "reward": {
+       "abstain": 0.1,
+       "false_claim": 0.1,
+       "process_share": 0.2,
+       "security": 0.2
+      },
+      "synthetic_share": 0.2,
+      "temperature": 0.9,
+      "token_budget": 32
+     },
+     "method": "grpo"
+    },
+    "schema_version": 1,
+    "seed": 5
+   }
+  },
+  {
+   "kl_beta": 0.02,
+   "op": "train_step",
+   "step": 0
+  },
+  {
+   "adapter_version": 1,
+   "op": "score_tokens"
+  },
+  {
+   "metric": "mae",
+   "model": "tab_pfn_v2",
+   "op": "fit_tabular",
+   "seed": 1,
+   "task": "regression"
+  },
+  {
+   "artifact": "92f0eb0b1d53d22e5aaafb820b39a96425bfb24b3a53af58f619eadb839cb219",
+   "op": "predict_tabular"
+  }
+ ]
+}
