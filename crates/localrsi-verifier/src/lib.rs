@@ -7,109 +7,156 @@
 
 use localrsi_types::{
     data::{OntologyGraph, VisibleSchema},
-    error::{LocalRsiError, VerifyError},
+    error::VerifyError,
     id::HypothesisId,
     num::{FiniteF64, UnitF64},
     verify::*,
 };
 
+mod attribution;
+mod conformal;
+mod exact;
+mod falsify;
+mod grounding;
 #[doc(hidden)]
 pub mod link_check;
+mod math;
+mod milp;
+mod multiplicity;
+mod reward;
+mod stats;
+#[cfg(test)]
+mod testing;
+
+pub use attribution::{
+    DimensionRank, ShapleyAttribution, rank_dimensions, shapley, volume_and_rate,
+};
+pub use falsify::{NaiveForecast, best_naive_forecast, vault_checks};
+pub use multiplicity::{Candidate, Look, adjust, discovery_screen, select_finalists};
+pub use reward::{HoldoutError, holdout_source};
+pub use stats::{check_independence, gini, required_resamples, wilson_interval};
 
 /// Implements [`Verifier`] and [`Analytics`]. Stateless.
+///
+/// There is no way to a p-value that skips the count of hypotheses (MT-03). With a registration:
+///
+/// ```
+/// use localrsi_types::{error::VerifyError, verify::*};
+/// use localrsi_verifier::StandardVerifier;
+///
+/// fn p_value(
+///     registration: &Registration,
+///     claim: &Claim,
+///     sample: &TestSample,
+/// ) -> Result<TestResult, VerifyError> {
+///     StandardVerifier.test(registration, claim, sample)
+/// }
+/// ```
+///
+/// Without one the same call does not compile, and the tests themselves are private:
+///
+/// ```compile_fail,E0061
+/// use localrsi_types::{error::VerifyError, verify::*};
+/// use localrsi_verifier::StandardVerifier;
+///
+/// fn p_value(claim: &Claim, sample: &TestSample) -> Result<TestResult, VerifyError> {
+///     StandardVerifier.test(claim, sample)
+/// }
+/// ```
+///
+/// ```compile_fail,E0603
+/// use localrsi_verifier::stats::run;
+/// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StandardVerifier;
 
-const fn todo(feature: &'static str) -> LocalRsiError {
-    LocalRsiError::NotImplemented { feature }
+/// The claim is the one that was counted toward M.
+fn registered(registration: &Registration, claim: &Claim) -> Result<(), VerifyError> {
+    if multiplicity::claim_hash(claim)? == registration.claim_hash {
+        Ok(())
+    } else {
+        Err(VerifyError::EvidenceMismatch {
+            hypothesis: registration.hypothesis_id,
+        })
+    }
 }
 
 impl Verifier for StandardVerifier {
     fn test(
         &self,
-        _registration: &Registration,
-        _claim: &Claim,
-        _sample: &TestSample,
+        registration: &Registration,
+        claim: &Claim,
+        sample: &TestSample,
     ) -> Result<TestResult, VerifyError> {
-        Err(todo("Verifier::test").into())
+        registered(registration, claim)?;
+        stats::run(
+            registration.hypothesis_id,
+            claim.test,
+            claim.direction,
+            sample,
+        )
     }
 
     fn plan_evidence(
         &self,
-        _claim: &Claim,
-        _schema: &VisibleSchema,
-        _ontology: &OntologyGraph,
-        _proposals: &[CheckSpec],
+        claim: &Claim,
+        schema: &VisibleSchema,
+        ontology: &OntologyGraph,
+        proposals: &[CheckSpec],
     ) -> Result<EvidencePlan, VerifyError> {
-        Err(todo("Verifier::plan_evidence").into())
+        falsify::plan(claim, schema, ontology, proposals)
     }
 
     fn falsify(
         &self,
-        _registration: &Registration,
-        _claim: &Claim,
-        _evidence: &EvidenceSet,
+        registration: &Registration,
+        claim: &Claim,
+        evidence: &EvidenceSet,
     ) -> Result<FalsificationReport, VerifyError> {
-        Err(todo("Verifier::falsify").into())
+        registered(registration, claim)?;
+        falsify::falsify(registration, claim, evidence)
     }
 
     fn ground(
         &self,
-        _text: &str,
-        _finding: Option<HypothesisId>,
-        _values: &[GroundedValue],
+        text: &str,
+        finding: Option<HypothesisId>,
+        values: &[GroundedValue],
     ) -> Result<GroundingReport, VerifyError> {
-        Err(todo("Verifier::ground").into())
+        grounding::ground(text, finding, values)
     }
 
     fn reward(
         &self,
-        _outcome: &TrajectoryOutcome,
-        _policy: &RewardPolicy,
+        outcome: &TrajectoryOutcome,
+        policy: &RewardPolicy,
     ) -> Result<RewardBreakdown, VerifyError> {
-        Err(todo("Verifier::reward").into())
+        reward::reward(outcome, policy)
     }
 
-    fn skeptic_reward(&self, _outcome: &SkepticOutcome) -> Result<SkepticReward, VerifyError> {
-        Err(todo("Verifier::skeptic_reward").into())
+    fn skeptic_reward(&self, outcome: &SkepticOutcome) -> Result<SkepticReward, VerifyError> {
+        reward::skeptic_reward(outcome)
     }
 
-    fn certify(&self, _input: &CertificationInput<'_>) -> Result<Certification, VerifyError> {
-        Err(todo("Verifier::certify").into())
+    fn certify(&self, input: &CertificationInput<'_>) -> Result<Certification, VerifyError> {
+        multiplicity::certify(input)
     }
 }
 
 impl Analytics for StandardVerifier {
-    fn mix_rate(&self, _segments: &[SegmentTotals]) -> Result<MixRateAttribution, VerifyError> {
-        Err(todo("Analytics::mix_rate").into())
+    fn mix_rate(&self, segments: &[SegmentTotals]) -> Result<MixRateAttribution, VerifyError> {
+        attribution::mix_rate(segments)
     }
 
     fn conformal_quantile(
         &self,
-        _calibration: &CalibrationSet,
-        _coverage: UnitF64,
+        calibration: &CalibrationSet,
+        coverage: UnitF64,
     ) -> Result<FiniteF64, VerifyError> {
-        Err(todo("Analytics::conformal_quantile").into())
+        conformal::quantile(calibration, coverage)
     }
 
-    fn solve_milp(&self, _problem: &MilpProblem) -> Result<MilpOutcome, VerifyError> {
-        Err(todo("Analytics::solve_milp").into())
+    fn solve_milp(&self, problem: &MilpProblem) -> Result<MilpOutcome, VerifyError> {
+        milp::solve(problem)
     }
-}
-
-/// AT-02. Exact for up to 12 drivers, seeded antithetic sampling above that.
-pub fn shapley(
-    _metric: &(dyn Fn(&[f64]) -> f64 + Sync),
-    _before: &[FiniteF64],
-    _after: &[FiniteF64],
-    _seed: u64,
-) -> Result<ShapleyAttribution, VerifyError> {
-    Err(todo("shapley").into())
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShapleyAttribution {
-    pub contributions: Vec<FiniteF64>,
-    /// `None` when enumerated exactly.
-    pub standard_error: Option<FiniteF64>,
 }

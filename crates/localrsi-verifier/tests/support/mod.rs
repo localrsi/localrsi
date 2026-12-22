@@ -1,0 +1,808 @@
+//! A small event table, and the results that a database would give for an evidence plan on it.
+
+#![allow(dead_code, reason = "each test binary uses a part")]
+
+pub mod worlds;
+
+use std::{collections::BTreeMap, sync::Arc};
+
+use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray};
+use localrsi_types::{
+    data::*, id::ContentHash, num::FiniteF64, redact::Redacted, schema, time::UnixMillis, verify::*,
+};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+pub const DAY: i64 = 86_400_000;
+pub const EVENTS: &str = "events";
+/// Days of history. The last 7 are the window of a window claim.
+pub const DAYS: i64 = 70;
+pub const WINDOW: (i64, i64) = (63, 70);
+
+// ---------------------------------------------------------------- random numbers
+
+pub struct Dice(ChaCha8Rng);
+
+impl Dice {
+    pub fn new(seed: u64) -> Self {
+        Self(ChaCha8Rng::seed_from_u64(seed))
+    }
+
+    pub fn unit(&mut self) -> f64 {
+        (self.0.next_u64() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    pub fn chance(&mut self, p: f64) -> bool {
+        self.unit() < p
+    }
+
+    pub fn below(&mut self, n: i64) -> i64 {
+        (self.unit() * n as f64) as i64
+    }
+
+    pub fn normal(&mut self) -> f64 {
+        let radius = (-2.0 * (1.0 - self.unit()).ln()).sqrt();
+        radius * (std::f64::consts::TAU * self.unit()).cos()
+    }
+
+    pub fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len() as i64) as usize]
+    }
+}
+
+// ---------------------------------------------------------------- table
+
+#[derive(Debug, Clone)]
+pub enum Values {
+    Real(Vec<Option<f64>>),
+    Int(Vec<Option<i64>>),
+    Text(Vec<Option<String>>),
+    /// Unix milliseconds.
+    Time(Vec<i64>),
+}
+
+/// `events(event_id, user_id, ts, ...)`, and its neighbours.
+#[derive(Debug, Clone, Default)]
+pub struct Data {
+    pub columns: Vec<(String, Values)>,
+    /// Times of the rows of a related event table.
+    pub sibling: Option<Vec<i64>>,
+    /// `(day, expected rows, loaded rows)`.
+    pub manifest: Option<Vec<(i64, i64, i64)>>,
+    /// `(block, model loss, baseline loss)`, what the claim's own query returns.
+    pub losses: Option<Vec<(String, f64, f64)>>,
+    /// `(column, ontology note)`.
+    pub notes: Vec<(String, String)>,
+}
+
+impl Data {
+    pub fn with(mut self, name: &str, values: Values) -> Self {
+        self.columns.push((name.to_owned(), values));
+        self
+    }
+
+    pub fn rows(&self) -> usize {
+        match &self.columns[0].1 {
+            Values::Real(v) => v.len(),
+            Values::Int(v) => v.len(),
+            Values::Text(v) => v.len(),
+            Values::Time(v) => v.len(),
+        }
+    }
+
+    fn column(&self, name: &str) -> &Values {
+        let found = self.columns.iter().find(|(n, _)| n == name);
+        &found.unwrap_or_else(|| panic!("no column {name}")).1
+    }
+
+    fn number(&self, name: &str, row: usize) -> Option<f64> {
+        match self.column(name) {
+            Values::Real(v) => v[row],
+            Values::Int(v) => v[row].map(|v| v as f64),
+            Values::Time(v) => Some(v[row] as f64),
+            Values::Text(_) => panic!("{name} is text"),
+        }
+    }
+
+    fn text(&self, name: &str, row: usize) -> Option<String> {
+        match self.column(name) {
+            Values::Real(v) => v[row].map(|v| v.to_string()),
+            Values::Int(v) => v[row].map(|v| v.to_string()),
+            Values::Text(v) => v[row].clone(),
+            Values::Time(v) => Some(v[row].to_string()),
+        }
+    }
+
+    fn distinct(&self, name: &str) -> u64 {
+        let values: std::collections::BTreeSet<_> = (0..self.rows())
+            .filter_map(|i| self.text(name, i))
+            .collect();
+        values.len() as u64
+    }
+
+    fn ordered(&self, name: &str) -> bool {
+        !matches!(self.column(name), Values::Text(_)) && self.distinct(name) > 20
+    }
+
+    pub fn schema(&self) -> VisibleSchema {
+        let column = |name: &str, logical_type, distinct_estimate| VisibleColumn {
+            name: name.to_owned(),
+            logical_type,
+            nullable: true,
+            null_fraction: None,
+            distinct_estimate,
+        };
+        let time = LogicalType::Timestamp { utc: true };
+        let table = |name: &str, columns, key: &[&str]| VisibleTable {
+            table: table_ref(name),
+            columns,
+            primary_key: key.iter().map(|k| (*k).to_owned()).collect(),
+            discovery_rows: self.rows() as u64,
+        };
+        let events = self
+            .columns
+            .iter()
+            .map(|(name, values)| {
+                let kind = match values {
+                    Values::Real(_) => LogicalType::Float,
+                    Values::Int(_) => LogicalType::Int,
+                    Values::Text(_) => LogicalType::Text,
+                    Values::Time(_) => time.clone(),
+                };
+                column(name, kind, Some(self.distinct(name)))
+            })
+            .collect();
+        let mut tables = vec![table(EVENTS, events, &["event_id"])];
+        if self.manifest.is_some() {
+            let columns = vec![
+                column("table_name", LogicalType::Text, None),
+                column("partition_date", time.clone(), None),
+                column("expected_rows", LogicalType::Int, None),
+                column("loaded_rows", LogicalType::Int, None),
+            ];
+            tables.push(table("load_audit", columns, &[]));
+        }
+        if self.sibling.is_some() {
+            let columns = vec![
+                column("event_id", LogicalType::Int, None),
+                column("seen_at", time, None),
+            ];
+            tables.push(table("pageviews", columns, &[]));
+        }
+        VisibleSchema {
+            dialect: SqlDialect::DataFusion,
+            tables,
+        }
+    }
+
+    pub fn ontology(&self) -> OntologyGraph {
+        let inference = |evidence: Vec<String>| Inference {
+            confidence: localrsi_types::num::UnitF64::ONE,
+            declared: true,
+            evidence,
+        };
+        let mut graph = OntologyGraph {
+            schema_version: schema::ONTOLOGY,
+            catalog_fingerprint: ContentHash::of_parts("test", &[]),
+            entities: Vec::new(),
+            relations: Vec::new(),
+            measures: self
+                .notes
+                .iter()
+                .map(|(column, note)| OntologyMeasure {
+                    table: table_ref(EVENTS),
+                    column: column.clone(),
+                    kind: MeasureKind::Additive,
+                    inference: inference(vec![note.clone()]),
+                })
+                .collect(),
+        };
+        if self.sibling.is_some() {
+            graph.entities.push(OntologyEntity {
+                name: "pageview".to_owned(),
+                table: table_ref("pageviews"),
+                key: vec!["event_id".to_owned()],
+                event_time: Some("seen_at".to_owned()),
+                inference: inference(Vec::new()),
+            });
+            graph.relations.push(OntologyRelation {
+                from: table_ref("pageviews"),
+                from_columns: vec!["event_id".to_owned()],
+                to: table_ref(EVENTS),
+                to_columns: vec!["event_id".to_owned()],
+                cardinality: Cardinality::ManyToOne,
+                inference: inference(Vec::new()),
+            });
+        }
+        graph
+    }
+}
+
+pub fn table_ref(name: &str) -> TableRef {
+    TableRef {
+        schema: None,
+        name: name.to_owned(),
+    }
+}
+
+// ---------------------------------------------------------------- claims
+
+/// A claim about `measure` of `events`: by `features`, or inside [`WINDOW`].
+pub fn claim(measure: &str, features: &[&str], window: Option<(i64, i64)>) -> Claim {
+    Claim {
+        statement: Redacted::literal("a planted claim"),
+        lineage: ClaimLineage {
+            entity: table_ref(EVENTS),
+            entity_key: vec!["user_id".to_owned()],
+            measure: measure.to_owned(),
+            features: features.iter().map(|f| (*f).to_owned()).collect(),
+            event_time: Some("ts".to_owned()),
+            window: window.map(|(a, b)| (UnixMillis(a * DAY), UnixMillis(b * DAY))),
+        },
+        measurement: Measurement {
+            sql: Redacted::literal("SELECT block, model_loss, baseline_loss FROM losses"),
+            transform: None,
+            shape: SampleShape::GroupedMoments,
+        },
+        test: StatTest::WelchT,
+        direction: Direction::TwoSided,
+        min_effect: MinEffect::Relative {
+            value: FiniteF64::new(0.01).unwrap(),
+        },
+    }
+}
+
+pub fn registration(claim: &Claim) -> Registration {
+    Registration {
+        hypothesis_id: localrsi_types::id::HypothesisId([3; 16]),
+        claim_hash: ContentHash::of_json("localrsi.claim.v1", claim).unwrap(),
+    }
+}
+
+// ---------------------------------------------------------------- query results
+
+pub fn result(columns: Vec<(&str, ArrayRef)>) -> QueryResult {
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let hash = ContentHash::of_parts("test", &[]);
+    QueryResult {
+        schema: batch.schema(),
+        receipt: QueryReceipt {
+            schema_version: schema::QUERY_RECEIPT,
+            sealed_hash: hash,
+            split_hash: hash,
+            partition: Partition::Discovery,
+            result_hash: hash,
+            rows: batch.num_rows() as u64,
+            bytes: 0,
+            truncated: false,
+            elapsed_us: 0,
+            cache: CacheOutcome::Miss,
+        },
+        batches: vec![batch],
+    }
+}
+
+fn real(values: impl IntoIterator<Item = f64>) -> ArrayRef {
+    Arc::new(Float64Array::from_iter_values(values))
+}
+
+fn whole(values: impl IntoIterator<Item = f64>) -> ArrayRef {
+    Arc::new(Int64Array::from_iter_values(
+        values.into_iter().map(|v| v as i64),
+    ))
+}
+
+fn text(values: impl IntoIterator<Item = String>) -> ArrayRef {
+    Arc::new(StringArray::from_iter_values(values))
+}
+
+/// Sums by group: `n`, `Σy`, `Σy²`, and up to three more.
+type Sums = [f64; 6];
+
+fn add<K: Ord>(groups: &mut BTreeMap<K, Sums>, key: K, values: Sums) {
+    let sums = groups.entry(key).or_default();
+    sums.iter_mut().zip(values).for_each(|(s, v)| *s += v);
+}
+
+fn correlation(x: &[f64], y: &[f64]) -> f64 {
+    let n = x.len() as f64;
+    let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
+    let cross = |a: &[f64], ma: f64, b: &[f64], mb: f64| {
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| (a - ma) * (b - mb))
+            .sum::<f64>()
+    };
+    cross(x, mx, y, my) / (cross(x, mx, x, mx) * cross(y, my, y, my)).sqrt()
+}
+
+fn midranks(values: &[f64]) -> Vec<f64> {
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    values
+        .iter()
+        .map(|v| {
+            let below = sorted.partition_point(|s| s < v);
+            let until = sorted.partition_point(|s| s <= v);
+            (below + until + 1) as f64 / 2.0
+        })
+        .collect()
+}
+
+struct Engine<'a> {
+    data: &'a Data,
+    claim: &'a Claim,
+}
+
+impl Engine<'_> {
+    fn ts(&self, row: usize) -> i64 {
+        self.data.number("ts", row).unwrap() as i64
+    }
+
+    fn y(&self, row: usize) -> Option<f64> {
+        let measure = &self.claim.lineage.measure;
+        if measure == "*" {
+            Some(1.0)
+        } else {
+            self.data.number(measure, row)
+        }
+    }
+
+    fn window(&self) -> Option<(i64, i64)> {
+        self.claim.lineage.window.map(|(a, b)| (a.0, b.0))
+    }
+
+    /// The planner's text level of `name` for each of `rows`.
+    fn levels(&self, name: &str, rows: &[usize], bins: f64) -> Vec<String> {
+        if !self.data.ordered(name) {
+            return rows
+                .iter()
+                .map(|i| {
+                    self.data
+                        .text(name, *i)
+                        .map_or("!".to_owned(), |v| format!("={v}"))
+                })
+                .collect();
+        }
+        let values: Vec<f64> = rows
+            .iter()
+            .map(|i| self.data.number(name, *i).unwrap_or(f64::INFINITY))
+            .collect();
+        let mut sorted = values.clone();
+        sorted.sort_by(f64::total_cmp);
+        values
+            .iter()
+            .map(|v| {
+                if v.is_infinite() {
+                    return "!".to_owned();
+                }
+                let below = sorted.partition_point(|s| s < v) as f64;
+                let rank = below / (values.len() as f64 - 1.0).max(1.0);
+                format!("#{}", (rank * bins).min(bins - 1.0).floor() as i64 + 10)
+            })
+            .collect()
+    }
+
+    /// Rows of FB-2 and FB-5 with their exposure levels.
+    fn exposed(&self) -> Vec<(usize, String, String)> {
+        let features = &self.claim.lineage.features;
+        let window = self.window();
+        let mut rows: Vec<usize> = (0..self.data.rows())
+            .filter(|i| self.y(*i).is_some())
+            .collect();
+        if features.is_empty() {
+            let (a, b) = window.unwrap();
+            rows.retain(|i| (a - 56 * DAY..b).contains(&self.ts(*i)));
+            return rows
+                .into_iter()
+                .map(|i| {
+                    let inside = (a..b).contains(&self.ts(i));
+                    let level = if inside { "=inside" } else { "=outside" };
+                    (i, level.to_owned(), String::new())
+                })
+                .collect();
+        }
+        if let Some((a, b)) = window {
+            rows.retain(|i| (a..b).contains(&self.ts(*i)));
+        }
+        rows.retain(|i| {
+            features
+                .iter()
+                .take(2)
+                .all(|f| self.data.text(f, *i).is_some())
+        });
+        let first = self.levels(&features[0], &rows, 10.0);
+        let second = features
+            .get(1)
+            .map_or(vec![String::new(); rows.len()], |f| {
+                self.levels(f, &rows, 10.0)
+            });
+        rows.into_iter()
+            .zip(first.into_iter().zip(second))
+            .map(|(i, (a, b))| (i, a, b))
+            .collect()
+    }
+
+    fn series(&self, unit: &str, sql: &str) -> QueryResult {
+        let step = step(unit);
+        let rows: Vec<usize> = (0..self.data.rows())
+            .filter(|i| self.in_range(self.ts(*i), step))
+            .collect();
+        let features = &self.claim.lineage.features;
+        let level = |i: usize| {
+            // The planner leaves out exposures with more levels than the row limit allows.
+            let used = !sql.contains(&format!("'' AS x{}", i + 1));
+            features
+                .get(i)
+                .filter(|_| used)
+                .map_or(vec![String::new(); rows.len()], |f| {
+                    self.levels(f, &rows, 10.0)
+                })
+        };
+        let (first, second) = (level(0), level(1));
+        let mut groups: BTreeMap<(String, String, i64), Sums> = BTreeMap::new();
+        let mut keys: BTreeMap<(String, String, i64), std::collections::BTreeSet<String>> =
+            BTreeMap::new();
+        for (position, i) in rows.iter().enumerate() {
+            let bucket = self.ts(*i).div_euclid(step);
+            let key = (first[position].clone(), second[position].clone(), bucket);
+            let missing = features.iter().any(|f| self.data.text(f, *i).is_none());
+            let y = self.y(*i);
+            let value = y.unwrap_or(0.0);
+            let sums = [
+                f64::from(u8::from(y.is_some())),
+                value,
+                value * value,
+                1.0,
+                f64::from(u8::from(missing)),
+                0.0,
+            ];
+            add(&mut groups, key.clone(), sums);
+            keys.entry(key)
+                .or_default()
+                .insert(self.data.text("event_id", *i).unwrap());
+        }
+        let sums = |k: usize| whole(groups.values().map(move |s| s[k]));
+        result(vec![
+            ("x1", text(groups.keys().map(|k| k.0.clone()))),
+            ("x2", text(groups.keys().map(|k| k.1.clone()))),
+            ("bucket", whole(groups.keys().map(|k| k.2 as f64))),
+            ("n_rows", sums(3)),
+            ("n", sums(0)),
+            ("sum_y", real(groups.values().map(|s| s[1]))),
+            ("sum_y2", real(groups.values().map(|s| s[2]))),
+            ("n_keys", whole(keys.values().map(|k| k.len() as f64))),
+            ("x_null", sums(4)),
+        ])
+    }
+
+    fn in_range(&self, ts: i64, step: i64) -> bool {
+        let step = step.max(DAY);
+        self.window()
+            .is_none_or(|(a, b)| (a - 56 * DAY - step..b + step).contains(&ts))
+    }
+
+    fn grouped(&self, strata: &[&str]) -> QueryResult {
+        let rows = self.exposed();
+        let positions: Vec<usize> = rows.iter().map(|r| r.0).collect();
+        let levels: Vec<Vec<String>> = strata
+            .iter()
+            .map(|name| self.levels(name, &positions, 5.0))
+            .collect();
+        let mut groups: BTreeMap<(String, String, String), Sums> = BTreeMap::new();
+        for (position, (i, a, b)) in rows.into_iter().enumerate() {
+            let z: Vec<&str> = levels.iter().map(|l| l[position].as_str()).collect();
+            let y = self.y(i).unwrap();
+            add(
+                &mut groups,
+                (a, b, z.join("|")),
+                [1.0, y, y * y, 0.0, 0.0, 0.0],
+            );
+        }
+        result(vec![
+            ("x1", text(groups.keys().map(|k| k.0.clone()))),
+            ("x2", text(groups.keys().map(|k| k.1.clone()))),
+            ("z", text(groups.keys().map(|k| k.2.clone()))),
+            ("n", whole(groups.values().map(|s| s[0]))),
+            ("sum_y", real(groups.values().map(|s| s[1]))),
+            ("sum_y2", real(groups.values().map(|s| s[2]))),
+        ])
+    }
+
+    /// Sums per exposure level and entity.
+    fn by_entity(&self) -> BTreeMap<(String, String, String), Sums> {
+        let mut groups = BTreeMap::new();
+        for (i, a, b) in self.exposed() {
+            let y = self.y(i).unwrap();
+            let user = self.data.text("user_id", i).unwrap();
+            add(&mut groups, (a, b, user), [1.0, y, y * y, 0.0, 0.0, 0.0]);
+        }
+        groups
+    }
+
+    fn base(&self) -> QueryResult {
+        let mut groups: BTreeMap<(String, String), Sums> = BTreeMap::new();
+        for ((a, b, _), s) in self.by_entity() {
+            let rate = s[1] / s[0];
+            add(
+                &mut groups,
+                (a, b),
+                [s[0], s[1], s[2], 1.0, rate, rate * rate],
+            );
+        }
+        let sums = |k: usize| real(groups.values().map(move |s| s[k]));
+        result(vec![
+            ("x1", text(groups.keys().map(|k| k.0.clone()))),
+            ("x2", text(groups.keys().map(|k| k.1.clone()))),
+            ("n", whole(groups.values().map(|s| s[0]))),
+            ("sum_y", sums(1)),
+            ("sum_y2", sums(2)),
+            ("entities", whole(groups.values().map(|s| s[3]))),
+            ("sum_rate", sums(4)),
+            ("sum_rate2", sums(5)),
+        ])
+    }
+
+    fn entities(&self) -> QueryResult {
+        let entities = self.by_entity();
+        let mut means: BTreeMap<(String, String), Sums> = BTreeMap::new();
+        for ((a, b, _), s) in &entities {
+            add(&mut means, (a.clone(), b.clone()), *s);
+        }
+        let mut ranked: Vec<_> = entities
+            .into_iter()
+            .map(|((a, b, user), s)| {
+                let m = means[&(a.clone(), b.clone())];
+                ((s[1] - s[0] * m[1] / m[0]).abs(), user, a, b, s)
+            })
+            .collect();
+        ranked.sort_by(|p, q| {
+            let names = (&p.1, &p.2, &p.3).cmp(&(&q.1, &q.2, &q.3));
+            q.0.total_cmp(&p.0).then(names)
+        });
+        let top = (0.01 * ranked.len() as f64).ceil() as usize;
+        let mut groups: BTreeMap<(String, String, i64), Sums> = BTreeMap::new();
+        for (place, (_, _, a, b, s)) in ranked.into_iter().enumerate() {
+            let key = (a, b, i64::from(place < top));
+            add(&mut groups, key, [s[0], s[1], s[2], 1.0, 0.0, 0.0]);
+        }
+        result(vec![
+            ("x1", text(groups.keys().map(|k| k.0.clone()))),
+            ("x2", text(groups.keys().map(|k| k.1.clone()))),
+            ("is_top", whole(groups.keys().map(|k| k.2 as f64))),
+            ("entities", whole(groups.values().map(|s| s[3]))),
+            ("n", whole(groups.values().map(|s| s[0]))),
+            ("sum_y", real(groups.values().map(|s| s[1]))),
+            ("sum_y2", real(groups.values().map(|s| s[2]))),
+        ])
+    }
+
+    fn leakage(&self, check: &str, feature: &str) -> QueryResult {
+        let known: Vec<(usize, f64)> = (0..self.data.rows())
+            .filter_map(|i| Some((i, self.y(i)?)))
+            .collect();
+        let present: Vec<(usize, f64)> = known
+            .iter()
+            .copied()
+            .filter(|(i, _)| self.data.text(feature, *i).is_some())
+            .collect();
+        let sums = |rows: &[(usize, f64)]| {
+            let y: f64 = rows.iter().map(|r| r.1).sum();
+            let y2: f64 = rows.iter().map(|r| r.1 * r.1).sum();
+            (rows.len() as f64, y, y2)
+        };
+        match check {
+            "null" => {
+                let (n, y, y2) = sums(&known);
+                let (m, my, _) = sums(&present);
+                result(vec![
+                    ("n", whole([n])),
+                    ("sum_y", real([y])),
+                    ("sum_y2", real([y2])),
+                    ("n_null", real([n - m])),
+                    ("sum_y_null", real([y - my])),
+                ])
+            }
+            "time" | "window" => {
+                let suffixes: &[&str] = if check == "time" {
+                    &["_available_at", "_updated_at"]
+                } else {
+                    &["_window_end"]
+                };
+                let stamp = suffixes
+                    .iter()
+                    .map(|s| format!("{feature}{s}"))
+                    .find(|name| self.data.columns.iter().any(|(n, _)| n == name))
+                    .unwrap();
+                let late = present
+                    .iter()
+                    .filter(|(i, _)| self.data.number(&stamp, *i).unwrap() as i64 > self.ts(*i));
+                result(vec![
+                    ("n", whole([present.len() as f64])),
+                    ("late", whole([late.count() as f64])),
+                ])
+            }
+            "identity" => result(vec![
+                ("n", whole([present.len() as f64])),
+                ("n_distinct", whole([self.data.distinct(feature) as f64])),
+            ]),
+            "power" => {
+                let x: Vec<f64> = present
+                    .iter()
+                    .map(|(i, _)| self.data.number(feature, *i).unwrap())
+                    .collect();
+                let y: Vec<f64> = present.iter().map(|r| r.1).collect();
+                let (rx, ry) = (midranks(&x), midranks(&y));
+                let (n, sum_y, sum_y2) = sums(&present);
+                result(vec![
+                    ("n", whole([n])),
+                    ("sum_y", real([sum_y])),
+                    ("sum_y2", real([sum_y2])),
+                    (
+                        "rank_sum",
+                        real([rx.iter().zip(&y).map(|(r, y)| r * y).sum()]),
+                    ),
+                    ("rho", real([correlation(&rx, &ry)])),
+                    ("r", real([correlation(&x, &y)])),
+                ])
+            }
+            "levels" => {
+                let mut groups: BTreeMap<String, Sums> = BTreeMap::new();
+                for (i, y) in present {
+                    let level = self.data.text(feature, i).unwrap();
+                    add(&mut groups, level, [1.0, y, y * y, 0.0, 0.0, 0.0]);
+                }
+                result(vec![
+                    ("x", text(groups.keys().cloned())),
+                    ("n", whole(groups.values().map(|s| s[0]))),
+                    ("sum_y", real(groups.values().map(|s| s[1]))),
+                    ("sum_y2", real(groups.values().map(|s| s[2]))),
+                ])
+            }
+            other => panic!("no such check {other}"),
+        }
+    }
+
+    fn linear(&self) -> QueryResult {
+        let numeric: Vec<&String> = self
+            .claim
+            .lineage
+            .features
+            .iter()
+            .filter(|f| !matches!(self.data.column(f), Values::Text(_)))
+            .take(6)
+            .collect();
+        let rows: Vec<Vec<f64>> = (0..self.data.rows())
+            .filter_map(|i| {
+                let mut row = vec![self.y(i)?];
+                for feature in &numeric {
+                    row.push(self.data.number(feature, i)?);
+                }
+                Some(row)
+            })
+            .collect();
+        let column = |j: usize| rows.iter().map(|r| r[j]).collect::<Vec<f64>>();
+        let y = column(0);
+        let mut columns = vec![
+            ("n".to_owned(), whole([y.len() as f64])),
+            ("sum_y".to_owned(), real([y.iter().sum()])),
+            ("sum_y2".to_owned(), real([y.iter().map(|y| y * y).sum()])),
+        ];
+        for j in 1..=numeric.len() {
+            for i in 0..j {
+                let c = correlation(&column(i), &column(j));
+                columns.push((format!("c{i}_{j}"), real([c])));
+            }
+        }
+        result(
+            columns
+                .iter()
+                .map(|(n, c)| (n.as_str(), c.clone()))
+                .collect(),
+        )
+    }
+
+    fn overlap(&self) -> QueryResult {
+        let mut sides: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+        for i in 0..self.data.rows() {
+            let user = self.data.text("user_id", i).unwrap();
+            sides
+                .entry(user)
+                .or_default()
+                .extend(self.data.text("split", i));
+        }
+        let shared = sides.values().filter(|s| s.len() > 1).count();
+        result(vec![
+            ("n", whole([sides.len() as f64])),
+            ("shared", whole([shared as f64])),
+        ])
+    }
+
+    fn sibling(&self, unit: &str) -> QueryResult {
+        let step = step(unit);
+        let mut groups: BTreeMap<i64, Sums> = BTreeMap::new();
+        for ts in self.data.sibling.as_ref().unwrap() {
+            if self.in_range(*ts, step) {
+                add(
+                    &mut groups,
+                    ts.div_euclid(step),
+                    [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                );
+            }
+        }
+        result(vec![
+            ("bucket", whole(groups.keys().map(|k| *k as f64))),
+            ("n_rows", whole(groups.values().map(|s| s[0]))),
+        ])
+    }
+
+    fn manifest(&self, unit: &str) -> QueryResult {
+        let step = step(unit);
+        let mut groups: BTreeMap<i64, Sums> = BTreeMap::new();
+        for (day, expected, loaded) in self.data.manifest.as_ref().unwrap() {
+            if self.in_range(day * DAY, step) {
+                let key = (day * DAY).div_euclid(step);
+                add(
+                    &mut groups,
+                    key,
+                    [*expected as f64, *loaded as f64, 0.0, 0.0, 0.0, 0.0],
+                );
+            }
+        }
+        result(vec![
+            ("bucket", whole(groups.keys().map(|k| *k as f64))),
+            ("expected", real(groups.values().map(|s| s[0]))),
+            ("loaded", real(groups.values().map(|s| s[1]))),
+        ])
+    }
+
+    fn losses(&self) -> QueryResult {
+        let losses = self.data.losses.as_ref().unwrap();
+        result(vec![
+            ("block", text(losses.iter().map(|l| l.0.clone()))),
+            ("model_loss", real(losses.iter().map(|l| l.1))),
+            ("baseline_loss", real(losses.iter().map(|l| l.2))),
+        ])
+    }
+}
+
+fn step(unit: &str) -> i64 {
+    match unit {
+        "hour" => 3_600_000,
+        "day" => DAY,
+        "week" => 7 * DAY,
+        other => panic!("no such unit {other}"),
+    }
+}
+
+/// Answers every query of a plan by its key.
+pub fn evidence(plan: &EvidencePlan, claim: &Claim, data: &Data) -> EvidenceSet {
+    let engine = Engine { data, claim };
+    plan.queries
+        .iter()
+        .map(|query| {
+            let key = query.key.as_str();
+            let (head, name) = key.split_once(':').unwrap_or((key, ""));
+            let parts: Vec<&str> = head.split('.').collect();
+            let own = |name: &str| name.trim_start_matches("events.").to_owned();
+            let result = match parts.as_slice() {
+                ["fb1", "series", unit] => engine.series(unit, &query.sql.to_string()),
+                ["fb1", "sibling", unit] => engine.sibling(unit),
+                ["fb1", "manifest", unit] => engine.manifest(unit),
+                ["fb2", "base"] => engine.base(),
+                ["fb2", "z", _] => engine.grouped(&[&own(name)]),
+                ["fb2", "pair", _, _] => {
+                    let (a, b) = name.split_once(',').unwrap();
+                    engine.grouped(&[&own(a), &own(b)])
+                }
+                ["fb3", "linear", _] => engine.linear(),
+                ["fb3", "overlap"] => engine.overlap(),
+                ["fb3", check, _] => engine.leakage(check, name),
+                ["fb4", "losses"] => engine.losses(),
+                ["fb5", "entities"] => engine.entities(),
+                other => panic!("no such query {other:?}"),
+            };
+            (query.key.clone(), result)
+        })
+        .collect()
+}
