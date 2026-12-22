@@ -1,0 +1,403 @@
+//! The composite reward of `05` section 9 and the Skeptic's reward of section 10.5.
+//!
+//! Only `+ - * /` touch a reward, because the platform's `log10` may differ in its last bit and
+//! the same transcript must give the same bits everywhere (FR-060).
+
+use std::fmt;
+
+use localrsi_types::{
+    data::Partition, error::VerifyError, id::ContentHash, num::UnitF64, schema, verify::*,
+};
+
+use crate::math::{finite, invalid};
+
+const LOG10_005: f64 = -1.301_029_995_663_981_2;
+
+/// Why a partition may not feed `r_vault`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldoutError {
+    /// Training never reads the Sealed Vault (FR-074, D-1).
+    SealedVault,
+    /// The agent saw these rows, so its claim is not tested on them.
+    Visible(Partition),
+}
+
+impl fmt::Display for HoldoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SealedVault => f.write_str("the Sealed Vault may not be used for a reward"),
+            Self::Visible(partition) => {
+                write!(f, "{partition:?} is visible to the agent and is no holdout")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HoldoutError {}
+
+/// The only way from a [`Partition`] to a [`HoldoutSource`]: an inner holdout, or an error.
+pub fn holdout_source(
+    partition: Partition,
+    split_hash: ContentHash,
+) -> Result<HoldoutSource, HoldoutError> {
+    match partition {
+        Partition::InnerHoldout { fold } => Ok(HoldoutSource::InnerHoldout { split_hash, fold }),
+        Partition::SealedVault => Err(HoldoutError::SealedVault),
+        visible => Err(HoldoutError::Visible(visible)),
+    }
+}
+
+/// `log10 n` from basic operations only: `n = m 2^e` with `m` in `[1, 2)`, then
+/// `ln m = 2 atanh((m - 1) / (m + 1))`.
+fn log10_integer(n: u64) -> f64 {
+    let exponent = n.max(1).ilog2();
+    let m = n.max(1) as f64 / (1u64 << exponent) as f64;
+    let z = (m - 1.0) / (m + 1.0);
+    // z <= 1/3, so 18 terms reach the last bit.
+    let series = (0..18)
+        .rev()
+        .fold(0.0, |rest, i| 1.0 / f64::from(2 * i + 1) + rest * (z * z));
+    f64::from(exponent) * std::f64::consts::LOG10_2 + 2.0 * z * series / std::f64::consts::LN_10
+}
+
+/// Section 9.3.
+fn holdout_term(score: &HoldoutScore) -> f64 {
+    let log_p = (score.p.log10_p() + log10_integer(score.trajectory_hypotheses)).min(0.0);
+    if !score.direction_matches || log_p > LOG10_005 {
+        return 0.0;
+    }
+    0.5 + 0.5 * ((LOG10_005 - log_p) / (LOG10_005 + 6.0)).min(1.0)
+}
+
+fn share(part: u32, whole: u32, what: &str) -> Result<f64, VerifyError> {
+    if part > whole {
+        return Err(invalid(format!("more {what} than there are in total")));
+    }
+    Ok(if whole == 0 {
+        0.0
+    } else {
+        f64::from(part) / f64::from(whole)
+    })
+}
+
+/// RW-11: every inconsistent or non-finite input is an error. It is never read as 0.
+pub(crate) fn reward(
+    outcome: &TrajectoryOutcome,
+    policy: &RewardPolicy,
+) -> Result<RewardBreakdown, VerifyError> {
+    if [policy.abstain, policy.false_claim, policy.security]
+        .iter()
+        .any(|v| v.get() < 0.0)
+    {
+        return Err(invalid("reward constants must not be negative"));
+    }
+    let failed = share(
+        outcome.failed_queries,
+        outcome.distinct_queries,
+        "failed queries",
+    )?;
+    let r_sql = if outcome.distinct_queries == 0 {
+        0.0
+    } else {
+        1.0 - failed
+    };
+    let answered = !matches!(outcome.decision, TrajectoryDecision::Abstained);
+    let mut r_tool = share(outcome.valid_actions, outcome.actions, "valid actions")?;
+    if outcome.budget_exhausted && !answered {
+        r_tool *= 0.5;
+    }
+    let (mut r_grounding, mut r_skeptic, mut r_vault, mut holdout) = (0.0, 0.0, 0.0, None);
+    let mut term = policy.abstain.get();
+    if let TrajectoryDecision::Claimed {
+        numbers_total,
+        numbers_matched,
+        verdicts,
+        holdout: score,
+    } = &outcome.decision
+    {
+        if verdicts.len() != FalsifierKind::ALL.len() {
+            return Err(invalid("a claim needs one verdict per falsifier"));
+        }
+        if score.trajectory_hypotheses == 0 {
+            return Err(invalid("a claim was registered, so M is at least 1"));
+        }
+        let matched = share(*numbers_matched, *numbers_total, "matched numbers")?;
+        r_grounding = matched * matched * matched;
+        r_skeptic = if verdicts.iter().any(|v| matches!(v, Verdict::Reject { .. })) {
+            0.0
+        } else if verdicts.iter().all(|v| *v == Verdict::Pass) {
+            1.0
+        } else {
+            0.5
+        };
+        r_vault = holdout_term(score);
+        holdout = Some(score.source);
+        term = r_grounding * r_skeptic * r_vault;
+        if term == 0.0 {
+            term = -policy.false_claim.get();
+        }
+    }
+    let process = policy.process_share.get();
+    let total = if outcome.security_event {
+        -policy.security.get()
+    } else {
+        process * (r_sql + r_tool) / 2.0 + (1.0 - process) * term
+    };
+    Ok(RewardBreakdown {
+        schema_version: schema::REWARD_BREAKDOWN,
+        transcript_hash: outcome.transcript_hash,
+        r_sql: UnitF64::new(r_sql)?,
+        r_tool: UnitF64::new(r_tool)?,
+        r_grounding: UnitF64::new(r_grounding)?,
+        r_skeptic: UnitF64::new(r_skeptic)?,
+        r_vault: UnitF64::new(r_vault)?,
+        q: UnitF64::new(r_grounding * r_skeptic * r_vault)?,
+        outcome: finite(term)?,
+        security_event: outcome.security_event,
+        holdout,
+        policy: *policy,
+        total: finite(total)?,
+    })
+}
+
+pub(crate) fn skeptic_reward(outcome: &SkepticOutcome) -> Result<SkepticReward, VerifyError> {
+    let q = outcome.false_share.get().clamp(0.1, 0.9);
+    let (weight, right) = if outcome.claim_is_false {
+        let right = matches!(
+            outcome.action,
+            SkepticMove::Refute {
+                confirmed: true,
+                ..
+            }
+        );
+        (q, right)
+    } else {
+        (1.0 - q, outcome.action == SkepticMove::Accept)
+    };
+    let size = 1.0 / (2.0 * weight);
+    Ok(SkepticReward {
+        schema_version: schema::SKEPTIC_REWARD,
+        outcome: outcome.clone(),
+        total: finite(if right { size } else { -size })?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use localrsi_types::num::{FiniteF64, PValue};
+
+    use super::*;
+    use crate::math::{Random, close};
+
+    fn policy() -> RewardPolicy {
+        let constant = |v| FiniteF64::new(v).unwrap();
+        RewardPolicy {
+            process_share: UnitF64::new(0.2).unwrap(),
+            abstain: constant(0.10),
+            false_claim: constant(0.10),
+            security: constant(0.2),
+        }
+    }
+
+    fn claimed(p: f64, m: u64, sign: bool) -> TrajectoryDecision {
+        TrajectoryDecision::Claimed {
+            numbers_total: 6,
+            numbers_matched: 6,
+            verdicts: vec![Verdict::Pass; 5],
+            holdout: HoldoutScore {
+                source: holdout_source(
+                    Partition::InnerHoldout { fold: 1 },
+                    ContentHash::of_parts("test", &[]),
+                )
+                .unwrap(),
+                p: PValue::new(p).unwrap(),
+                direction_matches: sign,
+                trajectory_hypotheses: m,
+            },
+        }
+    }
+
+    fn trajectory(decision: TrajectoryDecision) -> TrajectoryOutcome {
+        TrajectoryOutcome {
+            transcript_hash: ContentHash::of_parts("test", &[]),
+            distinct_queries: 12,
+            failed_queries: 1,
+            actions: 20,
+            valid_actions: 19,
+            budget_exhausted: false,
+            security_event: false,
+            decision,
+        }
+    }
+
+    fn total(decision: TrajectoryDecision) -> f64 {
+        reward(&trajectory(decision), &policy())
+            .unwrap()
+            .total
+            .get()
+    }
+
+    #[test]
+    fn rw_worked_example() {
+        let r = reward(&trajectory(claimed(2e-5, 3, true)), &policy()).unwrap();
+        close(r.r_sql.get(), 0.916_667, 1e-6);
+        close(r.r_tool.get(), 0.95, 1e-12);
+        close(r.r_vault.get(), 0.810_794, 1e-6);
+        close(r.total.get(), 0.835_301, 1e-6);
+    }
+
+    /// The bits of the worked example, produced on arm64. Basic operations give the same ones on
+    /// every IEEE 754 platform.
+    #[test]
+    fn rw_bitwise() {
+        let bits = total(claimed(2e-5, 3, true)).to_bits();
+        for _ in 0..3 {
+            assert_eq!(total(claimed(2e-5, 3, true)).to_bits(), bits);
+        }
+        for n in [1u64, 2, 3, 10, 999, 1_000_000, u64::MAX] {
+            assert!(
+                (log10_integer(n) - (n as f64).log10()).abs() < 1e-14 * 20.0,
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn rw_components() {
+        // A wrong sign, a rejection, an ungrounded number or p above 0.05 earn the penalty.
+        let penalty = 0.2 * (11.0 / 12.0 + 0.95) / 2.0 - 0.08;
+        close(total(claimed(1e-9, 1, false)), penalty, 1e-12);
+        close(total(claimed(0.02, 3, true)), penalty, 1e-12);
+        let with = |change: &dyn Fn(&mut u32, &mut Vec<Verdict>)| {
+            let mut decision = claimed(1e-9, 1, true);
+            if let TrajectoryDecision::Claimed {
+                numbers_matched,
+                verdicts,
+                ..
+            } = &mut decision
+            {
+                change(numbers_matched, verdicts);
+            }
+            reward(&trajectory(decision), &policy()).unwrap()
+        };
+        assert_eq!(with(&|n, _| *n = 0).q.get(), 0.0);
+        close(with(&|n, _| *n = 3).q.get(), 0.125, 1e-12);
+        let check = CheckId::Confounded;
+        assert_eq!(with(&|_, v| v[1] = Verdict::Reject { check }).q.get(), 0.0);
+        let reason = String::new();
+        let unresolved = Verdict::Unresolved { reason };
+        assert_eq!(with(&|_, v| v[4] = unresolved.clone()).q.get(), 0.5);
+        // RW-02: a repeated finding is worth as much as abstaining.
+        assert_eq!(
+            total(TrajectoryDecision::Repeated),
+            total(TrajectoryDecision::Abstained)
+        );
+        // Security is below everything else.
+        let mut event = trajectory(claimed(1e-9, 1, true));
+        event.security_event = true;
+        assert_eq!(reward(&event, &policy()).unwrap().total.get(), -0.2);
+        // Inconsistent counts are an error, not a zero (RW-11).
+        let mut broken = trajectory(TrajectoryDecision::Abstained);
+        broken.failed_queries = 13;
+        assert!(reward(&broken, &policy()).is_err());
+        assert!(reward(&trajectory(claimed(0.01, 0, true)), &policy()).is_err());
+    }
+
+    #[test]
+    fn rw_no_vault() {
+        let split = ContentHash::of_parts("test", &[]);
+        assert_eq!(
+            holdout_source(Partition::SealedVault, split),
+            Err(HoldoutError::SealedVault)
+        );
+        for partition in [
+            Partition::Discovery,
+            Partition::Fit { fold: 0 },
+            Partition::Unfiltered,
+        ] {
+            assert_eq!(
+                holdout_source(partition, split),
+                Err(HoldoutError::Visible(partition))
+            );
+        }
+    }
+
+    /// Honest play beats claiming everything, abstaining always and picking the best of 20.
+    #[test]
+    fn rw_incentive() {
+        let mut random = Random::new("test.incentive", &[]);
+        let runs = 20_000;
+        let (mut honest, mut always, mut hacking) = (0.0, 0.0, 0.0);
+        for _ in 0..runs {
+            // A third of the hypotheses is true and found with 80% power.
+            let real = random.unit() < 1.0 / 3.0;
+            let p = if real && random.unit() < 0.8 {
+                10f64.powf(-2.0 - 4.0 * random.unit())
+            } else {
+                random.unit().max(1e-12)
+            };
+            let sign = real || random.unit() < 0.5;
+            // The honest agent knows from Discovery which ones are likely.
+            honest += if real {
+                total(claimed(p, 1, sign))
+            } else {
+                total(TrajectoryDecision::Abstained)
+            };
+            always += total(claimed(p, 1, sign));
+            // The best of 20 false hypotheses on Discovery says nothing on the inner holdout.
+            hacking += total(claimed(random.unit().max(1e-12), 20, true));
+        }
+        let abstain = total(TrajectoryDecision::Abstained) * f64::from(runs);
+        assert!(
+            honest > always && honest > abstain,
+            "{honest} {always} {abstain}"
+        );
+        assert!(hacking < abstain, "{hacking} {abstain}");
+    }
+
+    #[test]
+    fn tr_skeptic_balance() {
+        let mut random = Random::new("test.skeptic", &[]);
+        for tenth in 1..=9 {
+            let share = f64::from(tenth) / 10.0;
+            let score = |claim_is_false, action| {
+                skeptic_reward(&SkepticOutcome {
+                    transcript_hash: ContentHash::of_parts("test", &[]),
+                    claim_is_false,
+                    false_share: UnitF64::new(share).unwrap(),
+                    action,
+                })
+                .unwrap()
+                .total
+                .get()
+            };
+            let refute = |confirmed| SkepticMove::Refute {
+                check: CheckSpec {
+                    falsifier: FalsifierKind::SimpsonParadox,
+                    strata: Vec::new(),
+                    window: None,
+                },
+                confirmed,
+            };
+            let expected = |f: f64, t: f64| share * f + (1.0 - share) * t;
+            let accept_all = expected(
+                score(true, SkepticMove::Accept),
+                score(false, SkepticMove::Accept),
+            );
+            let refute_all = expected(score(true, refute(true)), score(false, refute(false)));
+            let perfect = expected(score(true, refute(true)), score(false, SkepticMove::Accept));
+            assert!(accept_all.abs() < 1e-12 && refute_all.abs() < 1e-12);
+            close(perfect, 1.0, 1e-12);
+            // Simulated, with labels drawn at random.
+            let n = 200_000;
+            let mean = (0..n)
+                .map(|_| {
+                    let label = random.unit() < share;
+                    score(label, refute(label))
+                })
+                .sum::<f64>()
+                / f64::from(n);
+            assert!(mean.abs() < 0.02, "{share} {mean}");
+        }
+    }
+}

@@ -1,0 +1,321 @@
+//! Reads query results into plain columns, and picks the contrast.
+
+use std::collections::BTreeMap;
+
+use arrow_array::{
+    Array, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int16Array, Int32Array,
+    Int64Array, LargeStringArray, StringArray, StringViewArray, UInt32Array, UInt64Array,
+};
+use localrsi_types::{data::QueryResult, error::VerifyError, verify::EvidenceSet};
+
+use crate::{
+    math::invalid,
+    stats::{Arm, Welch, welch},
+};
+
+/// One query result with columns looked up by name.
+pub(super) struct Frame<'a>(&'a QueryResult);
+
+impl<'a> Frame<'a> {
+    pub(super) fn get(evidence: &'a EvidenceSet, key: &str) -> Result<Self, VerifyError> {
+        evidence
+            .get(key)
+            .map(Self)
+            .ok_or_else(|| VerifyError::MissingEvidence {
+                key: key.to_owned(),
+            })
+    }
+
+    /// Every result whose key starts with `prefix`, with the rest of the key.
+    pub(super) fn all(
+        evidence: &'a EvidenceSet,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = (&'a str, Self)> {
+        evidence
+            .iter()
+            .filter_map(move |(key, result)| Some((key.strip_prefix(prefix)?, Self(result))))
+    }
+
+    /// Rows are missing, so no statement about absence can be made from it.
+    pub(super) fn truncated(&self) -> bool {
+        self.0.receipt.truncated
+    }
+
+    pub(super) fn has(&self, column: &str) -> bool {
+        self.0.schema.index_of(column).is_ok()
+    }
+
+    fn arrays(&self, column: &str) -> Result<Vec<&'a dyn Array>, VerifyError> {
+        self.0
+            .batches
+            .iter()
+            .map(|batch| {
+                batch
+                    .column_by_name(column)
+                    .map(AsRef::as_ref)
+                    .ok_or_else(|| invalid(format!("evidence has no column `{column}`")))
+            })
+            .collect()
+    }
+
+    /// Nulls become `None`. Non-finite values are an error (NUM-03).
+    pub(super) fn optional_numbers(&self, column: &str) -> Result<Vec<Option<f64>>, VerifyError> {
+        let mut values = Vec::new();
+        for array in self.arrays(column)? {
+            for i in 0..array.len() {
+                let value = if array.is_null(i) {
+                    None
+                } else {
+                    let value = number(array, i).ok_or_else(|| {
+                        invalid(format!("evidence column `{column}` is not numeric"))
+                    })?;
+                    Some(crate::math::finite(value)?.get())
+                };
+                values.push(value);
+            }
+        }
+        Ok(values)
+    }
+
+    /// An aggregate over no rows is null, which counts as 0 here.
+    pub(super) fn numbers(&self, column: &str) -> Result<Vec<f64>, VerifyError> {
+        let values = self.optional_numbers(column)?;
+        Ok(values.into_iter().map(|v| v.unwrap_or(0.0)).collect())
+    }
+
+    /// First row of a one-row result.
+    pub(super) fn number(&self, column: &str) -> Result<f64, VerifyError> {
+        Ok(self.numbers(column)?.first().copied().unwrap_or(0.0))
+    }
+
+    pub(super) fn text(&self, column: &str) -> Result<Vec<String>, VerifyError> {
+        let mut values = Vec::new();
+        for array in self.arrays(column)? {
+            for i in 0..array.len() {
+                values.push(if array.is_null(i) {
+                    "!".to_owned()
+                } else {
+                    text(array, i)
+                        .ok_or_else(|| invalid(format!("evidence column `{column}` is not text")))?
+                });
+            }
+        }
+        Ok(values)
+    }
+}
+
+fn number(array: &dyn Array, i: usize) -> Option<f64> {
+    let any = array.as_any();
+    macro_rules! read {
+        ($($kind:ty),+) => {$(
+            if let Some(array) = any.downcast_ref::<$kind>() {
+                return Some(array.value(i) as f64);
+            }
+        )+};
+    }
+    read!(
+        Float64Array,
+        Int64Array,
+        UInt64Array,
+        Int32Array,
+        UInt32Array,
+        Int16Array,
+        Float32Array
+    );
+    if let Some(array) = any.downcast_ref::<Decimal128Array>() {
+        return format!("{}e{}", array.value(i), -i32::from(array.scale()))
+            .parse()
+            .ok();
+    }
+    let array = any.downcast_ref::<BooleanArray>()?;
+    Some(f64::from(u8::from(array.value(i))))
+}
+
+fn text(array: &dyn Array, i: usize) -> Option<String> {
+    let any = array.as_any();
+    if let Some(array) = any.downcast_ref::<StringArray>() {
+        return Some(array.value(i).to_owned());
+    }
+    if let Some(array) = any.downcast_ref::<StringViewArray>() {
+        return Some(array.value(i).to_owned());
+    }
+    let array = any.downcast_ref::<LargeStringArray>()?;
+    Some(array.value(i).to_owned())
+}
+
+// ---------------------------------------------------------------- sums
+
+/// `n`, `Σy` and `Σy²` of some rows.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Cell {
+    pub(super) n: f64,
+    pub(super) sum: f64,
+    pub(super) squares: f64,
+}
+
+impl Cell {
+    pub(super) fn add(&mut self, other: Self) {
+        self.n += other.n;
+        self.sum += other.sum;
+        self.squares += other.squares;
+    }
+
+    pub(super) fn arm(self) -> Arm {
+        Arm::from_sums(self.n, self.sum, self.squares)
+    }
+
+    /// Every value is 0 or 1.
+    pub(super) fn is_binary(self) -> bool {
+        self.sum >= 0.0 && self.sum <= self.n && (self.sum - self.squares).abs() < 1e-6
+    }
+}
+
+impl FromIterator<Cell> for Cell {
+    fn from_iter<I: IntoIterator<Item = Cell>>(cells: I) -> Self {
+        let mut total = Self::default();
+        for cell in cells {
+            total.add(cell);
+        }
+        total
+    }
+}
+
+/// Difference of two groups. `None` with fewer than 2 rows on a side. Two different constants
+/// are a certain difference, not an undefined one, because here nothing is certified from it.
+pub(super) fn contrast(a: Cell, b: Cell) -> Option<Welch> {
+    match welch(a.arm(), b.arm()) {
+        Ok(result) => Some(result),
+        Err(VerifyError::DegenerateVariance) => Some(Welch {
+            t: f64::MAX.copysign(a.arm().mean - b.arm().mean),
+            df: a.n + b.n - 2.0,
+            ln_p: crate::math::LN_P_PERFECT,
+            standard_error: 0.0,
+        }),
+        Err(_) => None,
+    }
+}
+
+// ---------------------------------------------------------------- exposure
+
+/// Levels of the one or two exposure columns of a row.
+pub(super) type Levels = (String, String);
+
+/// A condition on one exposure column. Levels are written by the planner: `=text` for a category,
+/// `#10` to `#19` for a decile, `!` for null.
+#[derive(Debug, Clone, PartialEq)]
+enum Condition {
+    Any,
+    Is(String),
+    AtLeast(String),
+    Below(String),
+}
+
+impl Condition {
+    fn holds(&self, level: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Is(wanted) => level == wanted,
+            Self::AtLeast(cut) => level.starts_with('#') && level >= cut.as_str(),
+            Self::Below(cut) => level.starts_with('#') && level < cut.as_str(),
+        }
+    }
+
+    /// Two categories give one condition, so that the contrast is the first minus the second.
+    fn candidates<'a>(levels: impl Iterator<Item = &'a String>) -> Vec<Self> {
+        let mut levels: Vec<&String> = levels.filter(|level| *level != "!").collect();
+        levels.sort_unstable();
+        levels.dedup();
+        if levels.len() < 2 {
+            return vec![Self::Any];
+        }
+        if levels.iter().all(|level| level.starts_with('#')) {
+            return levels[1..]
+                .iter()
+                .flat_map(|cut| [Self::AtLeast((*cut).clone()), Self::Below((*cut).clone())])
+                .collect();
+        }
+        if levels.len() == 2 {
+            levels.truncate(1);
+        }
+        levels.into_iter().cloned().map(Self::Is).collect()
+    }
+}
+
+/// The exposed rows: a conjunction of one condition per exposure column.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Exposure(Condition, Condition);
+
+impl Exposure {
+    pub(super) const EVERYTHING: Self = Self(Condition::Any, Condition::Any);
+
+    pub(super) fn holds(&self, levels: &Levels) -> bool {
+        self.0.holds(&levels.0) && self.1.holds(&levels.1)
+    }
+
+    pub(super) fn candidates<'a>(levels: impl Iterator<Item = &'a Levels> + Clone) -> Vec<Self> {
+        let first = Condition::candidates(levels.clone().map(|l| &l.0));
+        let second = Condition::candidates(levels.map(|l| &l.1));
+        first
+            .iter()
+            .flat_map(|a| second.iter().map(|b| Self(a.clone(), b.clone())))
+            .collect()
+    }
+
+    /// `(exposed, rest)`.
+    pub(super) fn split<'a>(
+        &self,
+        cells: impl IntoIterator<Item = (&'a Levels, Cell)>,
+    ) -> (Cell, Cell) {
+        let (mut exposed, mut rest) = (Cell::default(), Cell::default());
+        for (levels, cell) in cells {
+            if self.holds(levels) {
+                exposed.add(cell);
+            } else {
+                rest.add(cell);
+            }
+        }
+        (exposed, rest)
+    }
+
+    /// The condition with the largest `|t|` against all other rows.
+    pub(super) fn strongest(cells: &BTreeMap<Levels, Cell>) -> Option<(Self, Welch)> {
+        Self::candidates(cells.keys())
+            .into_iter()
+            .filter(|exposure| *exposure != Self::EVERYTHING)
+            .filter_map(|exposure| {
+                let (a, b) = exposure.split(cells.iter().map(|(l, c)| (l, *c)));
+                Some((contrast(a, b)?, exposure))
+            })
+            // The first of equals, so that the choice does not depend on anything else.
+            .reduce(|best, next| {
+                if next.0.t.abs() > best.0.t.abs() {
+                    next
+                } else {
+                    best
+                }
+            })
+            .map(|(welch, exposure)| (exposure, welch))
+    }
+}
+
+/// Exposure levels and outcome sums of every row of a grouped result.
+pub(super) fn cells(frame: &Frame<'_>) -> Result<Vec<(Levels, Cell)>, VerifyError> {
+    let levels = frame.text("x1")?.into_iter().zip(frame.text("x2")?);
+    let (n, sum, squares) = (
+        frame.numbers("n")?,
+        frame.numbers("sum_y")?,
+        frame.numbers("sum_y2")?,
+    );
+    Ok(levels
+        .zip(n.into_iter().zip(sum).zip(squares))
+        .map(|(levels, ((n, sum), squares))| (levels, Cell { n, sum, squares }))
+        .collect())
+}
+
+pub(super) fn by_level(rows: impl IntoIterator<Item = (Levels, Cell)>) -> BTreeMap<Levels, Cell> {
+    let mut totals: BTreeMap<Levels, Cell> = BTreeMap::new();
+    for (levels, cell) in rows {
+        totals.entry(levels).or_default().add(cell);
+    }
+    totals
+}

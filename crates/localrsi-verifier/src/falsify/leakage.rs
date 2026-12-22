@@ -1,0 +1,278 @@
+//! FB-3: features that already contain the outcome.
+
+use std::cmp::Ordering;
+
+use localrsi_types::{error::VerifyError, verify::*};
+
+use super::{
+    Finding,
+    evidence::{Cell, Frame},
+    is_volume,
+};
+use crate::math::{Z95, invalid, sum};
+
+const AUC_LIMIT: f64 = 0.98;
+const NULL_AUC_LIMIT: f64 = 0.90;
+const EXACT_FIT: f64 = 0.999;
+
+pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, VerifyError> {
+    let features = &claim.lineage.features;
+    if features.is_empty() || is_volume(claim) {
+        return Ok(Finding::not_applicable(
+            "The claim uses no feature that could contain the outcome.",
+        ));
+    }
+    if features.contains(&claim.lineage.measure) {
+        return Ok(Finding::reject(
+            CheckId::Tautology,
+            "The outcome is one of its own predictors.",
+        ));
+    }
+    for i in 0..features.len() {
+        let prefix = format!("fb3.null.{i:02}:");
+        if !evidence.keys().any(|key| key.starts_with(&prefix)) {
+            return Err(VerifyError::MissingEvidence { key: prefix });
+        }
+    }
+    let mut passed =
+        Finding::pass("No feature is late, identifying or an exact image of the outcome.");
+    for (check, id, explanation) in [
+        (
+            "time",
+            CheckId::AvailabilityTime,
+            "A feature became known only after the moment it is used for.",
+        ),
+        (
+            "window",
+            CheckId::WindowOverlap,
+            "The window a feature is aggregated over reaches past the moment it is used for.",
+        ),
+    ] {
+        let prefix = format!("fb3.{check}.");
+        for (name, frame) in Frame::all(evidence, &prefix) {
+            let (n, late) = (frame.number("n")?, frame.number("late")?);
+            if late > 0.0 {
+                return Ok(
+                    Finding::reject(id, explanation).with(format!("late_share[{name}]"), late / n)
+                );
+            }
+        }
+    }
+    if let Ok(frame) = Frame::get(evidence, "fb3.overlap") {
+        let shared = frame.number("shared")?;
+        if shared > 0.0 {
+            return Ok(Finding::reject(
+                CheckId::EntityOverlap,
+                "The same entity is in the training rows and in the evaluation rows.",
+            )
+            .with("shared_entities", shared));
+        }
+    }
+    for (name, frame) in Frame::all(evidence, "fb3.identity.") {
+        let (n, distinct) = (frame.number("n")?, frame.number("n_distinct")?);
+        if n >= 20.0 && distinct > 0.95 * n {
+            return Ok(Finding::reject(
+                CheckId::Identity,
+                "A feature identifies single rows, so it can only memorize.",
+            )
+            .with(format!("distinct_ratio[{name}]"), distinct / n));
+        }
+    }
+    if let Some(finding) = linear(evidence)? {
+        return Ok(finding);
+    }
+    for (name, frame) in Frame::all(evidence, "fb3.power.") {
+        let power = ranked_power(&frame)?;
+        if power >= AUC_LIMIT {
+            return Ok(too_good(name, power));
+        }
+        passed = passed.with(format!("power[{name}]"), power);
+    }
+    for (name, frame) in Frame::all(evidence, "fb3.levels.") {
+        if frame.truncated() {
+            return Ok(Finding::unresolved(
+                "A feature has too many levels to measure what it reveals.",
+            ));
+        }
+        let levels = levels(&frame)?;
+        let power = level_power(&levels);
+        if let Some(entropy) = entropy_left(&levels)
+            && entropy < 0.02
+        {
+            return Ok(Finding::reject(
+                CheckId::Determinism,
+                "A feature determines the outcome almost completely.",
+            )
+            .with(format!("entropy_ratio[{name}]"), entropy));
+        }
+        if power >= AUC_LIMIT {
+            return Ok(too_good(name, power));
+        }
+        passed = passed.with(format!("power[{name}]"), power);
+    }
+    for (name, frame) in Frame::all(evidence, "fb3.null.") {
+        let all = Cell {
+            n: frame.number("n")?,
+            sum: frame.number("sum_y")?,
+            squares: frame.number("sum_y2")?,
+        };
+        let (missing, positive) = (frame.number("n_null")?, frame.number("sum_y_null")?);
+        if !all.is_binary() || missing == 0.0 || missing == all.n {
+            continue;
+        }
+        // One threshold: AUC = (sensitivity + specificity) / 2, whichever way it points.
+        let (pos, neg) = (all.sum, all.n - all.sum);
+        if pos == 0.0 || neg == 0.0 {
+            continue;
+        }
+        let auc = 0.5 + (positive / pos - (missing - positive) / neg) / 2.0;
+        let auc = auc.max(1.0 - auc);
+        if auc >= NULL_AUC_LIMIT {
+            return Ok(Finding::reject(
+                CheckId::Missingness,
+                "Whether a feature is missing already tells the outcome.",
+            )
+            .with(format!("null_auc[{name}]"), auc));
+        }
+    }
+    Ok(passed)
+}
+
+fn too_good(name: &str, power: f64) -> Finding {
+    Finding::reject(
+        CheckId::SingleFeaturePower,
+        "One feature alone predicts the outcome almost perfectly.",
+    )
+    .with(format!("power[{name}]"), power)
+}
+
+/// AUC of a numeric feature for a binary outcome, `|ρ|` for any other. Either direction counts.
+fn ranked_power(frame: &Frame<'_>) -> Result<f64, VerifyError> {
+    let all = Cell {
+        n: frame.number("n")?,
+        sum: frame.number("sum_y")?,
+        squares: frame.number("sum_y2")?,
+    };
+    if !all.is_binary() {
+        return Ok(frame.number("rho")?.abs());
+    }
+    let (pos, neg) = (all.sum, all.n - all.sum);
+    if pos < 5.0 || neg < 5.0 {
+        return Ok(0.0);
+    }
+    let auc = (frame.number("rank_sum")? - pos * (pos + 1.0) / 2.0) / (pos * neg);
+    Ok(auc.max(1.0 - auc))
+}
+
+fn levels(frame: &Frame<'_>) -> Result<Vec<Cell>, VerifyError> {
+    Ok(frame
+        .numbers("n")?
+        .into_iter()
+        .zip(frame.numbers("sum_y")?)
+        .zip(frame.numbers("sum_y2")?)
+        .map(|((n, sum), squares)| Cell { n, sum, squares })
+        .filter(|cell| cell.n > 0.0)
+        .collect())
+}
+
+/// AUC of the best ordering of the levels, or the correlation ratio for a numeric outcome.
+/// Meaningful only with at least 20 rows per level, because the order is fitted on the same rows.
+fn level_power(levels: &[Cell]) -> f64 {
+    let all: Cell = levels.iter().copied().collect();
+    if levels.len() < 2 || all.n < 20.0 * levels.len() as f64 {
+        return 0.0;
+    }
+    if !all.is_binary() {
+        let mean = all.sum / all.n;
+        let total = all.squares - all.sum * mean;
+        let between = sum(levels.iter().map(|c| c.n * (c.sum / c.n - mean).powi(2)));
+        return if total > 0.0 {
+            (between / total).clamp(0.0, 1.0).sqrt()
+        } else {
+            0.0
+        };
+    }
+    let (pos, neg) = (all.sum, all.n - all.sum);
+    if pos < 5.0 || neg < 5.0 {
+        return 0.0;
+    }
+    let mut order = levels.to_vec();
+    order.sort_by(|a, b| (a.sum / a.n).total_cmp(&(b.sum / b.n)));
+    let (mut below, mut area) = (0.0, 0.0);
+    for cell in order {
+        let negatives = cell.n - cell.sum;
+        area += cell.sum * (below + negatives / 2.0);
+        below += negatives;
+    }
+    area / (pos * neg)
+}
+
+/// `H(Y | X) / H(Y)` for a binary outcome with at least 20 rows per level on average.
+fn entropy_left(levels: &[Cell]) -> Option<f64> {
+    let all: Cell = levels.iter().copied().collect();
+    if !all.is_binary() || all.n < 20.0 * levels.len() as f64 {
+        return None;
+    }
+    let entropy = |c: &Cell| {
+        let p = (c.sum / c.n).clamp(0.0, 1.0);
+        let part = |p: f64| if p > 0.0 { -p * p.ln() } else { 0.0 };
+        part(p) + part(1.0 - p)
+    };
+    let total = entropy(&all);
+    (total > 0.0).then(|| sum(levels.iter().map(|c| c.n / all.n * entropy(c))) / total)
+}
+
+/// The outcome is a linear combination of the features: `R² > 0.999` from their correlations.
+fn linear(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError> {
+    let Some((size, frame)) = Frame::all(evidence, "fb3.linear.").next() else {
+        return Ok(None);
+    };
+    let k: usize = size
+        .parse()
+        .map_err(|_| invalid("evidence key `fb3.linear` has no size"))?;
+    let all = Cell {
+        n: frame.number("n")?,
+        sum: frame.number("sum_y")?,
+        squares: frame.number("sum_y2")?,
+    };
+    // A binary outcome is judged by its AUC.
+    if all.is_binary() || all.n < 10.0 * (k as f64 + 1.0) {
+        return Ok(None);
+    }
+    let correlation = |i: usize, j: usize| match i.cmp(&j) {
+        Ordering::Less => frame.number(&format!("c{i}_{j}")),
+        Ordering::Equal => Ok(1.0),
+        Ordering::Greater => frame.number(&format!("c{j}_{i}")),
+    };
+    let mut left = (0..=k)
+        .map(|i| (0..=k).map(|j| correlation(i, j)).collect())
+        .collect::<Result<Vec<Vec<f64>>, _>>()?;
+    // R² = 1 - det(C) / det(C without the outcome): eliminate the features and read what is left
+    // of the outcome's variance. A feature that the others already determine is skipped.
+    for j in 1..=k {
+        let pivot = left[j][j];
+        if pivot < 1e-9 {
+            continue;
+        }
+        let row = left[j].clone();
+        for (i, other) in left.iter_mut().enumerate() {
+            if i != j {
+                let factor = other[j] / pivot;
+                other
+                    .iter_mut()
+                    .zip(&row)
+                    .for_each(|(v, r)| *v -= factor * r);
+            }
+        }
+    }
+    let r_squared = (1.0 - left[0][0]).clamp(0.0, 1.0);
+    // The bound of a 95% interval, so that a small sample cannot reach the limit by luck.
+    let slack = Z95 * (1.0 - r_squared) * 2.0 / all.n.sqrt();
+    Ok((r_squared - slack > EXACT_FIT).then(|| {
+        Finding::reject(
+            CheckId::Tautology,
+            "The outcome is an exact linear combination of the features.",
+        )
+        .with("r_squared", r_squared)
+    }))
+}
