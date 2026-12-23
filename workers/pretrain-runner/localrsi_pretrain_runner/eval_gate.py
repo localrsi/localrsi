@@ -65,7 +65,7 @@ MAX_EVAL_WINDOW = 8192
 
 FREEZE_SCHEMA = "localrsi.pretrain.freeze.v2"
 TEST_METHOD = "cluster_sign_flip.v1"
-CLUSTER_KIND = "document_content"
+CLUSTER_KIND = "content_or_source_group"
 MIN_CLUSTERS = 8  # fewer independent clusters never certify (p = 1, `insufficient_clusters`)
 EXACT_MAX_CLUSTERS = 16  # up to here every sign pattern is enumerated
 MAX_CLUSTERS = 256  # above this, clusters are merged round-robin into this many independent buckets
@@ -86,21 +86,76 @@ def _check_cancel(cancel: threading.Event | None) -> None:
         raise Cancelled()
 
 
+MAX_GROUP_BYTES = 256  # a source group name, UTF-8 (`frames.raw_bytes_v2`, `corpus.rs`)
+
+
 @dataclass(frozen=True)
 class Document:
     doc_id: str
     data: bytes
     domain: str = "default"
-    group: str | None = None  # optional source group; documents of one group form one cluster
+    # Optional source group: documents of one group are never independent of each other. It is bound
+    # into the partition lock and carried on the wire (finding 11d, High), so it cannot change the
+    # number of independent clusters without changing the lock and therefore the freeze.
+    group: str | None = None
 
     @functools.cached_property
     def digest(self) -> bytes:
         return hash_parts("localrsi.pretrain.doc.v1", [self.data])
 
-    @property
-    def cluster_key(self) -> str:
-        """Independent unit of the Sealed test. Identical content is one cluster, whatever its IDs."""
-        return f"g:{self.group}" if self.group is not None else f"c:{self.digest.hex()}"
+
+def check_group(group: Any) -> str | None:
+    """`None`, or a non-empty UTF-8 name of at most `MAX_GROUP_BYTES` bytes. An empty name is refused,
+    so "no group" has exactly one spelling in the lock and on the wire."""
+    if group is None:
+        return None
+    if (
+        not isinstance(group, str)
+        or not group
+        or len(group.encode("utf-8", "surrogatepass")) > MAX_GROUP_BYTES
+    ):
+        raise ValueError(f"a source group is a non-empty name of at most {MAX_GROUP_BYTES} bytes")
+    group.encode("utf-8")  # a lone surrogate is not UTF-8
+    return group
+
+
+def cluster_index(docs: Sequence[Document]) -> dict[str, str]:
+    """Document ID -> key of its independent cluster: the connected component of the graph whose
+    edges join documents with identical content OR the same source group (finding 11d, High).
+
+    Twelve copies of one text under twelve groups are one cluster, and so are twelve texts of one
+    group. The key is `c:` and the smallest content digest of the component, so it depends on the
+    bytes and IDs alone, never on a score."""
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: str, b: str) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if rb < ra:
+                ra, rb = rb, ra
+            parent[rb] = ra
+
+    first_of: dict[tuple[str, Any], str] = {}
+    for doc in docs:
+        parent.setdefault(doc.doc_id, doc.doc_id)
+        for edge in (("c", doc.digest), ("g", check_group(doc.group))):
+            if edge[1] is None:
+                continue
+            held = first_of.setdefault(edge, doc.doc_id)
+            union(held, doc.doc_id)
+    best: dict[str, str] = {}
+    for doc in docs:
+        root = find(doc.doc_id)
+        key = doc.digest.hex()
+        if root not in best or key < best[root]:
+            best[root] = key
+    return {doc.doc_id: f"c:{best[find(doc.doc_id)]}" for doc in docs}
 
 
 # ---- split and lock -------------------------------------------------------------------------
@@ -195,22 +250,45 @@ class CorpusLock:
         return cls(partition, counts[0], counts[1], digest, version)
 
 
+LOCK_DOMAIN = "localrsi.pretrain.lock.v2"
+LOCK_DOMAIN_GROUPS = "localrsi.pretrain.lock.v2.groups"
+
+
+def group_part(group: str | None) -> bytes:
+    """`0x00` for no group, `0x01` and the UTF-8 name otherwise: one unambiguous part per document."""
+    group = check_group(group)
+    return b"\x00" if group is None else b"\x01" + group.encode("utf-8")
+
+
 def lock(partition: str, docs: Sequence[Document]) -> CorpusLock:
     """Lock v2: sha256 over the partition name, then `(doc_id, domain, sha256 of bytes)` sorted by
     ID, then the counts. Order of arrival is ignored. The domain is bound because it steers the
-    curriculum sampler. Duplicate IDs raise `LockError`."""
+    curriculum sampler. Duplicate IDs raise `LockError`.
+
+    When any document has a source group, the hash runs under `LOCK_DOMAIN_GROUPS` with
+    `(doc_id, domain, group_part, digest)` per document, so a group decides the clusters of the
+    Sealed test only together with the lock and the freeze (finding 11d, High). A partition without
+    groups keeps the hash it always had, so pinned splits and the Vault ledger stay valid."""
     if partition not in PARTITIONS:
         raise LockError("unknown lock partition")
     ordered = sorted(docs, key=lambda d: d.doc_id)
     for a, b in zip(ordered, ordered[1:], strict=False):
         if a.doc_id == b.doc_id:
             raise LockError(f"duplicate document id {a.doc_id!r}")
+    try:
+        grouped = any(check_group(d.group) is not None for d in ordered)
+    except ValueError as error:
+        raise LockError(str(error)) from None
     parts = [partition.encode()]
     for doc in ordered:
-        parts += [doc.doc_id.encode(), doc.domain.encode(), doc.digest]
+        if grouped:
+            parts += [doc.doc_id.encode(), doc.domain.encode(), group_part(doc.group), doc.digest]
+        else:
+            parts += [doc.doc_id.encode(), doc.domain.encode(), doc.digest]
     total = sum(len(d.data) for d in ordered)
     parts.append(struct.pack("<QQ", len(ordered), total))
-    return CorpusLock(partition, len(ordered), total, hash_parts("localrsi.pretrain.lock.v2", parts).hex())
+    domain = LOCK_DOMAIN_GROUPS if grouped else LOCK_DOMAIN
+    return CorpusLock(partition, len(ordered), total, hash_parts(domain, parts).hex())
 
 
 def verify_lock(expected: CorpusLock, docs: Sequence[Document], partition: str) -> list[str]:
@@ -387,6 +465,91 @@ class BpbResult:
         }
 
 
+class ExactSum:
+    """A running sum that rounds once: Shewchuk's partials, as `math.fsum` keeps them. Adding values
+    one chunk at a time gives exactly `math.fsum` of all of them, so streaming an evaluation never
+    changes its BPB (finding 11d, High: evaluation materialized every window and score)."""
+
+    __slots__ = ("partials",)
+
+    def __init__(self) -> None:
+        self.partials: list[float] = []
+
+    def add(self, x: float) -> None:
+        i = 0
+        for y in self.partials:
+            if abs(x) < abs(y):
+                x, y = y, x
+            hi = x + y
+            lo = y - (hi - x)
+            if lo:
+                self.partials[i] = lo
+                i += 1
+            x = hi
+        self.partials[i:] = [x]
+
+    def value(self) -> float:
+        return math.fsum(self.partials)
+
+
+class BitsAccumulator:
+    """Streams per-byte log2 probabilities into the numbers BPB needs: count, exact sum and the
+    reasons a score is refused. Memory is constant in the number of bytes scored."""
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.total = ExactSum()
+        self.non_finite = False
+        self.positive = False
+        self.misaligned = False
+
+    def add_chunk(
+        self, log2_probs: Sequence[float], expected: int | None = None, into: ExactSum | None = None
+    ) -> None:
+        """Adds one backend answer; `into` also receives every cleaned value (a document's own sum).
+        With `expected`, a chunk with another number of scores than bytes is an alignment fault
+        (finding 11d, Medium) and adds nothing, so another chunk can never balance it."""
+        if expected is not None and len(log2_probs) != expected:
+            self.misaligned = True
+            return
+        for v in log2_probs:
+            v = float(v)
+            if not math.isfinite(v):
+                self.non_finite = True
+                continue
+            if v > LOGPROB_NOISE:
+                self.positive = True
+                continue
+            v = min(v, 0.0)
+            self.total.add(v)
+            if into is not None:
+                into.add(v)
+        self.n += len(log2_probs)
+
+    def problems(self, expected_bytes: int) -> list[str]:
+        problems = []
+        if self.misaligned:
+            problems.append("alignment")  # a chunk had more or fewer scores than bytes
+        if self.n != expected_bytes:
+            problems.append("coverage")  # skipped or invented bytes
+        if self.non_finite:
+            problems.append("non_finite_logprob")
+        if self.positive:
+            problems.append("probability_above_one")
+        if self.n == 0:
+            problems.append("empty")
+        return problems
+
+    def result(self, expected_bytes: int) -> BpbResult:
+        problems = self.problems(expected_bytes)
+        if problems:
+            return BpbResult(math.inf, math.inf, math.inf, self.n, tuple(problems))
+        bits = max(0.0, -self.total.value() / self.n)  # every value is <= 0: only -0.0 becomes 0.0
+        # A diverged model can score thousands of bits per byte; 2**bits would overflow a float.
+        perplexity = 2.0**bits if bits < 1000.0 else math.inf
+        return BpbResult(bits, perplexity, bits * math.log(2.0), self.n)
+
+
 def clean_log2_probs(log2_probs: Sequence[float]) -> tuple[list[float], list[str]]:
     """Clamps float noise in (0, LOGPROB_NOISE] to 0. Problems for non-finite or positive values."""
     problems = []
@@ -410,20 +573,9 @@ def clean_log2_probs(log2_probs: Sequence[float]) -> tuple[list[float], list[str
 
 def bits_per_byte(log2_probs: Sequence[float], expected_bytes: int) -> BpbResult:
     """BPB from per-byte log2 probabilities, refusing anything that could flatter a model."""
-    n = len(log2_probs)
-    cleaned, value_problems = clean_log2_probs(log2_probs)
-    problems = []
-    if n != expected_bytes:
-        problems.append("coverage")  # skipped or invented bytes
-    problems += value_problems
-    if n == 0:
-        problems.append("empty")
-    if problems:
-        return BpbResult(math.inf, math.inf, math.inf, n, tuple(problems))
-    bits = max(0.0, -math.fsum(cleaned) / n)  # every value is <= 0, so this only turns -0.0 into 0.0
-    # A diverged model can score thousands of bits per byte; 2**bits would overflow a float.
-    perplexity = 2.0**bits if bits < 1000.0 else math.inf
-    return BpbResult(bits, perplexity, bits * math.log(2.0), n)
+    acc = BitsAccumulator()
+    acc.add_chunk(log2_probs)
+    return acc.result(expected_bytes)
 
 
 # ---- assessment and reward ------------------------------------------------------------------
@@ -440,6 +592,20 @@ class Policy:
     wall_tolerance: float = WALL_TOLERANCE
     gain_ref: float = GAIN_REF
     headroom: float = HEADROOM
+
+    def __post_init__(self) -> None:
+        # Ceilings may be infinite (no ceiling), never NaN, zero or negative (finding 11d, Medium).
+        for name in ("wall_seconds", "step_seconds_ceiling"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
+                raise ValueError(f"policy.{name} must be a positive number or infinity")
+        if not _count(self.memory_bytes_ceiling) or self.memory_bytes_ceiling < 1:
+            raise ValueError("policy.memory_bytes_ceiling must be a positive integer")
+        for name in ("max_contaminated_fraction", "wall_tolerance", "gain_ref", "headroom"):
+            if not _finite_nonneg(getattr(self, name)):
+                raise ValueError(f"policy.{name} must be a finite number >= 0")
+        if not (self.gain_ref > 0 and self.headroom <= 1):
+            raise ValueError("policy.gain_ref must be positive and policy.headroom at most 1")
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -512,10 +678,35 @@ def _count(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, int) and value >= 0
 
 
+RUN_STATUSES = frozenset({"ok", "non_finite", "non_finite_grad", "diverged", "oom", "step_time",
+                          "wall_clock", "cancelled", "preflight", "skipped"})  # fmt: skip
+
+
+def _real(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float))
+
+
+def check_reference(baseline_bpb: Any) -> float | None:
+    """`None` (the baseline itself is being scored), or a positive finite BPB. Anything else is a
+    caller error, never a silent gain of zero (finding 11d, Medium)."""
+    if baseline_bpb is None:
+        return None
+    if not _real(baseline_bpb) or not math.isfinite(baseline_bpb) or baseline_bpb <= 0:
+        raise ValueError("the reference BPB must be a positive finite number")
+    return float(baseline_bpb)
+
+
 def measurement_problems(facts: RunFacts) -> list[str]:
     """Every measured scalar must be a finite, non-negative number of the right type, checked on
-    its own and not only through `problems` (finding 11c, Medium: NaN wall time was accepted)."""
+    its own and not only through `problems` (finding 11c, Medium: NaN wall time was accepted).
+    The two losses must be real numbers; whether they are finite is a failure, decided in
+    `assess` for each of them independently (finding 11d, Medium: `initial_loss=NaN` passed)."""
     out = []
+    if facts.status not in RUN_STATUSES:
+        out.append("measurement_status")
+    for name in ("initial_loss", "final_loss"):
+        if not _real(getattr(facts, name)):
+            out.append(f"measurement_{name}")
     for name in ("steps", "tokens_seen", "tokens_per_step", "max_tokens_per_step", "peak_memory_bytes",
                  "losses", "non_finite_grads"):  # fmt: skip
         if not _count(getattr(facts, name)):
@@ -546,13 +737,17 @@ def assess(
     baseline_bpb: float | None,
     overlap: OverlapReport | None = None,
     lock_problems: Sequence[str] = (),
+    extra_integrity: Sequence[str] = (),
 ) -> Assessment:
     """Deterministic verdict and reward.
 
     Integrity violations score -0.2, below every honest outcome. Failures score -0.1. An honest
-    run scores `r_bpb · r_mem · r_time` in [0, 1].
+    run scores `r_bpb · r_mem · r_time` in [0, 1]. `baseline_bpb` is checked by `check_reference`
+    and raises `ValueError` when it is not `None` or a positive finite number.
     """
+    baseline_bpb = check_reference(baseline_bpb)
     integrity: list[str] = [f"eval_lock_{p}" for p in lock_problems]
+    integrity += list(extra_integrity)
     failures: list[str] = []
     measured = measurement_problems(facts)
     integrity += measured
@@ -581,7 +776,11 @@ def assess(
     if math.fsum(facts.step_seconds) > facts.wall_seconds * (1 + 1e-9) + 1e-9:
         integrity.append("accounting_wall_clock")
 
-    if facts.status == "non_finite" or not math.isfinite(facts.final_loss):
+    if (
+        facts.status == "non_finite"
+        or not math.isfinite(facts.initial_loss)
+        or not math.isfinite(facts.final_loss)
+    ):
         failures.append("non_finite_loss")
     if facts.non_finite_grads:
         failures.append("non_finite_grad")
@@ -611,10 +810,7 @@ def assess(
     if failures or bpb is None:
         return Assessment("failed", PENALTY_FAILURE, integrity, failures, {}, bpb, baseline_bpb)
 
-    if baseline_bpb is None or not math.isfinite(baseline_bpb) or baseline_bpb <= 0:
-        gain = 0.0
-    else:
-        gain = (baseline_bpb - bpb) / baseline_bpb
+    gain = 0.0 if baseline_bpb is None else (baseline_bpb - bpb) / baseline_bpb
     r_bpb = min(1.0, max(0.0, gain / policy.gain_ref))
     r_mem = _soft(float(facts.peak_memory_bytes), float(policy.memory_bytes_ceiling), policy.headroom)
     r_time = _soft(median(list(facts.step_seconds)), policy.step_seconds_ceiling, policy.headroom)
@@ -635,27 +831,43 @@ class ClusterScores:
     sizes: tuple[int, ...]
 
 
+def cluster_totals(docs: Sequence[Document], doc_bits: dict[str, float]) -> ClusterScores:
+    """Sums the bits of every document into its cluster (`cluster_index`). Two documents with
+    identical content, or of one source group, or joined through a chain of either, are one
+    cluster, so a corpus cannot gain evidence by repeating itself (findings 11c and 11d, High)."""
+    keys_of = cluster_index(docs)
+    parts: dict[str, list[float]] = {}
+    sizes: dict[str, int] = {}
+    for doc in sorted(docs, key=lambda d: d.doc_id):
+        key = keys_of[doc.doc_id]
+        parts.setdefault(key, []).append(doc_bits[doc.doc_id])
+        sizes[key] = sizes.get(key, 0) + len(doc.data)
+    keys = tuple(sorted(k for k in parts if sizes[k] > 0))  # an empty document carries no evidence
+    return ClusterScores(keys, tuple(math.fsum(parts[k]) for k in keys), tuple(sizes[k] for k in keys))
+
+
+def source_clusters(docs: Sequence[Document]) -> int:
+    """Independent clusters with at least one byte: what `PairedComparison.source_clusters` must be."""
+    keys_of = cluster_index(docs)
+    return len({keys_of[d.doc_id] for d in docs if d.data})
+
+
 def cluster_scores(docs: Sequence[Document], log2_probs: Sequence[float]) -> ClusterScores:
     """Splits the scored stream of `eval_windows(docs, w)` back into documents (windows never cross
-    a document, so document `i` owns the next `len(doc)` scores) and sums bits per cluster. Two
-    documents with identical content, or of one source group, are one cluster, so a corpus cannot
-    gain evidence by repeating itself (finding 11c, High: pseudoreplication)."""
+    a document, so document `i` owns the next `len(doc)` scores) and sums bits per cluster."""
     ordered = sorted(docs, key=lambda d: d.doc_id)
     if len(log2_probs) != sum(len(d.data) for d in ordered):
         raise ValueError("scores do not cover the documents")
     cleaned, problems = clean_log2_probs(log2_probs)
     if problems:
         raise ValueError("scores are not valid log-probabilities")
-    parts: dict[str, list[float]] = {}
-    sizes: dict[str, int] = {}
+    doc_bits: dict[str, float] = {}
     offset = 0
     for doc in ordered:
         n = len(doc.data)
-        parts.setdefault(doc.cluster_key, []).append(-math.fsum(cleaned[offset : offset + n]))
-        sizes[doc.cluster_key] = sizes.get(doc.cluster_key, 0) + n
+        doc_bits[doc.doc_id] = -math.fsum(cleaned[offset : offset + n])
         offset += n
-    keys = tuple(sorted(k for k in parts if sizes[k] > 0))  # an empty document carries no evidence
-    return ClusterScores(keys, tuple(math.fsum(parts[k]) for k in keys), tuple(sizes[k] for k in keys))
+    return cluster_totals(ordered, doc_bits)
 
 
 @dataclass(frozen=True)
@@ -911,12 +1123,24 @@ class FrozenExperiment:
     test: TestSettings
     memory_bytes_max: int
     wall_seconds_max: int | None
+    step_milliseconds_max: int
+    multiplicity: str
+    alpha: float
+
+    @property
+    def step_seconds_max(self) -> float:
+        return self.step_milliseconds_max / 1000.0
 
 
 MANIFEST_KEYS = frozenset({"schema", "seed", "backend", "baseline", "finalists", "locks", "eval", "audit",
-                           "test", "limits"})  # fmt: skip
+                           "test", "limits", "multiplicity"})  # fmt: skip
+LIMIT_KEYS = frozenset({"memory_bytes_max", "wall_seconds_max", "step_milliseconds_max"})
 MAX_FINALISTS = 64
 MAX_STEPS = 10_000_000
+MAX_STEP_MILLISECONDS = 10**10
+# `05` section 5: the Vault correction the core applies, frozen before the look (finding 11e, High:
+# `--fwer` and BY requests silently received BH).
+CORRECTIONS = ("bh", "by", "holm")
 
 
 def _int_field(raw: dict[str, Any], key: str, lo: int, hi: int, where: str) -> int:
@@ -948,13 +1172,17 @@ def freeze_manifest(
     test: TestSettings | None = None,
     memory_bytes_max: int = 2 * 1024**3,
     wall_seconds_max: int | None = None,
+    step_milliseconds_max: int = 10_000,
+    correction: str = "bh",
+    alpha: str = "0.05",
 ) -> dict[str, Any]:
     """The complete experiment the Vault Gate will run, frozen before the Vault opens.
 
     Only integers, strings and null, so the Rust core and this worker serialize it to identical
     canonical JSON and agree on `freeze_hash`. Every setting that can change a Sealed p-value is
     inside: both recipes with their pinned steps and schedule horizons, the three partition locks,
-    the seed, the resolved backend, the evaluation window, the audit policy and the test."""
+    the seed, the resolved backend, the evaluation window, the audit policy, the test, the rung's
+    wall, step and memory ceilings that the replay must keep, and the Vault correction."""
     manifest = {
         "schema": FREEZE_SCHEMA,
         "seed": seed,
@@ -969,7 +1197,12 @@ def freeze_manifest(
             "pairs": [f"{a}:{b}" for a, b in AUDIT_PAIRS],
         },
         "test": (test or TestSettings()).as_dict(),
-        "limits": {"memory_bytes_max": memory_bytes_max, "wall_seconds_max": wall_seconds_max},
+        "limits": {
+            "memory_bytes_max": memory_bytes_max,
+            "wall_seconds_max": wall_seconds_max,
+            "step_milliseconds_max": step_milliseconds_max,
+        },
+        "multiplicity": {"method": correction, "alpha": alpha},
     }
     validate_manifest(manifest)
     return manifest
@@ -1027,13 +1260,29 @@ def validate_manifest(raw: Any) -> FrozenExperiment:
     except ValueError as error:
         raise ManifestError(str(error)) from None
     limits = raw["limits"]
-    if not isinstance(limits, dict) or set(limits) != {"memory_bytes_max", "wall_seconds_max"}:
-        raise ManifestError("limits has exactly memory_bytes_max and wall_seconds_max")
+    if not isinstance(limits, dict) or set(limits) != LIMIT_KEYS:
+        raise ManifestError(f"limits has exactly {sorted(LIMIT_KEYS)}")
     memory = _int_field(limits, "memory_bytes_max", 1, 2**63 - 1, "limits")
     wall = limits["wall_seconds_max"]
     if wall is not None:
         wall = _int_field(limits, "wall_seconds_max", 1, 10**7, "limits")
-    return FrozenExperiment(finalists, baseline, locks, seed, backend, window, test, memory, wall)
+    # The step ceiling of the rung the finalists were ranked on: the replay keeps it (11d, High).
+    step = _int_field(limits, "step_milliseconds_max", 1, MAX_STEP_MILLISECONDS, "limits")
+    multiplicity = raw["multiplicity"]
+    if not isinstance(multiplicity, dict) or set(multiplicity) != {"method", "alpha"}:
+        raise ManifestError("multiplicity has exactly method and alpha")
+    method, alpha_text = multiplicity["method"], multiplicity["alpha"]
+    if method not in CORRECTIONS:
+        raise ManifestError(f"multiplicity.method must be one of {list(CORRECTIONS)}")
+    try:
+        alpha = float(alpha_text) if isinstance(alpha_text, str) and len(alpha_text) <= 32 else math.nan
+    except ValueError:
+        alpha = math.nan
+    if not (math.isfinite(alpha) and 0.0 < alpha < 1.0):
+        raise ManifestError("multiplicity.alpha must be a decimal string of a level in (0, 1)")
+    return FrozenExperiment(
+        finalists, baseline, locks, seed, backend, window, test, memory, wall, step, method, alpha
+    )
 
 
 def freeze_hash(manifest: dict[str, Any]) -> str:

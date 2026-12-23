@@ -28,6 +28,13 @@
       }
     }
   },
+  "allOf": [
+    {"$comment": "receipts.schema_version is the version of the receipt the executor writes. The pretrain runner writes 2 (crates/localrsi-cli/src/template/mod.rs); validate.py TPL-20 repeats this rule.",
+     "if": {"required": ["action_lane"],
+            "properties": {"action_lane": {"required": ["executor"],
+                                           "properties": {"executor": {"const": "pretrain_runner"}}}}},
+     "then": {"properties": {"receipts": {"properties": {"schema_version": {"const": 2}}}}}}
+  ],
   "$defs": {
     "number_or_null": {"type": ["number", "null"]},
     "reward_part": {
@@ -53,7 +60,29 @@
         "source": {"type": "string"},
         "default": {},
         "note": {"type": "string"}
-      }
+      },
+      "$comment": "Each type names its required properties and the JSON type of its default, so a numeric field cannot default to null (11e, section 4). validate.py TPL-16 checks ranges, values and sums.",
+      "allOf": [
+        {"if": {"required": ["type"], "properties": {"type": {"const": "int"}}},
+         "then": {"required": ["min", "max"],
+                  "properties": {"default": {"type": "integer"}, "min": {"type": "integer"},
+                                 "max": {"type": "integer"}}}},
+        {"if": {"required": ["type"], "properties": {"type": {"const": "float"}}},
+         "then": {"required": ["min", "max"], "properties": {"default": {"type": "number"}}}},
+        {"if": {"required": ["type"], "properties": {"type": {"const": "bool"}}},
+         "then": {"properties": {"default": {"type": "boolean"}}}},
+        {"if": {"required": ["type"], "properties": {"type": {"const": "enum"}}},
+         "then": {"required": ["values"]}},
+        {"if": {"required": ["type"], "properties": {"type": {"const": "enum_list"}}},
+         "then": {"required": ["values", "min_items", "max_items"],
+                  "properties": {"default": {"type": "array"}}}},
+        {"if": {"required": ["type"], "properties": {"type": {"const": "weights"}}},
+         "then": {"required": ["min_keys", "max_keys"],
+                  "properties": {"default": {"type": "object",
+                                             "additionalProperties": {"type": "number", "minimum": 0}}}}},
+        {"if": {"required": ["type"], "properties": {"type": {"const": "ref"}}},
+         "then": {"required": ["source"], "properties": {"default": {"type": "null"}}}}
+      ]
     },
     "genome": {
       "type": "object", "additionalProperties": false,
@@ -129,7 +158,14 @@
               "buckets": {"type": "integer", "minimum": 2, "maximum": 256},
               "values": {"type": "array", "minItems": 2},
               "from": {"type": "string"}
-            }
+            },
+            "$comment": "A bucketed axis declares its buckets and an enum axis its values (TPL-14).",
+            "allOf": [
+              {"if": {"required": ["kind"], "properties": {"kind": {"const": "int_bucket"}}},
+               "then": {"required": ["buckets"]}},
+              {"if": {"required": ["kind"], "properties": {"kind": {"const": "enum"}}},
+               "then": {"required": ["values"]}}
+            ]
           }
         },
         "novelty": {

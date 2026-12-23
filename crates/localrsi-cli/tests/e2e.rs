@@ -510,6 +510,21 @@ fn e2e_pretrain_research_template() {
     assert_eq!(first["manifest"]["schema"], "localrsi.pretrain.freeze.v2");
     assert_eq!(first["manifest"]["locks"], first["corpus_lock"]);
     assert_eq!(first["sealed"]["finalists"][0]["certified"], true);
+    // 11d and 11e: the replay keeps the last rung's step ceiling, and the correction is the one
+    // asked for (BH by default), frozen with its level and applied as frozen.
+    assert_eq!(first["schema_version"], 2);
+    assert_eq!(first["manifest"]["limits"]["step_milliseconds_max"], 10_000);
+    assert_eq!(
+        first["manifest"]["test"]["cluster"],
+        "content_or_source_group"
+    );
+    assert_eq!(
+        first["manifest"]["multiplicity"],
+        serde_json::json!({"method": "bh", "alpha": "0.05"})
+    );
+    assert_eq!(first["vault"]["correction"], "bh");
+    // The core counted the independent Sealed clusters itself, and the worker agreed.
+    assert!(first["sealed"]["source_clusters"].as_u64().unwrap() >= 8);
     // Every receipt field the template declares is present.
     for field in [
         "run_id",
@@ -553,6 +568,24 @@ fn e2e_pretrain_research_template() {
     // The same corpus is the same Vault lineage: the second run is charged the first's tests.
     assert_eq!(second["vault"]["m_prior"], first["vault"]["m_run"]);
     assert_eq!(second["vault"]["look"], 2);
+
+    // `--fwer` freezes Holm, and a freeze with another method is another freeze.
+    let output = run(localrsi(&project)
+        .env("LOCALRSI_PRETRAIN_BACKEND", "python")
+        .args([
+            "--seed",
+            "3",
+            "discover",
+            "--template",
+            "pretrain-research",
+            "--trajectories",
+            "9",
+            "--fwer",
+        ]));
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    let holm = pretrain_receipt_of(&project, "3");
+    assert_eq!(holm["manifest"]["multiplicity"]["method"], "holm");
+    assert_eq!(holm["vault"]["correction"], "holm");
 }
 
 /// The receipt of a `pretrain-research` run with the Python backend.
@@ -571,6 +604,11 @@ fn pretrain_receipt(project: &Path, seed: &str) -> Value {
             "9",
         ]));
     assert_eq!(code(&output), 0, "{}", said(&output));
+    pretrain_receipt_of(project, seed)
+}
+
+/// The one receipt in `project` of the run with `seed`.
+fn pretrain_receipt_of(project: &Path, seed: &str) -> Value {
     let run_dirs: Vec<PathBuf> = std::fs::read_dir(project.join("runs"))
         .unwrap()
         .flatten()

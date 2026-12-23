@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import atexit
+import functools
 import hashlib
 import os
+import shutil
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -54,7 +58,7 @@ class Weights:
     """One file of weights at a fixed revision, with the SHA-256 that Hugging Face lists for it.
 
     A download names the revision, never a branch, and the file is checked before it is loaded:
-    a `.ckpt` is a pickle."""
+    a `.ckpt` is a pickle. What is loaded is a private copy of the bytes that were checked."""
 
     repository: str
     revision: str
@@ -77,12 +81,11 @@ TABPFN_V2 = {
         "2ab5a07d5c41dfe6db9aa7ae106fc6de898326c2765be66505a07e2868c10736",
     ),
 }
-# Files already checked, by path, size and change time: a checkpoint has tens of MB.
-_CHECKED: set[tuple[str, int, int]] = set()
 
 
 def fetch(weights: Weights, folder: Path) -> Path:
-    """The file in `folder`, downloaded at the pinned revision if it is missing, and checked."""
+    """The file in `folder`, downloaded at the pinned revision if it is missing, and checked.
+    Returns a private copy of the checked bytes, which is what the model loads."""
     path = inside(folder, weights.file)
     if not path.is_file():
         try:
@@ -100,17 +103,41 @@ def fetch(weights: Weights, folder: Path) -> Path:
             raise WorkerError("zoo.download", "the weights could not be fetched") from error
         if Path(got).resolve() != path:
             raise WorkerError("zoo.download", "the weights were saved in another place")
-    stat = path.stat()
-    key = (str(path), stat.st_size, stat.st_mtime_ns)
-    if key not in _CHECKED:
-        digest = hashlib.sha256()
-        with open(path, "rb") as source:
-            for block in iter(lambda: source.read(1 << 20), b""):
-                digest.update(block)
-        if digest.hexdigest() != weights.sha256:
-            raise WorkerError("zoo.weights", "the weights on disk are not the pinned ones")
-        _CHECKED.add(key)
-    return path
+    # `11d`, High: checked on every call, by content. A cache by path, size and change time
+    # reused the check after a rewrite that kept both (`os.utime` sets the time back). One read,
+    # held in memory (a checkpoint has tens of MB): the bytes checked are the bytes handed on.
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != weights.sha256:
+        raise WorkerError("zoo.weights", "the weights on disk are not the pinned ones")
+    return _private_copy(content, weights)
+
+
+@functools.cache
+def _private_folder() -> Path:
+    """Only this process writes here (mode 0700). Removed when the process ends."""
+    folder = Path(tempfile.mkdtemp(prefix="localrsi-zoo-"))
+    atexit.register(shutil.rmtree, folder, ignore_errors=True)
+    return folder
+
+
+def _private_copy(content: bytes, weights: Weights) -> Path:
+    """`content`, checked against `weights.sha256`, in a read-only file of this process.
+
+    `11d`, High: the shared cache file could be replaced between the check and the load, and
+    TabPFN keeps a loaded checkpoint by path, size and change time. This path holds only bytes
+    with this digest, under the file name that TabPFN reads the version from."""
+    out = _private_folder() / weights.sha256 / Path(weights.file).name
+    if out.is_file():
+        if out.read_bytes() != content:
+            raise WorkerError("zoo.weights", "the checked copy of the weights has changed")
+        return out
+    out.parent.mkdir(mode=0o700, exist_ok=True)
+    draft = out.with_name(f".{out.name}.tmp")
+    draft.unlink(missing_ok=True)
+    draft.write_bytes(content)
+    draft.chmod(0o400)
+    os.replace(draft, out)
+    return out
 
 
 class LightGbm:

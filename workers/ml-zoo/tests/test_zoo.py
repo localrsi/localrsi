@@ -575,11 +575,14 @@ class Pinned(Case):
         folder, calls = self.run_dir / "cache", []
         with mock.patch.dict(sys.modules, {"huggingface_hub": self.hub(content, calls)}):
             path = models.fetch(weights, folder)
-            self.assertEqual(path, folder.resolve() / "w.ckpt")
+            self.assertEqual((folder / "w.ckpt").read_bytes(), content)
+            # What is loaded is a private copy of the checked bytes, under the same name.
+            self.assertEqual((path.name, path.read_bytes()), ("w.ckpt", content))
+            self.assertFalse(path.is_relative_to(folder.resolve()))
             # Present and checked: no second download.
             self.assertEqual(models.fetch(weights, folder), path)
         self.assertEqual(calls, [("org/repo", "w.ckpt", "a" * 40)])
-        path.write_bytes(b"other weights")
+        (folder / "w.ckpt").write_bytes(b"other weights")
         with self.refused("zoo.weights"):
             models.fetch(weights, folder)
         calls.clear()
@@ -593,6 +596,87 @@ class Pinned(Case):
         with mock.patch.dict(sys.modules, hidden), self.refused("zoo.missing_library"):
             models.fetch(models.Weights("org/repo", "a" * 40, "y.ckpt", "0" * 64), folder)
 
+    @staticmethod
+    def tabpfn(model: type, folder: Path) -> dict:
+        """The parts of the `tabpfn` package that the worker uses."""
+        return {
+            "tabpfn": types.SimpleNamespace(TabPFNClassifier=model, TabPFNRegressor=model),
+            "tabpfn.constants": types.SimpleNamespace(ModelVersion=types.SimpleNamespace(V2="v2")),
+            "tabpfn.model_loading": types.SimpleNamespace(get_cache_dir=lambda: folder),
+        }
+
+    def rewrite(self, file: Path, content: bytes) -> None:
+        """Other bytes of the same size, with the change time set back."""
+        old = file.stat()
+        self.assertEqual(len(content), old.st_size)
+        file.write_bytes(content)
+        os.utime(file, ns=(old.st_atime_ns, old.st_mtime_ns))
+        new = file.stat()
+        self.assertEqual((new.st_size, new.st_mtime_ns), (old.st_size, old.st_mtime_ns))
+
+    def test_11d_weights_rewritten_with_the_same_size_and_time_are_checked_again(self):
+        """`11d`, High: the check was cached by path, size and change time, so a rewrite that
+        kept both was never checked."""
+        content = b"pinned weights"
+        digest = hashlib.sha256(content).hexdigest()
+        weights = models.Weights("org/repo", "a" * 40, "w.ckpt", digest)
+        folder = self.run_dir / "cache"
+        folder.mkdir()
+        (folder / "w.ckpt").write_bytes(content)
+        first = models.fetch(weights, folder)
+        self.rewrite(folder / "w.ckpt", b"pinned WEIGHTS")
+        with self.refused("zoo.weights"):
+            models.fetch(weights, folder)
+        # The copy handed out before still holds the checked bytes, and is handed out again.
+        self.assertEqual(first.read_bytes(), content)
+        self.rewrite(folder / "w.ckpt", content)
+        self.assertEqual(models.fetch(weights, folder), first)
+        # A copy changed behind this process is not handed out.
+        first.chmod(0o600)
+        first.write_bytes(b"pinned weighTS")
+        with self.refused("zoo.weights"):
+            models.fetch(weights, folder)
+        first.unlink()
+        self.assertEqual(models.fetch(weights, folder).read_bytes(), content)
+
+    def test_11d_tabpfn_loads_the_bytes_that_were_checked(self):
+        """`11d`, High. TabPFN reads `model_path` when it fits, and keeps what it read by path,
+        size and change time. It gets a private copy of the checked bytes, so neither a file
+        replaced after the check nor a rewrite that keeps size and time reaches it."""
+        folder = self.run_dir / "tabpfn"
+        folder.mkdir()
+        file = folder / "tabpfn-v2-regressor.ckpt"
+        content = b"regressor weights"
+        file.write_bytes(content)
+        read: list[bytes] = []
+        between = [lambda: None]  # what happens between the check and the load
+
+        class Model:
+            @classmethod
+            def create_default_for_version(cls, version, **settings):
+                model = cls()
+                model.path = Path(settings["model_path"])
+                between[0]()
+                return model
+
+            def fit(self, x, y):
+                read.append(self.path.read_bytes())
+
+        digest = hashlib.sha256(content).hexdigest()
+        pins = {"regressor": models.Weights("org/repo", "b" * 40, file.name, digest)}
+        x, y = np.zeros((4, 2)), np.array([0.0, 1.0, 0.0, 1.0])
+        fake = self.tabpfn(Model, folder)
+        with mock.patch.dict(sys.modules, fake), mock.patch.dict(models.TABPFN_V2, pins):
+            between[0] = lambda: self.rewrite(file, b"REGRESSOR weights")
+            models.TabPfn.fit(x, y, 0, [], 0, lambda: None)
+            between[0] = lambda: None
+            # The next fit checks the file again, by content.
+            with self.refused("zoo.weights"):
+                models.TabPfn.fit(x, y, 0, [], 0, lambda: None)
+            self.rewrite(file, content)
+            models.TabPfn.fit(x, y, 0, [], 0, lambda: None)
+        self.assertEqual(read, [content, content])
+
     def test_tabpfn_loads_the_checked_file(self):
         folder, made = self.run_dir / "tabpfn", []
 
@@ -605,11 +689,7 @@ class Pinned(Case):
             def fit(self, x, y):
                 self.rows = len(y)
 
-        fake = {
-            "tabpfn": types.SimpleNamespace(TabPFNClassifier=Model, TabPFNRegressor=Model),
-            "tabpfn.constants": types.SimpleNamespace(ModelVersion=types.SimpleNamespace(V2="v2")),
-            "tabpfn.model_loading": types.SimpleNamespace(get_cache_dir=lambda: folder),
-        }
+        fake = self.tabpfn(Model, folder)
         pins = {}
         for kind, content in (("classifier", b"c"), ("regressor", b"r")):
             file = f"tabpfn-v2-{kind}.ckpt"
@@ -625,13 +705,13 @@ class Pinned(Case):
             (folder / "tabpfn-v2-regressor.ckpt").write_bytes(b"later weights")
             with self.refused("zoo.weights"):
                 models.TabPfn.fit(x, y, 0, [], 0, lambda: None)
+        # Copies of the checked files, never the cache files themselves.
+        loaded = [(version, Path(path)) for version, path in made]
         self.assertEqual(
-            made,
-            [
-                ("v2", str(folder.resolve() / "tabpfn-v2-classifier.ckpt")),
-                ("v2", str(folder.resolve() / "tabpfn-v2-regressor.ckpt")),
-            ],
+            [(version, path.name, path.read_bytes()) for version, path in loaded],
+            [("v2", "tabpfn-v2-classifier.ckpt", b"c"), ("v2", "tabpfn-v2-regressor.ckpt", b"r")],
         )
+        self.assertFalse(any(path.is_relative_to(folder.resolve()) for _, path in loaded))
 
 
 class EndToEnd(unittest.TestCase):

@@ -35,12 +35,15 @@ from ._util import Clock, MonotonicClock, SplitMix64, median
 from .eval_gate import (
     DEFAULT_EVAL_WINDOW,
     WALL_TOLERANCE,
+    BitsAccumulator,
     BpbResult,
     Cancelled,
+    ClusterScores,
     Document,
+    ExactSum,
     RunFacts,
-    bits_per_byte,
-    eval_windows,
+    check_window,
+    cluster_totals,
 )
 from .genome import BOS, mlp_hidden, param_counts
 
@@ -457,49 +460,83 @@ def preflight(genome: dict[str, Any], budget: Budget, backend: str) -> dict[str,
 
 
 class _Memory:
-    """Peak memory over one run. Framework counters when the backend has them, else tracemalloc."""
+    """Peak memory over one run, from BEFORE the model is built (finding 11d, High: allocation
+    preceded accounting). tracemalloc runs from the start, so the construction of a NumPy or
+    Python model counts; a backend with framework counters (MLX, CUDA) is attached once built and
+    its peak is reset first, so both views cover construction and training."""
 
-    def __init__(self, model: Trainer) -> None:
-        self.model = model
-        self.own = hasattr(model, "peak_memory_bytes")
-        self.source = getattr(model, "memory_source", "framework") if self.own else "tracemalloc"
+    def __init__(self) -> None:
+        self.model: Any = None
+        self.own = False
+        self.source = "tracemalloc"
         self.started = False
-        if self.own:
-            getattr(model, "reset_peak", lambda: None)()
-        elif not tracemalloc.is_tracing():
+        if not tracemalloc.is_tracing():
             tracemalloc.start()
             self.started = True
-            tracemalloc.reset_peak()
-        else:
-            tracemalloc.reset_peak()
+        tracemalloc.reset_peak()
+
+    def attach(self, model: Trainer) -> None:
+        self.model = model
+        self.own = hasattr(model, "peak_memory_bytes")
+        if self.own:
+            self.source = getattr(model, "memory_source", "framework")
 
     def peak(self) -> int:
+        traced = tracemalloc.get_traced_memory()[1] if tracemalloc.is_tracing() else 0
         if self.own:
-            return int(self.model.peak_memory_bytes())  # type: ignore[attr-defined]
-        return tracemalloc.get_traced_memory()[1]
+            return max(traced, int(self.model.peak_memory_bytes()))  # type: ignore[union-attr]
+        return traced
 
     def close(self) -> None:
         if self.started:
             tracemalloc.stop()
 
 
-def score(
-    model: Trainer, docs: Sequence[Document], window: int, cancel: threading.Event | None = None
-) -> tuple[list[float], bool]:
-    """log2 p of every byte of `docs` under the gate's window protocol, `EVAL_CHUNK` windows per
-    backend call with a cancel check between calls. The flag is False when a backend returned a
-    different number of scores than bytes for any chunk."""
-    windows = eval_windows(docs, window)
-    out: list[float] = []
-    aligned = True
-    for i in range(0, len(windows), EVAL_CHUNK):
+def _score_stream(
+    model: Trainer,
+    docs: Sequence[Document],
+    window: int,
+    cancel: threading.Event | None,
+    per_document: bool,
+) -> tuple[BpbResult, dict[str, float]]:
+    """Scores every byte of `docs` (sorted by ID) under the gate's window protocol, `EVAL_CHUNK`
+    windows per backend call, with a cancel check between calls. Windows are cut lazily and scores
+    are folded into exact running sums as they arrive, so nothing grows with the corpus but one
+    total per document (finding 11d, High). A call that returns another number of scores than
+    bytes is an `alignment` fault and adds nothing (finding 11d, Medium)."""
+    check_window(window)
+    acc = BitsAccumulator()
+    sums: dict[str, ExactSum] = {}
+    chunk: list[bytes] = []
+    owners: list[ExactSum | None] = []
+
+    def flush() -> None:
         if cancel is not None and cancel.is_set():
             raise Cancelled()
-        chunk = windows[i : i + EVAL_CHUNK]
-        got = [float(v) for v in model.log2_probs(chunk)]
-        aligned = aligned and len(got) == sum(len(w) for w in chunk)
-        out += got
-    return out, aligned
+        got = list(model.log2_probs(chunk))
+        sizes = [len(w) for w in chunk]
+        if len(got) != sum(sizes):
+            acc.add_chunk(got, sum(sizes))  # records the fault; nothing is added
+            return
+        at = 0
+        for size, own in zip(sizes, owners, strict=True):
+            acc.add_chunk(got[at : at + size], None, own)
+            at += size
+
+    expected = 0
+    for doc in sorted(docs, key=lambda d: d.doc_id):
+        expected += len(doc.data)
+        own = sums.setdefault(doc.doc_id, ExactSum()) if per_document else None
+        data = doc.data
+        for i in range(0, len(data), window):
+            chunk.append(data[i : i + window])
+            owners.append(own)
+            if len(chunk) == EVAL_CHUNK:
+                flush()
+                chunk, owners = [], []
+    if chunk:
+        flush()
+    return acc.result(expected), {doc_id: -total.value() for doc_id, total in sums.items()}
 
 
 def evaluate(
@@ -508,9 +545,18 @@ def evaluate(
     window: int = DEFAULT_EVAL_WINDOW,
     cancel: threading.Event | None = None,
 ) -> BpbResult:
-    logp, aligned = score(model, docs, window, cancel)
-    expected = sum(len(d.data) for d in docs)
-    return bits_per_byte(logp, expected if aligned else expected + 1)  # misalignment is a coverage fault
+    return _score_stream(model, docs, window, cancel, per_document=False)[0]
+
+
+def score_clusters(
+    model: Trainer,
+    docs: Sequence[Document],
+    window: int = DEFAULT_EVAL_WINDOW,
+    cancel: threading.Event | None = None,
+) -> tuple[BpbResult, ClusterScores | None]:
+    """BPB of `docs` and, when it is valid, the bits of every independent cluster, in one pass."""
+    bpb, totals = _score_stream(model, docs, window, cancel, per_document=True)
+    return bpb, (cluster_totals(docs, totals) if bpb.valid else None)
 
 
 def _alphabet(docs: Sequence[Document]) -> bytes:
@@ -540,6 +586,13 @@ def train(
     remaining wall time, so an honest run does not end after its rung. In step mode the same rule
     against `wall_ceiling_seconds` (with the gate's tolerance) stops the run with `wall_clock`.
     Evaluation for `eval_curve` is paused time: it does not count against the budget.
+
+    The elapsed time is checked again AFTER every step and before an `ok` return: a step that
+    ends past `wall_ceiling_seconds` (or past `wall_seconds` and its tolerance in time mode) sets
+    `wall_clock`, so the last step can never overrun the ceiling unnoticed (finding 11d, High:
+    `max_steps=1`, a 1 s ceiling and a 2 s step returned `ok`). Peak memory is measured from before
+    the model is built, and a model whose construction alone exceeds the ceiling ends as `oom`
+    before its first step.
     """
     clock = clock or MonotonicClock()
     name = resolve(backend)
@@ -549,7 +602,17 @@ def train(
     a = genome["arch"]
     rows = genome["data"]["batch_size"]
     sampler = Sampler(train_docs, genome["data"]["curriculum"], a["seq_len"], rows, seed)
-    model = build(genome, seed, name, train_docs)
+    memory = _Memory()
+    try:
+        model = build(genome, seed, name, train_docs)
+    except MemoryError:
+        peak = memory.peak()
+        memory.close()
+        return TrainResult(status="oom", backend=name, peak_memory_bytes=peak, memory_source=memory.source)
+    except BaseException:
+        memory.close()
+        raise
+    memory.attach(model)
     ignored = list(getattr(model, "ignored_fields", []))
     if sampler.fallback:
         ignored.append("data.curriculum->all_fit_documents")
@@ -563,16 +626,27 @@ def train(
         short_documents=sampler.short_documents,
         max_tokens_per_step=rows * a["seq_len"],
     )
-    memory = _Memory(model)
     result.memory_source = memory.source
     horizon = budget.horizon
     ceiling = budget.wall_ceiling_seconds
+    # In time mode the run may overshoot its budget by the gate's tolerance, never more.
+    if ceiling is not None:
+        hard_wall = ceiling
+    elif budget.wall_seconds is not None:
+        hard_wall = budget.wall_seconds * (1.0 + WALL_TOLERANCE)
+    else:
+        hard_wall = math.inf
     paused = 0.0
     iterations: list[float] = []  # recent whole loop iterations: sampling, step and bookkeeping
     start = clock.now()
     end: float | None = None
     previous: float | None = None
     try:
+        result.peak_memory_bytes = memory.peak()
+        if result.peak_memory_bytes > budget.memory_bytes_ceiling:
+            result.status = "oom"  # building the model alone broke the ceiling
+            end = start
+            raise _Stop()
         while True:
             if cancel is not None and cancel.is_set():
                 result.status = "cancelled"
@@ -582,13 +656,13 @@ def train(
                 iterations.append(now - previous)
                 del iterations[:-5]
             previous = now
+            elapsed = now - start - paused
             if budget.max_steps is not None and result.steps >= budget.max_steps:
                 end = now
                 break
             if result.steps >= MAX_STEPS:
                 end = now
                 break
-            elapsed = now - start - paused
             upcoming = median(iterations)
             if budget.wall_seconds is not None and elapsed + upcoming > budget.wall_seconds:
                 end = now  # the next iteration would end after the rung
@@ -631,6 +705,10 @@ def train(
             if t1 - t0 > budget.step_seconds_ceiling:
                 result.status = "step_time"
                 break
+            if t1 - start - paused > hard_wall:
+                result.status = "wall_clock"  # this step ended after the ceiling
+                end = t1
+                break
             if eval_docs and budget.eval_every and result.steps % budget.eval_every == 0:
                 e0 = clock.now()
                 bpb = evaluate(model, eval_docs, eval_window, cancel)
@@ -638,6 +716,8 @@ def train(
                 e1 = clock.now()
                 paused += e1 - e0
                 previous = None if previous is None else previous + (e1 - e0)
+    except _Stop:
+        pass
     except MemoryError:
         result.status = "oom"
     except Cancelled:
@@ -646,4 +726,13 @@ def train(
         result.wall_seconds = (end if end is not None else clock.now()) - start - paused
         result.peak_memory_bytes = max(result.peak_memory_bytes, memory.peak())
         memory.close()
+    # Before an `ok` return, whatever the loop saw: the whole run must fit the ceiling.
+    if result.status == "ok" and result.wall_seconds > hard_wall:
+        result.status = "wall_clock"
+    if result.status == "ok" and result.peak_memory_bytes > budget.memory_bytes_ceiling:
+        result.status = "oom"
     return result
+
+
+class _Stop(Exception):
+    """Ends the training loop early without a step."""

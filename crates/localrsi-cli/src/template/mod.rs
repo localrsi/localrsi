@@ -49,7 +49,7 @@ const MAX_TEMPLATE_BYTES: usize = 1 << 20;
 async fn validated(name: &str) -> anyhow::Result<(Value, ContentHash)> {
     let dir = std::fs::canonicalize(templates_dir())
         .map_err(|_| refuse(Exit::Usage, "the templates directory cannot be found"))?;
-    let mut command = worker::isolated_python(&dir);
+    let mut command = worker::isolated_python(&dir)?;
     command
         .arg(dir.join("validate.py"))
         .arg("--emit")
@@ -220,6 +220,14 @@ fn deadline(wall_seconds: f64, extra: Duration) -> Instant {
 
 /// The template's receipt fields are all present, and the run's identity is never null.
 fn check_receipt(receipt: &Value, template: &Value) -> anyhow::Result<()> {
+    // The template states the receipt version it describes; the runner writes exactly that one.
+    let version = template.pointer("/receipts/schema_version");
+    if version.is_none() || version != receipt.get("schema_version") {
+        return Err(refuse(
+            Exit::Failure,
+            "the run receipt is not the version the template describes",
+        ));
+    }
     let fields = template
         .pointer("/receipts/fields")
         .and_then(Value::as_array)
@@ -382,6 +390,7 @@ impl Search<'_> {
                 seed: self.seed,
                 backend: self.backend,
                 code_hash: self.code_hash,
+                genome,
                 fit: self.fit_lock,
                 inner: self.inner_lock,
                 max_steps,
@@ -430,8 +439,8 @@ async fn audit(
 ) -> anyhow::Result<()> {
     let request = json!({
         "op": "audit_corpus",
-        "train_lock": fit_lock,
-        "eval_lock": inner_lock,
+        "fit_lock": fit_lock,
+        "inner_lock": inner_lock,
         "ngram_bytes": NGRAM,
         "max_contaminated_fraction": 0,
     });
@@ -472,9 +481,9 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
     let (template, template_hash) = validated("pretrain-research").await?;
     let (eta, rungs) = ladder(&template)?;
     let alpha = args.fdr;
-    if !(alpha > 0.0 && alpha < 1.0) {
-        return Err(refuse(Exit::Usage, "--fdr must be between 0 and 1"));
-    }
+    // Bound into the freeze and applied as frozen: never silently replaced by BH (`11e`).
+    let alpha_frozen = receipts::alpha_text(alpha)?;
+    let correction = crate::discover::correction(args);
     let requested =
         std::env::var("LOCALRSI_PRETRAIN_BACKEND").unwrap_or_else(|_| "auto".to_owned());
     let base = base_steps();
@@ -506,7 +515,14 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
     let total_bytes = fit_lock.bytes + inner_lock.bytes + sealed_lock.bytes;
 
     let (hardware, plan) = crate::probe::detect().await?;
-    let memory = plan.training_budget_bytes.max(1 << 30);
+    // The plan's training budget, never raised (`11e`: 512 MiB became 1 GiB).
+    let memory = plan.training_budget_bytes;
+    if memory == 0 {
+        return Err(refuse(
+            Exit::Preflight,
+            "the hardware plan leaves no memory for training",
+        ));
+    }
     if total_bytes > memory / 4 {
         return Err(refuse(
             Exit::Preflight,
@@ -550,6 +566,7 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
         &memory.to_le_bytes(),
         &EVAL_WINDOW.to_le_bytes(),
         &alpha.to_le_bytes(),
+        receipts::correction_name(correction).as_bytes(),
         &(max_finalists as u64).to_le_bytes(),
     ]);
     let run_dir = app.run_dir(run_id);
@@ -685,6 +702,9 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
     }
     let frozen: Vec<FrozenRun> = finalists.iter().map(|(_, run)| run.clone()).collect();
     let last_wall = rungs.last().map_or(1.0, |rung| rung.wall_seconds);
+    // The replay keeps the step ceiling of the rung the finalists were ranked on (`11d`).
+    let last_step = rungs.last().map_or(1.0, |rung| rung.step_seconds_max);
+    let step_milliseconds_max = (last_step * 1000.0).ceil() as u64;
     let manifest = if frozen.is_empty() {
         None
     } else {
@@ -698,6 +718,9 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
             sealed: &sealed_lock,
             memory_bytes_max: memory,
             wall_seconds_max: Some(last_wall.ceil() as u64),
+            step_milliseconds_max,
+            correction,
+            alpha: &alpha_frozen,
         })?)
     };
     let freeze_bytes = match &manifest {
@@ -766,13 +789,15 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
             &frozen_baseline,
             &frozen,
             &code_hash,
+            corpus::source_clusters(&parts.sealed),
         )?;
         let p_values: Vec<f64> = result.rows.iter().map(|row| row.p_test).collect();
-        let keep = receipts::bh(&p_values, alpha_look, denominator);
+        let keep = receipts::certify(&p_values, alpha_look, denominator, correction)?;
         certified = keep.iter().filter(|kept| **kept).count();
         sealed_summary = json!({
             "receipt_hash": sealed_hash,
             "baseline_bpb": result.baseline_bpb,
+            "source_clusters": result.source_clusters,
             "finalists": result
                 .rows
                 .iter()
@@ -858,6 +883,7 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
             "alpha": alpha,
             "alpha_look": alpha_look,
             "denominator": denominator,
+            "correction": receipts::correction_name(correction),
             "ledger_new": charge.ledger_new,
             "opened": manifest.is_some(),
         },
@@ -921,12 +947,14 @@ fn report(receipt: &Value, run_id: RunId) -> String {
         ));
     }
     out.push_str(&format!(
-        "\nFinalists frozen: {} (freeze hash `{}`). Vault look {}, alpha {}, BH denominator {}.\n\
+        "\nFinalists frozen: {} (freeze hash `{}`). Vault look {}, alpha {}, correction `{}`, \
+         denominator {}.\n\
          Certified on the Sealed Vault: **{}**. Gate: **{}**.\n\nReceipt hash `{}`.\n",
         receipt["finalists"].as_array().map_or(0, Vec::len),
         receipt["freeze_hash"].as_str().unwrap_or(""),
         receipt["vault"]["look"],
         receipt["vault"]["alpha_look"],
+        receipt["vault"]["correction"].as_str().unwrap_or(""),
         receipt["vault"]["denominator"],
         receipt["certified"],
         receipt["gate"].as_str().unwrap_or(""),
@@ -967,10 +995,30 @@ mod tests {
 
     #[test]
     fn a_receipt_must_carry_every_template_field() {
-        let template = json!({"receipts": {"fields": ["run_id", "inner_bpb"]}});
-        assert!(check_receipt(&json!({"run_id": "r", "inner_bpb": null}), &template).is_ok());
+        let template =
+            json!({"receipts": {"schema_version": 2, "fields": ["run_id", "inner_bpb"]}});
+        let ok = json!({"schema_version": 2, "run_id": "r", "inner_bpb": null});
+        assert!(check_receipt(&ok, &template).is_ok());
+        assert!(check_receipt(&json!({"schema_version": 2, "run_id": "r"}), &template).is_err());
+        let null_id = json!({"schema_version": 2, "run_id": null, "inner_bpb": 1.0});
+        assert!(check_receipt(&null_id, &template).is_err());
+    }
+
+    /// `11e`: the template described receipt version 1 while the runner wrote 2. The version the
+    /// shipped template states is the one written, and any other is refused.
+    #[test]
+    fn the_receipt_version_is_the_one_the_template_states() {
+        let template = json!({"receipts": {"schema_version": 2, "fields": ["run_id"]}});
+        assert!(check_receipt(&json!({"schema_version": 1, "run_id": "r"}), &template).is_err());
         assert!(check_receipt(&json!({"run_id": "r"}), &template).is_err());
-        assert!(check_receipt(&json!({"run_id": null, "inner_bpb": 1.0}), &template).is_err());
+        let unversioned = json!({"receipts": {"fields": ["run_id"]}});
+        assert!(check_receipt(&json!({"schema_version": 2, "run_id": "r"}), &unversioned).is_err());
+        let shipped = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../templates/pretrain-research.yaml"),
+        )
+        .unwrap();
+        assert!(shipped.contains("\n  schema_version: 2\n"));
     }
 
     /// `11c`, Medium: the genome named domains the corpus did not have.
@@ -979,6 +1027,7 @@ mod tests {
         let doc = |domain: &str| Doc {
             id: format!("{domain}/x"),
             domain: domain.to_owned(),
+            group: None,
             data: b"x".to_vec(),
         };
         let fit = [doc("news"), doc("code"), doc("news")];

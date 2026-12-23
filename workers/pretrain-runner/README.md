@@ -32,9 +32,21 @@ PYTHONPATH=workers/pretrain-runner python3 -m localrsi_pretrain_runner --backend
 
 Initialization, batch sampling, the sign-flip test and the cluster bootstrap draw from SplitMix64 keyed by the request seed. The NumPy backend seeds PCG64 from that stream. The learning rate depends only on the step and the schedule horizon (`schedule_steps`), never on elapsed time. Rungs on a wall-clock budget are fair for ranking. The receipt pins the number of steps reached and the horizon, and reproduction and the Sealed look train for exactly that many steps over the same horizon. On one machine the NumPy and pure-Python backends reproduce losses, `loss_digest` and BPB bit for bit. Tests use a fake clock and never depend on wall time.
 
-## Wire contract, version 2 (`docs/sdlc/11c`)
+## Wire contract, version 2 (`docs/sdlc/11c`, `11d`, `11e`)
 
-The Phase 5 audit fixes changed the request and receipt shapes. The Rust core still speaks version 1: `crates/localrsi-cli/src/template.rs` sends v1 locks, a v1 freeze hash over `[{exact, steps}]` and an `evaluate_sealed` request with only Fit and Sealed bytes. **`e2e_pretrain_research_template` in `crates/localrsi-cli/tests/e2e.rs` fails until the core adopts the shapes below.** This branch may not edit `crates/`, so the Rust change is a follow-up.
+The Rust core (`crates/localrsi-cli/src/template/`) and this worker speak exactly the shapes below. `e2e_pretrain_research_template` runs both ends, and the unit tests on each side pin the same hash vectors (locks, freeze, canonical JSON, receipt and genome digests).
+
+### Records
+
+`raw_bytes_v2`, one record after another inside `Data` payloads:
+
+```text
+u8 partition tag (1 fit, 2 inner_holdout, 3 sealed_vault) | u32 id length (1..=4096) | id |
+u16 domain length (<= 64) | domain | u16 group length (<= 256, 0 = no group) | group |
+u64 document length | document bytes                                   (all little-endian, UTF-8)
+```
+
+The worker decodes one record header at a time and charges the whole encoded record, metadata included, against the request budget before it builds the document.
 
 ### Locks
 
@@ -43,14 +55,15 @@ lock_v2(partition, docs) = sha256(hash_parts("localrsi.pretrain.lock.v2",
     [partition, (doc_id, domain, sha256(data)) for docs sorted by doc_id ..., u64le(n) || u64le(total_bytes)]))
 ```
 
-`hash_parts` prefixes every part, the domain label included, with its u64 little-endian length. A lock is exactly `{version: 2, partition, documents, bytes, hash}`, with `partition` one of `fit`, `inner_holdout`, `sealed_vault`. A lock with other keys, another version, a duplicate document ID, or presented for the wrong partition is refused, even when the bytes match. Identical contents are deduplicated before splitting, so two copies of one text cannot land on both sides.
+`hash_parts` prefixes every part, the domain label included, with its u64 little-endian length. When any document of the partition has a source group, the label is `localrsi.pretrain.lock.v2.groups` and each document contributes `(doc_id, domain, group_part, sha256(data))`, with `group_part` `\x00` for no group and `\x01` followed by the UTF-8 name otherwise. A group therefore changes the lock and the freeze; a partition without groups keeps the hash it always had. A lock is exactly `{version: 2, partition, documents, bytes, hash}`, with `partition` one of `fit`, `inner_holdout`, `sealed_vault`. A lock with other keys, another version, a duplicate document ID, or presented for the wrong partition is refused, even when the bytes match. Identical contents are deduplicated before splitting, so two copies of one text cannot land on both sides.
 
 ### `audit_corpus` and `train_rung`
 
-- `audit_corpus` audits Fit against the inner holdout. `passed` needs bytes on both sides, no overlap above the tolerance, matching locks when given, and the certified policy: `ngram_bytes = 50` and `max_contaminated_fraction = 0`. Any other policy reports `certified: false` and `passed: false`.
-- `train_rung` needs both `fit_lock` and `inner_lock`, and non-empty Fit and inner bytes. Problems with the inner lock appear unprefixed, and problems with the Fit lock prefixed `fit_`. Both are integrity failures (reward −0.2) and no step is trained.
+- Every operation refuses keys it does not read. The lock keys are `fit_lock` and `inner_lock` everywhere; `train_lock` and `eval_lock` are refused.
+- `audit_corpus` audits Fit against the inner holdout. `passed` needs bytes on both sides, no overlap above the tolerance, both locks, which must match, and the certified policy: `ngram_bytes = 50` and `max_contaminated_fraction = 0`. Any other policy reports `certified: false` and `passed: false`.
+- `train_rung` needs both `fit_lock` and `inner_lock`, and non-empty Fit and inner bytes. Problems with the inner lock appear unprefixed, and problems with the Fit lock prefixed `fit_`. Both are integrity failures (reward −0.2) and no step is trained. So is any audit policy other than PE-02's (`ngram_bytes = 50`, tolerance 0): only a certified audit can accept a trial, and the receipt records it as `audit_policy`.
 - Budget keys are `rung`, `wall_seconds`, `max_steps`, `schedule_steps`, `step_seconds_max`, `memory_bytes_max` and `eval_every`. Unknown keys are refused.
-  - With `max_steps`, the run is step-based, and `wall_seconds` becomes a hard ceiling checked while it trains. The status is then `wall_clock`.
+  - With `max_steps`, the run is step-based, and `wall_seconds` becomes a hard ceiling checked before every step and again after it: a step that ends past the ceiling ends the run with status `wall_clock`, and never `ok`.
   - Without `max_steps`, the run is time-based, and `schedule_steps` is required.
 - `eval_window` (default 32, at most 8192) sets the evaluation protocol `document_windows.v1`: non-overlapping windows inside each document. A non-finite log-probability, a positive log-probability beyond 1e-12 of noise, or a non-finite measurement is an integrity failure.
 - An accepted trial's receipt carries `freeze_entry = {exact, steps, schedule_steps}`, which goes into the manifest unchanged. Rejected trials carry `null`.
@@ -70,14 +83,15 @@ lock_v2(partition, docs) = sha256(hash_parts("localrsi.pretrain.lock.v2",
   "eval": {"protocol": "document_windows.v1", "window": 32},
   "audit": {"ngram_bytes": 50, "max_contaminated_ppm": 0,
             "pairs": ["fit:inner_holdout", "fit:sealed_vault", "inner_holdout:sealed_vault"]},
-  "test": {"method": "cluster_sign_flip.v1", "cluster": "document_content", "min_clusters": 8,
+  "test": {"method": "cluster_sign_flip.v1", "cluster": "content_or_source_group", "min_clusters": 8,
            "exact_max_clusters": 16, "max_clusters": 256, "replicates": 10000, "ci_replicates": 2000,
            "ci_level_pct": 95},
-  "limits": {"memory_bytes_max": 2147483648, "wall_seconds_max": null}
+  "limits": {"memory_bytes_max": 2147483648, "wall_seconds_max": null, "step_milliseconds_max": 10000},
+  "multiplicity": {"method": "bh", "alpha": "0.05"}
 }
 ```
 
-`freeze_hash = sha256(hash_parts("localrsi.pretrain.freeze.v2", [canonical_json(manifest)]))`. `backend` is the resolved backend (a trial receipt's `train.backend`), never `auto`. The audit block is fixed. A finalist may appear only once, and there are at most 64.
+`freeze_hash = sha256(hash_parts("localrsi.pretrain.freeze.v2", [canonical_json(manifest)]))`. `backend` is the resolved backend (a trial receipt's `train.backend`), never `auto`. The audit block is fixed. A finalist may appear only once, and there are at most 64. `step_milliseconds_max` (1 to 10^10) is the step ceiling of the rung the finalists were ranked on, which the replay keeps. `multiplicity` binds the Vault correction: `method` is `bh`, `by` or `holm` and `alpha` is the level as a decimal string in (0, 1).
 
 ### `evaluate_sealed`
 
@@ -86,17 +100,18 @@ The request is exactly `{op, manifest, freeze_hash, finalists: [{genome}], basel
 1. checks the manifest and its hash, and matches each genome to its frozen fingerprint;
 2. checks that the frozen backend is the one that would run, and verifies the three locks;
 3. audits Fit–Inner, Fit–Sealed and Inner–Sealed at n = 50 with zero tolerance. Any overlap is a `security` error;
-4. retrains the baseline and each finalist for their pinned steps over their horizons, and scores each once on the Sealed bytes;
-5. compares each finalist with the baseline using a paired sign-flip test over document clusters.
+4. retrains the baseline and each finalist for their pinned steps over their horizons under the frozen wall, step and memory ceilings, and runs every PE-01 to PE-08 gate of `assess` on each. A baseline that fails stops the gate (`baseline_failed`); a finalist that fails is not compared and carries `p = 1`;
+5. scores each accepted run once on the Sealed bytes, streaming exact sums per document;
+6. compares each finalist with the baseline using a paired sign-flip test over independent clusters.
 
 How the test works:
 
-- A cluster is one distinct document content, so copies and shared sources fall into one cluster. Above 256 clusters, the clusters are merged round-robin.
+- A cluster is a connected component of documents joined by identical content OR the same source group, so copies and shared sources fall into one cluster: twelve copies under twelve groups are one cluster. The receipt reports `source_clusters`, which the core recomputes from the Sealed documents. Above 256 clusters, the clusters are merged round-robin.
 - With fewer than 8 clusters the result is `insufficient_clusters` with `p = 1`.
 - Up to 16 clusters, every sign pattern is enumerated, which gives an exact p-value. Above that, `p = (1 + b) / (R + 1)` from Monte Carlo. One cluster can never give less than 1/2.
 - The confidence interval is a cluster bootstrap, widened by `sqrt(G / (G - 1))`.
 
-Each finalist row carries `comparison`, `p_value` (one-sided, unadjusted) and `certifiable`. The verifier applies the Vault BH correction and considers only rows with `certifiable: true`. A failed finalist has `p = 1`.
+Each finalist row carries `comparison`, `p_value` (one-sided, unadjusted) and `certifiable`. The verifier applies the frozen correction (`multiplicity.method`, never silently BH) and considers only rows with `certifiable: true`. A failed finalist has `p = 1`. The core also recomputes each receipt's `receipt_hash`, the genome `exact` from the echoed genome, the cluster count, method, replicate grid, effect and scored bytes, and refuses a receipt that disagrees.
 
 ### Worker loop
 
@@ -105,6 +120,7 @@ Each finalist row carries `comparison`, `p_value` (one-sided, unadjusted) and `c
 - Heartbeats carry `resident_bytes`, `accelerator_bytes`, `busy`, `request_id` and a two-number `progress`.
 - One request is at most 200,000 documents and 1 GiB, and never more than a quarter of the Welcome memory limit.
 - A frame must arrive in full within an absolute deadline.
+- A request may carry `deadline_ms` (1 to 10^10). The worker removes it before the operation runs, cancels the job at that instant with `deadline_exceeded` (class `budget`), and gives every reply of the job, the wait for the send lock included, the same deadline plus 5 seconds.
 - Above the memory limit, the worker cancels the job, replies `memory_limit` (class `budget`) and exits 1.
 
 ### Standalone mode
@@ -113,7 +129,9 @@ The config is at most 1 MiB. Its keys are `corpus`, `split_seed`, `fold`, `basel
 
 The directory loader:
 
-- never follows a symlink, refuses special files, and refuses files that change while being read;
+- opens the root one component at a time from `/` and every directory relative to its parent's descriptor, without following links; a link is followed only when root owns both it and the directory holding it (`/var`, `/tmp` on macOS);
+- never follows a symlink, refuses special files, and refuses files and directories that change while being read;
+- counts every listed name, in every directory, against one entry budget of 400,000;
 - skips top-level dot entries;
 - checks the per-file (8 MiB), total (1 GiB) and count (200,000) budgets before reading.
 

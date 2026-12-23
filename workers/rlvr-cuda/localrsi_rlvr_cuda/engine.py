@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import functools
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -90,13 +91,20 @@ class TorchEngine:
     # ------------------------------------------------------------ model
 
     @_memory_errors
-    def load(self, base: Path, lora: dict, seed: int) -> None:
-        key = (str(base), json.dumps(lora, sort_keys=True))
+    def load(
+        self, base: Path, lora: dict, seed: int, digest: str, verify: Callable[[], None]
+    ) -> None:
+        # `11d`, High: by the digest the files were verified under, never by their path. A folder
+        # whose files changed has another digest and is read again.
+        key = (digest, json.dumps(lora, sort_keys=True))
         if self.loaded != key:
             self.loaded = self.model = None
             if self.device == "cuda":
                 torch.cuda.empty_cache()
             model = load_base(base, self.device)
+            # The files must still hash to `digest`. If not, nothing of this read is kept, and
+            # the next load reads again.
+            verify()
             model.requires_grad_(False)
             wanted = set(lora["target_modules"])
             decoder = model.get_decoder()

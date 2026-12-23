@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import mlx.core as mx
@@ -53,12 +54,20 @@ class MlxEngine:
 
     # ------------------------------------------------------------ model
 
-    def load(self, base: Path, lora: dict, seed: int) -> None:
-        key = (str(base), json.dumps(lora, sort_keys=True))
+    def load(
+        self, base: Path, lora: dict, seed: int, digest: str, verify: Callable[[], None]
+    ) -> None:
+        # `11d`, High: by the digest the files were verified under, never by their path. A folder
+        # whose files changed has another digest and is read again.
+        key = (digest, json.dumps(lora, sort_keys=True))
         if self.loaded != key:
             self.loaded = self.model = None
             mx.clear_cache()
+            # Not lazy: every weight is in memory when this returns.
             model, _ = load_model(base)
+            # The files must still hash to `digest`. If not, nothing of this read is kept, and
+            # the next load reads again.
+            verify()
             model.freeze()
             text, layers = _parts(model)
             self._check(model, text, layers)

@@ -125,8 +125,14 @@ Slopes = Callable[[list[np.ndarray]], list[np.ndarray]]
 class Engine(Protocol):
     """A frozen base model with one trainable LoRA adapter."""
 
-    def load(self, base: Path, lora: dict, seed: int) -> None:
-        """Loads the base unless it is loaded already, and starts a new adapter."""
+    def load(
+        self, base: Path, lora: dict, seed: int, digest: str, verify: Callable[[], None]
+    ) -> None:
+        """Starts a new adapter on the base whose files hash to `digest`.
+
+        The base in memory is reused only if it was read under the same `digest`, never for its
+        path (`11d`, High). After reading the files the engine calls `verify`, which raises if
+        they no longer hash to `digest`, and then keeps nothing of what it read."""
 
     def snapshot(self) -> Any: ...
     def restore(self, adapter: Any) -> None: ...
@@ -224,9 +230,6 @@ class Trainer:
         self.cursor = 0
         self.pass_start = 0
         self.base_hash = ""
-        # The last base hashed, by folder and the size and time of each file. A folder of many
-        # GB is hashed again only when a file has changed.
-        self.hashes: dict[tuple, str] = {}
 
     def __call__(self, request: dict, batches: list, job: Job) -> Iterator[Any]:
         op = request["op"]
@@ -244,13 +247,29 @@ class Trainer:
 
     def _open(self, request: dict, resume: dict | None) -> None:
         """Loads base and adapter, and the optimizer when a checkpoint is given."""
+        # Until this job's base is verified and loaded, no step runs on what another job left.
+        self.request = None
         lora = request["lora"]
         limit = min(request["memory_limit_bytes"], self.job.memory_limit)
         self.engine.set_limits(limit)
-        self.request, self.limit = request, limit
+        self.limit = limit
         base = self.resolve(self.project, request["base_model"])
-        self.base_hash = self._hash_base(base)
-        self.engine.load(base, lora, request["seed"])
+        digest = self._hash_base(base)
+        # TR-07: the core hashed this folder before the job started. Other files now are another
+        # model, refused before the engine reads them (`11d`, High).
+        expected = request.get("base_weights_hash")
+        if expected is not None and digest != expected:
+            raise WorkerError("trainer.base_weights", "the base weights are not those of the job")
+
+        def unchanged() -> None:
+            # Called by the engine once it has read the files. A file replaced between the hash
+            # and the read leaves weights in memory that `digest` does not describe.
+            if self._hash_base(base) != digest:
+                message = "the base weights changed while they were loaded"
+                raise WorkerError("trainer.base_weights", message)
+
+        self.engine.load(base, lora, request["seed"], digest, unchanged)
+        self.request, self.base_hash = request, digest
         if request["init_adapter"]:
             self.engine.load_adapter(self._adapter_file(request["init_adapter"]))
         # The policy the job started from: the KL reference of GRPO, and of DPO (N-8).
@@ -261,13 +280,12 @@ class Trainer:
             self._resume(resume)
 
     def _hash_base(self, base: Path) -> str:
-        """P2-L11: the hash of the files that the engine loads, never the one in the request."""
-        names = base_files(base)
-        state = tuple((n, (s := (base / n).stat()).st_size, s.st_mtime_ns) for n in names)
-        key = (str(base.resolve()), state)
-        if key not in self.hashes:
-            self.hashes = {key: hash_files(BASE_DOMAIN, base, names)}
-        return self.hashes[key]
+        """P2-L11: the hash of the files that the engine loads, never the one in the request.
+
+        `11d`, High: every byte is read on every call. A cache by size and change time kept the
+        old hash after a rewrite that kept both (`os.utime` sets the time back), while the engine
+        kept the old weights by path."""
+        return hash_files(BASE_DOMAIN, base, base_files(base))
 
     def _adapter_file(self, adapter: dict) -> Path:
         root = self.project.resolve()
@@ -519,7 +537,14 @@ class Trainer:
         for batch in micro_batches(rows, self.request["hyper"]["batch_size"]):
             self.job.check()
             entropy += self.engine.accumulate(batch, slopes)
-        self._apply(loss, self.request["hyper"]["learning_rate"])
+        if trained:
+            self._apply(loss, self.request["hyper"]["learning_rate"])
+        else:
+            # `11d`, Medium: every row was dropped (TR-41), so every gradient is 0. Adam would
+            # still move the weights by the momentum of earlier steps and count a step for its
+            # bias correction. Nothing advances: weights, moments and `self.step` stay, as when
+            # DPO stops.
+            self.engine.discard()
         rewards = np.array([r.reward for r in rows], dtype=np.float64)
         return self._after(
             started,

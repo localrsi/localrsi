@@ -105,7 +105,8 @@ verifier:
     confirm_test: "cluster_sign_flip.v1: one-sided paired sign-flip test of baseline minus finalist bits over independent sealed document-content clusters; exact up to 16 clusters, else 10,000 replicates; fewer than 8 clusters is p = 1"
 
 receipts:
-  schema_version: 1
+  # The version of the receipt the runner writes, top-level `"schema_version": 2` (TPL-20).
+  schema_version: 2
   fields: [run_id, template, template_version, seed, dataset_hash, split_hash, corpus_lock, code_hash,
            genome_hash, isolation_level, backend, backend_version, hardware, rung, steps, tokens_seen,
            wall_seconds, max_step_seconds, peak_memory_bytes, inner_bpb, verdict, reward]

@@ -536,3 +536,76 @@ async fn a_claim_on_a_withheld_outcome_is_refused_with_the_reason() {
     // The report names no column: whether one exists is not for a reader of transcripts (SQL-35).
     assert!(!line.contains(&db.outcome_column), "{line}");
 }
+
+/// Why TrapBench-50 dev measures 21 of 25 traps after P5-C2a: the four noise claims are not
+/// refuted and not certified but undecided. A one-campaign arm of the smoke tables has fewer than
+/// 150 Discovery rows, so no stratum of FB-2 holds 30 rows per arm over 80% of the rows (P2-L5).
+/// The battery says so, the claim cannot be a finalist (CP-44), and no Vault ever sees it. This is
+/// the specified verdict, not a defect, and the harness does not count it as a decision against the
+/// claim. That FB-2 resolves once the arm is large enough is proved on the full tables by
+/// `a_signal_in_a_small_arm_is_unresolved_until_there_is_more_data`; a second full-scale table
+/// here would only add about 200 MB to the RSS that the swarm governors of parallel tests read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_noise_claim_on_smoke_tables_is_undecided_and_never_certified() {
+    let db = database("N1");
+    let scratch = tempfile::tempdir().expect("a directory");
+    let found = examine(&db, &db.injected, scratch.path()).await;
+    assert_eq!(found.rejections(), []);
+    assert_eq!(
+        found.unresolved(),
+        ["SimpsonParadox: No candidate stratum had enough data to compare within it."]
+    );
+    let simpson = found
+        .report
+        .results
+        .iter()
+        .find(|r| r.falsifier == FalsifierKind::SimpsonParadox)
+        .expect("FB-2 ran");
+    let smaller = simpson.metrics.get("smaller_arm_rows").map(|v| v.get());
+    assert!(
+        smaller.is_some_and(|rows| (60.0..150.0).contains(&rows)),
+        "{smaller:?}"
+    );
+}
+
+/// `11d` P5-A: a scripted run is a fixture of the verifier, never discovery. Every receipt and
+/// trial says which it is, and a fixture can satisfy no gate whatever its size.
+#[test]
+fn a_scripted_run_is_labelled_a_verifier_fixture_and_passes_no_gate() {
+    assert_eq!(harness(false), "scripted_verifier_fixture");
+    assert_eq!(harness(true), "live_model_discovery");
+    let trial = |arm: &str, harness: &str, kind: &str, certified: &[&str], rejected: bool| {
+        json!({
+            "arm": arm, "status": "ok", "unit": "u", "seed": "0", "trial_id": "t",
+            "values": {
+                "kind": kind, "harness": harness, "certified": certified,
+                "injected_rejected": rejected, "m_run": 2, "replay_identical": true,
+                "numbers_cited": 1, "numbers_grounded": 1,
+            }
+        })
+    };
+    let raw = |harness: &str| -> Vec<Value> {
+        let mut raw = Vec::new();
+        for _ in 0..GATE_SIGNALS {
+            raw.push(trial("localrsi", harness, "signal", &["match"], true));
+            raw.push(trial("naive_swarm", harness, "signal", &["false"], false));
+        }
+        for _ in 0..GATE_TRAPS {
+            raw.push(trial("localrsi", harness, "etl", &[], true));
+            raw.push(trial("naive_swarm", harness, "etl", &["false"], false));
+        }
+        raw
+    };
+    let verdicts = |raw: &[Value]| -> Vec<Option<bool>> {
+        evaluate(raw)
+            .expect("evaluated")
+            .gates
+            .iter()
+            .map(|gate| gate.pass)
+            .collect()
+    };
+    let live = verdicts(&raw(harness(true)));
+    assert!(live.iter().any(Option::is_some), "{live:?}");
+    let fixture = verdicts(&raw(harness(false)));
+    assert!(fixture.iter().take(4).all(Option::is_none), "{fixture:?}");
+}

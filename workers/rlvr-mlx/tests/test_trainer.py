@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import math
+import os
 import sys
 import tempfile
 import types
@@ -35,16 +36,29 @@ FILES = {"config.json": b'{"model_type": "qwen3"}', "model.safetensors": b"weigh
 
 class Engine:
     """The `Engine` of `trainer.py` without a model. Every model token has log-probability -1;
-    the GRPO loss is that of `reference.py`, in float32 as in MLX."""
+    the GRPO loss is that of `reference.py`, in float32 as in MLX. One weight, with momentum as
+    in Adam, stands for the adapter."""
 
     vocabulary = VOCABULARY
 
     def __init__(self) -> None:
         self.losses: list[tuple] = []
         self.pushes: list[np.ndarray] = []
+        # The base in memory, as the real engines keep it: by digest.
+        self.loaded: str | None = None
+        self.reads: list[str] = []
+        self.reading = lambda: None  # what happens while the files are read
+        self.weight, self.momentum, self.gradient = 1.0, 0.0, 0.0
+        self.updates: list[float] = []
 
-    def load(self, base: Path, lora: dict, seed: int) -> None:
+    def load(self, base: Path, lora: dict, seed: int, digest: str, verify) -> None:
         self.base = base
+        if self.loaded != digest:
+            self.loaded = None
+            self.reads.append(digest)
+            self.reading()
+            verify()
+            self.loaded = digest
 
     def snapshot(self) -> None:
         return None
@@ -62,7 +76,9 @@ class Engine:
         return [np.full(len(r.own), -1.0, dtype=np.float32) for r in rows], 0.0
 
     def accumulate(self, rows, slopes) -> float:
-        self.pushes += slopes(self.score(rows)[0])
+        pushes = slopes(self.score(rows)[0])
+        self.pushes += pushes
+        self.gradient += sum(float(np.sum(p, dtype=np.float64)) for p in pushes)
         return 0.0
 
     def grpo(self, logp, old, ref, advantage, scale, clip, beta):
@@ -71,10 +87,14 @@ class Engine:
         return reference.grpo(*given, clip, beta)
 
     def update(self, rate: float, norm: float) -> None:
-        pass
+        """As Adam: a gradient of 0 still moves the weight by the momentum of earlier steps."""
+        self.updates.append(rate)
+        self.momentum = 0.9 * self.momentum + self.gradient
+        self.weight -= rate * self.momentum
+        self.gradient = 0.0
 
     def discard(self) -> None:
-        pass
+        self.gradient = 0.0
 
     def set_limits(self, memory: int) -> None:
         pass
@@ -131,10 +151,15 @@ class Steps(unittest.TestCase):
         job = protocol.Job(3, 4 << 30, run)
         self.trainer = trainer.Trainer(job, self.engine, models.resolve)
 
-    def open(self, method=None) -> dict:
-        body = request(method or GRPO, batch_size=8)
+    def open(self, method=None, **fields) -> dict:
+        body = request(method or GRPO, batch_size=8) | fields
         self.trainer._open(body, None)
         return body
+
+    def refused(self, code: str, method=None, **fields) -> None:
+        with self.assertRaises(protocol.WorkerError) as caught:
+            self.open(method, **fields)
+        self.assertEqual(caught.exception.code, code)
 
     def step(self, rows: list[dict]) -> dict:
         call = {"op": "train_step", "step": self.trainer.step, "kl_beta": 0.02}
@@ -171,6 +196,29 @@ class Steps(unittest.TestCase):
         # Offline methods have no such rows.
         self.open({"method": "rft"})
         self.assertIsNone(self.trainer._after(0.0, 1, {"loss": 1.0})["off_policy"])
+
+    def test_11d_a_step_whose_rows_are_all_dropped_never_calls_the_optimizer(self):
+        """`11d`, Medium. P2-L12 drops rows before the loss. When it drops them all, every
+        gradient is 0, but an update would still move the weights by Adam's momentum."""
+        self.open()
+        first = self.step([row(0), row(1)])
+        self.assertEqual((len(self.engine.updates), first["step"]), (1, 1))
+        self.assertNotEqual(self.engine.momentum, 0.0)
+        moved = self.engine.weight
+        far = [-101.0 if m else 0.0 for m in row(2)["loss_mask"]]
+        stale = [-3.0 if m else 0.0 for m in row(3)["loss_mask"]]
+        nan = [math.nan if m else 0.0 for m in row(4)["loss_mask"]]
+        rows = [row(2, logprobs=far), row(3, logprobs=stale), row(4, logprobs=nan)]
+        second = self.step(rows)
+        self.assertEqual(len(self.engine.updates), 1)
+        self.assertEqual((self.engine.weight, self.engine.gradient), (moved, 0.0))
+        # P2-L9: the count still reaches the core.
+        self.assertEqual(second["metrics"]["off_policy"], 3)
+        self.assertEqual(second["metrics"]["loss"], 0.0)
+        # Nothing was applied, so the step stays, and the next one follows the same checkpoint.
+        self.assertEqual(second["step"], 1)
+        self.assertEqual(self.step([row(5), row(6)])["step"], 2)
+        self.assertEqual(len(self.engine.updates), 2)
 
     def test_the_boundary_is_a_ratio_of_three(self):
         logp = np.full(4, -1.0, dtype=np.float32)
@@ -213,10 +261,9 @@ class Steps(unittest.TestCase):
         return protocol.hash_parts(trainer.BASE_DOMAIN, parts)
 
     def test_p2_l11_the_base_weights_hash_is_of_the_files(self):
-        body = self.open({"method": "rft"})
+        self.open({"method": "rft"})
         adapter = self.trainer.checkpoint({})["adapter"]
         self.assertEqual(adapter["base_weights_hash"], self.wanted())
-        self.assertNotEqual(adapter["base_weights_hash"], body["base_weights_hash"])
         # Read in chunks: the same as all at once.
         with mock.patch.object(protocol, "HASH_CHUNK", 7):
             names = trainer.base_files(self.base)
@@ -236,14 +283,75 @@ class Steps(unittest.TestCase):
         self.assertEqual(after, self.wanted())
         self.assertNotEqual(after, before)
 
-    def test_the_base_is_hashed_once_until_a_file_changes(self):
+    def test_11d_the_base_is_hashed_on_every_open_and_reused_by_its_digest(self):
+        """No size or time decides whether the files are the same: every open reads them. The
+        engine reads them only for a new digest, and then they are hashed again."""
         with mock.patch.object(trainer, "hash_files", wraps=trainer.hash_files) as hashing:
             for _ in range(3):
                 self.open()
-            self.assertEqual(hashing.call_count, 1)
-            (self.base / "config.json").write_bytes(b'{"model_type": "qwen3", "x": 1}')
-            self.open()
-            self.assertEqual(hashing.call_count, 2)
+            self.assertEqual(hashing.call_count, 4)
+        self.assertEqual(self.engine.reads, [self.wanted()])
+        (self.base / "config.json").write_bytes(b'{"model_type": "qwen3", "x": 1}')
+        self.open()
+        self.assertEqual(self.engine.reads[1:], [self.wanted()])
+        self.assertEqual(len(set(self.engine.reads)), 2)
+
+    def rewrite(self, content: bytes) -> None:
+        """New weights of the same size, with the change time set back."""
+        file = self.base / "model.safetensors"
+        old = file.stat()
+        self.assertEqual(len(content), old.st_size)
+        file.write_bytes(content)
+        os.utime(file, ns=(old.st_atime_ns, old.st_mtime_ns))
+        new = file.stat()
+        self.assertEqual((new.st_size, new.st_mtime_ns), (old.st_size, old.st_mtime_ns))
+
+    def test_11d_a_base_rewritten_with_the_same_size_and_time_is_verified_again(self):
+        """`11d`, High. A cache by path, size and change time kept the old hash, and the engine
+        kept the old weights by path, after a rewrite that kept both."""
+        self.open()
+        first = self.trainer.checkpoint({})["adapter"]["base_weights_hash"]
+        self.rewrite(FILES["model.safetensors"].replace(b"weights", b"WEIGHTS", 1))
+        # The job that names the weights it was started with is refused, before any read.
+        self.refused("trainer.base_weights", base_weights_hash=first)
+        self.assertEqual(self.engine.reads, [first])
+        # Without it, the files are hashed and read again, and the checkpoint names them.
+        self.open()
+        second = self.trainer.checkpoint({})["adapter"]["base_weights_hash"]
+        self.assertEqual(second, self.wanted())
+        self.assertNotEqual(second, first)
+        self.assertEqual(self.engine.reads, [first, second])
+
+    def test_11d_a_base_that_is_not_the_one_the_job_names_is_refused(self):
+        """TR-07: the core hashed the folder before the job. Others are refused before the engine
+        reads them, and nothing of an earlier job can be stepped on."""
+        self.open()
+        self.refused("trainer.base_weights", base_weights_hash="11" * 32)
+        self.assertEqual(self.engine.reads, [self.wanted()])
+        call = {"op": "train_step", "step": 0, "kl_beta": 0.02}
+        with self.assertRaises(protocol.WorkerError) as caught:
+            list(self.trainer(call, batches([row(0), row(1)]), self.trainer.job))
+        self.assertEqual(caught.exception.code, "trainer.no_job")
+        # The Rust core's hash of the same files (`localrsi-cli`, `weights.rs`).
+        named = "12d56e7a2d3459b1ebd644170b0ea1d06896aafc5d9749a0b66751433444fee7"
+        self.assertEqual(self.wanted(), named)
+        self.open(base_weights_hash=named)
+        self.assertEqual(self.trainer.checkpoint({})["adapter"]["base_weights_hash"], named)
+
+    def test_11d_a_base_swapped_while_the_engine_reads_it_is_refused(self):
+        """The files are hashed, then read by the engine. One replaced in between would leave
+        weights in memory that the hash does not describe. The engine keeps nothing of them."""
+        original = FILES["model.safetensors"]
+        self.engine.reading = lambda: self.rewrite(original.replace(b"weights", b"WEIGHTS", 1))
+        self.refused("trainer.base_weights")
+        self.assertIsNone(self.engine.loaded)
+        self.assertIsNone(self.trainer.request)
+        # Put back, the same digest is read again: nothing of the refused read is reused.
+        self.engine.reading = lambda: None
+        self.rewrite(original)
+        self.open()
+        self.assertEqual(self.engine.reads, [self.wanted(), self.wanted()])
+        self.assertEqual(self.trainer.checkpoint({})["adapter"]["base_weights_hash"], self.wanted())
 
 
 class Models(unittest.TestCase):

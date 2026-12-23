@@ -155,7 +155,7 @@ pub async fn run(app: &App, args: DiscoverArgs) -> anyhow::Result<Exit> {
     fresh(app, args).await
 }
 
-fn correction(args: &DiscoverArgs) -> Correction {
+pub(crate) fn correction(args: &DiscoverArgs) -> Correction {
     match (args.fwer, args.fdr_method) {
         (true, _) => Correction::Holm,
         (false, FdrMethodArg::Bh) => Correction::BenjaminiHochberg,

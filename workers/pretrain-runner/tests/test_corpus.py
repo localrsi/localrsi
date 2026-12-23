@@ -7,6 +7,7 @@ import pathlib
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from _support import parts  # noqa: F401  (adds the package to sys.path)
 
@@ -68,6 +69,53 @@ class DirectoryTest(unittest.TestCase):
         (self.root / "leak.txt").unlink()
         (self.root / "dir-link").symlink_to(pathlib.Path(self.tmp.name), target_is_directory=True)
         self.refused("corpus_symlink")
+
+    def test_a_link_in_a_parent_of_the_root_is_refused(self):
+        # 11d, High: only the last component was checked, so `alias/corpus` with `alias` a link
+        # the user made reached another tree. Links owned by root in root-owned directories, as
+        # `/var` and `/tmp` on macOS, are the only ones followed; this test runs below one.
+        self.write("a.txt", b"x")
+        alias = pathlib.Path(self.tmp.name, "alias")
+        alias.symlink_to(pathlib.Path(self.tmp.name), target_is_directory=True)
+        with self.assertRaises(C.CorpusError) as ctx:
+            C.load_directory(alias / "corpus")
+        self.assertEqual(ctx.exception.code, "corpus_symlink")
+        self.assertEqual([d.doc_id for d in C.load_directory(self.root)], ["a.txt"])
+
+    def test_a_directory_swapped_for_a_link_during_the_walk_is_never_followed(self):
+        # 11d, High: a directory checked by path and then opened by path could be replaced by a
+        # link in between. Each directory is opened relative to its parent's descriptor without
+        # following links, and must be the one that was listed.
+        outside = pathlib.Path(self.tmp.name, "outside")
+        outside.mkdir()
+        (outside / "secret.txt").write_bytes(b"never part of the corpus")
+        self.write("prose/a.txt", b"x")
+        real_open = os.open
+        swapped: list[bool] = []
+
+        def racing_open(path, flags, *args, **kwargs):
+            if path == "prose" and kwargs.get("dir_fd") is not None and not swapped:
+                swapped.append(True)
+                (self.root / "prose").rename(self.root / "moved")
+                (self.root / "prose").symlink_to(outside, target_is_directory=True)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(C.os, "open", racing_open):
+            with self.assertRaises(C.CorpusError) as ctx:
+                C.load_directory(self.root)
+        self.assertTrue(swapped)
+        self.assertIn(ctx.exception.code, ("corpus_symlink", "corpus_unreadable", "corpus_changed"))
+
+    def test_every_listed_name_counts_against_one_entry_budget(self):
+        # 11d, Medium: the entry cap was per directory, so many directories bypassed it. Hidden
+        # top-level names are listed, so they count too.
+        for d in ("a", "b", "c"):
+            for f in ("1", "2", "3"):
+                self.write(f"{d}/{f}.txt", b"x")
+        self.write(".hidden", b"x")
+        self.assertEqual(len(C.load_directory(self.root, max_entries=13)), 9)
+        self.refused("corpus_too_large", max_entries=12)
+        self.assertEqual(C.MAX_DIRECTORY_ENTRIES, 2 * C.MAX_DOCUMENTS)
 
     def test_special_files_are_refused(self):
         self.write("a.txt", b"x")

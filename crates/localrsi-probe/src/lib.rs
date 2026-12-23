@@ -29,7 +29,7 @@ mod tests;
 pub use catalog::catalog;
 pub use cluster::{ClusterAdvice, advise_cluster};
 pub use planner::{TablePlanner, training_preflight};
-pub use sample::sample_host;
+pub use sample::{process_tree_rss_bytes, sample_host};
 
 /// Implements [`HardwareProbe`].
 ///

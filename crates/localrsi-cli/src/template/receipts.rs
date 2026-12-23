@@ -1,15 +1,19 @@
 //! Typed receipts of the worker, the version-2 freeze manifest and the Vault correction
-//! (`workers/pretrain-runner/README.md`, `11c` section 1).
+//! (`workers/pretrain-runner/README.md`, `11c` section 1, `11d` and `11e`).
 //!
-//! Nothing here trusts a receipt's shape. A trial that is not `accepted` has no rankable BPB, a
-//! Sealed receipt must answer exactly the frozen experiment in the frozen order, and a missing,
-//! non-finite or out-of-range number is an error, never a default: there is no infinity
-//! fallback and no clamping of p-values.
+//! Nothing here trusts a receipt's shape or its own word about itself. A receipt's digest is
+//! recomputed from its body, the genome it names is recomputed from the genome it echoes and
+//! bound to the one that was requested, every measurement must be present, finite and within the
+//! budget that was sent, and a Sealed receipt must agree with the frozen experiment and with
+//! what the core computes itself from the Sealed lock: the number of independent clusters, the
+//! method, the replicate grid and the effect. A missing, non-finite or out-of-range number is an
+//! error, never a default: there is no infinity fallback and no clamping of p-values.
 
 use std::collections::BTreeMap;
 
+use localrsi_types::{num::PValue, verify::Correction};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::corpus::{CorpusLock, FIT, INNER, SEALED, hash_parts};
 use crate::{app::hex, cli::Exit, exit::refuse};
@@ -20,13 +24,22 @@ pub(super) const EVAL_WINDOW: u64 = 32;
 /// PE-02 of `templates/pretrain-research.yaml`: `n = 50`, tolerance 0.
 pub(super) const NGRAM: u64 = 50;
 pub(super) const MAX_FINALISTS: usize = 64;
+const TEST_METHOD: &str = "cluster_sign_flip.v1";
 const MIN_CLUSTERS: u64 = 8;
+const EXACT_MAX_CLUSTERS: u64 = 16;
+const MAX_CLUSTERS: u64 = 256;
+const REPLICATES: u64 = 10_000;
+const CI_REPLICATES: u64 = 2_000;
+/// `eval_gate.CI_WORK`: bootstrap draws per comparison, at most.
+const CI_WORK: u64 = 1 << 21;
 const AUDIT_PAIRS: [&str; 3] = [
     "fit:inner_holdout",
     "fit:sealed_vault",
     "inner_holdout:sealed_vault",
 ];
 const PENALTY_INTEGRITY: f64 = -0.2;
+/// `genome.WEIGHT_UNITS`: curriculum shares are whole millionths.
+const WEIGHT_UNITS: f64 = 1_000_000.0;
 
 fn malformed(what: &str) -> anyhow::Error {
     refuse(
@@ -45,6 +58,192 @@ fn is_hex64(text: &str) -> bool {
 fn finite_nonnegative(value: Option<f64>) -> Option<f64> {
     value.filter(|v| v.is_finite() && *v >= 0.0)
 }
+
+// ---------------------------------------------------------------- the worker's canonical JSON
+
+/// Python's `repr(float)`: the shortest digits that round-trip, in fixed notation for decimal
+/// exponents from -4 to 15 and as `1e-05` or `1.5e+16` otherwise, with `.0` on integral values.
+fn python_float(value: f64) -> String {
+    let sign = if value.is_sign_negative() { "-" } else { "" };
+    if value == 0.0 {
+        return format!("{sign}0.0");
+    }
+    // Rust's `{:e}` prints the same shortest round-trip digits as Python's `repr`.
+    let scientific = format!("{:e}", value.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i64 = exponent.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    if (-4..16).contains(&exponent) {
+        let point = exponent + 1;
+        if point <= 0 {
+            let zeros = "0".repeat(usize::try_from(-point).unwrap_or(0));
+            format!("{sign}0.{zeros}{digits}")
+        } else {
+            let point = usize::try_from(point).unwrap_or(0);
+            if point >= digits.len() {
+                let zeros = "0".repeat(point - digits.len());
+                format!("{sign}{digits}{zeros}.0")
+            } else {
+                format!("{sign}{}.{}", &digits[..point], &digits[point..])
+            }
+        }
+    } else {
+        let mantissa = match digits.split_at_checked(1) {
+            Some((first, rest)) if !rest.is_empty() => format!("{first}.{rest}"),
+            _ => digits.clone(),
+        };
+        let mark = if exponent < 0 { '-' } else { '+' };
+        format!("{sign}{mantissa}e{mark}{:02}", exponent.abs())
+    }
+}
+
+/// `_util.canonical_json`: sorted keys, no whitespace, `ensure_ascii=False`, floats as Python's
+/// `repr`. The bytes the worker hashes into `receipt_hash` and a genome's `exact`.
+pub(super) fn python_canonical(value: &Value) -> anyhow::Result<String> {
+    fn write(value: &Value, out: &mut String) -> anyhow::Result<()> {
+        match value {
+            Value::Null => out.push_str("null"),
+            Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
+            Value::Number(number) => match number.as_f64() {
+                Some(float) if number.is_f64() => out.push_str(&python_float(float)),
+                _ => out.push_str(&number.to_string()),
+            },
+            Value::String(text) => out.push_str(&serde_json::to_string(text)?),
+            Value::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write(item, out)?;
+                }
+                out.push(']');
+            }
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                out.push('{');
+                for (index, key) in keys.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(key)?);
+                    out.push(':');
+                    write(&map[key], out)?;
+                }
+                out.push('}');
+            }
+        }
+        Ok(())
+    }
+    let mut out = String::new();
+    write(value, &mut out)?;
+    Ok(out)
+}
+
+/// `runner._receipt`: `receipt_hash` is SHA-256 of the canonical body without it. A missing,
+/// null or wrong digest is refused (`11e`: a null receipt hash was accepted).
+fn digest_matches(raw: &Value) -> bool {
+    let Some(object) = raw.as_object() else {
+        return false;
+    };
+    let Some(claimed) = object.get("receipt_hash").and_then(Value::as_str) else {
+        return false;
+    };
+    let mut body: Map<String, Value> = object.clone();
+    body.remove("receipt_hash");
+    python_canonical(&Value::Object(body)).is_ok_and(|text| {
+        is_hex64(claimed)
+            && hex(&hash_parts(
+                "localrsi.pretrain.receipt.v1",
+                &[text.as_bytes()],
+            )) == claimed
+    })
+}
+
+// ---------------------------------------------------------------- the genome
+
+/// `genome.effective`: the canonical genome without fields that cannot change training.
+fn effective(genome: &Value) -> Option<Value> {
+    let mut out = genome.clone();
+    let optim = out.pointer("/optim/name")?.as_str()?.to_owned();
+    let schedule = out.pointer("/schedule/name")?.as_str()?.to_owned();
+    if optim != "muon" {
+        let fields = out.get_mut("optim")?.as_object_mut()?;
+        fields.remove("muon_momentum");
+        fields.remove("muon_ns_steps");
+    }
+    let fields = out.get_mut("schedule")?.as_object_mut()?;
+    if schedule != "wsd" {
+        fields.remove("wsd_decay_frac");
+    }
+    if schedule == "constant" {
+        fields.remove("min_lr_ratio");
+    }
+    Some(out)
+}
+
+/// `genome.fingerprint(g).exact`, recomputed from the genome the receipt echoes.
+fn genome_exact(genome: &Value) -> Option<String> {
+    let text = python_canonical(&effective(genome)?).ok()?;
+    Some(hex(&hash_parts(
+        "localrsi.pretrain.genome.v1",
+        &[text.as_bytes()],
+    )))
+}
+
+/// The curriculum the worker returned is the requested one, normalized to whole millionths by
+/// largest remainder (`genome.normalize_weights`): the same domains, every share within one unit
+/// of the requested proportion, and the units summing to exactly one million.
+fn same_curriculum(requested: &Map<String, Value>, echoed: &Map<String, Value>) -> bool {
+    if requested.len() != echoed.len() || requested.keys().any(|k| !echoed.contains_key(k)) {
+        return false;
+    }
+    let weights: Option<Vec<f64>> = requested.values().map(Value::as_f64).collect();
+    let Some(weights) = weights else { return false };
+    let total: f64 = weights.iter().sum();
+    if !(total.is_finite() && total > 0.0) {
+        return false;
+    }
+    let mut units = 0.0;
+    for (name, weight) in requested.keys().zip(&weights) {
+        let Some(share) = echoed.get(name).and_then(Value::as_f64) else {
+            return false;
+        };
+        let scaled = share * WEIGHT_UNITS;
+        if (scaled - scaled.round()).abs() > 1e-6 || (share - weight / total).abs() > 1.5e-6 {
+            return false;
+        }
+        units += scaled.round();
+    }
+    units == WEIGHT_UNITS
+}
+
+/// Every leaf of the requested genome is in the canonical genome the worker trained, unchanged:
+/// numbers bit for bit, strings and booleans exactly. Defaults the worker filled in are allowed.
+fn requested_in(requested: &Value, echoed: &Value, path: &str) -> bool {
+    match (requested, echoed) {
+        (Value::Object(want), Value::Object(got)) if path == "data.curriculum" => {
+            same_curriculum(want, got)
+        }
+        (Value::Object(want), Value::Object(got)) => want.iter().all(|(key, value)| {
+            let inner = if path.is_empty() {
+                key.clone()
+            } else {
+                format!("{path}.{key}")
+            };
+            got.get(key)
+                .is_some_and(|other| requested_in(value, other, &inner))
+        }),
+        (Value::Number(want), Value::Number(got)) => match (want.as_f64(), got.as_f64()) {
+            (Some(a), Some(b)) => a.to_bits() == b.to_bits(),
+            _ => false,
+        },
+        (want, got) => want == got,
+    }
+}
+
+// ---------------------------------------------------------------- the trial receipt
 
 /// `{exact, steps, schedule_steps}`: one recipe as the manifest freezes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +268,7 @@ struct Fingerprint {
 
 #[derive(Debug, Deserialize)]
 struct GenomeSummary {
+    genome: Value,
     fingerprint: Fingerprint,
 }
 
@@ -105,6 +305,14 @@ struct BudgetEcho {
     memory_bytes_ceiling: u64,
 }
 
+/// PE-02 as the worker applied it (`runner.op_train_rung`).
+#[derive(Debug, Deserialize)]
+struct AuditPolicy {
+    ngram_bytes: u64,
+    tolerance: f64,
+    certified: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct Assessment {
     verdict: String,
@@ -128,6 +336,7 @@ struct RawTrial {
     genome: GenomeSummary,
     budget: BudgetEcho,
     eval_protocol: EvalProtocol,
+    audit_policy: AuditPolicy,
     corpus: TrialCorpus,
     train: Train,
     pinned_steps: u64,
@@ -143,6 +352,8 @@ pub(super) struct TrialExpect<'a> {
     pub(super) seed: u64,
     pub(super) backend: &'a str,
     pub(super) code_hash: &'a str,
+    /// The genome that was sent: the receipt must be about it (`11e`).
+    pub(super) genome: &'a Value,
     pub(super) fit: &'a CorpusLock,
     pub(super) inner: &'a CorpusLock,
     pub(super) max_steps: u64,
@@ -175,28 +386,47 @@ impl Trial {
 /// `11c`, High: "`assess()` retains valid BPB for failed runs". Only `accepted` carries one.
 /// The budget must be the one that was sent, and an accepted trial must have kept it: the wall
 /// time, the slowest step and the peak memory are checked here again, not only by the worker.
+///
+/// `11e`: the receipt's digest is recomputed, its genome must be the requested one and hash to
+/// the `exact` it names, every trial reports a finite, non-negative wall time and slowest step,
+/// the steps it pinned are the steps it trained over the horizon it was given, and only the
+/// certified PE-02 audit (`n = 50`, tolerance 0) can accept.
 pub(super) fn trial(raw: Value, expect: &TrialExpect<'_>) -> anyhow::Result<Trial> {
     let bad = || malformed("trial");
+    if !digest_matches(&raw) {
+        return Err(bad());
+    }
     let raw: RawTrial = serde_json::from_value(raw).map_err(|_| bad())?;
     let exact = raw.genome.fingerprint.exact;
+    let genome_ok = is_hex64(&exact)
+        && genome_exact(&raw.genome.genome).as_deref() == Some(exact.as_str())
+        && requested_in(expect.genome, &raw.genome.genome, "");
+    let measured = |value: Option<f64>| finite_nonnegative(value).is_some();
     let consistent = raw.schema_version == 1
         && raw.receipt == "pretrain_trial"
         && raw.worker.kind == "pretrain_runner"
         && raw.worker.code_hash == expect.code_hash
         && raw.rung == expect.rung
         && raw.seed == expect.seed
-        && is_hex64(&exact)
+        && genome_ok
         && raw.train.backend == expect.backend
         && &raw.corpus.fit == expect.fit
         && &raw.corpus.inner_holdout == expect.inner
         && raw.eval_protocol.protocol == EVAL_PROTOCOL
         && raw.eval_protocol.window == EVAL_WINDOW
+        && raw.audit_policy.ngram_bytes == NGRAM
+        && raw.audit_policy.tolerance == 0.0
         && raw.budget.max_steps == Some(expect.max_steps)
         && raw.budget.schedule_steps == expect.max_steps
+        && raw.schedule_steps == raw.budget.schedule_steps
         && raw.budget.wall_ceiling_seconds.map(f64::to_bits) == Some(expect.wall_seconds.to_bits())
         && raw.budget.step_seconds_ceiling.map(f64::to_bits)
             == Some(expect.step_seconds_max.to_bits())
         && raw.budget.memory_bytes_ceiling == expect.memory_bytes_max
+        && raw.pinned_steps == raw.train.steps
+        && raw.train.steps <= expect.max_steps
+        && measured(raw.train.wall_seconds)
+        && measured(raw.train.step_seconds_max)
         && raw.reward.is_finite()
         && (PENALTY_INTEGRITY..=1.0).contains(&raw.reward)
         && raw.assessment.reward.to_bits() == raw.reward.to_bits();
@@ -207,21 +437,16 @@ pub(super) fn trial(raw: Value, expect: &TrialExpect<'_>) -> anyhow::Result<Tria
         "accepted" => {
             let bpb = finite_nonnegative(raw.assessment.bpb).ok_or_else(bad)?;
             let entry = raw.freeze_entry.ok_or_else(bad)?;
+            let within = |value: Option<f64>, ceiling: f64| value.is_some_and(|v| v <= ceiling);
             let ok = entry.exact == exact
                 && entry.steps == raw.pinned_steps
                 && entry.schedule_steps == raw.schedule_steps
                 && entry.steps >= 1
+                && raw.audit_policy.certified
                 && raw.train.status == "ok"
-                && raw.train.steps == raw.pinned_steps
-                && raw.pinned_steps <= expect.max_steps
-                && raw
-                    .train
-                    .wall_seconds
-                    .is_some_and(|w| w.is_finite() && w <= expect.wall_seconds)
-                && raw
-                    .train
-                    .step_seconds_max
-                    .is_none_or(|s| s.is_finite() && s <= expect.step_seconds_max)
+                && raw.train.tokens_seen > 0
+                && within(raw.train.wall_seconds, expect.wall_seconds)
+                && within(raw.train.step_seconds_max, expect.step_seconds_max)
                 && raw.train.peak_memory_bytes <= expect.memory_bytes_max
                 && raw.assessment.integrity.is_empty()
                 && raw.assessment.failures.is_empty();
@@ -253,6 +478,30 @@ pub(super) fn trial(raw: Value, expect: &TrialExpect<'_>) -> anyhow::Result<Tria
 
 // ---------------------------------------------------------------- the freeze
 
+/// The name a correction has in the manifest (`eval_gate.CORRECTIONS`).
+pub(super) const fn correction_name(correction: Correction) -> &'static str {
+    match correction {
+        Correction::BenjaminiHochberg => "bh",
+        Correction::BenjaminiYekutieli => "by",
+        Correction::Holm => "holm",
+    }
+}
+
+/// `alpha` as the manifest spells it: the shortest decimal that reads back as the same number.
+pub(super) fn alpha_text(alpha: f64) -> anyhow::Result<String> {
+    if !(alpha.is_finite() && alpha > 0.0 && alpha < 1.0) {
+        return Err(refuse(Exit::Usage, "--fdr must be between 0 and 1"));
+    }
+    let text = format!("{alpha}");
+    if text.len() > 32 {
+        return Err(refuse(
+            Exit::Usage,
+            "--fdr has too many digits for the freeze manifest",
+        ));
+    }
+    Ok(text)
+}
+
 /// Everything the Vault Gate will run, frozen before the Vault opens (`eval_gate.freeze_manifest`).
 pub(super) struct Freeze<'a> {
     pub(super) seed: u64,
@@ -264,17 +513,22 @@ pub(super) struct Freeze<'a> {
     pub(super) sealed: &'a CorpusLock,
     pub(super) memory_bytes_max: u64,
     pub(super) wall_seconds_max: Option<u64>,
+    /// The step ceiling of the ranked rung, which the replay keeps (`11d`: it was infinite).
+    pub(super) step_milliseconds_max: u64,
+    /// The Vault correction and its level, bound so that no other method can be substituted.
+    pub(super) correction: Correction,
+    pub(super) alpha: &'a str,
 }
 
 pub(super) fn test_settings() -> Value {
     json!({
-        "method": "cluster_sign_flip.v1",
-        "cluster": "document_content",
+        "method": TEST_METHOD,
+        "cluster": "content_or_source_group",
         "min_clusters": MIN_CLUSTERS,
-        "exact_max_clusters": 16,
-        "max_clusters": 256,
-        "replicates": 10_000,
-        "ci_replicates": 2_000,
+        "exact_max_clusters": EXACT_MAX_CLUSTERS,
+        "max_clusters": MAX_CLUSTERS,
+        "replicates": REPLICATES,
+        "ci_replicates": CI_REPLICATES,
         "ci_level_pct": 95,
     })
 }
@@ -290,6 +544,12 @@ pub(super) fn manifest(freeze: &Freeze<'_>) -> anyhow::Result<Value> {
             "a freeze has distinct finalists and a resolved backend",
         ));
     }
+    if !(1..=10_000_000_000).contains(&freeze.step_milliseconds_max) {
+        return Err(refuse(
+            Exit::Failure,
+            "a freeze has a step ceiling of 1 ms to 10^10 ms",
+        ));
+    }
     Ok(json!({
         "schema": FREEZE_SCHEMA,
         "seed": freeze.seed,
@@ -303,6 +563,11 @@ pub(super) fn manifest(freeze: &Freeze<'_>) -> anyhow::Result<Value> {
         "limits": {
             "memory_bytes_max": freeze.memory_bytes_max,
             "wall_seconds_max": freeze.wall_seconds_max,
+            "step_milliseconds_max": freeze.step_milliseconds_max,
+        },
+        "multiplicity": {
+            "method": correction_name(freeze.correction),
+            "alpha": freeze.alpha,
         },
     }))
 }
@@ -310,48 +575,21 @@ pub(super) fn manifest(freeze: &Freeze<'_>) -> anyhow::Result<Value> {
 /// Sorted keys, no whitespace, as `_util.canonical_json`. The manifest holds only integers,
 /// strings and null, so both languages print the same bytes; a float is refused.
 pub(super) fn canonical(value: &Value) -> anyhow::Result<String> {
-    fn write(value: &Value, out: &mut String) -> anyhow::Result<()> {
+    fn floats(value: &Value) -> bool {
         match value {
-            Value::Null => out.push_str("null"),
-            Value::Bool(flag) => out.push_str(if *flag { "true" } else { "false" }),
-            Value::Number(number) if number.is_f64() => {
-                return Err(refuse(
-                    Exit::Failure,
-                    "a freeze manifest holds no floating-point number",
-                ));
-            }
-            Value::Number(number) => out.push_str(&number.to_string()),
-            Value::String(text) => out.push_str(&serde_json::to_string(text)?),
-            Value::Array(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write(item, out)?;
-                }
-                out.push(']');
-            }
-            Value::Object(map) => {
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort();
-                out.push('{');
-                for (index, key) in keys.into_iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&serde_json::to_string(key)?);
-                    out.push(':');
-                    write(&map[key], out)?;
-                }
-                out.push('}');
-            }
+            Value::Number(number) => number.is_f64(),
+            Value::Array(items) => items.iter().any(floats),
+            Value::Object(map) => map.values().any(floats),
+            _ => false,
         }
-        Ok(())
     }
-    let mut out = String::new();
-    write(value, &mut out)?;
-    Ok(out)
+    if floats(value) {
+        return Err(refuse(
+            Exit::Failure,
+            "a freeze manifest holds no floating-point number",
+        ));
+    }
+    python_canonical(value)
 }
 
 /// `eval_gate.freeze_hash`.
@@ -368,11 +606,28 @@ pub(super) fn freeze_hash(manifest: &Value) -> anyhow::Result<[u8; 32]> {
 struct SealedTrain {
     status: String,
     steps: u64,
+    verdict: String,
+    #[serde(default)]
+    integrity: Vec<String>,
+    #[serde(default)]
+    failures: Vec<String>,
+}
+
+impl SealedTrain {
+    /// Every PE-01 to PE-08 gate passed on the replay, for exactly the pinned steps (`11d`).
+    fn accepted(&self, steps: u64) -> bool {
+        self.status == "ok"
+            && self.steps == steps
+            && self.verdict == "accepted"
+            && self.integrity.is_empty()
+            && self.failures.is_empty()
+    }
 }
 
 #[derive(Debug, Deserialize)]
 struct SealedScore {
     bpb: Option<f64>,
+    scored_bytes: u64,
     #[serde(default)]
     problems: Vec<String>,
 }
@@ -380,9 +635,15 @@ struct SealedScore {
 #[derive(Debug, Deserialize)]
 struct Comparison {
     status: String,
-    delta_bpb: Option<f64>,
+    method: Option<String>,
+    delta_bpb: f64,
     p_value: f64,
     clusters: u64,
+    source_clusters: u64,
+    positive_clusters: u64,
+    replicates: u64,
+    ci_replicates: u64,
+    test: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -427,6 +688,7 @@ struct RawSealed {
     locks: BTreeMap<String, CorpusLock>,
     audits: BTreeMap<String, Audit>,
     baseline: SealedBaseline,
+    source_clusters: u64,
     finalists: Vec<SealedRow>,
 }
 
@@ -445,6 +707,7 @@ pub(super) struct SealedResult {
 
 pub(super) struct Sealed {
     pub(super) baseline_bpb: f64,
+    pub(super) source_clusters: u64,
     pub(super) rows: Vec<SealedResult>,
 }
 
@@ -452,8 +715,82 @@ fn score(score: &SealedScore) -> Option<f64> {
     finite_nonnegative(score.bpb).filter(|_| score.problems.is_empty())
 }
 
+/// What the core expects of a comparison, from the number of independent clusters it computed
+/// itself from the Sealed documents (`eval_gate.paired_cluster_test`).
+struct Grid {
+    source: u64,
+    clusters: u64,
+}
+
+impl Grid {
+    fn new(source: u64) -> Self {
+        Self {
+            source,
+            clusters: source.min(MAX_CLUSTERS),
+        }
+    }
+
+    fn tested(&self) -> bool {
+        self.clusters >= MIN_CLUSTERS
+    }
+
+    /// `p` is a value the test can produce: `k / 2^G` with `k >= 1` when exact, `k / (R + 1)`
+    /// with `1 <= k <= R + 1` by Monte Carlo. A receipt that invents a p-value fails here.
+    fn on_grid(&self, p: f64) -> bool {
+        if self.clusters <= EXACT_MAX_CLUSTERS {
+            let patterns = (1u64 << self.clusters) as f64;
+            let k = p * patterns;
+            k.fract() == 0.0 && (1.0..=patterns).contains(&k)
+        } else {
+            let draws = (REPLICATES + 1) as f64;
+            let k = (p * draws).round();
+            (1.0..=draws).contains(&k) && (k / draws).to_bits() == p.to_bits()
+        }
+    }
+
+    fn matches(&self, c: &Comparison) -> bool {
+        let common = c.source_clusters == self.source
+            && c.clusters == self.clusters
+            && c.positive_clusters <= c.clusters
+            && c.test == TEST_METHOD
+            && c.delta_bpb.is_finite();
+        if !common {
+            return false;
+        }
+        if !self.tested() {
+            return c.status == "insufficient_clusters"
+                && c.method.is_none()
+                && c.p_value == 1.0
+                && c.replicates == 0
+                && c.ci_replicates == 0;
+        }
+        let (method, replicates) = if self.clusters <= EXACT_MAX_CLUSTERS {
+            ("sign_flip_exact", 1u64 << self.clusters)
+        } else {
+            ("sign_flip_monte_carlo", REPLICATES)
+        };
+        let ci = CI_REPLICATES.min(CI_WORK / self.clusters).max(99);
+        c.status == "tested"
+            && c.method.as_deref() == Some(method)
+            && c.replicates == replicates
+            && c.ci_replicates == ci
+            && self.on_grid(c.p_value)
+    }
+}
+
+/// The effect a comparison reports is the difference of the two Sealed BPBs it compares, up to
+/// the rounding of two sums: `delta = baseline - candidate`.
+fn same_effect(delta: f64, baseline: f64, candidate: f64) -> bool {
+    (delta - (baseline - candidate)).abs() <= 1e-9 * baseline.abs().max(1.0)
+}
+
 /// `11c`, High: "Missing baseline BPB becomes infinity. Out-of-range p-values are clamped.
 /// Returned rows are not reconciled against frozen identities and counts."
+///
+/// `11e`: also reconciled are the receipt's digest, the number of independent clusters (which
+/// the core computes from the Sealed documents: one document can never be 40 clusters), the
+/// method, the replicate grid, the effect, the scored bytes and the replay gates of the baseline
+/// and every certifiable finalist.
 pub(super) fn sealed(
     raw: Value,
     manifest: &Value,
@@ -461,15 +798,24 @@ pub(super) fn sealed(
     baseline: &FrozenRun,
     finalists: &[FrozenRun],
     code_hash: &str,
+    source_clusters: u64,
 ) -> anyhow::Result<Sealed> {
     let bad = || malformed("Sealed");
+    if !digest_matches(&raw) {
+        return Err(bad());
+    }
     let raw: RawSealed = serde_json::from_value(raw).map_err(|_| bad())?;
-    let locks_ok = manifest
-        .get("locks")
-        .and_then(|locks| {
-            serde_json::from_value::<BTreeMap<String, CorpusLock>>(locks.clone()).ok()
-        })
-        .is_some_and(|frozen| frozen == raw.locks && frozen.len() == 3);
+    let frozen_locks = manifest.get("locks").and_then(|locks| {
+        serde_json::from_value::<BTreeMap<String, CorpusLock>>(locks.clone()).ok()
+    });
+    let locks_ok = frozen_locks
+        .as_ref()
+        .is_some_and(|frozen| *frozen == raw.locks && frozen.len() == 3);
+    let sealed_bytes = frozen_locks
+        .as_ref()
+        .and_then(|frozen| frozen.get(SEALED))
+        .map(|lock| lock.bytes)
+        .ok_or_else(bad)?;
     let audits_ok = raw.audits.len() == AUDIT_PAIRS.len()
         && AUDIT_PAIRS.iter().all(|pair| {
             raw.audits
@@ -486,19 +832,21 @@ pub(super) fn sealed(
         && Some(raw.backend.as_str()) == manifest.get("backend").and_then(Value::as_str)
         && raw.eval_protocol.protocol == EVAL_PROTOCOL
         && raw.eval_protocol.window == EVAL_WINDOW
+        && raw.source_clusters == source_clusters
         && locks_ok
         && audits_ok;
     if !consistent {
         return Err(bad());
     }
+    let grid = Grid::new(source_clusters);
     let base = &raw.baseline;
     let baseline_bpb = score(&base.sealed)
         .filter(|_| {
             base.exact == baseline.exact
                 && base.steps == baseline.steps
                 && base.schedule_steps == baseline.schedule_steps
-                && base.train.status == "ok"
-                && base.train.steps == baseline.steps
+                && base.train.accepted(baseline.steps)
+                && base.sealed.scored_bytes == sealed_bytes
         })
         .ok_or_else(bad)?;
     if raw.finalists.len() != finalists.len() {
@@ -519,23 +867,26 @@ pub(super) fn sealed(
         let bpb = score(&row.sealed);
         let p_test = if row.certifiable {
             let comparison = row.comparison.as_ref().ok_or_else(bad)?;
-            let valid = row.status == "ok"
-                && row.train.status == "ok"
-                && row.train.steps == frozen.steps
-                && bpb.is_some()
-                && comparison.status == "tested"
+            let valid = grid.tested()
+                && row.status == "ok"
+                && row.train.accepted(frozen.steps)
+                && row.sealed.scored_bytes == sealed_bytes
                 && comparison.p_value.to_bits() == p.to_bits()
-                && comparison.delta_bpb.is_some_and(f64::is_finite)
-                && comparison.clusters >= MIN_CLUSTERS;
+                && grid.matches(comparison)
+                && bpb.is_some_and(|b| same_effect(comparison.delta_bpb, baseline_bpb, b));
             if !valid {
                 return Err(bad());
             }
-            let better = comparison.delta_bpb.is_some_and(|d| d > 0.0)
-                && bpb.is_some_and(|b| b < baseline_bpb);
+            let better = comparison.delta_bpb > 0.0 && bpb.is_some_and(|b| b < baseline_bpb);
             if better { p } else { 1.0 }
         } else {
-            // A row that cannot be certified carries p = 1 (`05` MT-09); anything else lies.
-            if p != 1.0 {
+            // A row that cannot be certified carries p = 1 (`05` MT-09); anything else lies. A
+            // comparison it carries must be one that the cluster count made insufficient.
+            let explained = row
+                .comparison
+                .as_ref()
+                .is_none_or(|c| !grid.tested() && grid.matches(c));
+            if p != 1.0 || !explained {
                 return Err(bad());
             }
             1.0
@@ -548,26 +899,29 @@ pub(super) fn sealed(
             certifiable: row.certifiable,
         });
     }
-    Ok(Sealed { baseline_bpb, rows })
+    Ok(Sealed {
+        baseline_bpb,
+        source_clusters,
+        rows,
+    })
 }
 
-/// Benjamini-Hochberg at `level` with `denominator` tests. Indexes that are rejected.
-pub(super) fn bh(p_values: &[f64], level: f64, denominator: u64) -> Vec<bool> {
-    let mut order: Vec<usize> = (0..p_values.len()).collect();
-    order.sort_by(|&a, &b| p_values[a].total_cmp(&p_values[b]));
-    let mut cutoff = None;
-    for (rank, &at) in order.iter().enumerate() {
-        if p_values[at] <= (rank as f64 + 1.0) / denominator.max(1) as f64 * level {
-            cutoff = Some(rank);
-        }
-    }
-    let mut out = vec![false; p_values.len()];
-    if let Some(cutoff) = cutoff {
-        for &at in order.iter().take(cutoff + 1) {
-            out[at] = true;
-        }
-    }
-    out
+/// The frozen correction at `level` with `denominator` tests: which rows are certified. Holm, BY
+/// and BH come from the verifier itself (`localrsi_verifier::adjust`), never a local copy, and
+/// the method is the one bound into the freeze (`11e`: BH was substituted for every method).
+pub(super) fn certify(
+    p_values: &[f64],
+    level: f64,
+    denominator: u64,
+    correction: Correction,
+) -> anyhow::Result<Vec<bool>> {
+    let p: Vec<PValue> = p_values
+        .iter()
+        .map(|p| PValue::new(*p))
+        .collect::<Result<_, _>>()
+        .map_err(|_| malformed("Sealed"))?;
+    let adjusted = localrsi_verifier::adjust(&p, denominator, correction);
+    Ok(adjusted.iter().map(|q| q.p() <= level).collect())
 }
 
 pub(super) fn freeze_hex(hash: &[u8; 32]) -> String {
@@ -579,10 +933,16 @@ mod tests {
     use super::*;
     use crate::template::corpus::{Doc, lock};
 
+    /// One change to a receipt, applied once.
+    type Edit = Box<dyn FnOnce(&mut Value)>;
+    /// One change to a Sealed row, applied to a fresh row each time.
+    type Rewrite = Box<dyn Fn(&mut Value)>;
+
     fn doc(id: &str, domain: &str, data: &[u8]) -> Doc {
         Doc {
             id: id.to_owned(),
             domain: domain.to_owned(),
+            group: None,
             data: data.to_vec(),
         }
     }
@@ -603,51 +963,181 @@ mod tests {
         }
     }
 
-    /// The value of `eval_gate.freeze_hash(eval_gate.freeze_manifest(...))` for the same input.
+    /// Sets `receipt_hash` as `runner._receipt` does.
+    fn signed(mut receipt: Value) -> Value {
+        if let Some(object) = receipt.as_object_mut() {
+            object.remove("receipt_hash");
+        }
+        let text = python_canonical(&receipt).unwrap();
+        let digest = hex(&hash_parts(
+            "localrsi.pretrain.receipt.v1",
+            &[text.as_bytes()],
+        ));
+        receipt["receipt_hash"] = json!(digest);
+        receipt
+    }
+
+    fn freeze<'a>(
+        baseline: &'a FrozenRun,
+        finalists: &'a [FrozenRun],
+        locks: &'a (CorpusLock, CorpusLock, CorpusLock),
+        correction: Correction,
+    ) -> Freeze<'a> {
+        Freeze {
+            seed: 7,
+            backend: "python",
+            baseline,
+            finalists,
+            fit: &locks.0,
+            inner: &locks.1,
+            sealed: &locks.2,
+            memory_bytes_max: 2_147_483_648,
+            wall_seconds_max: Some(1200),
+            step_milliseconds_max: 2500,
+            correction,
+            alpha: "0.05",
+        }
+    }
+
+    /// Values of `_util.canonical_json` and `hash_parts` of the worker for the same object: the
+    /// receipt digest can be recomputed here, floats included.
+    #[test]
+    fn the_canonical_json_and_digest_match_the_worker() {
+        let object: Value = serde_json::from_str(
+            r#"{"floats": [0.1, 1e-05, 1.5e+16, 123456789012345.6, 2.0, -0.0, 5e-324,
+                1.7976931348623157e+308, 0.0001, 1e16, 9999999999999998.0, 1e15,
+                0.30000000000000004, -2.5e-7, 3.75e-7],
+                "ints": [0, -3, 18446744073709551615],
+                "text": "caf\u00e9 \"q\" \\ \n\t\u0001 \u2028 /",
+                "nested": {"b": null, "a": true, "\u00e9": false}}"#,
+        )
+        .unwrap();
+        let text = python_canonical(&object).unwrap();
+        assert_eq!(
+            text,
+            "{\"floats\":[0.1,1e-05,1.5e+16,123456789012345.6,2.0,-0.0,5e-324,\
+             1.7976931348623157e+308,0.0001,1e+16,9999999999999998.0,1000000000000000.0,\
+             0.30000000000000004,-2.5e-07,3.75e-07],\"ints\":[0,-3,18446744073709551615],\
+             \"nested\":{\"a\":true,\"b\":null,\"\u{e9}\":false},\
+             \"text\":\"caf\u{e9} \\\"q\\\" \\\\ \\n\\t\\u0001 \u{2028} /\"}"
+        );
+        assert_eq!(
+            hex(&hash_parts(
+                "localrsi.pretrain.receipt.v1",
+                &[text.as_bytes()]
+            )),
+            "6b9877980a963f620635bd60fcbb4cd174f5fe66acd2394b0fd7dfd21c8e2097"
+        );
+    }
+
+    /// `11e`: `exact` was only checked to be 64 hex digits. It is recomputed from the genome the
+    /// receipt echoes, exactly as `genome.fingerprint` of the worker computes it.
+    #[tokio::test]
+    async fn the_genome_fingerprint_is_recomputed_as_the_worker_computes_it() {
+        let requested = json!([
+            {"arch": {"n_layer": 2, "d_model": 48, "mlp_ratio": 4.0, "activation": "swiglu"},
+             "optim": {"name": "muon", "lr": 0.000_731},
+             "schedule": {"name": "wsd", "warmup_frac": 0.05},
+             "data": {"batch_size": 8, "curriculum": {"prose": 0.5, "records": 2.0}}},
+            {"optim": {"lr": 0.001}, "schedule": {"name": "constant"}},
+            {"schedule": {"name": "cosine"}, "data": {"curriculum": {"a": 1.0, "b": 1.0, "c": 1.0}}},
+        ]);
+        let package =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers/pretrain-runner");
+        let package = std::fs::canonicalize(package).unwrap();
+        let output = super::super::worker::isolated_python(&package)
+            .unwrap()
+            .args([
+                "-c",
+                "import sys, json; sys.path.insert(0, sys.argv[1]); \
+                 from localrsi_pretrain_runner import genome; \
+                 out = [genome.summary(genome.validate(g)) for g in json.loads(sys.argv[2])]; \
+                 print(json.dumps([[s['genome'], s['fingerprint']['exact']] for s in out]))",
+            ])
+            .arg(&package)
+            .arg(requested.to_string())
+            .stdout(std::process::Stdio::piped())
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let pairs: Vec<(Value, String)> = serde_json::from_slice(&output.stdout).unwrap();
+        let requested = requested.as_array().unwrap();
+        for ((echoed, exact), want) in pairs.iter().zip(requested) {
+            assert_eq!(genome_exact(echoed).as_deref(), Some(exact.as_str()));
+            assert!(requested_in(want, echoed, ""), "{want} in {echoed}");
+        }
+        // Another learning rate, another curriculum or another schedule is another genome.
+        let (echoed, _) = &pairs[0];
+        let mut other = requested[0].clone();
+        other["optim"]["lr"] = json!(0.000_732);
+        assert!(!requested_in(&other, echoed, ""));
+        let mut other = requested[0].clone();
+        other["data"]["curriculum"] = json!({"prose": 1.0, "records": 1.0});
+        assert!(!requested_in(&other, echoed, ""));
+        let mut other = requested[0].clone();
+        other["data"]["curriculum"] = json!({"prose": 0.5, "code": 2.0});
+        assert!(!requested_in(&other, echoed, ""));
+        let mut other = requested[0].clone();
+        other["schedule"]["name"] = json!("cosine");
+        assert!(!requested_in(&other, echoed, ""));
+    }
+
+    /// The value of `eval_gate.freeze_hash(eval_gate.freeze_manifest(...))` for the same input,
+    /// with the step ceiling and the correction bound (`11d`, `11e`).
     #[test]
     fn the_freeze_hash_matches_the_worker() {
-        let (fit, inner, sealed) = locks();
+        let all = locks();
         let (baseline, finalists) = (run('b', 400, 400), [run('a', 412, 500)]);
-        let manifest = manifest(&Freeze {
-            seed: 7,
-            backend: "python",
-            baseline: &baseline,
-            finalists: &finalists,
-            fit: &fit,
-            inner: &inner,
-            sealed: &sealed,
-            memory_bytes_max: 2_147_483_648,
-            wall_seconds_max: Some(1200),
-        })
+        let holm = manifest(&freeze(&baseline, &finalists, &all, Correction::Holm)).unwrap();
+        assert_eq!(
+            hex(&freeze_hash(&holm).unwrap()),
+            "7beb1d790b76b72d18537108d00254e8ccef903090e4a13933667f274160d146"
+        );
+        let bh = manifest(&freeze(
+            &baseline,
+            &finalists,
+            &all,
+            Correction::BenjaminiHochberg,
+        ))
         .unwrap();
         assert_eq!(
-            hex(&freeze_hash(&manifest).unwrap()),
-            "a846b1e452bcc2971f230905d32b81a48c4480b20e961f9f49aad27cb1da63fd"
+            hex(&freeze_hash(&bh).unwrap()),
+            "ce9f03df9dd8bbba4449a066b4f0b6f744892f44ec577807581e4c043e168a1a"
         );
-        // `11c`, High: baseline steps 15 -> 1 kept the freeze hash. Every setting is bound now.
+        // `11c`, High: baseline steps 15 -> 1 kept the freeze hash. Every setting is bound now,
+        // the step ceiling too.
         let shorter = run('b', 1, 400);
-        let other = super::manifest(&Freeze {
-            seed: 7,
-            backend: "python",
-            baseline: &shorter,
-            finalists: &finalists,
-            fit: &fit,
-            inner: &inner,
-            sealed: &sealed,
-            memory_bytes_max: 2_147_483_648,
-            wall_seconds_max: Some(1200),
-        })
-        .unwrap();
+        let other = manifest(&freeze(&shorter, &finalists, &all, Correction::Holm)).unwrap();
+        assert_ne!(freeze_hash(&holm).unwrap(), freeze_hash(&other).unwrap());
+        let mut slower = freeze(&baseline, &finalists, &all, Correction::Holm);
+        slower.step_milliseconds_max = 2501;
         assert_ne!(
-            freeze_hash(&manifest).unwrap(),
-            freeze_hash(&other).unwrap()
+            freeze_hash(&holm).unwrap(),
+            freeze_hash(&manifest(&slower).unwrap()).unwrap()
         );
         assert!(canonical(&json!({"x": 0.5})).is_err());
+        assert_eq!(alpha_text(0.05).unwrap(), "0.05");
+        assert!(alpha_text(1.0).is_err() && alpha_text(f64::NAN).is_err());
+    }
+
+    /// `11d`, High: group identity changed the clusters without changing the freeze. A grouped
+    /// Sealed partition has another lock, so another freeze hash.
+    #[test]
+    fn a_source_group_changes_the_freeze() {
+        let all = locks();
+        let mut grouped = doc("b/1", "b", &[b'x'; 70]);
+        grouped.group = Some("source".to_owned());
+        let regrouped = (all.0.clone(), all.1.clone(), lock(SEALED, &[grouped]));
+        let (baseline, finalists) = (run('b', 4, 4), [run('a', 4, 4)]);
+        let one = manifest(&freeze(&baseline, &finalists, &all, Correction::Holm)).unwrap();
+        let two = manifest(&freeze(&baseline, &finalists, &regrouped, Correction::Holm)).unwrap();
+        assert_ne!(freeze_hash(&one).unwrap(), freeze_hash(&two).unwrap());
     }
 
     #[test]
     fn a_freeze_refuses_auto_and_repeated_finalists() {
-        let (fit, inner, sealed) = locks();
+        let all = locks();
         let baseline = run('b', 4, 4);
         let twice = [run('a', 4, 4), run('a', 4, 4)];
         for (backend, finalists) in [
@@ -655,57 +1145,76 @@ mod tests {
             ("auto", &twice[..1]),
             ("python", &[][..]),
         ] {
-            let freeze = Freeze {
-                seed: 1,
-                backend,
-                baseline: &baseline,
-                finalists,
-                fit: &fit,
-                inner: &inner,
-                sealed: &sealed,
-                memory_bytes_max: 1,
-                wall_seconds_max: None,
-            };
-            assert!(manifest(&freeze).is_err());
+            let mut frozen = freeze(&baseline, finalists, &all, Correction::Holm);
+            frozen.backend = backend;
+            assert!(manifest(&frozen).is_err());
         }
+        let mut frozen = freeze(&baseline, &twice[..1], &all, Correction::Holm);
+        frozen.step_milliseconds_max = 0;
+        assert!(manifest(&frozen).is_err());
+    }
+
+    fn requested_genome() -> Value {
+        json!({"arch": {"n_layer": 1}, "optim": {"name": "adamw", "lr": 0.001},
+               "data": {"curriculum": {"a": 1.0, "b": 3.0}}})
+    }
+
+    fn echoed_genome() -> Value {
+        json!({"schema_version": 1,
+               "arch": {"n_layer": 1, "d_model": 32, "mlp_ratio": 2.0},
+               "optim": {"name": "adamw", "lr": 0.001, "muon_momentum": 0.95, "muon_ns_steps": 5},
+               "schedule": {"name": "cosine", "warmup_frac": 0.0, "min_lr_ratio": 0.1,
+                            "wsd_decay_frac": 0.2},
+               "data": {"batch_size": 16, "curriculum": {"a": 0.25, "b": 0.75}}})
     }
 
     fn trial_receipt(verdict: &str, bpb: Option<f64>, steps: u64) -> Value {
         let (fit, inner, _) = locks();
-        let exact = "c".repeat(64);
+        let genome = echoed_genome();
+        let exact = genome_exact(&genome).unwrap();
         let accepted = verdict == "accepted";
-        json!({
+        signed(json!({
             "schema_version": 1,
             "receipt": "pretrain_trial",
             "worker": {"kind": "pretrain_runner", "version": "0.1.0", "code_hash": "d".repeat(64)},
             "libraries": ["python=3.12"],
             "rung": 0,
             "seed": 5,
-            "genome": {"fingerprint": {"exact": exact}},
-            "budget": {"wall_seconds": null, "max_steps": steps, "schedule_steps": steps,
+            "genome": {"genome": genome, "fingerprint": {"exact": exact}},
+            "budget": {"wall_seconds": null, "max_steps": 12, "schedule_steps": 12,
                        "wall_ceiling_seconds": 30.0, "step_seconds_ceiling": 2.0,
                        "memory_bytes_ceiling": 1000, "eval_every": 0},
             "eval_protocol": {"protocol": EVAL_PROTOCOL, "window": 32},
+            "audit_policy": {"ngram_bytes": 50, "tolerance": 0.0, "certified": true},
             "corpus": {"fit": fit, "inner_holdout": inner},
             "train": {"status": if accepted { "ok" } else { "diverged" }, "backend": "python",
                       "steps": steps, "tokens_seen": 10, "wall_seconds": 0.5,
                       "step_seconds_max": 0.1, "peak_memory_bytes": 100},
             "pinned_steps": steps,
-            "schedule_steps": steps,
-            "freeze_entry": if accepted { json!({"exact": exact, "steps": steps, "schedule_steps": steps}) } else { Value::Null },
+            "schedule_steps": 12,
+            "freeze_entry": if accepted {
+                json!({"exact": exact, "steps": steps, "schedule_steps": 12})
+            } else {
+                Value::Null
+            },
             "assessment": {"verdict": verdict, "reward": if accepted { 0.5 } else { -0.1 },
                            "bpb": bpb, "measured_bpb": 3.0, "integrity": [], "failures": []},
             "reward": if accepted { 0.5 } else { -0.1 },
-            "receipt_hash": "e".repeat(64),
-        })
+        }))
     }
 
-    fn expect<'a>(fit: &'a CorpusLock, inner: &'a CorpusLock, code: &'a str) -> TrialExpect<'a> {
+    fn expect<'a>(
+        fit: &'a CorpusLock,
+        inner: &'a CorpusLock,
+        code: &'a str,
+        genome: &'a Value,
+    ) -> TrialExpect<'a> {
         TrialExpect {
             rung: 0,
             seed: 5,
             backend: "python",
             code_hash: code,
+            genome,
             fit,
             inner,
             max_steps: 12,
@@ -715,23 +1224,25 @@ mod tests {
         }
     }
 
+    /// Changes one field of a valid accepted receipt and signs it again, so only that field can
+    /// be the reason for a refusal.
+    fn edited(edit: impl FnOnce(&mut Value)) -> Value {
+        let mut receipt = trial_receipt("accepted", Some(2.5), 12);
+        edit(&mut receipt);
+        signed(receipt)
+    }
+
     /// `11c`, High: a failed trial must never rank, advance or become the baseline.
     #[test]
     fn only_accepted_trials_carry_a_bpb() {
         let (fit, inner, _) = locks();
         let code = "d".repeat(64);
-        let ok = trial(
-            trial_receipt("accepted", Some(2.5), 12),
-            &expect(&fit, &inner, &code),
-        )
-        .unwrap();
+        let genome = requested_genome();
+        let expect = expect(&fit, &inner, &code, &genome);
+        let ok = trial(trial_receipt("accepted", Some(2.5), 12), &expect).unwrap();
         assert!(ok.accepted());
         assert_eq!(ok.bpb, Some(2.5));
-        let failed = trial(
-            trial_receipt("failed", None, 12),
-            &expect(&fit, &inner, &code),
-        )
-        .unwrap();
+        let failed = trial(trial_receipt("failed", None, 12), &expect).unwrap();
         assert!(!failed.accepted() && failed.bpb.is_none());
         // A failed trial that still claims a BPB, an accepted one without, an unknown verdict.
         for bad in [
@@ -739,43 +1250,109 @@ mod tests {
             trial_receipt("accepted", None, 12),
             trial_receipt("passed", Some(2.0), 12),
         ] {
-            assert!(trial(bad, &expect(&fit, &inner, &code)).is_err());
+            assert!(trial(bad, &expect).is_err());
         }
         // A receipt for other locks, another backend or other code.
-        let mut other = trial_receipt("accepted", Some(2.5), 12);
-        other["corpus"]["fit"]["hash"] = json!("0".repeat(64));
-        assert!(trial(other, &expect(&fit, &inner, &code)).is_err());
-        let mut other = trial_receipt("accepted", Some(2.5), 12);
-        other["train"]["backend"] = json!("numpy");
-        assert!(trial(other, &expect(&fit, &inner, &code)).is_err());
         assert!(
             trial(
-                trial_receipt("accepted", Some(2.5), 12),
-                &expect(&fit, &inner, "f")
+                edited(|r| r["corpus"]["fit"]["hash"] = json!("0".repeat(64))),
+                &expect
             )
             .is_err()
         );
+        assert!(trial(edited(|r| r["train"]["backend"] = json!("numpy")), &expect).is_err());
+        let other_code = TrialExpect {
+            code_hash: "f",
+            ..expect
+        };
+        assert!(trial(trial_receipt("accepted", Some(2.5), 12), &other_code).is_err());
         // Another budget than the one sent, or an accepted trial that broke the one it had.
-        let mut other = trial_receipt("accepted", Some(2.5), 12);
-        other["budget"]["wall_ceiling_seconds"] = json!(3000.0);
-        assert!(trial(other, &expect(&fit, &inner, &code)).is_err());
-        let mut other = trial_receipt("accepted", Some(2.5), 12);
-        other["train"]["wall_seconds"] = json!(31.0);
-        assert!(trial(other, &expect(&fit, &inner, &code)).is_err());
-        let mut other = trial_receipt("accepted", Some(2.5), 12);
-        other["train"]["peak_memory_bytes"] = json!(1001);
-        assert!(trial(other, &expect(&fit, &inner, &code)).is_err());
+        assert!(
+            trial(
+                edited(|r| r["budget"]["wall_ceiling_seconds"] = json!(3000.0)),
+                &expect
+            )
+            .is_err()
+        );
+        assert!(
+            trial(
+                edited(|r| r["train"]["wall_seconds"] = json!(31.0)),
+                &expect
+            )
+            .is_err()
+        );
+        assert!(
+            trial(
+                edited(|r| r["train"]["peak_memory_bytes"] = json!(1001)),
+                &expect
+            )
+            .is_err()
+        );
         // A non-finite number cannot even be written: the reward must be a finite number.
-        let mut other = trial_receipt("accepted", Some(2.5), 12);
-        other["reward"] = Value::Null;
-        assert!(trial(other, &expect(&fit, &inner, &code)).is_err());
+        assert!(trial(edited(|r| r["reward"] = Value::Null), &expect).is_err());
     }
 
-    fn sealed_receipt(manifest: &Value, freeze: &str, rows: Vec<Value>) -> Value {
-        json!({
+    /// `11e`: a receipt with a null or stale digest, a negative wall time, an omitted slowest
+    /// step, a horizon other than the budget's, steps it did not train, a genome other than the
+    /// requested one or an `exact` that its genome does not hash to, or a relaxed audit, is
+    /// refused.
+    #[test]
+    fn every_measurement_and_digest_of_a_trial_is_reconciled() {
+        let (fit, inner, _) = locks();
+        let code = "d".repeat(64);
+        let genome = requested_genome();
+        let expect = expect(&fit, &inner, &code, &genome);
+        let mut unsigned = trial_receipt("accepted", Some(2.5), 12);
+        unsigned["receipt_hash"] = Value::Null;
+        assert!(trial(unsigned, &expect).is_err());
+        let mut stale = trial_receipt("accepted", Some(2.5), 12);
+        stale["train"]["tokens_seen"] = json!(11);
+        assert!(trial(stale, &expect).is_err());
+        let refused: [Edit; 11] = [
+            Box::new(|r| r["train"]["wall_seconds"] = json!(-1.0)),
+            Box::new(|r| r["train"]["step_seconds_max"] = Value::Null),
+            Box::new(|r| r["train"]["step_seconds_max"] = json!(2.5)),
+            Box::new(|r| r["schedule_steps"] = json!(500)),
+            Box::new(|r| r["pinned_steps"] = json!(11)),
+            Box::new(|r| r["genome"]["fingerprint"]["exact"] = json!("c".repeat(64))),
+            Box::new(|r| r["genome"]["genome"]["optim"]["lr"] = json!(0.002)),
+            Box::new(|r| r["genome"]["genome"]["data"]["curriculum"] = json!({"a": 0.5, "b": 0.5})),
+            Box::new(|r| {
+                r["audit_policy"] =
+                    json!({"ngram_bytes": 4096, "tolerance": 0.0, "certified": false})
+            }),
+            Box::new(|r| r["audit_policy"]["certified"] = json!(false)),
+            Box::new(|r| r["train"]["tokens_seen"] = json!(0)),
+        ];
+        for (index, edit) in refused.into_iter().enumerate() {
+            let receipt = edited(|r| {
+                edit(r);
+                // Keep `exact` consistent with an edited genome, so the binding is what fails.
+                if index == 6 || index == 7 {
+                    let exact = genome_exact(&r["genome"]["genome"]).unwrap();
+                    r["genome"]["fingerprint"]["exact"] = json!(exact);
+                    r["freeze_entry"]["exact"] = json!(exact);
+                }
+            });
+            assert!(
+                trial(receipt, &expect).is_err(),
+                "edit {index} was accepted"
+            );
+        }
+        // A failed trial still reports its measurements.
+        let mut failed = trial_receipt("failed", None, 3);
+        failed["train"]["wall_seconds"] = Value::Null;
+        assert!(trial(signed(failed), &expect).is_err());
+    }
+
+    fn sealed_receipt(manifest: &Value, freeze: &str, source: u64, rows: Vec<Value>) -> Value {
+        let accepted = json!({"status": "ok", "steps": 4, "verdict": "accepted",
+                              "integrity": [], "failures": [], "loss_digest": "x"});
+        signed(json!({
             "schema_version": 1,
             "receipt": "pretrain_sealed",
             "worker": {"kind": "pretrain_runner", "version": "0.1.0", "code_hash": "d".repeat(64)},
+            "libraries": [],
             "freeze_hash": freeze,
             "manifest": manifest,
             "seed": manifest["seed"],
@@ -788,130 +1365,282 @@ mod tests {
                 "inner_holdout:sealed_vault": {"contaminated_bytes": 0, "empty": false},
             },
             "baseline": {"exact": "b".repeat(64), "steps": 4, "schedule_steps": 4,
-                         "train": {"status": "ok", "steps": 4}, "sealed": {"bpb": 3.0, "problems": []}},
+                         "train": accepted,
+                         "sealed": {"bpb": 3.0, "scored_bytes": 70, "problems": []}},
+            "source_clusters": source,
             "finalists": rows,
+        }))
+    }
+
+    /// A row as the worker writes it for `source` independent clusters (`paired_cluster_test`).
+    fn row(c: char, bpb: Option<f64>, p: f64, source: u64) -> Value {
+        let clusters = source.min(256);
+        let tested = clusters >= 8;
+        let (method, replicates) = match (tested, clusters <= 16) {
+            (false, _) => (Value::Null, 0),
+            (true, true) => (json!("sign_flip_exact"), 1u64 << clusters),
+            (true, false) => (json!("sign_flip_monte_carlo"), 10_000),
+        };
+        json!({
+            "exact": c.to_string().repeat(64), "steps": 4, "schedule_steps": 4,
+            "status": "ok",
+            "train": {"status": "ok", "steps": 4, "verdict": "accepted", "integrity": [],
+                      "failures": [], "loss_digest": "x"},
+            "sealed": {"bpb": bpb, "scored_bytes": 70, "problems": []},
+            "comparison": {"status": if tested { "tested" } else { "insufficient_clusters" },
+                           "method": method,
+                           "delta_bpb": bpb.map_or(0.0, |b| 3.0 - b),
+                           "ci95": null, "p_value": if tested { p } else { 1.0 },
+                           "clusters": clusters, "source_clusters": source,
+                           "positive_clusters": clusters / 2, "replicates": replicates,
+                           "ci_replicates": if tested { 2000 } else { 0 },
+                           "test": "cluster_sign_flip.v1", "null": "symmetric"},
+            "p_value": if tested { p } else { 1.0 }, "certifiable": tested,
         })
     }
 
-    fn row(c: char, bpb: Option<f64>, p: f64, certifiable: bool) -> Value {
-        json!({
-            "exact": c.to_string().repeat(64), "steps": 4, "schedule_steps": 4,
-            "status": "ok", "train": {"status": "ok", "steps": 4},
-            "sealed": {"bpb": bpb, "problems": []},
-            "comparison": {"status": if certifiable { "tested" } else { "insufficient_clusters" },
-                           "delta_bpb": 0.2, "p_value": p, "clusters": 40},
-            "p_value": p, "certifiable": certifiable,
-        })
+    struct Case {
+        manifest: Value,
+        freeze: String,
+        baseline: FrozenRun,
+        finalists: [FrozenRun; 2],
     }
+
+    fn case() -> Case {
+        let all = locks();
+        let baseline = run('b', 4, 4);
+        let finalists = [run('a', 4, 4), run('c', 4, 4)];
+        let manifest = manifest(&freeze(&baseline, &finalists, &all, Correction::Holm)).unwrap();
+        let freeze = hex(&freeze_hash(&manifest).unwrap());
+        Case {
+            manifest,
+            freeze,
+            baseline,
+            finalists,
+        }
+    }
+
+    impl Case {
+        fn check(&self, receipt: Value, source: u64) -> anyhow::Result<Sealed> {
+            sealed(
+                receipt,
+                &self.manifest,
+                &self.freeze,
+                &self.baseline,
+                &self.finalists,
+                &"d".repeat(64),
+                source,
+            )
+        }
+
+        fn rows(&self, rows: Vec<Value>, source: u64) -> anyhow::Result<Sealed> {
+            self.check(
+                sealed_receipt(&self.manifest, &self.freeze, source, rows),
+                source,
+            )
+        }
+    }
+
+    // `(1 + b) / 10001`: Monte Carlo values on the grid.
+    const P_MC: f64 = 1.0 / 10_001.0;
+    const P_HALF: f64 = 5_001.0 / 10_001.0;
+    const P_HIGH: f64 = 9_001.0 / 10_001.0;
 
     #[test]
     fn a_sealed_receipt_must_answer_the_frozen_experiment_exactly() {
-        let (fit, inner, sealed_lock) = locks();
-        let baseline = run('b', 4, 4);
-        let finalists = [run('a', 4, 4), run('c', 4, 4)];
-        let manifest = manifest(&Freeze {
-            seed: 5,
-            backend: "python",
-            baseline: &baseline,
-            finalists: &finalists,
-            fit: &fit,
-            inner: &inner,
-            sealed: &sealed_lock,
-            memory_bytes_max: 1 << 30,
-            wall_seconds_max: Some(1200),
-        })
-        .unwrap();
-        let freeze = hex(&freeze_hash(&manifest).unwrap());
-        let code = "d".repeat(64);
-        let check = |rows: Vec<Value>| {
-            sealed(
-                sealed_receipt(&manifest, &freeze, rows),
-                &manifest,
-                &freeze,
-                &baseline,
-                &finalists,
-                &code,
+        let c = case();
+        let good = c
+            .rows(
+                vec![
+                    row('a', Some(2.8), P_MC, 40),
+                    row('c', Some(3.5), P_HIGH, 40),
+                ],
+                40,
             )
-        };
-        let good = check(vec![
-            row('a', Some(2.8), 1e-4, true),
-            row('c', Some(3.5), 0.9, true),
-        ])
-        .unwrap();
+            .unwrap();
         assert_eq!(good.baseline_bpb, 3.0);
-        assert_eq!(good.rows[0].p_test, 1e-4);
+        assert_eq!(good.rows[0].p_test, P_MC);
         // Worse than the baseline on the Vault: p = 1 before the correction.
         assert_eq!(good.rows[1].p_test, 1.0);
-        // Wrong order, a missing row, p out of range, a non-certifiable row with p < 1.
+        // Wrong order, a missing row, p out of range, a non-certifiable row with p < 1, no BPB.
+        let mut uncertified = row('a', Some(2.8), 0.01, 40);
+        uncertified["certifiable"] = json!(false);
         for rows in [
+            vec![row('c', Some(2.8), P_MC, 40), row('a', Some(2.8), P_MC, 40)],
+            vec![row('a', Some(2.8), P_MC, 40)],
             vec![
-                row('c', Some(2.8), 1e-4, true),
-                row('a', Some(2.8), 1e-4, true),
-            ],
-            vec![row('a', Some(2.8), 1e-4, true)],
-            vec![
-                row('a', Some(2.8), 0.0, true),
-                row('c', Some(2.8), 0.5, true),
+                row('a', Some(2.8), 0.0, 40),
+                row('c', Some(2.8), P_HALF, 40),
             ],
             vec![
-                row('a', Some(2.8), 1.5, true),
-                row('c', Some(2.8), 0.5, true),
+                row('a', Some(2.8), 1.5, 40),
+                row('c', Some(2.8), P_HALF, 40),
             ],
-            vec![
-                row('a', Some(2.8), 0.01, false),
-                row('c', Some(2.8), 0.5, true),
-            ],
-            vec![row('a', None, 0.01, true), row('c', Some(2.8), 0.5, true)],
+            vec![uncertified, row('c', Some(2.8), P_HALF, 40)],
+            vec![row('a', None, P_MC, 40), row('c', Some(2.8), P_HALF, 40)],
         ] {
-            assert!(check(rows).is_err());
+            assert!(c.rows(rows, 40).is_err());
         }
-        // `11c`, High: one Sealed document gave p = 1/10001. Fewer than 8 clusters never
-        // certify, whatever the receipt claims.
-        let mut few = row('a', Some(2.8), 1e-4, true);
-        few["comparison"]["clusters"] = json!(1);
-        assert!(check(vec![few, row('c', Some(2.9), 0.5, true)]).is_err());
-        let mut few = row('a', Some(2.8), 1.0, false);
-        few["comparison"]["clusters"] = json!(1);
-        let kept = check(vec![few, row('c', Some(2.9), 0.5, true)]).unwrap();
-        assert_eq!(kept.rows[0].p_test, 1.0);
-        assert!(!kept.rows[0].certifiable);
         // A missing baseline BPB is an error, not infinity.
         let mut receipt = sealed_receipt(
-            &manifest,
-            &freeze,
+            &c.manifest,
+            &c.freeze,
+            40,
             vec![
-                row('a', Some(2.8), 1e-4, true),
-                row('c', Some(2.9), 0.5, true),
+                row('a', Some(2.8), P_MC, 40),
+                row('c', Some(2.9), P_HALF, 40),
             ],
         );
         receipt["baseline"]["sealed"]["bpb"] = Value::Null;
-        assert!(sealed(receipt, &manifest, &freeze, &baseline, &finalists, &code).is_err());
+        assert!(c.check(signed(receipt), 40).is_err());
         // A contaminated pair, another freeze.
         let mut receipt = sealed_receipt(
-            &manifest,
-            &freeze,
+            &c.manifest,
+            &c.freeze,
+            40,
             vec![
-                row('a', Some(2.8), 1e-4, true),
-                row('c', Some(2.9), 0.5, true),
+                row('a', Some(2.8), P_MC, 40),
+                row('c', Some(2.9), P_HALF, 40),
             ],
         );
         receipt["audits"]["inner_holdout:sealed_vault"]["contaminated_bytes"] = json!(50);
-        assert!(sealed(receipt, &manifest, &freeze, &baseline, &finalists, &code).is_err());
+        assert!(c.check(signed(receipt), 40).is_err());
         let receipt = sealed_receipt(
-            &manifest,
+            &c.manifest,
             &"0".repeat(64),
+            40,
             vec![
-                row('a', Some(2.8), 1e-4, true),
-                row('c', Some(2.9), 0.5, true),
+                row('a', Some(2.8), P_MC, 40),
+                row('c', Some(2.9), P_HALF, 40),
             ],
         );
-        assert!(sealed(receipt, &manifest, &freeze, &baseline, &finalists, &code).is_err());
+        assert!(c.check(receipt, 40).is_err());
     }
 
+    /// `11e`, Critical: "1 sealed doc, 40 clusters, p = 0.0001" was accepted. The core counts
+    /// the independent clusters of the Sealed lock itself, and the method, replicate grid, effect,
+    /// scored bytes and replay gates must all follow from that count.
     #[test]
-    fn bh_rejects_in_order() {
-        assert_eq!(bh(&[0.001, 0.04, 0.5], 0.05, 3), vec![true, false, false]);
-        assert_eq!(bh(&[0.01, 0.02], 0.05, 2), vec![true, true]);
-        assert_eq!(bh(&[0.9], 0.05, 1), vec![false]);
+    fn the_cluster_count_method_grid_and_effect_are_the_cores_own() {
+        let c = case();
+        // The worker claims 40 clusters; the Sealed partition has one document.
+        let claimed = vec![
+            row('a', Some(2.8), P_MC, 40),
+            row('c', Some(2.9), P_HALF, 40),
+        ];
+        assert!(c.rows(claimed, 1).is_err());
+        let receipt = sealed_receipt(
+            &c.manifest,
+            &c.freeze,
+            40,
+            vec![
+                row('a', Some(2.8), P_MC, 40),
+                row('c', Some(2.9), P_HALF, 40),
+            ],
+        );
+        assert!(c.check(receipt, 1).is_err());
+        // With one cluster nothing is certifiable, and the receipt that says so is accepted.
+        let honest = c
+            .rows(
+                vec![row('a', Some(2.8), 1.0, 1), row('c', Some(2.9), 1.0, 1)],
+                1,
+            )
+            .unwrap();
+        assert!(
+            honest
+                .rows
+                .iter()
+                .all(|r| !r.certifiable && r.p_test == 1.0)
+        );
+        // Exact below 17 clusters: p must be k / 2^G.
+        assert!(
+            c.rows(
+                vec![
+                    row('a', Some(2.8), 1.0 / 4096.0, 12),
+                    row('c', Some(2.9), 0.5, 12)
+                ],
+                12
+            )
+            .is_ok()
+        );
+        assert!(
+            c.rows(
+                vec![row('a', Some(2.8), 1e-4, 12), row('c', Some(2.9), 0.5, 12)],
+                12
+            )
+            .is_err()
+        );
+        // Monte Carlo: p must be k / 10001; 1e-4 is not.
+        assert!(
+            c.rows(
+                vec![
+                    row('a', Some(2.8), 1e-4, 40),
+                    row('c', Some(2.9), P_HALF, 40)
+                ],
+                40
+            )
+            .is_err()
+        );
+        let edits: [Rewrite; 8] = [
+            Box::new(|r| r["comparison"]["method"] = json!("sign_flip_exact")),
+            Box::new(|r| r["comparison"]["replicates"] = json!(99)),
+            Box::new(|r| r["comparison"]["ci_replicates"] = json!(99)),
+            Box::new(|r| r["comparison"]["clusters"] = json!(39)),
+            Box::new(|r| r["comparison"]["positive_clusters"] = json!(41)),
+            Box::new(|r| r["comparison"]["delta_bpb"] = json!(0.9)),
+            Box::new(|r| r["sealed"]["scored_bytes"] = json!(69)),
+            Box::new(|r| r["train"]["failures"] = json!(["divergence"])),
+        ];
+        for (index, edit) in edits.iter().enumerate() {
+            let mut first = row('a', Some(2.8), P_MC, 40);
+            edit(&mut first);
+            assert!(
+                c.rows(vec![first, row('c', Some(2.9), P_HALF, 40)], 40)
+                    .is_err(),
+                "edit {index} was accepted"
+            );
+        }
+        // `11d`, High: the replayed baseline must pass every gate too.
+        let mut receipt = sealed_receipt(
+            &c.manifest,
+            &c.freeze,
+            40,
+            vec![
+                row('a', Some(2.8), P_MC, 40),
+                row('c', Some(2.9), P_HALF, 40),
+            ],
+        );
+        receipt["baseline"]["train"]["verdict"] = json!("failed");
+        assert!(c.check(signed(receipt), 40).is_err());
+        // An unsigned or stale Sealed receipt.
+        let mut receipt = sealed_receipt(
+            &c.manifest,
+            &c.freeze,
+            40,
+            vec![
+                row('a', Some(2.8), P_MC, 40),
+                row('c', Some(2.9), P_HALF, 40),
+            ],
+        );
+        receipt["receipt_hash"] = Value::Null;
+        assert!(c.check(receipt, 40).is_err());
+    }
+
+    /// `11e`: BH was applied whatever the run asked for. The frozen method is applied by the
+    /// verifier's own code: Holm is stricter than BH, BY stricter still.
+    #[test]
+    fn the_frozen_correction_is_applied_and_never_replaced_by_bh() {
+        let p = [0.01, 0.02, 0.03, 0.5];
+        let bh = certify(&p, 0.05, 4, Correction::BenjaminiHochberg).unwrap();
+        let holm = certify(&p, 0.05, 4, Correction::Holm).unwrap();
+        let by = certify(&p, 0.05, 4, Correction::BenjaminiYekutieli).unwrap();
+        assert_eq!(bh, [true, true, true, false]);
+        assert_eq!(holm, [true, false, false, false]);
+        assert_eq!(by, [false, false, false, false]);
+        assert_eq!(
+            certify(&[0.001, 0.04, 0.5], 0.05, 3, Correction::BenjaminiHochberg).unwrap(),
+            [true, false, false]
+        );
+        assert!(certify(&[0.0], 0.05, 1, Correction::Holm).is_err());
     }
 }

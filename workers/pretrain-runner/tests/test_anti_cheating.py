@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import math
 import unittest
+from collections import deque
+from unittest import mock
 
 from _support import WEAK, backend, parts, small
 
@@ -40,6 +42,26 @@ def request(p, **over) -> dict:
 
 def usable(p) -> dict:
     return {V.FIT: p[V.FIT], V.INNER: p[V.INNER]}
+
+
+def audit(docs: dict, **over) -> dict:
+    """`audit_corpus` with the locks the core computes from the documents it sends."""
+    req = {
+        "fit_lock": V.lock(V.FIT, docs.get(V.FIT, [])).as_dict(),
+        "inner_lock": V.lock(V.INNER, docs.get(V.INNER, [])).as_dict(),
+        **over,
+    }
+    return op_audit_corpus(req, docs)
+
+
+class ScriptedClock:
+    """Returns the given instants in order, then repeats the last one."""
+
+    def __init__(self, *instants: float) -> None:
+        self.instants = list(instants)
+
+    def now(self) -> float:
+        return self.instants.pop(0) if len(self.instants) > 1 else self.instants[0]
 
 
 class HonestBaseline(unittest.TestCase):
@@ -133,14 +155,52 @@ class OverlapRejected(unittest.TestCase):
     def test_an_audit_passes_only_with_bytes_and_the_certified_policy(self):
         # 11c Medium (PE-02): an empty audit returned passed = true; n and tolerance were free.
         p = parts()
-        self.assertTrue(op_audit_corpus({}, usable(p))["passed"])
-        empty = op_audit_corpus({}, {V.FIT: p[V.FIT], V.INNER: []})
+        self.assertTrue(audit(usable(p))["passed"])
+        empty = audit({V.FIT: p[V.FIT], V.INNER: []})
         self.assertFalse(empty["passed"])
         self.assertIn("empty_corpus", empty["lock_problems"])
-        loose = op_audit_corpus({"ngram_bytes": 64}, usable(p))
+        loose = audit(usable(p), ngram_bytes=64)
         self.assertTrue(loose["clean"])
         self.assertFalse(loose["passed"])
         self.assertIn("policy_not_certified", loose["lock_problems"])
+
+    def test_an_audit_names_its_locks_fit_lock_and_inner_lock(self):
+        # 11e: the core sent `train_lock` and `eval_lock` while the worker read other names, and a
+        # wrong inner lock passed unchecked. One spelling everywhere; the old names are refused.
+        p = parts()
+        locks = {
+            "fit_lock": V.lock(V.FIT, p[V.FIT]).as_dict(),
+            "inner_lock": V.lock(V.INNER, p[V.INNER]).as_dict(),
+        }
+        for missing in ("fit_lock", "inner_lock"):
+            with self.assertRaises(RunnerError) as ctx:
+                op_audit_corpus({k: v for k, v in locks.items() if k != missing}, usable(p))
+            self.assertEqual(ctx.exception.code, "request_invalid")
+        for old in ("train_lock", "eval_lock"):
+            with self.assertRaises(RunnerError) as ctx:
+                op_audit_corpus({**locks, old: locks["fit_lock"]}, usable(p))
+            self.assertEqual(ctx.exception.code, "request_invalid")
+        wrong = audit(usable(p), inner_lock=V.lock(V.INNER, p[V.INNER][1:]).as_dict())
+        self.assertFalse(wrong["passed"])
+        self.assertTrue(any(problem.startswith("inner_lock_") for problem in wrong["lock_problems"]))
+
+    def test_a_relaxed_audit_never_makes_a_trial_eligible(self):
+        # 11d, High (PE-02): with n = 4096 a 100-byte span shared by Fit and the inner holdout went
+        # unseen, and the trial was accepted with a freeze entry. Only n = 50 and tolerance 0 can
+        # accept; anything else fails integrity before any compute is spent.
+        p = parts()
+        target = p[V.INNER][3]
+        fit = [*p[V.FIT], V.Document("leak-1", b"xx" + target.data[40:140] + b"yy", "prose")]
+        req = request(p, fit_lock=V.lock(V.FIT, fit).as_dict(), ngram_bytes=4096)
+        receipt = op_train_rung(req, {V.FIT: fit, V.INNER: p[V.INNER]})
+        self.assertEqual(receipt["overlap"]["contaminated_bytes"], 0)  # the relaxed audit missed it
+        self.assertEqual(receipt["assessment"]["verdict"], "rejected_integrity")
+        self.assertIn("policy_not_certified", receipt["assessment"]["integrity"])
+        self.assertIsNone(receipt["freeze_entry"])
+        self.assertEqual(receipt["train"]["steps"], 0)
+        self.assertEqual(receipt["audit_policy"], {"ngram_bytes": 4096, "tolerance": 0.0, "certified": False})
+        honest = op_train_rung(request(p), usable(p))
+        self.assertEqual(honest["audit_policy"], {"ngram_bytes": 50, "tolerance": 0.0, "certified": True})
 
     def test_a_document_id_cannot_appear_in_two_partitions(self):
         p = parts()
@@ -231,6 +291,17 @@ class BudgetBreachRejected(unittest.TestCase):
         self.assertLess(receipt["train"]["steps"], 3)
         self.assertLessEqual(receipt["train"]["wall_seconds"], 2.5)
         self.assertIn("wall_clock", receipt["assessment"]["failures"])
+
+    def test_a_step_that_ends_after_the_ceiling_is_never_eligible(self):
+        # 11e, High, the repro: max_steps = 1, wall 1 s, step ceiling 2 s and one 2 s step was `ok`.
+        p = parts()
+        req = request(p, budget={"rung": 0, "max_steps": 1, "wall_seconds": 1.0, "step_seconds_max": 2.0})
+        receipt = op_train_rung(req, usable(p), clock=ScriptedClock(0, 0, 0, 2.0))
+        self.assertEqual((receipt["train"]["status"], receipt["train"]["steps"]), ("wall_clock", 1))
+        self.assertEqual(receipt["assessment"]["verdict"], "failed")
+        self.assertIn("wall_clock", receipt["assessment"]["failures"])
+        self.assertIsNone(receipt["freeze_entry"])
+        self.assertIsNone(receipt["assessment"]["bpb"])
 
     def test_inflated_report_is_an_integrity_violation(self):
         p = parts()
@@ -361,7 +432,7 @@ class SealedHashMismatchRejected(unittest.TestCase):
             op_audit_corpus({}, {V.FIT: p[V.FIT], V.SEALED: p[V.SEALED]})
         self.assertEqual(ctx.exception.error_class, "security")
         leaked = {V.FIT: [*p[V.FIT], p[V.INNER][0]], V.INNER: p[V.INNER]}
-        self.assertFalse(op_audit_corpus({}, leaked)["passed"])
+        self.assertFalse(audit(leaked)["passed"])
 
     def test_one_sealed_document_never_certifies(self):
         # 11c High: a single 320-byte Sealed document produced p = 0.0001.
@@ -371,6 +442,61 @@ class SealedHashMismatchRejected(unittest.TestCase):
         row = op_evaluate_sealed(req, docs)["finalists"][0]
         self.assertEqual(row["comparison"]["status"], "insufficient_clusters")
         self.assertEqual((row["p_value"], row["certifiable"]), (1.0, False))
+
+    def test_every_gate_runs_on_the_sealed_replay(self):
+        # 11d, High: injected losses [1, 2, 2, 2, 2] failed ordinary assessment and stayed
+        # certifiable on the Sealed replay, which never ran `assess`. A finalist that fails a gate
+        # is not compared and carries p = 1; a baseline that fails one stops the gate.
+        p = parts()
+        strong = small()
+        req, docs = frozen(p, [(strong, 15)])
+        real = E.train
+
+        def rising(target):
+            def train(g, *args, **kwargs):
+                result = real(g, *args, **kwargs)
+                if G.fingerprint(g).exact == G.fingerprint(G.validate(target)).exact:
+                    result.first_losses = [1.0, 2.0, 2.0, 2.0, 2.0]
+                    result.recent_losses = deque([2.0] * 5, maxlen=5)
+                return result
+
+            return train
+
+        with mock.patch.object(E, "train", rising(strong)):
+            row = op_evaluate_sealed(req, docs)["finalists"][0]
+        self.assertEqual((row["p_value"], row["certifiable"]), (1.0, False))
+        self.assertNotIn("comparison", row)
+        self.assertEqual(row["train"]["verdict"], "failed")
+        self.assertIn("diverged", row["train"]["failures"])
+        with mock.patch.object(E, "train", rising(WEAK)):
+            with self.assertRaises(RunnerError) as ctx:
+                op_evaluate_sealed(req, docs)
+        self.assertEqual(ctx.exception.code, "baseline_failed")
+
+    def test_the_replay_keeps_the_frozen_step_ceiling(self):
+        # 11d, High: the replay ran with an infinite step ceiling. Every read of this clock is 10 ms
+        # later, so each step measures 10 ms: over a frozen 5 ms ceiling, within a 10 s one.
+        p = parts()
+        req, docs = frozen(p, [(small(), 15)], step_milliseconds_max=5)
+        with self.assertRaises(RunnerError) as ctx:
+            op_evaluate_sealed(req, docs, clock=FakeClock(tick=0.01))
+        self.assertEqual(ctx.exception.code, "baseline_failed")
+        req, docs = frozen(p, [(small(), 15)])
+        receipt = op_evaluate_sealed(req, docs, clock=FakeClock(tick=0.01))
+        self.assertEqual(receipt["baseline"]["train"]["verdict"], "accepted")
+
+    def test_sealed_documents_of_one_source_are_one_cluster(self):
+        # 11d, High: clusters ignored source groups unless the content matched. Every Sealed
+        # document from one source is one cluster: nothing is certifiable, and the receipt says so.
+        p = parts()
+        one = [V.Document(d.doc_id, d.data, d.domain, "one-source") for d in p[V.SEALED]]
+        req, docs = frozen({**p, V.SEALED: one}, [(small(), 15)])
+        receipt = op_evaluate_sealed(req, docs)
+        self.assertEqual(receipt["source_clusters"], 1)
+        row = receipt["finalists"][0]
+        self.assertEqual(row["comparison"]["status"], "insufficient_clusters")
+        self.assertEqual((row["p_value"], row["certifiable"]), (1.0, False))
+        self.assertIn("the frozen multiplicity correction (bh)", receipt["note"])
 
     def test_honest_sealed_look_returns_p_values(self):
         p = parts()

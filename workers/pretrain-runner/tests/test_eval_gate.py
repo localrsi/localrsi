@@ -95,6 +95,18 @@ class LockTest(unittest.TestCase):
         self.assertNotEqual(V.lock(V.INNER, docs).hash, lock.hash)  # bound to the partition name
         self.assertEqual(V.CorpusLock.from_dict(lock.as_dict()), lock)
 
+    def test_the_source_group_is_bound(self):
+        # 11d, High: a change of group identity changed the clusters but neither the lock nor the
+        # freeze. A partition without groups keeps its old hash, so pinned splits stay valid.
+        plain = [Doc("a", b"x"), Doc("b", b"y")]
+        grouped = [Doc("a", b"x", group="s1"), Doc("b", b"y")]
+        regrouped = [Doc("a", b"x", group="s2"), Doc("b", b"y")]
+        hashes = {V.lock(V.SEALED, d).hash for d in (plain, grouped, regrouped)}
+        self.assertEqual(len(hashes), 3)
+        self.assertEqual(V.lock(V.SEALED, plain), V.lock(V.SEALED, [Doc("b", b"y"), Doc("a", b"x")]))
+        frozen = [manifest(locks={**locks(), V.SEALED: V.lock(V.SEALED, d)}) for d in (grouped, regrouped)]
+        self.assertNotEqual(V.freeze_hash(frozen[0]), V.freeze_hash(frozen[1]))
+
     def test_domain_is_bound(self):
         # 11c Medium: the domain steers the curriculum, so changing it must change the lock.
         a = V.lock(V.FIT, [Doc("a", b"alpha", "prose")])
@@ -278,6 +290,22 @@ class AssessTest(unittest.TestCase):
             ({"wall_seconds": 1.0}, "accounting_wall_clock"),
         ]:
             self.assertIn(code, V.assess(facts(**over), GOOD, POLICY, 2.4).integrity, code)
+
+    def test_a_non_finite_initial_loss_fails(self):
+        # 11d, Medium: only the final loss was checked; a NaN first loss passed every gate.
+        for initial in (math.nan, math.inf):
+            verdict = V.assess(facts(initial_loss=initial), GOOD, POLICY, None)
+            self.assertEqual(verdict.verdict, "failed")
+            self.assertIn("non_finite_loss", verdict.failures)
+            self.assertIsNone(verdict.as_dict()["bpb"])
+
+    def test_losses_that_rise_fail_on_every_path(self):
+        # 11d, High: injected losses [1, 2, 2, 2, 2] (first 1, mean of the last five 2) were
+        # certifiable on the Sealed replay, which never assessed the run. `assess` refuses them,
+        # and the gate now runs it on the replay as well (`test_anti_cheating`).
+        verdict = V.assess(facts(initial_loss=1.0, final_loss=2.0), GOOD, POLICY, None)
+        self.assertEqual(verdict.verdict, "failed")
+        self.assertIn("diverged", verdict.failures)
 
     def test_failure_gates(self):
         for over, code in [
@@ -496,6 +524,36 @@ class ClusterTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             V.cluster_scores(docs, logp[:-1])
 
+    def test_twelve_copies_in_twelve_groups_are_one_cluster(self):
+        # 11d, High: clusters were content OR group, not their connected components, so twelve
+        # copies of one document under twelve source groups became twelve clusters and p < 1.
+        docs = [Doc(f"copy-{i:02d}", b"one and the same text", group=f"g{i}") for i in range(12)]
+        self.assertEqual(V.source_clusters(docs), 1)
+        self.assertEqual(len(set(V.cluster_index(docs).values())), 1)
+        n = sum(len(d.data) for d in docs)
+        result = V.paired_cluster_test(
+            V.cluster_scores(docs, [-5.0] * n), V.cluster_scores(docs, [-6.0] * n), seed=1
+        )
+        self.assertEqual((result.status, result.p_value, result.clusters), ("insufficient_clusters", 1.0, 1))
+        # Content joins a to b, the group joins b to c: one component. d stays apart.
+        chain = [
+            Doc("a", b"text"),
+            Doc("b", b"text", group="s"),
+            Doc("c", b"else", group="s"),
+            Doc("d", b"x"),
+        ]
+        index = V.cluster_index(chain)
+        self.assertEqual(len({index["a"], index["b"], index["c"]}), 1)
+        self.assertNotEqual(index["a"], index["d"])
+        self.assertEqual(V.source_clusters(chain), 2)
+
+    def test_a_group_is_a_non_empty_bounded_name(self):
+        self.assertIsNone(V.check_group(None))
+        self.assertEqual(V.check_group("source"), "source")
+        for bad in ("", "g" * (V.MAX_GROUP_BYTES + 1), 5, b"bytes"):
+            with self.assertRaises(ValueError):
+                V.check_group(bad)
+
     def test_clusters_are_merged_above_the_cap(self):
         cand, base = paired([1.0] * 600)
         result = V.paired_cluster_test(
@@ -577,11 +635,26 @@ class FreezeTest(unittest.TestCase):
             manifest(test=V.TestSettings(replicates=999)),
             manifest(memory_bytes_max=1 << 30),
             manifest(wall_seconds_max=600),
+            manifest(step_milliseconds_max=2_500),
+            manifest(correction="holm"),
+            manifest(correction="by"),
+            manifest(alpha="0.01"),
             manifest(locks={**locks(), V.FIT: V.lock(V.FIT, [Doc("fit-doc", b"fit", "prose")])}),
         ]
         hashes = [V.freeze_hash(m) for m in changed]
         self.assertNotIn(h, hashes)
         self.assertEqual(len(set(hashes)), len(hashes))
+
+    def test_the_step_ceiling_and_the_correction_are_frozen(self):
+        # 11d: the replay ran with an infinite step ceiling. 11e: BH was applied whatever the run
+        # asked for. Both are in the manifest, validated and read back by the gate.
+        frozen = V.validate_manifest(manifest(step_milliseconds_max=2_500, correction="holm", alpha="0.01"))
+        self.assertEqual(frozen.step_milliseconds_max, 2_500)
+        self.assertEqual(frozen.step_seconds_max, 2.5)
+        self.assertEqual((frozen.multiplicity, frozen.alpha), ("holm", 0.01))
+        self.assertEqual(V.CORRECTIONS, ("bh", "by", "holm"))
+        with self.assertRaises(V.ManifestError):
+            manifest(correction="none")
 
     def test_manifest_is_strict(self):
         good = manifest()
@@ -603,6 +676,17 @@ class FreezeTest(unittest.TestCase):
             {**good, "locks": {**good["locks"], V.SEALED: good["locks"][V.INNER]}},  # wrong slot
             {**good, "baseline": {**good["baseline"], "steps": 0}},
             {**good, "schema": "localrsi.pretrain.freeze.v1"},
+            {**good, "limits": {**good["limits"], "step_milliseconds_max": 0}},
+            {**good, "limits": {**good["limits"], "step_milliseconds_max": 10**10 + 1}},
+            {**good, "limits": {**good["limits"], "step_milliseconds_max": True}},
+            {**good, "limits": {k: v for k, v in good["limits"].items() if k != "step_milliseconds_max"}},
+            {**good, "multiplicity": {"method": "bonferroni", "alpha": "0.05"}},
+            {**good, "multiplicity": {"method": "bh", "alpha": 0.05}},
+            {**good, "multiplicity": {"method": "bh", "alpha": "1"}},
+            {**good, "multiplicity": {"method": "bh", "alpha": "0"}},
+            {**good, "multiplicity": {"method": "bh", "alpha": "nan"}},
+            {**good, "multiplicity": {"method": "bh", "alpha": "0.05", "extra": 1}},
+            {**good, "multiplicity": {"method": "bh"}},
         ]
         for raw in bad:
             with self.assertRaises(V.ManifestError):

@@ -6,11 +6,12 @@
 //! training seed can never move a document into or out of the Sealed Vault.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ffi::OsString,
     fs::{self, DirBuilder, OpenOptions, Permissions},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
@@ -31,31 +32,73 @@ pub(super) const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 - 4096;
 pub(super) const MAX_TOTAL_BYTES: u64 = 1 << 30;
 pub(super) const MAX_DOCUMENTS: usize = 200_000;
 const MAX_DEPTH: usize = 64;
-const MAX_ID_BYTES: usize = 4096;
-const MAX_DOMAIN_BYTES: usize = 64;
+pub(super) const MAX_ID_BYTES: usize = 4096;
+pub(super) const MAX_DOMAIN_BYTES: usize = 64;
+/// A source group name, UTF-8 (`eval_gate.MAX_GROUP_BYTES`).
+pub(super) const MAX_GROUP_BYTES: usize = 256;
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
+/// Every name of every directory listed counts against this, so a tree of many small directories
+/// cannot be listed without bound (`corpus.MAX_DIRECTORY_ENTRIES`, `11e` 11c corpus confinement).
+const MAX_DIRECTORY_ENTRIES: usize = 2 * MAX_DOCUMENTS;
+/// Links followed on the way to the corpus root, all owned by root (`corpus.MAX_ROOT_LINKS`).
+const MAX_ROOT_LINKS: usize = 16;
+
+/// Open flags, spelled out because this crate links no `libc` and the workspace's `rustix` has no
+/// `fs` feature (`Cargo.toml` is frozen for this change). `std` adds `O_CLOEXEC` itself.
+mod flags {
+    #[cfg(target_os = "macos")]
+    mod os {
+        pub const NOFOLLOW: i32 = 0x0100;
+        pub const NONBLOCK: i32 = 0x0004;
+        pub const DIRECTORY: i32 = 0x0010_0000;
+        /// `O_NOFOLLOW_ANY`, macOS 11 and later: no link anywhere in the path is followed, the
+        /// last component included. The kernel refuses it together with `O_NOFOLLOW` (`EINVAL`).
+        pub const NO_LINKS: i32 = 0x2000_0000;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    mod os {
+        pub const NOFOLLOW: i32 = 0o400_000;
+        pub const NONBLOCK: i32 = 0o4_000;
+        pub const DIRECTORY: i32 = 0o200_000;
+        /// The last component; the others are resolved from a held descriptor (`Dir::child`).
+        pub const NO_LINKS: i32 = NOFOLLOW;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mod os {
+        pub const NOFOLLOW: i32 = 0o100_000;
+        pub const NONBLOCK: i32 = 0o4_000;
+        pub const DIRECTORY: i32 = 0o40_000;
+        pub const NO_LINKS: i32 = NOFOLLOW;
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
+    )))]
+    mod os {
+        pub const NOFOLLOW: i32 = 0;
+        pub const NONBLOCK: i32 = 0;
+        pub const DIRECTORY: i32 = 0;
+        pub const NO_LINKS: i32 = 0;
+    }
+    pub(super) use os::*;
+}
 
 /// `O_NOFOLLOW | O_NONBLOCK`. The `(dev, ino)` comparison after the open is what guarantees that
 /// the file read is the regular file that was checked; the flags make the common case fail early.
-#[cfg(target_os = "macos")]
-const OPEN_FLAGS: i32 = 0x0100 | 0x0004;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const OPEN_FLAGS: i32 = 0o400_000 | 0o4_000;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const OPEN_FLAGS: i32 = 0o100_000 | 0o4_000;
-#[cfg(not(any(
-    target_os = "macos",
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )
-)))]
-const OPEN_FLAGS: i32 = 0;
+const OPEN_FLAGS: i32 = flags::NOFOLLOW | flags::NONBLOCK;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Doc {
     pub(super) id: String,
     pub(super) domain: String,
+    /// Source group (`eval_gate.Document.group`): documents of one group are one cluster of the
+    /// Sealed test, and the group is bound into the lock and carried on the wire (`11d`, High).
+    /// The directory loader and the synthetic corpus assign none, so every document is its own
+    /// source unless its content repeats another's.
+    pub(super) group: Option<String>,
     pub(super) data: Vec<u8>,
 }
 
@@ -81,6 +124,127 @@ fn first_u64(hash: &[u8; 32]) -> u64 {
     u64::from_le_bytes(first)
 }
 
+/// `eval_gate.group_part`: `0x00` for no group, `0x01` and the name otherwise.
+fn group_part(group: Option<&str>) -> Vec<u8> {
+    match group {
+        None => vec![0],
+        Some(name) => {
+            let mut part = Vec::with_capacity(1 + name.len());
+            part.push(1);
+            part.extend_from_slice(name.as_bytes());
+            part
+        }
+    }
+}
+
+/// `eval_gate.check_group`: no group, or a name of 1 to `MAX_GROUP_BYTES` bytes. An empty name is
+/// refused, so "no group" has one spelling in the lock and on the wire.
+fn check_group(doc: &Doc) -> anyhow::Result<()> {
+    match doc.group.as_deref() {
+        Some(name) if name.is_empty() || name.len() > MAX_GROUP_BYTES => Err(refuse(
+            Exit::Usage,
+            format!(
+                "the source group of `{}` must be 1 to {MAX_GROUP_BYTES} bytes",
+                doc.id
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `(id, domain, digest)` per document, or `(id, domain, group_part, digest)` under the `.groups`
+/// variant of `domain` when any document has a group. A corpus without groups keeps the hash it
+/// always had, so pinned splits and the Vault ledger stay valid (`eval_gate.lock`).
+fn identity_hash(domain: &str, head: &[&[u8]], ordered: &[&Doc]) -> [u8; 32] {
+    let grouped = ordered.iter().any(|doc| doc.group.is_some());
+    let digests: Vec<[u8; 32]> = ordered.iter().map(|doc| doc.digest()).collect();
+    let groups: Vec<Vec<u8>> = if grouped {
+        ordered
+            .iter()
+            .map(|doc| group_part(doc.group.as_deref()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut counts = Vec::with_capacity(16);
+    counts.extend_from_slice(&(ordered.len() as u64).to_le_bytes());
+    counts.extend_from_slice(&total_bytes(ordered).to_le_bytes());
+    let mut parts: Vec<&[u8]> = Vec::with_capacity(4 * ordered.len() + head.len() + 1);
+    parts.extend_from_slice(head);
+    for (index, (doc, digest)) in ordered.iter().zip(&digests).enumerate() {
+        parts.extend([doc.id.as_bytes(), doc.domain.as_bytes()]);
+        if let Some(group) = groups.get(index) {
+            parts.push(group);
+        }
+        parts.push(digest);
+    }
+    parts.push(&counts);
+    if grouped {
+        hash_parts(&format!("{domain}.groups"), &parts)
+    } else {
+        hash_parts(domain, &parts)
+    }
+}
+
+// ---------------------------------------------------------------- independent clusters
+
+/// `eval_gate.cluster_index`: document ID to the key of its connected component in the graph whose
+/// edges join identical content OR one source group (`11d`, High). Twelve copies of one text under
+/// twelve groups are one cluster, and so are twelve texts of one group. The key is `c:` and the
+/// smallest content digest of the component.
+pub(super) fn cluster_index(docs: &[Doc]) -> BTreeMap<&str, String> {
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    let mut parent: Vec<usize> = (0..docs.len()).collect();
+    let digests: Vec<[u8; 32]> = docs.iter().map(Doc::digest).collect();
+    let mut by_content: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+    let mut by_group: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, doc) in docs.iter().enumerate() {
+        let mut join = |other: usize| {
+            let (a, b) = (find(&mut parent, other), find(&mut parent, index));
+            if a != b {
+                parent[a.max(b)] = a.min(b);
+            }
+        };
+        join(*by_content.entry(digests[index]).or_insert(index));
+        if let Some(group) = doc.group.as_deref() {
+            join(*by_group.entry(group).or_insert(index));
+        }
+    }
+    let mut smallest: BTreeMap<usize, [u8; 32]> = BTreeMap::new();
+    for (index, digest) in digests.iter().enumerate() {
+        let root = find(&mut parent, index);
+        let held = smallest.entry(root).or_insert(*digest);
+        if *digest < *held {
+            *held = *digest;
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (index, doc) in docs.iter().enumerate() {
+        let root = find(&mut parent, index);
+        let key = smallest.get(&root).copied().unwrap_or(digests[index]);
+        out.insert(doc.id.as_str(), format!("c:{}", hex(&key)));
+    }
+    out
+}
+
+/// `eval_gate.source_clusters`: independent clusters with at least one byte, the number the Sealed
+/// receipt must report as `source_clusters`.
+pub(super) fn source_clusters(docs: &[Doc]) -> u64 {
+    let keys = cluster_index(docs);
+    let with_bytes: BTreeSet<&String> = docs
+        .iter()
+        .filter(|doc| !doc.data.is_empty())
+        .filter_map(|doc| keys.get(doc.id.as_str()))
+        .collect();
+    with_bytes.len() as u64
+}
+
 // ---------------------------------------------------------------- dedupe, fingerprint, split
 
 /// Identical content counts once: the smallest ID of every digest is kept (`eval_gate.dedupe`).
@@ -91,6 +255,7 @@ pub(super) fn dedupe(docs: Vec<Doc>) -> anyhow::Result<(Vec<Doc>, usize)> {
     let mut ids = BTreeSet::new();
     let mut best: BTreeMap<[u8; 32], Doc> = BTreeMap::new();
     for doc in docs {
+        check_group(&doc)?;
         if !ids.insert(doc.id.clone()) {
             return Err(refuse(
                 Exit::Usage,
@@ -111,19 +276,11 @@ pub(super) fn dedupe(docs: Vec<Doc>) -> anyhow::Result<(Vec<Doc>, usize)> {
 
 /// Identity of the deduplicated corpus before any split: every `(id, domain, digest)` sorted by
 /// ID, then the counts. Neither seed enters it (`11c`: the old identity hashed the partitions).
+/// Source groups enter it as they enter a lock, so a new grouping is a new corpus.
 pub(super) fn fingerprint(docs: &[Doc]) -> [u8; 32] {
     let mut ordered: Vec<&Doc> = docs.iter().collect();
     ordered.sort_by(|a, b| a.id.cmp(&b.id));
-    let digests: Vec<[u8; 32]> = ordered.iter().map(|doc| doc.digest()).collect();
-    let mut counts = Vec::with_capacity(16);
-    counts.extend_from_slice(&(ordered.len() as u64).to_le_bytes());
-    counts.extend_from_slice(&total_bytes(&ordered).to_le_bytes());
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(3 * ordered.len() + 1);
-    for (doc, digest) in ordered.iter().zip(&digests) {
-        parts.extend([doc.id.as_bytes(), doc.domain.as_bytes(), digest.as_slice()]);
-    }
-    parts.push(&counts);
-    hash_parts("localrsi.pretrain.dataset.v2", &parts)
+    identity_hash("localrsi.pretrain.dataset.v2", &[], &ordered)
 }
 
 fn total_bytes(docs: &[&Doc]) -> u64 {
@@ -194,27 +351,24 @@ pub(super) struct CorpusLock {
 }
 
 /// `eval_gate.lock`: SHA-256 over the partition name, `(doc_id, domain, digest)` sorted by ID,
-/// then the counts. The domain is bound because it steers the curriculum sampler.
+/// then the counts. The domain is bound because it steers the curriculum sampler. With any source
+/// group the hash runs under `localrsi.pretrain.lock.v2.groups` and binds `group_part` per
+/// document, so a group can change the clusters of the Sealed test only together with the lock and
+/// therefore the freeze (`11d`, High).
 pub(super) fn lock(partition: &str, docs: &[Doc]) -> CorpusLock {
     let mut ordered: Vec<&Doc> = docs.iter().collect();
     ordered.sort_by(|a, b| a.id.cmp(&b.id));
-    let digests: Vec<[u8; 32]> = ordered.iter().map(|doc| doc.digest()).collect();
-    let total = total_bytes(&ordered);
-    let mut counts = Vec::with_capacity(16);
-    counts.extend_from_slice(&(ordered.len() as u64).to_le_bytes());
-    counts.extend_from_slice(&total.to_le_bytes());
-    let mut parts: Vec<&[u8]> = Vec::with_capacity(3 * ordered.len() + 2);
-    parts.push(partition.as_bytes());
-    for (doc, digest) in ordered.iter().zip(&digests) {
-        parts.extend([doc.id.as_bytes(), doc.domain.as_bytes(), digest.as_slice()]);
-    }
-    parts.push(&counts);
+    let hash = identity_hash(
+        "localrsi.pretrain.lock.v2",
+        &[partition.as_bytes()],
+        &ordered,
+    );
     CorpusLock {
         version: LOCK_VERSION,
         partition: partition.to_owned(),
         documents: ordered.len() as u64,
-        bytes: total,
-        hash: hex(&hash_parts("localrsi.pretrain.lock.v2", &parts)),
+        bytes: total_bytes(&ordered),
+        hash: hex(&hash),
     }
 }
 
@@ -302,15 +456,223 @@ fn unreadable(_: io::Error) -> anyhow::Error {
     refuse(Exit::Usage, "the corpus directory cannot be read")
 }
 
+fn linked() -> anyhow::Error {
+    refuse(
+        Exit::Policy,
+        "the corpus is reached through, or contains, a symbolic link",
+    )
+}
+
+fn over_budget() -> anyhow::Error {
+    refuse(
+        Exit::Preflight,
+        "the corpus exceeds the document or byte budget",
+    )
+}
+
 struct Budget {
     documents: usize,
     bytes: u64,
+    entries: usize,
+    max_entries: usize,
 }
 
-/// Opens `path` without following a link, confirms it is the regular file that `seen` (an
-/// `lstat`) described, and reads at most its size. The budgets are checked before the buffer is
-/// allocated.
-fn read_file(path: &Path, seen: &fs::Metadata, budget: &mut Budget) -> anyhow::Result<Vec<u8>> {
+fn identity(meta: &fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+/// An open directory of the corpus walk, with the link-free absolute path it was opened at.
+///
+/// Every name below it is looked up relative to the descriptor, never through a path an attacker
+/// can redirect while the walk runs (`11e`, 11c corpus confinement). `std` has no `openat` and
+/// the workspace's `rustix` has no `fs` feature, so this uses what the kernel offers without
+/// `unsafe` or a new dependency:
+///
+/// - Linux: `/proc/self/fd/<fd>/<name>`. The kernel resolves the descriptor itself, so the lookup
+///   happens in the directory we hold whatever is renamed or replaced by a link meanwhile.
+/// - macOS: the path, opened with `O_NOFOLLOW_ANY`, which refuses a link in ANY component, so a
+///   directory swapped for a link fails instead of being followed. The path was built from
+///   components that were each checked not to be links (`open_root`). A directory renamed and
+///   replaced by another real directory of the same file system is not detected by the open;
+///   the identity of the parent path is compared with the held descriptor after every listing and
+///   every file, which catches a replacement that is still in place.
+/// - Elsewhere: the path with `O_NOFOLLOW` on its last component, and the same identity checks.
+struct Dir {
+    file: fs::File,
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+impl Dir {
+    fn root() -> anyhow::Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(flags::DIRECTORY)
+            .open("/")
+            .map_err(unreadable)?;
+        let identity = identity(&file.metadata().map_err(unreadable)?);
+        Ok(Self {
+            file,
+            path: PathBuf::from("/"),
+            identity,
+        })
+    }
+
+    /// Where `name` inside this directory is examined or opened.
+    fn child(&self, name: &std::ffi::OsStr) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd())).join(name)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.path.join(name)
+        }
+    }
+
+    /// What `read_dir` opens to list this directory.
+    fn listing(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.path.clone()
+        }
+    }
+
+    /// `lstat` of `name`, relative to this directory.
+    fn examine(&self, name: &std::ffi::OsStr) -> anyhow::Result<fs::Metadata> {
+        fs::symlink_metadata(self.child(name)).map_err(unreadable)
+    }
+
+    /// Opens `name` without following a link, then confirms it is what `seen` described.
+    fn open(&self, name: &std::ffi::OsStr, seen: &fs::Metadata) -> anyhow::Result<fs::File> {
+        let mut custom = flags::NO_LINKS | flags::NONBLOCK;
+        if seen.is_dir() {
+            custom |= flags::DIRECTORY;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(custom)
+            .open(self.child(name))
+            .map_err(|_| linked())?;
+        let opened = file.metadata().map_err(unreadable)?;
+        if identity(&opened) != identity(seen) || opened.is_dir() != seen.is_dir() {
+            return Err(changed());
+        }
+        Ok(file)
+    }
+
+    fn enter(&self, name: &std::ffi::OsStr, seen: &fs::Metadata) -> anyhow::Result<Self> {
+        let file = self.open(name, seen)?;
+        Ok(Self {
+            file,
+            path: self.path.join(name),
+            identity: identity(seen),
+        })
+    }
+
+    /// The pathname still names the directory we hold.
+    fn unmoved(&self) -> anyhow::Result<()> {
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) if !meta.file_type().is_symlink() && identity(&meta) == self.identity => {
+                Ok(())
+            }
+            _ => Err(changed()),
+        }
+    }
+
+    /// Sorted names, every one charged to the cumulative entry budget before it is kept.
+    fn list(&self, budget: &mut Budget) -> anyhow::Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(self.listing()).map_err(unreadable)? {
+            budget.entries += 1;
+            if budget.entries > budget.max_entries {
+                return Err(over_budget());
+            }
+            let name = entry.map_err(unreadable)?.file_name();
+            let name = name
+                .into_string()
+                .map_err(|_| refuse(Exit::Usage, "a corpus file name is not valid UTF-8"))?;
+            names.push(name);
+        }
+        self.unmoved()?;
+        names.sort();
+        Ok(names)
+    }
+}
+
+/// The normal components of `path`, made absolute against the working directory and with `.` and
+/// `..` resolved by name, as `os.path.abspath` does in `corpus.py`.
+fn components(path: &Path) -> anyhow::Result<VecDeque<OsString>> {
+    let absolute = std::path::absolute(path).map_err(unreadable)?;
+    let mut out: VecDeque<OsString> = VecDeque::new();
+    for part in absolute.components() {
+        match part {
+            Component::Normal(name) => out.push_back(name.to_owned()),
+            Component::ParentDir => {
+                out.pop_back();
+            }
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Opens the corpus root one component at a time from `/`, each relative to the directory before
+/// it (`corpus._open_root`). A link is followed only when root owns both it and the directory that
+/// holds it (`/var` or `/tmp` on macOS), and never as the last component: a user's link anywhere on
+/// the way is refused, as is a link target with `..`.
+fn open_root(path: &Path) -> anyhow::Result<Dir> {
+    let mut pending = components(path)?;
+    let mut dir = Dir::root()?;
+    let mut links = 0usize;
+    while let Some(name) = pending.pop_front() {
+        let seen = dir.examine(&name)?;
+        if seen.file_type().is_symlink() {
+            let holder = dir.file.metadata().map_err(unreadable)?;
+            links += 1;
+            if pending.is_empty() || seen.uid() != 0 || holder.uid() != 0 || links > MAX_ROOT_LINKS
+            {
+                return Err(linked());
+            }
+            let target = fs::read_link(dir.child(&name)).map_err(unreadable)?;
+            let mut spliced = VecDeque::new();
+            for part in target.components() {
+                match part {
+                    Component::Normal(next) => spliced.push_back(next.to_owned()),
+                    Component::CurDir | Component::RootDir => {}
+                    Component::ParentDir | Component::Prefix(_) => return Err(linked()),
+                }
+            }
+            if target.is_absolute() {
+                dir = Dir::root()?;
+            }
+            spliced.extend(pending);
+            pending = spliced;
+            continue;
+        }
+        if !seen.is_dir() {
+            return Err(refuse(Exit::Usage, "the corpus is not a directory"));
+        }
+        dir = dir.enter(&name, &seen)?;
+    }
+    Ok(dir)
+}
+
+/// Opens `name` of `dir` without following a link, confirms it is the regular file that `seen`
+/// (an `lstat`) described, and reads at most its size. The budgets are checked before the buffer
+/// is allocated, and the directory must still be where it was after the read.
+fn read_file(
+    dir: &Dir,
+    name: &str,
+    seen: &fs::Metadata,
+    budget: &mut Budget,
+) -> anyhow::Result<Vec<u8>> {
     let size = seen.len();
     if size > MAX_FILE_BYTES {
         return Err(refuse(
@@ -321,12 +683,12 @@ fn read_file(path: &Path, seen: &fs::Metadata, budget: &mut Budget) -> anyhow::R
     budget.documents += 1;
     budget.bytes = budget.bytes.saturating_add(size);
     if budget.documents > MAX_DOCUMENTS || budget.bytes > MAX_TOTAL_BYTES {
-        return Err(refuse(
-            Exit::Preflight,
-            "the corpus exceeds the document or byte budget",
-        ));
+        return Err(over_budget());
     }
-    read_bounded(path, seen)
+    let file = dir.open(name.as_ref(), seen)?;
+    let data = read_open(&file, seen)?;
+    dir.unmoved()?;
+    Ok(data)
 }
 
 fn read_bounded(path: &Path, seen: &fs::Metadata) -> anyhow::Result<Vec<u8>> {
@@ -341,102 +703,114 @@ fn read_bounded(path: &Path, seen: &fs::Metadata) -> anyhow::Result<Vec<u8>> {
             )
         })?;
     let opened = file.metadata()?;
-    if !opened.is_file()
-        || (opened.dev(), opened.ino()) != (seen.dev(), seen.ino())
-        || opened.len() != seen.len()
-    {
+    if identity(&opened) != identity(seen) {
+        return Err(changed());
+    }
+    read_open(&file, seen)
+}
+
+fn read_open(file: &fs::File, seen: &fs::Metadata) -> anyhow::Result<Vec<u8>> {
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.len() != seen.len() {
         return Err(changed());
     }
     let size = seen.len();
     let mut data = Vec::with_capacity(usize::try_from(size)?);
     // One byte more than the size detects a file that grows.
-    (&file).take(size + 1).read_to_end(&mut data)?;
+    file.take(size + 1).read_to_end(&mut data)?;
     if data.len() as u64 != size {
         return Err(changed());
     }
     Ok(data)
 }
 
+/// One directory of the depth-first walk. Only the ancestors of the current entry are open, so the
+/// number of descriptors is bounded by the depth limit, never by the number of siblings.
+struct Frame {
+    dir: Dir,
+    prefix: Vec<String>,
+    names: Vec<String>,
+    next: usize,
+}
+
 /// Every regular file below `root`, by relative path. The first directory is the domain, and a
 /// file at the root has the domain `default`. Top-level dot entries are skipped.
 ///
-/// A symbolic link (the root or anything below it) or a special file is a policy refusal (exit
-/// 3), never followed; a corpus over the per-file, total or count budget is a resource refusal
-/// (exit 5). Every directory is listed and then checked again to be the directory that was
-/// checked before, and every file is opened without following links and compared by device and
-/// inode with what `lstat` saw, so a swap during the walk is refused instead of read.
+/// A symbolic link (the root, a user's link on the way to it, or anything below it) or a special
+/// file is a policy refusal (exit 3), never followed; a corpus over the per-file, total, count or
+/// directory-entry budget is a resource refusal (exit 5). Every name is examined and opened
+/// relative to the descriptor of its directory ([`Dir`]) and compared by device and inode with
+/// what `lstat` saw, so a swap during the walk is refused instead of read.
 pub(super) fn directory(root: &Path) -> anyhow::Result<Vec<Doc>> {
-    let meta = fs::symlink_metadata(root).map_err(unreadable)?;
-    if meta.file_type().is_symlink() {
-        return Err(refuse(
-            Exit::Policy,
-            "the corpus directory is a symbolic link",
-        ));
-    }
-    if !meta.is_dir() {
-        return Err(refuse(Exit::Usage, "the corpus is not a directory"));
-    }
+    directory_within(root, MAX_DIRECTORY_ENTRIES)
+}
+
+fn directory_within(root: &Path, max_entries: usize) -> anyhow::Result<Vec<Doc>> {
+    let root = open_root(root)?;
     let mut budget = Budget {
         documents: 0,
         bytes: 0,
+        entries: 0,
+        max_entries,
     };
+    let names = root.list(&mut budget)?;
     let mut docs = Vec::new();
-    let mut stack: Vec<(PathBuf, Vec<String>, (u64, u64))> =
-        vec![(root.to_owned(), Vec::new(), (meta.dev(), meta.ino()))];
-    while let Some((dir, prefix, identity)) = stack.pop() {
-        let mut names = Vec::new();
-        for entry in fs::read_dir(&dir).map_err(unreadable)? {
-            let name = entry.map_err(unreadable)?.file_name();
-            let name = name
-                .into_string()
-                .map_err(|_| refuse(Exit::Usage, "a corpus file name is not valid UTF-8"))?;
-            names.push(name);
-            if names.len() > MAX_DOCUMENTS {
+    let mut stack = vec![Frame {
+        dir: root,
+        prefix: Vec::new(),
+        names,
+        next: 0,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let Some(name) = frame.names.get(frame.next).cloned() else {
+            stack.pop();
+            continue;
+        };
+        frame.next += 1;
+        let frame = &*frame;
+        if frame.prefix.is_empty() && name.starts_with('.') {
+            continue;
+        }
+        let seen = frame.dir.examine(name.as_ref())?;
+        let kind = seen.file_type();
+        if kind.is_symlink() {
+            return Err(linked());
+        }
+        let mut parts = frame.prefix.clone();
+        parts.push(name.clone());
+        if kind.is_dir() {
+            if parts.len() >= MAX_DEPTH {
+                return Err(refuse(Exit::Preflight, "the corpus is nested too deeply"));
+            }
+            let dir = frame.dir.enter(name.as_ref(), &seen)?;
+            let names = dir.list(&mut budget)?;
+            stack.push(Frame {
+                dir,
+                prefix: parts,
+                names,
+                next: 0,
+            });
+        } else if kind.is_file() {
+            let id = parts.join("/");
+            let domain = match parts.as_slice() {
+                [first, _, ..] => first.clone(),
+                _ => "default".to_owned(),
+            };
+            if id.len() > MAX_ID_BYTES || domain.len() > MAX_DOMAIN_BYTES {
                 return Err(refuse(
-                    Exit::Preflight,
-                    "the corpus exceeds the document or byte budget",
+                    Exit::Usage,
+                    "a corpus path or its first directory has too long a name",
                 ));
             }
-        }
-        let listed = fs::symlink_metadata(&dir).map_err(unreadable)?;
-        if listed.file_type().is_symlink() || (listed.dev(), listed.ino()) != identity {
-            return Err(changed());
-        }
-        names.sort();
-        for name in names {
-            if prefix.is_empty() && name.starts_with('.') {
-                continue;
-            }
-            let path = dir.join(&name);
-            let meta = fs::symlink_metadata(&path).map_err(unreadable)?;
-            let kind = meta.file_type();
-            let mut parts = prefix.clone();
-            parts.push(name);
-            if kind.is_symlink() {
-                return Err(refuse(Exit::Policy, "the corpus contains a symbolic link"));
-            }
-            if kind.is_dir() {
-                if parts.len() >= MAX_DEPTH {
-                    return Err(refuse(Exit::Preflight, "the corpus is nested too deeply"));
-                }
-                stack.push((path, parts, (meta.dev(), meta.ino())));
-            } else if kind.is_file() {
-                let id = parts.join("/");
-                let domain = match parts.as_slice() {
-                    [first, _, ..] => first.clone(),
-                    _ => "default".to_owned(),
-                };
-                if id.len() > MAX_ID_BYTES || domain.len() > MAX_DOMAIN_BYTES {
-                    return Err(refuse(
-                        Exit::Usage,
-                        "a corpus path or its first directory has too long a name",
-                    ));
-                }
-                let data = read_file(&path, &meta, &mut budget)?;
-                docs.push(Doc { id, domain, data });
-            } else {
-                return Err(refuse(Exit::Policy, "the corpus contains a special file"));
-            }
+            let data = read_file(&frame.dir, &name, &seen, &mut budget)?;
+            docs.push(Doc {
+                id,
+                domain,
+                group: None,
+                data,
+            });
+        } else {
+            return Err(refuse(Exit::Policy, "the corpus contains a special file"));
         }
     }
     docs.sort_by(|a, b| a.id.cmp(&b.id));
@@ -527,6 +901,7 @@ pub(super) fn synthetic(documents: usize) -> Vec<Doc> {
             Doc {
                 id: format!("{domain}-{index:05}"),
                 domain: domain.to_owned(),
+                group: None,
                 data: text.into_bytes(),
             }
         })
@@ -541,8 +916,14 @@ mod tests {
         Doc {
             id: id.to_owned(),
             domain: domain.to_owned(),
+            group: None,
             data: data.to_vec(),
         }
+    }
+
+    fn grouped(mut doc: Doc, group: &str) -> Doc {
+        doc.group = Some(group.to_owned());
+        doc
     }
 
     /// Values computed by `eval_gate.lock` and `eval_gate.bucket` of the worker.
@@ -572,6 +953,82 @@ mod tests {
             ),
             (93, 3, 84)
         );
+    }
+
+    /// `11d`, High: group identity changed the clusters of the Sealed test without changing the
+    /// lock or the freeze. Now a group is bound, a group-less corpus keeps its old hash, and the
+    /// values match `eval_gate.lock` of the worker.
+    #[test]
+    fn a_source_group_changes_the_lock_and_the_fingerprint() {
+        let docs = [
+            doc("b/2", "b", b"second text"),
+            doc("a", "default", b"first"),
+            doc("b/1", "b", &[b'x'; 70]),
+        ];
+        let one = [
+            grouped(docs[0].clone(), "src-1"),
+            docs[1].clone(),
+            grouped(docs[2].clone(), "src-1"),
+        ];
+        let two = [
+            grouped(docs[0].clone(), "src-1"),
+            docs[1].clone(),
+            grouped(docs[2].clone(), "src-2"),
+        ];
+        assert_eq!(
+            lock(INNER, &docs).hash,
+            "6c8b9d7424db53c3abb61ef4bf6bbcfe85fa2d5db29fd9bf23f2e02dca97647a"
+        );
+        assert_eq!(
+            lock(INNER, &one).hash,
+            "ab99988e398755032037d4810ee45600168a57e3815955723a8cc2e2c4d4cec4"
+        );
+        assert_eq!(
+            lock(INNER, &two).hash,
+            "78140b68515ee60154fbb15581ba18522a081b7d55360d761dd6e461f1201c36"
+        );
+        assert_ne!(fingerprint(&docs), fingerprint(&one));
+        assert_ne!(fingerprint(&one), fingerprint(&two));
+        assert_eq!((source_clusters(&one), source_clusters(&two)), (2, 3));
+        let index = cluster_index(&one);
+        assert_eq!(
+            index["b/1"],
+            "c:1e89e01b1ec864072f1bb093563d286e2b2ec6cf69b6e6f4e594b2d7371e16dc"
+        );
+        assert_eq!(index["b/1"], index["b/2"]);
+        // An empty or oversized group is refused before anything is hashed.
+        assert!(dedupe(vec![grouped(doc("x", "d", b"1"), "")]).is_err());
+        let long = "g".repeat(MAX_GROUP_BYTES + 1);
+        assert!(dedupe(vec![grouped(doc("x", "d", b"1"), &long)]).is_err());
+    }
+
+    /// `11d`, High: twelve identical documents under twelve groups gave `p = .000244`. They are
+    /// one connected component of shared content, so one cluster, whatever the groups say.
+    #[test]
+    fn identical_content_and_shared_groups_are_one_cluster() {
+        let twelve: Vec<Doc> = (0..12)
+            .map(|i| {
+                grouped(
+                    doc(&format!("d{i:02}"), "default", b"same text"),
+                    &format!("g{i}"),
+                )
+            })
+            .collect();
+        assert_eq!(source_clusters(&twelve), 1);
+        assert_eq!(
+            cluster_index(&twelve)["d00"],
+            "c:8390c0bb20709307e3db795e90308f27d7855e69c5d56e943071ead67d4a0ac8"
+        );
+        // A chain: a~b by content, b~c by group, so all three are one; an empty document counts
+        // for nothing.
+        let chain = [
+            doc("a", "d", b"shared"),
+            grouped(doc("b", "d", b"shared"), "s"),
+            grouped(doc("c", "d", b"other"), "s"),
+            doc("d", "d", b"alone"),
+            doc("e", "d", b""),
+        ];
+        assert_eq!(source_clusters(&chain), 2);
     }
 
     /// The domain is bound (`11c`: domain changes left the v1 lock unchanged).
@@ -656,6 +1113,79 @@ mod tests {
         std::os::unix::fs::symlink(&root, &linked).unwrap();
         let error = directory(&linked).unwrap_err();
         assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+    }
+
+    /// `11e`, 11c corpus confinement: a directory replaced by a link while the walk holds it is
+    /// never followed. On Linux the lookup is relative to the held descriptor; on macOS
+    /// `O_NOFOLLOW_ANY` refuses the link. Either way the file outside is never read.
+    #[test]
+    fn a_directory_swapped_for_a_link_during_the_walk_is_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("sub/a.txt"), b"alpha").unwrap();
+        fs::write(outside.join("a.txt"), b"secret").unwrap();
+        let top = open_root(&root).unwrap();
+        let sub = top
+            .enter("sub".as_ref(), &top.examine("sub".as_ref()).unwrap())
+            .unwrap();
+        let seen = sub.examine("a.txt".as_ref()).unwrap();
+        fs::rename(root.join("sub"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        let mut budget = Budget {
+            documents: 0,
+            bytes: 0,
+            entries: 0,
+            max_entries: 10,
+        };
+        match sub.open("a.txt".as_ref(), &seen) {
+            Ok(file) => {
+                // Only Linux reaches the file through the descriptor of the directory that was
+                // listed (`/proc/self/fd`), which the rename moved: the bytes are still the
+                // listed file's, never the link target's.
+                assert_eq!(std::env::consts::OS, "linux", "followed the swapped link");
+                assert_eq!(read_open(&file, &seen).unwrap(), b"alpha");
+            }
+            Err(error) => assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}"),
+        }
+        // The loader refuses the moved directory instead of reading on.
+        let error = read_file(&sub, "a.txt", &seen, &mut budget).unwrap_err();
+        assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+        let error = directory(&root).unwrap_err();
+        assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+    }
+
+    /// A user's link on the way to the root is refused; root-owned system links (`/var` on macOS,
+    /// where the temporary directory lives) are followed, so an ordinary path still loads.
+    #[test]
+    fn the_root_is_reached_without_following_a_link_a_user_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir_all(real.join("corpus")).unwrap();
+        fs::write(real.join("corpus/a.txt"), b"alpha").unwrap();
+        assert_eq!(directory(&real.join("corpus")).unwrap().len(), 1);
+        std::os::unix::fs::symlink(&real, dir.path().join("via")).unwrap();
+        let error = directory(&dir.path().join("via/corpus")).unwrap_err();
+        assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+        // `..` is resolved by name, as `os.path.abspath` does.
+        let dotted = real.join("corpus/../corpus");
+        assert_eq!(directory(&dotted).unwrap().len(), 1);
+    }
+
+    /// `11e`: the entry limit was per directory, so many directories could be listed without
+    /// bound. Every name of every listing now counts.
+    #[test]
+    fn every_listed_name_counts_against_one_entry_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["a", "b"] {
+            fs::create_dir_all(dir.path().join(sub)).unwrap();
+            fs::write(dir.path().join(sub).join("x.txt"), b"x").unwrap();
+        }
+        assert_eq!(directory_within(dir.path(), 4).unwrap().len(), 2);
+        let error = directory_within(dir.path(), 3).unwrap_err();
+        assert_eq!(crate::exit::exit_of(&error), Exit::Preflight, "{error}");
     }
 
     #[test]

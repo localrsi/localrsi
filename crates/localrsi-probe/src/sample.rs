@@ -64,6 +64,40 @@ pub fn sample_host() -> HostSample {
     sample
 }
 
+/// Resident set of process `pid` and of every live process whose parent chain leads to it, in
+/// bytes, read by the operating system and not by the process itself. `None` when `pid` is not
+/// running or cannot be read. Blocking, a few milliseconds: call it from `spawn_blocking`.
+///
+/// A supervisor uses this to enforce a memory ceiling on a child independently of what the child
+/// reports about itself (`11e` section 4, 11c memory).
+#[must_use]
+pub fn process_tree_rss_bytes(pid: u32) -> Option<u64> {
+    let mut system = System::new().ok()?;
+    let memory = ProcessRefreshKind::nothing().with_memory();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, memory);
+    let root = sysinfo::Pid::from_u32(pid);
+    let mut total = system.process(root)?.memory();
+    for (other, process) in system.processes() {
+        if *other == root {
+            continue;
+        }
+        let mut parent = process.parent();
+        let mut hops = 0;
+        while let Some(up) = parent {
+            if up == root {
+                total = total.saturating_add(process.memory());
+                break;
+            }
+            hops += 1;
+            if hops > 64 {
+                break;
+            }
+            parent = system.process(up).and_then(sysinfo::Process::parent);
+        }
+    }
+    Some(total)
+}
+
 /// The cached values. Starts a refresh when they are old, without waiting for it.
 fn slow_values() -> SlowValues {
     let Ok(mut cache) = CACHE.lock() else {
@@ -184,6 +218,18 @@ fn linux_battery(supplies: &[PowerSupply]) -> Battery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_resident_set_of_a_process_tree_is_read_from_outside() {
+        let own = process_tree_rss_bytes(std::process::id()).unwrap();
+        assert!(own > 1 << 20, "{own}");
+        let mut child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
+        let with_child = process_tree_rss_bytes(std::process::id()).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(with_child > 0);
+        assert_eq!(process_tree_rss_bytes(u32::MAX - 7), None);
+    }
 
     #[test]
     fn a_sample_has_the_memory_of_this_process() {

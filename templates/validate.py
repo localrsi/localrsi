@@ -12,16 +12,20 @@ Prints one line per template and exits 1 on any error.
 `--emit NAME` validates every template, then prints the canonical JSON (sorted keys, no
 whitespace) of the one named template on stdout. This parser is the only one that reads the
 YAML: the Rust core consumes this JSON, so both sides always see the same document (11c, section
-3).
+3). The JSON printed is the very object that was validated; the file is read once (11e, section
+4).
 
 The YAML subset: block maps, block sequences of scalars or maps, flow lists `[a, b]`, flow maps
 `{a: 1}`, single- and double-quoted strings, ints, floats (`1e-5`), `true`/`false`, `null`/`~`
 and `#` comments. Anchors, tags, multi-line scalars, multiple documents, trailing commas in flow
-collections and non-finite numbers (`1e999`, `.inf`) are rejected, so a template cannot depend on
-a feature this parser would read differently from a full YAML library.
+collections, non-finite numbers (`1e999`, `.inf`), integers outside the signed 64-bit range and
+nesting deeper than 64 levels are rejected, so a template cannot depend on a feature this parser
+would read differently from a full YAML library. Every such input is a validation error of its
+file, never a traceback.
 """
 
 import copy
+import io
 import json
 import math
 import pathlib
@@ -40,6 +44,12 @@ WORKERS_ROOT = HERE.parent / "workers"
 INT_RE = re.compile(r"^[-+]?[0-9]+$")
 FLOAT_RE = re.compile(r"^[-+]?([0-9]+\.[0-9]*|\.[0-9]+|[0-9]+)([eE][-+]?[0-9]+)?$")
 KEY_RE = re.compile(r"^([A-Za-z0-9_.\-/$]+|\"[^\"]*\"|'[^']*')\s*:(\s|$)")
+# The Rust core reads the emitted JSON with `serde_json`, which holds an integer as i64/u64 and
+# reads a wider one as a lossy float. A wider integer also raises `OverflowError` in float math
+# (`10**400`, 11e section 4), and past 4,300 digits Python 3.11+ refuses to convert it at all.
+INT_MIN, INT_MAX = -(2**63), 2**63 - 1
+# Flow collections and indented blocks nest at most this deep, far below Python's recursion limit.
+MAX_NESTING = 64
 
 
 class YamlError(ValueError):
@@ -124,6 +134,10 @@ def _scalar(text, where):
     if text in ("false", "False", "FALSE"):
         return False
     if INT_RE.match(text):
+        # Count digits before converting: `int()` of a 5,000-digit string raises `ValueError` on
+        # Python 3.11+. 19 significant digits hold every 64-bit integer.
+        if len(text.lstrip("+-").lstrip("0")) > 19 or not INT_MIN <= int(text) <= INT_MAX:
+            raise YamlError(f"{where}: integer outside the signed 64-bit range")
         return int(text)
     if FLOAT_RE.match(text):
         value = float(text)
@@ -136,8 +150,9 @@ def _scalar(text, where):
     return text
 
 
-def _flow(text, pos, where):
-    """Parses a flow value starting at `pos`. Returns `(value, next_pos)`."""
+def _flow(text, pos, where, depth=1):
+    """Parses a flow value starting at `pos`, nested `depth` levels deep. Returns `(value,
+    next_pos)`."""
     n = len(text)
 
     def skip(p):
@@ -152,12 +167,15 @@ def _flow(text, pos, where):
     if ch in ",]}":
         # `[a, b,]` or `[a,,b]`: an empty item is not a null (11c, section 3).
         raise YamlError(f"{where}: empty item in a flow collection")
+    if ch in "[{" and depth > MAX_NESTING:
+        # Each level is one Python frame: `[[[...]]]` would otherwise end in `RecursionError`.
+        raise YamlError(f"{where}: flow collections nested deeper than {MAX_NESTING} levels")
     if ch == "[":
         out, pos = [], skip(pos + 1)
         if pos < n and text[pos] == "]":
             return out, pos + 1
         while True:
-            value, pos = _flow(text, pos, where)
+            value, pos = _flow(text, pos, where, depth + 1)
             out.append(value)
             pos = skip(pos)
             if pos < n and text[pos] == ",":
@@ -184,7 +202,7 @@ def _flow(text, pos, where):
                 key = str(key)
             if key in out:
                 raise YamlError(f"{where}: duplicate key {key!r}")
-            value, pos = _flow(text, end + 1, where)
+            value, pos = _flow(text, end + 1, where, depth + 1)
             out[key] = value
             pos = skip(pos)
             if pos < n and text[pos] == ",":
@@ -246,6 +264,16 @@ def parse_yaml(source, name="<yaml>"):
         raise YamlError(f"{name}:{lines[-1][0]}: unterminated flow collection")
     if not lines:
         return None
+    # Every nested block is indented further than its parent, so the stack of open indentations
+    # bounds the recursion of `_block` before it starts.
+    indents = []
+    for number, col, _ in lines:
+        while indents and indents[-1] > col:
+            indents.pop()
+        if not indents or indents[-1] < col:
+            indents.append(col)
+        if len(indents) > MAX_NESTING:
+            raise YamlError(f"{name}:{number}: blocks nested deeper than {MAX_NESTING} levels")
     value, index = _block(lines, 0, lines[0][1], name)
     if index != len(lines):
         number = lines[index][0]
@@ -387,27 +415,67 @@ def json_unique(values):
     )
 
 
-def nonfinite_paths(value, path="$"):
-    """Every path below `value` that holds a NaN or an infinity."""
-    if isinstance(value, float) and not math.isfinite(value):
-        return [path]
-    if isinstance(value, dict):
-        out = []
-        for key, item in value.items():
-            out += nonfinite_paths(item, f"{path}.{key}")
-        return out
-    if isinstance(value, list):
-        out = []
-        for i, item in enumerate(value):
-            out += nonfinite_paths(item, f"{path}[{i}]")
-        return out
-    return []
+def number_errors(value):
+    """One error for every NaN, infinity or integer outside the signed 64-bit range below
+    `value`. The parser refuses all three, so this guards documents built in code. Once it
+    passes, no comparison or sum of the document's numbers can raise `OverflowError`. Walks with
+    an explicit stack, in document order."""
+    errors, stack = [], [("$", value)]
+    while stack:
+        path, item = stack.pop()
+        if isinstance(item, bool):
+            continue
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                errors.append(f"{path}: non-finite number")
+        elif isinstance(item, int):
+            if not INT_MIN <= item <= INT_MAX:
+                errors.append(f"{path}: integer outside the signed 64-bit range")
+        elif isinstance(item, dict):
+            stack += reversed([(f"{path}.{key}", child) for key, child in item.items()])
+        elif isinstance(item, list):
+            stack += reversed([(f"{path}[{i}]", child) for i, child in enumerate(item)])
+    return errors
+
+
+# The keywords `schema_errors` evaluates, and the annotations it may ignore. The self-test
+# refuses a schema that uses any other keyword, so `template.schema.json` never states a rule
+# that this validator, which runs without the `jsonschema` package, would skip.
+SCHEMA_KEYWORDS = {
+    "type", "enum", "const", "required", "properties", "additionalProperties", "items",
+    "minItems", "maxItems", "uniqueItems", "minimum", "maximum", "pattern", "minLength", "$ref",
+    "anyOf", "allOf", "if", "then", "else",
+}  # fmt: skip
+SCHEMA_ANNOTATIONS = {"$schema", "$id", "title", "description", "$comment", "$defs"}
+
+
+def unsupported_keywords(schema):
+    """The JSON pointer of every schema keyword that `schema_errors` does not evaluate."""
+    out, stack = [], [("#", schema)]
+    while stack:
+        where, node = stack.pop()
+        if not isinstance(node, dict):
+            out.append(f"{where} (not a schema object)")
+            continue
+        for key, sub in node.items():
+            if key not in SCHEMA_KEYWORDS | SCHEMA_ANNOTATIONS:
+                out.append(f"{where}/{key}")
+            elif key in ("properties", "$defs"):
+                stack += [(f"{where}/{key}/{name}", s) for name, s in sub.items()]
+            elif key in ("anyOf", "allOf"):
+                stack += [(f"{where}/{key}/{i}", s) for i, s in enumerate(sub)]
+            elif key in ("items", "if", "then", "else"):
+                stack.append((f"{where}/{key}", sub))
+            elif key == "additionalProperties" and not isinstance(sub, bool):
+                stack.append((f"{where}/{key}", sub))
+    return out
 
 
 def schema_errors(value, schema, root, path="$"):
     """Supports type, enum, const, required, properties, additionalProperties, items,
-    minItems, maxItems, uniqueItems, minimum, maximum, pattern, minLength, $ref (local) and
-    anyOf. `enum`, `const` and `uniqueItems` compare JSON types."""
+    minItems, maxItems, uniqueItems, minimum, maximum, pattern, minLength, $ref (local), anyOf,
+    allOf and if/then/else (`SCHEMA_KEYWORDS`). `enum`, `const` and `uniqueItems` compare JSON
+    types."""
     if "$ref" in schema:
         ref = schema["$ref"]
         if not ref.startswith("#/"):
@@ -466,6 +534,13 @@ def schema_errors(value, schema, root, path="$"):
                 errors.append(f"{path}: unknown key {key!r}")
             elif isinstance(extra, dict):
                 errors += schema_errors(item, extra, root, f"{path}.{key}")
+    for sub in schema.get("allOf", []):
+        errors += schema_errors(value, sub, root, path)
+    if "if" in schema:
+        # Draft 2020-12: `then` applies when the value is valid against `if`, `else` otherwise.
+        branch = "then" if not schema_errors(value, schema["if"], root, path) else "else"
+        if branch in schema:
+            errors += schema_errors(value, schema[branch], root, path)
     return errors
 
 
@@ -495,6 +570,10 @@ EXECUTOR_SIDECARS = {
     "rl_env": ("workers/rl-env",),
 }
 CONTRACT_MIN_VERSION = (0, 2, 0)
+# TPL-20: the receipt `schema_version` each runner writes. The pretrain runner's receipt carries
+# top-level `"schema_version": 2` (`crates/localrsi-cli/src/template/mod.rs`), so its template
+# must declare 2. `template.schema.json` states the same rule.
+RECEIPT_VERSIONS = {"pretrain_runner": 2}
 # Properties a genome field may carry, by type. `type`, `default` and `note` are always allowed.
 FIELD_PROPERTIES = {
     "int": ({"min", "max"}, {"log"}),
@@ -508,7 +587,24 @@ FIELD_PROPERTIES = {
 
 
 def _finite_number(value):
-    return TYPES["number"](value) and math.isfinite(value)
+    """A JSON number that converts to a finite float. `math.isfinite(10**400)` raises
+    `OverflowError`, so integers are checked against the 64-bit range instead."""
+    if not TYPES["number"](value):
+        return False
+    if isinstance(value, int):
+        return INT_MIN <= value <= INT_MAX
+    return math.isfinite(value)
+
+
+def _finite_sum(values):
+    """The exact sum of finite numbers, or None when it is not a finite float. `math.fsum`
+    raises `OverflowError` when a partial sum overflows (two weights of `1e308`, 11e section 4)
+    and `ValueError` on `inf - inf`."""
+    try:
+        total = math.fsum(values)
+    except (OverflowError, ValueError):
+        return None
+    return total if math.isfinite(total) else None
 
 
 def _field_errors(name, spec):
@@ -572,8 +668,10 @@ def _field_errors(name, spec):
             errors.append(f"TPL-16 {where}: weights default needs {lo} to {hi} keys")
         elif any(not _finite_number(w) or w < 0 for w in default.values()):
             errors.append(f"TPL-16 {where}: weights must be finite numbers >= 0")
-        elif not math.isfinite(math.fsum(default.values())) or math.fsum(default.values()) <= 0:
-            errors.append(f"TPL-16 {where}: weights must have a positive finite sum")
+        else:
+            total = _finite_sum(default.values())
+            if total is None or total <= 0:
+                errors.append(f"TPL-16 {where}: weights must have a positive finite sum")
     elif kind == "ref":
         if default is not None:
             errors.append(f"TPL-16 {where}: a ref is bound at run time, default must be null")
@@ -768,8 +866,9 @@ def _axis_errors(axes):
 
 
 def version_tuple(text):
-    """`"0.10.0"` -> `(0, 10, 0)`. None for anything else."""
-    if not isinstance(text, str) or not re.match(r"^[0-9]+\.[0-9]+\.[0-9]+$", text):
+    """`"0.10.0"` -> `(0, 10, 0)`. None for anything else, including a part of more than nine
+    digits (`int()` of a 5,000-digit part raises `ValueError` on Python 3.11+)."""
+    if not isinstance(text, str) or not re.match(r"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$", text):
         return None
     return tuple(int(part) for part in text.split("."))
 
@@ -784,8 +883,10 @@ def semantic_errors(doc, name, workers_root=WORKERS_ROOT):
     for field, spec in (genome.get("fields") or {}).items():
         errors += _field_errors(field, spec)
     archetypes = genome.get("archetypes") or []
-    total = math.fsum(a.get("share", 0) for a in archetypes)
-    if abs(total - 1.0) > 1e-9:
+    total = _finite_sum(a.get("share", 0) for a in archetypes)
+    if total is None:
+        errors.append("TPL-11 archetype shares have no finite sum")
+    elif abs(total - 1.0) > 1e-9:
         errors.append(f"TPL-11 archetype shares sum to {total!r}, not 1")
     roles = {a.get("role") for a in archetypes}
     if not {"proposer", "auditor"} <= roles:
@@ -826,6 +927,13 @@ def semantic_errors(doc, name, workers_root=WORKERS_ROOT):
     missing = sorted(RECEIPT_FIELDS - set(fields))
     if missing:
         errors.append(f"TPL-20 receipts lack {missing} (CLAUDE.md invariants 4 and 5)")
+    executor = lane.get("executor")
+    declared = (doc.get("receipts") or {}).get("schema_version")
+    if executor in RECEIPT_VERSIONS and not json_equal(declared, RECEIPT_VERSIONS[executor]):
+        errors.append(
+            f"TPL-20 receipts.schema_version is {declared!r}, but the {executor} writes "
+            f"version {RECEIPT_VERSIONS[executor]}"
+        )
     version = version_tuple(doc.get("version"))
     if version is None:
         errors.append("TPL-21 version must be MAJOR.MINOR.PATCH")
@@ -839,23 +947,27 @@ def validate_template(doc, name, schema=None, workers_root=WORKERS_ROOT):
         schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
     if not isinstance(doc, dict):
         return ["the document is not a map"]
-    bad = nonfinite_paths(doc)
-    if bad:
-        return [f"{path}: non-finite number" for path in bad]
+    errors = number_errors(doc)
+    if errors:
+        return errors  # every check below may then compare and add numbers safely
     errors = schema_errors(doc, schema, schema)
     if errors:
         return errors  # semantic rules assume the shape is right
     return semantic_errors(doc, name, workers_root)
 
 
-def validate_all(directory=HERE):
+def load_and_validate(directory=HERE):
+    """Reads each `*.yaml` in `directory` once and validates it. Returns `(results, documents)`:
+    the errors of every template, and the parsed document of every template without errors.
+    `--emit` prints from `documents`, never from a second read of the file, so a file changed
+    after its validation cannot reach the core unvalidated (11e, section 4)."""
     directory = pathlib.Path(directory)
     try:
         schema = json.loads((directory / "template.schema.json").read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
-        return {"template.schema.json": [f"schema: {type(error).__name__}"]}
+        return {"template.schema.json": [f"schema: {type(error).__name__}"]}, {}
     workers_root = directory.resolve().parent / "workers"
-    results = {}
+    results, documents = {}, {}
     for path in sorted(directory.glob("*.yaml")):
         try:
             doc = load_yaml(path)
@@ -863,7 +975,14 @@ def validate_all(directory=HERE):
             results[path.stem] = [f"parse: {error}"]
             continue
         results[path.stem] = validate_template(doc, path.stem, schema, workers_root)
-    return results
+        if not results[path.stem]:
+            documents[path.stem] = doc
+    return results, documents
+
+
+def validate_all(directory=HERE):
+    """The errors of every template in `directory`, by name."""
+    return load_and_validate(directory)[0]
 
 
 def canonical_json(value):
@@ -915,19 +1034,39 @@ def self_test(directory=HERE):
         "a: [1, -1e999]\n",
         'a: "bad \\q escape"\n',
         "a: .inf\n",
+        # 11e section 4: an integer of 10**400 later raised `OverflowError` in float math.
+        "a: 1" + "0" * 400 + "\n",
+        "a: [1, -1" + "0" * 400 + "]\n",
+        "a: {k: 9223372036854775808}\n",
+        # Past 4,300 digits Python 3.11+ raised `ValueError` inside `int()` itself.
+        "a: " + "9" * 5000 + "\n",
+        # `RecursionError` in the parser, for flow and for block nesting.
+        "a: " + "[" * 3000 + "]" * 3000 + "\n",
+        "a: " + "{k: " * 100 + "1" + "}" * 100 + "\n",
+        "".join(" " * i + f"k{i}:\n" for i in range(600)) + " " * 600 + "k: v\n",
     ]:
         try:
             parse_yaml(bad)
         except YamlError:
             continue
-        raise SelfTestError(f"parser accepted {bad!r}")
+        raise SelfTestError(f"parser accepted {bad[:60]!r}")
+    edge = parse_yaml("a: 9223372036854775807\nb: -9223372036854775808\nc: 000000000000000000000001\n")
+    check(edge == {"a": INT_MAX, "b": INT_MIN, "c": 1}, f"parser refused a 64-bit integer: {edge}")
+    nested = "a: " + "[" * MAX_NESTING + "]" * MAX_NESTING + "\n"
+    check(parse_yaml(nested) is not None, "parser refused nesting at the limit")
 
     check(json_equal(1, 1.0) and not json_equal(True, 1) and not json_equal(0, False), "json_equal")
     check(json_unique([1, True]) and not json_unique([1, 1.0]), "json_unique")
     check(version_tuple("0.10.0") > (0, 2, 0) and version_tuple("0.0.1") < (0, 2, 0), "versions")
+    check(version_tuple("1" * 5000 + ".0.0") is None, "version_tuple converted a 5,000-digit part")
+    check(_finite_sum([1e308, 1e308]) is None and _finite_sum([0.25, 0.75]) == 1.0, "_finite_sum")
+    check(not _finite_number(10**400) and _finite_number(INT_MAX), "_finite_number")
 
     directory = pathlib.Path(directory)
     schema = json.loads((directory / "template.schema.json").read_text("utf-8"))
+    # The schema says no more than `schema_errors` checks (11e section 4: conditional rules).
+    unknown = unsupported_keywords(schema)
+    check(unknown == [], f"template.schema.json uses keywords validate.py ignores: {unknown}")
     workers_root = directory.resolve().parent / "workers"
     base = load_yaml(directory / "pretrain-research.yaml")
     db = load_yaml(directory / "db-discovery.yaml")
@@ -941,6 +1080,13 @@ def self_test(directory=HERE):
         edit(copied)
         errors = validate_template(copied, name, schema, workers_root)
         check(any(rule in e for e in errors), f"{rule} did not fire: {errors}")
+
+    def semantic(rule, edit, name="pretrain-research", doc=None):
+        """The semantic rule alone, for a document built in code that skipped the schema."""
+        copied = copy.deepcopy(base if doc is None else doc)
+        edit(copied)
+        errors = semantic_errors(copied, name, workers_root)
+        check(any(rule in e for e in errors), f"{rule} did not fire without the schema: {errors}")
 
     fields = lambda d: d["genome"]["fields"]
     rungs = lambda d: d["action_lane"]["rungs"]
@@ -971,7 +1117,15 @@ def self_test(directory=HERE):
     broken("TPL-13", lambda d: d["action_lane"].update(sidecar="workers/ml-zoo"))
     broken("TPL-13", lambda d: d["action_lane"].update(sidecar="workers"))
     broken("TPL-14", lambda d: d["descriptor"]["novelty"].update(budget_us=51))
-    broken("TPL-14", lambda d: d["descriptor"]["axes"][0].pop("buckets"))
+    # 11e section 4: the schema alone accepted a bucketless int_bucket axis.
+    broken("axes[0]: missing required key 'buckets'", lambda d: d["descriptor"]["axes"][0].pop("buckets"))
+    semantic("TPL-14", lambda d: d["descriptor"]["axes"][0].pop("buckets"))
+    broken(
+        "axes[0]: missing required key 'values'",
+        lambda d: d["descriptor"]["axes"][0].pop("values"),
+        name="classical-ml",
+        doc=ml,
+    )
     broken("TPL-14", lambda d: d["descriptor"]["axes"][1].update(values=["a", "b"]))
     broken(
         "TPL-14",
@@ -993,27 +1147,50 @@ def self_test(directory=HERE):
             ]
         ),
     )
+    # 11d (`validate.py:490-500`): a repeated non-Vault name merged two shares in the map too.
+    broken("TPL-15 partition names must be unique", lambda d: parts(d)[1].update(name="fit"))
     broken(
         "TPL-15 exactly one sealed_vault",
         lambda d: parts(d).__setitem__(-1, {"name": "validation", "share": 40, "holder": "verifier"}),
     )
     broken("TPL-16", lambda d: fields(d)["arch.n_layer"].update(default=99))
     broken("missing required key 'default'", lambda d: fields(d)["arch.n_layer"].pop("default"))
-    broken("TPL-16", lambda d: fields(d)["arch.n_layer"].update(default=None))
-    broken("TPL-16", lambda d: fields(d)["arch.n_layer"].update(default=True))
-    broken("TPL-16", lambda d: fields(d)["arch.d_model"].pop("max"))
+    # 11e section 4: the schema alone accepted a null numeric default. It now gives every type
+    # its default's JSON type and its required properties; TPL-16 still checks without it.
+    broken("arch.n_layer.default: expected integer", lambda d: fields(d)["arch.n_layer"].update(default=None))
+    broken("optim.lr.default: expected number", lambda d: fields(d)["optim.lr"].update(default=None))
+    semantic("TPL-16", lambda d: fields(d)["arch.n_layer"].update(default=None))
+    semantic("TPL-16", lambda d: fields(d)["optim.lr"].update(default=None))
+    broken("arch.n_layer.default: expected integer", lambda d: fields(d)["arch.n_layer"].update(default=True))
+    broken("arch.n_layer.default: expected integer", lambda d: fields(d)["arch.n_layer"].update(default=4.5))
+    broken("arch.n_layer.min: expected integer", lambda d: fields(d)["arch.n_layer"].update(min=0.5))
+    broken("arch.qk_norm.default: expected boolean", lambda d: fields(d)["arch.qk_norm"].update(default=1))
+    broken("arch.d_model: missing required key 'max'", lambda d: fields(d)["arch.d_model"].pop("max"))
+    semantic("TPL-16", lambda d: fields(d)["arch.d_model"].pop("max"))
+    broken("optim.name: missing required key 'values'", lambda d: fields(d)["optim.name"].pop("values"))
+    broken(
+        "data.curriculum.default.a: -1 < minimum 0",
+        lambda d: fields(d)["data.curriculum"].update(default={"a": -1}),
+    )
+    broken(
+        "x.ref.default: expected null",
+        lambda d: fields(d).update({"x.ref": {"type": "ref", "source": "s", "default": 0}}),
+    )
+    broken(
+        "x.ref: missing required key 'source'",
+        lambda d: fields(d).update({"x.ref": {"type": "ref", "default": None}}),
+    )
     broken("TPL-16", lambda d: fields(d)["optim.name"].update(default="sgd"))
     broken("TPL-16", lambda d: fields(d)["optim.name"].update(values=["adamw", "adamw"]))
     broken("TPL-16", lambda d: fields(d)["optim.weight_decay"].update(log=True))
     broken("TPL-16", lambda d: fields(d)["arch.qk_norm"].update(values=[True]))
     broken("TPL-16", lambda d: fields(d)["data.curriculum"].update(default={"a": 0.0}))
-    broken("TPL-16", lambda d: fields(d)["data.curriculum"].pop("max_keys"))
+    broken("missing required key 'max_keys'", lambda d: fields(d)["data.curriculum"].pop("max_keys"))
+    semantic("TPL-16", lambda d: fields(d)["data.curriculum"].pop("max_keys"))
     # An enum list without values and with an empty default passed (11c).
-    broken(
-        "TPL-16",
-        lambda d: fields(d).update({"x.list": {"type": "enum_list", "min_items": 0,
-                                               "max_items": 2, "default": []}}),
-    )  # fmt: skip
+    no_values = {"type": "enum_list", "min_items": 0, "max_items": 2, "default": []}
+    broken("x.list: missing required key 'values'", lambda d: fields(d).update({"x.list": no_values}))
+    semantic("TPL-16", lambda d: fields(d).update({"x.list": dict(no_values)}))
     broken(
         "TPL-16",
         lambda d: fields(d).update({"x.list": {"type": "enum_list", "values": ["a", "b"],
@@ -1025,6 +1202,29 @@ def self_test(directory=HERE):
         "non-finite",
         lambda d: fields(d)["data.curriculum"].update(default={"default": float("inf")}),
     )
+    # 11e section 4: two finite weights of 1e308 overflowed `math.fsum`, and an integer of 10**400
+    # overflowed `math.isfinite`; both raised `OverflowError` instead of reporting an error.
+    huge = {"a": 1e308, "b": 1e308}
+    broken("TPL-16 genome.fields.data.curriculum: weights must have a positive finite sum",
+           lambda d: fields(d)["data.curriculum"].update(default=huge))  # fmt: skip
+    semantic("positive finite sum", lambda d: fields(d)["data.curriculum"].update(default=huge))
+    broken("integer outside", lambda d: fields(d)["arch.n_layer"].update(default=10**400))
+    broken("integer outside", lambda d: fields(d)["arch.n_layer"].update(min=-(10**400)))
+    broken("integer outside", lambda d: fields(d)["data.curriculum"].update(default={"a": 10**400}))
+    broken("integer outside", lambda d: parts(d)[0].update(share=10**5000))
+    semantic("TPL-16", lambda d: fields(d)["arch.n_layer"].update(min=-(10**400)))
+    semantic("TPL-16", lambda d: fields(d)["data.curriculum"].update(default={"a": 10**400}))
+    semantic("TPL-11 archetype shares have no finite sum",
+             lambda d: [a.update(share=1e308) for a in d["genome"]["archetypes"]])  # fmt: skip
+    # Python 3.11+ refused `int()` of a 5,000-digit version part with `ValueError`.
+    broken("TPL-21 version must be", lambda d: d.update(version="1" * 5000 + ".0.0"))
+    # The same overflow from the YAML text, as `validate_all` reads a template.
+    text = (directory / "pretrain-research.yaml").read_text("utf-8")
+    weights_line = "default: {default: 1.0}"
+    check(weights_line in text, "pretrain-research.yaml has no curriculum default to replace")
+    overflowing = parse_yaml(text.replace(weights_line, "default: {a: 1e308, b: 1e308}"))
+    errors = validate_template(overflowing, "pretrain-research", schema, workers_root)
+    check(any("positive finite sum" in e for e in errors), f"1e308 weights from YAML: {errors}")
     broken("TPL-17", lambda d: reward(d)["penalties"].update(integrity=-0.05))
     # 11c: undeclared reward partitions and inverted component ranges passed.
     broken("TPL-17", lambda d: reward(d)["components"][0].update(range=[1, 0]))
@@ -1072,6 +1272,14 @@ def self_test(directory=HERE):
     )
     broken("TPL-19", lambda d: d["verifier"]["multiplicity"].update(screen_cap=128))
     broken("TPL-20", lambda d: d["receipts"]["fields"].remove("split_hash"))
+    # 11e section 4: the template declared receipt version 1, the runner writes version 2.
+    broken("receipts.schema_version: must equal 2", lambda d: d["receipts"].update(schema_version=1))
+    semantic("TPL-20 receipts.schema_version", lambda d: d["receipts"].update(schema_version=1))
+    semantic("TPL-20 receipts.schema_version", lambda d: d["receipts"].update(schema_version=True))
+    check(
+        json_equal(base["receipts"]["schema_version"], RECEIPT_VERSIONS["pretrain_runner"]),
+        "pretrain-research.yaml declares another receipt version than the runner writes",
+    )
     broken("TPL-21", lambda d: d.update(status="contract", version="0.1.0"))
     # 11c: `0.0.1` passed and `0.10.0` failed, by string prefix.
     broken("TPL-21", lambda d: d.update(status="contract", version="0.0.1"))
@@ -1087,6 +1295,68 @@ def self_test(directory=HERE):
     broken("missing required key", lambda d: d.pop("verifier"))
     broken("unknown key", lambda d: d.update(surprise=1))
     broken("is not one of", lambda d: d["action_lane"].update(executor="shell"))
+
+    # 11e section 4: `--emit` read the file a second time after validating it, so a file changed
+    # in between printed JSON that was never validated. Here every later read of a template sees
+    # a changed, invalid file; the emitted JSON must still be the document that was validated.
+    real_load = load_yaml
+    validated = canonical_json(real_load(directory / "pretrain-research.yaml"))
+    reads = []
+
+    def changed_after_first_read(path):
+        doc = real_load(path)
+        reads.append(pathlib.Path(path).stem)
+        if reads.count(pathlib.Path(path).stem) > 1:
+            doc["surprise"] = "written after validation"
+            doc["verifier"]["reward"]["partition"] = VAULT
+        return doc
+
+    def emit_with(loader, name):
+        out, err, emitted = io.StringIO(), io.StringIO(), io.StringIO()
+        globals()["load_yaml"] = loader
+        try:
+            code = run(directory, name, out, err, emitted)
+        finally:
+            globals()["load_yaml"] = real_load
+        return code, err.getvalue(), emitted.getvalue()
+
+    code, err, emitted = emit_with(changed_after_first_read, "pretrain-research")
+    check(code == 0, f"--emit failed: {err}")
+    check(emitted == validated + "\n", "--emit printed a document other than the one it validated")
+    check(
+        reads.count("pretrain-research") == 1,
+        f"--emit read pretrain-research.yaml {reads.count('pretrain-research')} times",
+    )
+    # An invalid template is never emitted, and neither is an unknown one.
+    code, _, emitted = emit_with(lambda path: dict(real_load(path), surprise=1), "pretrain-research")
+    check(code == 1 and emitted == "", "--emit printed an invalid template")
+    code, _, emitted = emit_with(real_load, "no-such-template")
+    check(code == 1 and emitted == "", "--emit printed something for an unknown template")
+
+
+def run(directory, emit, out, err, emitted):
+    """Validates every template in `directory` and reports on `out` and `err`. With `emit`, then
+    prints the canonical JSON of that template's validated document on `emitted`. Returns the
+    exit code."""
+    results, documents = load_and_validate(directory)
+    if not results:
+        print(f"no templates in {directory}", file=err)
+        return 1
+    failed = 0
+    for name, errors in results.items():
+        print(f"{name}: {'ok' if not errors else f'{len(errors)} error(s)'}", file=out)
+        for error in errors:
+            print(f"  error: {error}", file=err)
+        failed += bool(errors)
+    print(f"{len(results)} templates, {failed} invalid", file=out)
+    if failed:
+        return 1
+    if emit is not None:
+        if emit not in documents:
+            print(f"no template {emit!r}", file=err)
+            return 1
+        print(canonical_json(documents[emit]), file=emitted)
+    return 0
 
 
 def main(argv):
@@ -1113,25 +1383,7 @@ def main(argv):
     print("self-test passed", file=out)
     if "--self-test" in argv:
         return 0
-    results = validate_all(directory)
-    if not results:
-        print(f"no templates in {directory}", file=sys.stderr)
-        return 1
-    failed = 0
-    for name, errors in results.items():
-        print(f"{name}: {'ok' if not errors else f'{len(errors)} error(s)'}", file=out)
-        for error in errors:
-            print(f"  error: {error}", file=sys.stderr)
-        failed += bool(errors)
-    print(f"{len(results)} templates, {failed} invalid", file=out)
-    if failed:
-        return 1
-    if emit is not None:
-        if emit not in results:
-            print(f"no template {emit!r}", file=sys.stderr)
-            return 1
-        print(canonical_json(load_yaml(directory / f"{emit}.yaml")))
-    return 0
+    return run(directory, emit, out, sys.stderr, sys.stdout)
 
 
 if __name__ == "__main__":
