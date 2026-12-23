@@ -5,6 +5,7 @@
 
 use async_trait::async_trait;
 use localrsi_types::{
+    control::CommandActor,
     error::{ErrorReport, SqlRejection, StoreError},
     id::{AgentId, ContentHash, HypothesisId, RunId},
     inference::TokenUsage,
@@ -32,7 +33,7 @@ use crate::{
     core::{
         event::{AgentRow, ControlEvent, EpochSummary, Method, Record, Stamped, StepEnd, StepRow},
         note::Note,
-        state::RunHeader,
+        state::{Answered, RunHeader, payload_digest},
     },
     runtime::kernel::{Batch, Logged},
     search::{archive::key_parts, blackboard::Card, island::SearchSpace},
@@ -172,7 +173,16 @@ pub(crate) trait ControlStore: Send + Sync {
     async fn grounding(&self, run: RunId) -> Result<Grounding, StoreError>;
 
     /// Something that happened after the last batch. Survives the process like a batch does.
+    /// The answer to a command is stored with it, as in a batch.
     async fn note(&self, lease: &Lease, event: &Event) -> Result<(), StoreError>;
+
+    /// The answer to a command of this run, however old it is (CP-161).
+    async fn answered(
+        &self,
+        run: RunId,
+        actor: CommandActor,
+        id: u64,
+    ) -> Result<Option<Answered>, StoreError>;
 
     /// Writes `transcripts.jsonl` (section 2.6).
     async fn export(&self, run: RunId) -> Result<(), StoreError>;
@@ -191,6 +201,30 @@ pub(crate) trait ControlStore: Send + Sync {
 
     /// Gives page cache back (section 7.3).
     async fn shrink(&self) -> Result<(), StoreError>;
+}
+
+/// An event, and the answer in it if it is one to a command.
+async fn put_command(write: &mut Write<'_>, event: &Event) -> Result<(), StoreError> {
+    if let Event::OperatorCommand {
+        command_id,
+        actor,
+        command,
+        ack,
+    } = event
+    {
+        let sql = "INSERT INTO control_commands (run_id, actor, command_id, payload_digest, ack_json) \
+                   VALUES (?1, ?2, ?3, ?4, ?5)";
+        sqlx::query(sql)
+            .bind(write.run.0.as_slice())
+            .bind(tag(actor)?)
+            .bind(command_id.cast_signed())
+            .bind(payload_digest(command).0.as_slice())
+            .bind(serde_json::to_string(ack)?)
+            .execute(&mut *write.tx)
+            .await
+            .map_err(db)?;
+    }
+    write.event(event).await
 }
 
 /// An archive key with the names it stands for.
@@ -488,14 +522,16 @@ impl Commit<'_, '_> {
                 // CP-160. `epoch` is a column of the log row in the same transaction.
                 tracing::info!(id, ?command, ?ack, epoch, "operator command");
                 let command = (**command).clone();
-                write
-                    .event(&Event::OperatorCommand {
+                put_command(
+                    write,
+                    &Event::OperatorCommand {
                         command_id: *id,
                         actor: *actor,
                         command,
                         ack: *ack,
-                    })
-                    .await
+                    },
+                )
+                .await
             }
         }
     }
@@ -938,8 +974,34 @@ impl ControlStore for Databases {
 
     async fn note(&self, lease: &Lease, event: &Event) -> Result<(), StoreError> {
         let mut write = self.write(lease, false).await?;
-        write.event(event).await?;
+        put_command(&mut write, event).await?;
         write.commit().await
+    }
+
+    async fn answered(
+        &self,
+        run: RunId,
+        actor: CommandActor,
+        id: u64,
+    ) -> Result<Option<Answered>, StoreError> {
+        let sql = "SELECT payload_digest, ack_json FROM control_commands \
+                   WHERE run_id = ?1 AND actor = ?2 AND command_id = ?3";
+        let row = sqlx::query(sql)
+            .bind(run.0.as_slice())
+            .bind(tag(&actor)?)
+            .bind(id.cast_signed())
+            .fetch_optional(&self.readers)
+            .await
+            .map_err(db)?;
+        let answered = |row: SqliteRow| {
+            Ok(Answered {
+                id,
+                actor,
+                digest: hash(&row, "payload_digest")?,
+                ack: serde_json::from_str(get(&row, "ack_json")?)?,
+            })
+        };
+        row.map(answered).transpose()
     }
 
     async fn export(&self, run: RunId) -> Result<(), StoreError> {
@@ -978,15 +1040,17 @@ impl ControlStore for Databases {
     }
 
     async fn checkpoint(&self) -> Result<(), StoreError> {
+        let done = Self::checkpoint(self, false).await?;
         let wal = tokio::fs::metadata(self.dir.join("state.db-wal"))
             .await
             .map_or(0, |file| file.len());
-        if wal <= LARGE_WAL {
-            return Self::checkpoint(self, false).await;
+        // While a reader blocks it, the file cannot be emptied, and nobody should wait for that.
+        if wal <= LARGE_WAL || !done.is_complete() {
+            return Ok(());
         }
         // Emptying the file needs a moment without a writer.
         let _writer = self.writer.lock().await;
-        Self::checkpoint(self, true).await
+        Self::checkpoint(self, true).await.map(drop)
     }
 
     async fn save(&self, name: &str, body: Vec<u8>) -> Result<(), StoreError> {
@@ -1004,6 +1068,6 @@ impl ControlStore for Databases {
     }
 
     async fn shrink(&self) -> Result<(), StoreError> {
-        self.shrink_memory().await
+        self.shrink_memory().await.map(drop)
     }
 }

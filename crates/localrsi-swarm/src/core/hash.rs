@@ -319,8 +319,12 @@ pub(crate) fn state_hash(state: &SwarmState, search: ContentHash) -> ContentHash
         counters.wasted_tokens,
         u64::from(counters.candidates) << 32 | u64::from(counters.scouts),
         u64::from(counters.quarantined),
+        counters.uncountable,
     ]);
-    mixer.words(state.commands.iter().map(|(id, _)| *id));
+    for known in &state.commands {
+        mixer.words([known.id, known.actor as u64]);
+        mixer.bytes(&known.digest.0);
+    }
     seal("localrsi.state.v1", mixer)
 }
 

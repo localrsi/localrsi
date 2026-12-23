@@ -995,11 +995,13 @@ impl World {
         Ok(())
     }
 
-    /// When the first token and the end of a call come, and how it ends.
+    /// When the request is out, when the call ends, and how.
     fn generate(&mut self, key: TurnKey) -> (Option<i64>, i64, TurnOutcome) {
         let profile = self.setup.profile;
         let total = self.timing.spread(profile.llm_latency_ms);
-        let first = 5 + total / 8;
+        // The prompt leaves the memory at once. The first token takes its time.
+        let sent = 5;
+        let first = sent + total / 8;
         let failed = |fault, class| TurnOutcome::failed(class, fault, Usage::default());
         if self.outage() {
             return (None, 50, failed(Fault::Connect, ErrorClass::Transient));
@@ -1009,7 +1011,7 @@ impl World {
         }
         if self.faults.chance(profile.llm_transient) {
             return (
-                Some(first),
+                Some(sent),
                 first + 1,
                 failed(Fault::Server, ErrorClass::Transient),
             );
@@ -1054,9 +1056,10 @@ impl World {
             spend: 0,
             output,
             output_bytes: answer.completion * 4,
+            decode_ms: total as u32,
             result: answer.result,
         };
-        (Some(first), first + total, outcome)
+        (Some(sent), first + total, outcome)
     }
 
     fn call_ends(&mut self, key: TurnKey, outcome: TurnOutcome) -> Check {
@@ -1433,7 +1436,7 @@ impl World {
             ));
         }
         self.leases.remove(&key);
-        // A cut worker's successor may not have reported its first token.
+        // A cut worker's successor may not have reported that its request is out.
         let kernel = self.kernel.as_ref();
         if kernel
             .and_then(|kernel| kernel.state.fresh(key))

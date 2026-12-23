@@ -4,7 +4,7 @@
 use std::{sync::Arc, time::Duration};
 
 use localrsi_types::{
-    control::{CommandAck, CommandRefusal, ControlCommand},
+    control::{CommandAck, CommandEnvelope, CommandRefusal, ControlCommand},
     error::StoreError,
     schema,
     store::{Lease, RunStore},
@@ -15,7 +15,9 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio_util::task::AbortOnDropHandle;
 
 use super::coordinator::{LEASE_MS, Ports};
-use crate::{PendingCommand, SnapshotWriter, store::control::ControlStore};
+use crate::{
+    PendingCommand, SnapshotWriter, core::state::payload_digest, store::control::ControlStore,
+};
 
 const RENEW: Duration = Duration::from_secs(5);
 const PAGE: u32 = 256;
@@ -55,12 +57,7 @@ pub(crate) struct Front {
 }
 
 impl Front {
-    /// `known` are the answers to commands from before (CP-161).
-    pub(crate) async fn start(
-        ports: Ports,
-        lease: &Lease,
-        known: Vec<(u64, CommandAck)>,
-    ) -> Result<Self, StoreError> {
+    pub(crate) async fn start(ports: Ports, lease: &Lease) -> Result<Self, StoreError> {
         let Ports {
             store,
             runs,
@@ -77,7 +74,7 @@ impl Front {
             events,
             sent,
         });
-        let keeper = keep(Arc::clone(&relay), store, commands, known);
+        let keeper = keep(Arc::clone(&relay), store, commands);
         Ok(Self {
             relay,
             snapshots,
@@ -101,7 +98,6 @@ async fn keep(
     relay: Arc<Relay>,
     store: Arc<dyn ControlStore>,
     mut commands: mpsc::Receiver<PendingCommand>,
-    mut known: Vec<(u64, CommandAck)>,
 ) {
     let mut renewal = tokio::time::interval(RENEW);
     let mut open = true;
@@ -116,30 +112,30 @@ async fn keep(
             command = commands.recv(), if open => match command {
                 None => open = false,
                 Some((envelope, answer)) => {
-                    let id = envelope.command_id;
-                    let ack = match known.iter().find(|(old, _)| *old == id) {
-                        Some((_, ack)) => *ack,
-                        None => refuse(&relay, &*store, envelope).await,
-                    };
-                    known.push((id, ack));
-                    if known.len() > 64 {
-                        known.remove(0);
-                    }
-                    let _ = answer.send(ack);
+                    let _ = answer.send(reply(&relay, &*store, envelope).await);
                 }
             }
         }
     }
 }
 
-/// CP-162: nothing can be steered after the freeze. The attempt is recorded all the same.
-async fn refuse(
-    relay: &Relay,
-    store: &dyn ControlStore,
-    envelope: localrsi_types::control::CommandEnvelope,
-) -> CommandAck {
+/// CP-161, and for a new command CP-162: nothing can be steered after the freeze. The attempt is
+/// recorded all the same.
+async fn reply(relay: &Relay, store: &dyn ControlStore, envelope: CommandEnvelope) -> CommandAck {
+    let refuse = |reason| CommandAck::Refused { reason };
+    if envelope.schema_version != schema::CONTROL_COMMAND {
+        return refuse(CommandRefusal::OutOfRange);
+    }
+    let (run, actor) = (relay.lease.run_id, envelope.actor);
+    match store.answered(run, actor, envelope.command_id).await {
+        Ok(Some(known)) => return known.repeat(payload_digest(&envelope.command)),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%error, "the answers to earlier commands cannot be read");
+            return refuse(CommandRefusal::Busy);
+        }
+    }
     let reason = match &envelope.command {
-        _ if envelope.schema_version != schema::CONTROL_COMMAND => CommandRefusal::OutOfRange,
         ControlCommand::BoostIsland { .. }
         | ControlCommand::MuteIsland { .. }
         | ControlCommand::SetLlmConcurrency { .. }
@@ -149,7 +145,7 @@ async fn refuse(
         | ControlCommand::DrainGracefully
         | ControlCommand::DumpDiagnostics => CommandRefusal::WrongPhase,
     };
-    let ack = CommandAck::Refused { reason };
+    let ack = refuse(reason);
     let event = SwarmEventKind::OperatorCommand {
         command_id: envelope.command_id,
         actor: envelope.actor,
@@ -161,9 +157,7 @@ async fn refuse(
         Ok(()) => ack,
         Err(error) => {
             tracing::warn!(%error, "an operator command could not be recorded");
-            CommandAck::Refused {
-                reason: CommandRefusal::Busy,
-            }
+            refuse(CommandRefusal::Busy)
         }
     }
 }

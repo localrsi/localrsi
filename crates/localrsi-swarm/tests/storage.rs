@@ -3,9 +3,12 @@
 
 use std::{collections::BTreeSet, path::Path};
 
-use localrsi_swarm::store::{
-    recipes::Recipe,
-    sqlite::{Databases, Value, execute},
+use localrsi_swarm::{
+    copy_vault_ledger,
+    store::{
+        recipes::Recipe,
+        sqlite::{Databases, Value, execute, settings},
+    },
 };
 use localrsi_types::{error::StoreError, id::RunId};
 use sqlx::{AssertSqlSafe, Row, SqlitePool, sqlite::SqliteRow};
@@ -16,6 +19,123 @@ const AGENT: [u8; 16] = [2; 16];
 const NOW: i64 = 1_000;
 
 type Values<'a> = &'a [(&'a str, Value<'a>)];
+
+/// P2-M3: a reader that keeps its snapshot blocks every checkpoint. The row that says so was
+/// dropped, and the WAL grew for the rest of the run without a word.
+#[tokio::test]
+async fn p2_m3_a_blocked_checkpoint_is_noticed_and_idle_readers_are_released() {
+    let fixture = Fixture::new().await;
+    let db = &fixture.db;
+    let write = || async {
+        let sql = "UPDATE runs SET updated_ms = updated_ms + 1";
+        sqlx::query(sql).execute(&db.state).await.unwrap();
+    };
+    write().await;
+    let clean = db.checkpoint(false).await.unwrap();
+    assert!(clean.is_complete() && clean.log > 0, "{clean:?}");
+
+    // It goes back to the pool with its transaction, like one whose query was abandoned.
+    let mut reader = db.readers.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN; SELECT COUNT(*) FROM runs;")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    drop(reader);
+    for close in 0..2 {
+        write().await;
+        let blocked = db.checkpoint(false).await.unwrap();
+        assert!(!blocked.is_complete(), "{close}: {blocked:?}");
+    }
+    write().await;
+    let released = db.checkpoint(false).await.unwrap();
+    assert!(released.is_complete(), "{released:?}");
+
+    // A reader that is in use keeps its connection, and the pool still has one to give.
+    let mut busy = db.readers.begin().await.unwrap();
+    let count = "SELECT COUNT(*) FROM runs";
+    sqlx::query(count).fetch_one(&mut *busy).await.unwrap();
+    for _ in 0..4 {
+        write().await;
+        assert!(!db.checkpoint(false).await.unwrap().is_complete());
+    }
+    sqlx::query(count).fetch_one(&mut *busy).await.unwrap();
+    sqlx::query(count).fetch_one(&db.readers).await.unwrap();
+    busy.commit().await.unwrap();
+    assert!(db.checkpoint(false).await.unwrap().is_complete());
+}
+
+/// `replay_run` copied the ledger file by file. When another process closed the ledger in between,
+/// `-wal` was gone and the replay failed with `No such file`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn the_ledger_is_copied_whole_while_others_open_and_close_it() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let project = tempfile::tempdir().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    assert!(
+        !copy_vault_ledger(empty.path(), project.path())
+            .await
+            .unwrap()
+    );
+
+    drop(Databases::open(project.path(), RunId(RUN)).await.unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    // Each round leaves the WAL behind for a moment, and then its last connection deletes it.
+    let others = tokio::spawn({
+        let (stop, dir) = (stop.clone(), project.path().to_owned());
+        async move {
+            let mut rounds = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                let file = settings(&dir.join("vault-ledger.db"), 512);
+                let pool = SqlitePool::connect_with(file).await.unwrap();
+                let table = "CREATE TABLE IF NOT EXISTS pairs (a INTEGER, b INTEGER)";
+                sqlx::query(table).execute(&pool).await.unwrap();
+                let mut pair = pool.begin().await.unwrap();
+                for _ in 0..2 {
+                    let half = "INSERT INTO pairs VALUES (1, 1)";
+                    sqlx::query(half).execute(&mut *pair).await.unwrap();
+                }
+                pair.commit().await.unwrap();
+                pool.close().await;
+                rounds += 1;
+            }
+            rounds
+        }
+    });
+    let mut last = 0;
+    for _ in 0..100 {
+        let copy = tempfile::tempdir().unwrap();
+        let copied = copy_vault_ledger(project.path(), copy.path()).await;
+        assert!(copied.unwrap());
+        let file = settings(&copy.path().join("vault-ledger.db"), 512).create_if_missing(false);
+        let pool = SqlitePool::connect_with(file).await.unwrap();
+        let whole: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(whole, "ok");
+        // The migrations came along, so a store can open it.
+        let migrated: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(migrated, 2);
+        let known = "SELECT COUNT(*) FROM sqlite_master WHERE name = 'pairs'";
+        let known: i64 = sqlx::query_scalar(known).fetch_one(&pool).await.unwrap();
+        if known == 1 {
+            let count = "SELECT COUNT(*) FROM pairs";
+            let pairs: i64 = sqlx::query_scalar(count).fetch_one(&pool).await.unwrap();
+            assert!(pairs % 2 == 0 && pairs >= last, "{pairs} after {last}");
+            last = pairs;
+        }
+        pool.close().await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    assert!(others.await.unwrap() > 5);
+    assert!(last > 0);
+}
 
 /// Files of one run with one agent. Records which recipes ran.
 struct Fixture {
@@ -292,7 +412,7 @@ async fn files_are_migrated_and_have_the_specified_settings() {
     let fixture = Fixture::new().await;
     let db = &fixture.db;
     for (pool, migrations, synchronous, cache) in [
-        (&db.state, 2, 1, -2048),
+        (&db.state, 3, 1, -2048),
         (&db.vault_ledger, 2, 2, -512),
         (&db.memo, 1, 1, -512),
         (&db.project, 1, 1, -512),

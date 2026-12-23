@@ -382,6 +382,7 @@ impl Second {
                         spend: 0,
                         output: ContentHash([0; 32]),
                         output_bytes: 0,
+                        decode_ms: 0,
                         result: TurnResult::Cancelled,
                     });
                     return self.feed(ControlEvent::TurnEnded { key, outcome });

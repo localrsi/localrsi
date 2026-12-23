@@ -272,6 +272,22 @@ struct FakeModel {
     /// Fails the first attempt of some steps in each process.
     flaky: bool,
     seen: Mutex<HashMap<localrsi_types::id::StepId, u32>>,
+    crowd: Option<Crowd>,
+}
+
+/// No call gets its first token before `size` calls are in flight.
+struct Crowd {
+    size: u32,
+    /// The headers of the answer come with the first token, as some servers do it.
+    late_headers: bool,
+    here: tokio::sync::watch::Sender<u32>,
+}
+
+impl Crowd {
+    fn wait(&self) -> impl Future<Output = ()> + Send + use<> {
+        let (mut here, size) = (self.here.subscribe(), self.size);
+        async move { drop(here.wait_for(|here| *here >= size).await) }
+    }
 }
 
 impl FakeModel {
@@ -281,6 +297,7 @@ impl FakeModel {
             calls: AtomicU32::new(0),
             flaky,
             seen: Mutex::default(),
+            crowd: None,
         }
     }
 }
@@ -351,7 +368,7 @@ impl InferenceBackend for FakeModel {
     }
 
     fn slots(&self) -> u32 {
-        8
+        self.crowd.as_ref().map_or(8, |crowd| crowd.size)
     }
 
     async fn health(&self) -> Result<(), InferenceError> {
@@ -392,7 +409,17 @@ impl InferenceBackend for FakeModel {
                 usage,
             }),
         ];
-        Ok(futures_util::stream::iter(chunks).boxed())
+        let chunks = futures_util::stream::iter(chunks);
+        let Some(crowd) = &self.crowd else {
+            return Ok(chunks.boxed());
+        };
+        crowd.here.send_modify(|here| *here += 1);
+        if crowd.late_headers {
+            crowd.wait().await;
+            return Ok(chunks.boxed());
+        }
+        let first = futures_util::stream::once(crowd.wait()).filter_map(async |()| None);
+        Ok(first.chain(chunks).boxed())
     }
 
     async fn load_adapter(&self, _: &LoraAdapterRef) -> Result<(), InferenceError> {
@@ -697,6 +724,7 @@ struct Site {
     openings: Arc<AtomicU32>,
     verifier: Arc<FakeVerifier>,
     model: Arc<FakeModel>,
+    lanes: u32,
 }
 
 struct Started {
@@ -731,6 +759,7 @@ impl Site {
             openings: Arc::default(),
             verifier: Arc::default(),
             model: Arc::new(FakeModel::new(descriptor(), true)),
+            lanes: 8,
         }
     }
 
@@ -791,7 +820,7 @@ impl Site {
         let route = Route {
             backend: self.model.clone(),
             adapter: None,
-            max_lanes: 8,
+            max_lanes: self.lanes,
             cost_milli: 1_000,
             falsify: true,
         };
@@ -846,6 +875,139 @@ fn received(events: &mut broadcast::Receiver<SwarmEvent>) -> Vec<SwarmEvent> {
         all.push(event);
     }
     all
+}
+
+/// `11b`, P2-H6: SYS-7 with the real swarm showed that the permit of a prompt builder was held until
+/// the first token, so eight calls were in flight, however many lanes there were (section 2.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_h6_a_slow_first_token_does_not_hold_the_other_lanes() {
+    for late_headers in [false, true] {
+        let here = tokio::sync::watch::Sender::new(0);
+        let mut calls = here.subscribe();
+        let model = FakeModel {
+            crowd: Some(Crowd {
+                size: 24,
+                late_headers,
+                here,
+            }),
+            ..FakeModel::new(descriptor(), false)
+        };
+        let site = Site {
+            model: Arc::new(model),
+            lanes: 24,
+            ..Site::new(64)
+        };
+        let Started { deps, gate, .. } = site.start().await;
+        let cancel = CancellationToken::new();
+        let run = tokio::spawn(drive(site.config.clone(), deps, gate, cancel.clone()));
+        let all = calls.wait_for(|calls| *calls >= 24);
+        let all = tokio::time::timeout(std::time::Duration::from_secs(25), all).await;
+        assert!(all.is_ok(), "late headers: {late_headers}");
+        drop(all);
+        cancel.cancel();
+        let stopped = run.await.unwrap();
+        assert!(matches!(stopped, Err(SwarmError::Cancelled)), "{stopped:?}");
+    }
+}
+
+/// `10b`: the reducer kept 64 answers and forgot the oldest, so an old boost that was sent again
+/// was applied again. The answers are durable now, also across a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn astra_10b_a_command_is_answered_once_however_old_it_is() {
+    let site = Site::new(64);
+    let boost = |id, epochs| {
+        command(
+            id,
+            ControlCommand::BoostIsland {
+                island: 1,
+                factor_milli: 2_000,
+                epochs,
+            },
+        )
+    };
+    let conflict = CommandAck::Refused {
+        reason: CommandRefusal::Conflict,
+    };
+    let Started {
+        deps,
+        gate,
+        run,
+        control,
+        view,
+        stores,
+        ..
+    } = site.start().await;
+    let steering = tokio::spawn(async move {
+        while view.latest().phase != RunPhase::Scout {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let paused = control.submit(command(1, ControlCommand::Pause)).await;
+        assert!(matches!(paused, CommandAck::Applied { .. }), "{paused:?}");
+        let first = control.submit(boost(2, 4)).await;
+        assert!(matches!(first, CommandAck::Scheduled { .. }), "{first:?}");
+        for id in 100..200 {
+            let lanes = 1 + id as u32 % 8;
+            let set = command(id, ControlCommand::SetLlmConcurrency { lanes });
+            let ack = control.submit(set).await;
+            assert!(!matches!(ack, CommandAck::Refused { .. }), "{ack:?}");
+        }
+        assert_eq!(control.submit(boost(2, 4)).await, first);
+        assert_eq!(control.submit(boost(2, 5)).await, conflict);
+        let other = CommandEnvelope {
+            actor: CommandActor::Signal,
+            ..boost(2, 5)
+        };
+        let other = control.submit(other).await;
+        assert!(
+            matches!(other, CommandAck::Scheduled { .. }) && other != first,
+            "another sender has its own IDs: {other:?}"
+        );
+        let drained = command(300, ControlCommand::DrainGracefully);
+        control.submit(drained).await;
+        first
+    });
+    let stopped = drive(site.config.clone(), deps, gate, CancellationToken::new()).await;
+    assert!(matches!(stopped, Err(SwarmError::Cancelled)), "{stopped:?}");
+    let first = steering.await.unwrap();
+    let boosts = |events: Vec<localrsi_types::swarm::SwarmEvent>| {
+        let of_two = |event: &&SwarmEvent| {
+            matches!(
+                event.kind,
+                SwarmEventKind::OperatorCommand {
+                    command_id: 2,
+                    actor: CommandActor::Tui,
+                    ..
+                }
+            )
+        };
+        events.iter().filter(of_two).count()
+    };
+    assert_eq!(boosts(stores.runs.events(run, 0, 10_000).await.unwrap()), 1);
+    drop(stores);
+
+    // Another process, whose reducer is rebuilt from the log.
+    let Started {
+        deps,
+        gate,
+        control,
+        view,
+        stores,
+        ..
+    } = site.start().await;
+    let steering = tokio::spawn(async move {
+        while view.latest().phase != RunPhase::Scout {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(control.submit(boost(2, 4)).await, first);
+        assert_eq!(control.submit(boost(2, 5)).await, conflict);
+        control
+            .submit(command(301, ControlCommand::DrainGracefully))
+            .await;
+    });
+    let stopped = drive(site.config.clone(), deps, gate, CancellationToken::new()).await;
+    assert!(matches!(stopped, Err(SwarmError::Cancelled)), "{stopped:?}");
+    steering.await.unwrap();
+    assert_eq!(boosts(stores.runs.events(run, 0, 10_000).await.unwrap()), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

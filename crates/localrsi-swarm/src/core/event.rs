@@ -155,6 +155,8 @@ pub(crate) struct TurnOutcome {
     /// Blob of the model's message. All zero when there is none.
     pub(crate) output: ContentHash,
     pub(crate) output_bytes: u32,
+    /// From the first token to the end. The rest of the turn was prefill.
+    pub(crate) decode_ms: u32,
     pub(crate) result: TurnResult,
 }
 
@@ -165,6 +167,7 @@ impl TurnOutcome {
             spend: 0,
             output: ContentHash([0; 32]),
             output_bytes: 0,
+            decode_ms: 0,
             result: TurnResult::Error {
                 class,
                 fault,
@@ -179,6 +182,7 @@ impl TurnOutcome {
             spend,
             output: ContentHash([0; 32]),
             output_bytes: 0,
+            decode_ms: 0,
             result: TurnResult::Cancelled,
         }
     }

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use localrsi_types::{
-    control::{CommandActor, ControlCommand},
+    control::{CommandAck, CommandActor, CommandRefusal, ControlCommand},
     error::ErrorClass,
     id::{ContentHash, HypothesisId},
     swarm::{HypothesisStatus, StopReason},
@@ -17,7 +17,7 @@ use super::{
         TurnOutcome, TurnResult, Usage,
     },
     fsm, hash,
-    state::{RunHeader, SwarmState, tests::header},
+    state::{RunHeader, SwarmState, payload_digest, tests::header},
 };
 use crate::runtime::kernel::Kernel;
 
@@ -102,6 +102,7 @@ impl Rig {
                 spend: 0,
                 output: ContentHash([8; 32]),
                 output_bytes: 60,
+                decode_ms: self.step as u32,
                 result,
             },
         );
@@ -398,6 +399,137 @@ fn cp_161_command_idempotent() {
             rig.state().islands[1].boost_milli
         ),
         (2, 4_000)
+    );
+}
+
+/// `10b`: IDs are per sender, and the ring is only a cache, so what falls out of it is not known
+/// to the reducer. The coordinator asks the store before it logs a command.
+#[test]
+fn astra_10b_the_ring_of_answers_is_a_cache() {
+    let mut rig = Rig::new(header(1, 32, 2, 8, 4));
+    let command = |id, actor| ControlEvent::Operator {
+        id,
+        actor,
+        command: Box::new(ControlCommand::DumpDiagnostics),
+    };
+    rig.feed(command(1, CommandActor::Tui));
+    rig.feed(command(1, CommandActor::Signal));
+    assert_eq!(rig.state().commands.len(), 2);
+    for id in 2..200 {
+        rig.feed(command(id, CommandActor::Tui));
+    }
+    assert_eq!(rig.state().commands.len(), super::state::COMMANDS);
+    assert!(rig.state().answered(CommandActor::Tui, 1).is_none());
+    let known = *rig.state().answered(CommandActor::Tui, 199).unwrap();
+    assert_eq!(
+        known.repeat(payload_digest(&ControlCommand::DumpDiagnostics)),
+        known.ack
+    );
+    assert_eq!(
+        known.repeat(payload_digest(&ControlCommand::Pause)),
+        CommandAck::Refused {
+            reason: CommandRefusal::Conflict
+        }
+    );
+}
+
+#[test]
+fn every_command_has_a_digest_of_its_own() {
+    let mute = |epochs| ControlCommand::MuteIsland { island: 1, epochs };
+    let boost = |island, factor_milli, epochs| ControlCommand::BoostIsland {
+        island,
+        factor_milli,
+        epochs,
+    };
+    let all = [
+        ControlCommand::Pause,
+        ControlCommand::Resume,
+        ControlCommand::TriggerEarlyFreeze,
+        ControlCommand::DrainGracefully,
+        ControlCommand::DumpDiagnostics,
+        ControlCommand::SetLlmConcurrency { lanes: 1 },
+        ControlCommand::SetLlmConcurrency { lanes: u32::MAX },
+        mute(None),
+        mute(Some(u32::MAX)),
+        mute(Some(1)),
+        boost(1, 2, 3),
+        boost(3, 2, 1),
+    ];
+    let digests: std::collections::BTreeSet<_> = all
+        .iter()
+        .map(|command| payload_digest(command).0)
+        .collect();
+    assert_eq!(digests.len(), all.len());
+}
+
+/// `10b`: with the larger of the two waits, everyone that one limit refused came back together,
+/// 30 s later, and was refused again.
+#[test]
+fn astra_10b_jitter_comes_on_top_of_the_servers_wait() {
+    const ASKED: u32 = 30_000;
+    let mut rig = Rig::new(header(1, 64, 4, 8, 8));
+    let mut waits = std::collections::BTreeSet::new();
+    for key in rig.calls.clone() {
+        let mut outcome =
+            TurnOutcome::failed(ErrorClass::Transient, Fault::RateLimited, Usage::default());
+        let TurnResult::Error { retry_after_ms, .. } = &mut outcome.result else {
+            unreachable!()
+        };
+        *retry_after_ms = ASKED;
+        rig.end(key, outcome);
+        assert_eq!(rig.state_of(key), SlotState::Backoff);
+        waits.insert(rig.state().slots[key.slot as usize].tool_started_ms - rig.now);
+    }
+    // The first try waits up to 2 s more than the server asked for.
+    let (least, most) = (*waits.first().unwrap(), *waits.last().unwrap());
+    assert!(
+        least > i64::from(ASKED) && most <= i64::from(ASKED) + 2_000,
+        "{waits:?}"
+    );
+    assert!(waits.len() >= 7 && most - least > 500, "{waits:?}");
+}
+
+/// `10b`: when the table of counted queries was full, the groups of a new query were shown and
+/// not counted, so every table agreed with a wrong `M`.
+#[test]
+fn astra_10b_what_cannot_be_counted_is_not_shown() {
+    use super::{event::ToolOutcome, event::ToolResult, hyps::MAX_SEALED};
+    let hash = |n: usize| ContentHash::of_parts("test", &[&n.to_le_bytes()]);
+    let mut rig = Rig::new(header(1, 32, 2, 8, 4));
+    for n in 0..MAX_SEALED {
+        let _ = rig.kernel.state.hyps.count_sealed(hash(n));
+    }
+    let mut explore = |sealed: usize| {
+        let key = rig.calls[0];
+        rig.answer(key, TurnResult::Query);
+        let tool = rig.tools.pop().unwrap();
+        let before = rig.state().slots[key.slot as usize].generation;
+        rig.feed(ControlEvent::ToolEnded {
+            key: tool,
+            outcome: Box::new(ToolOutcome {
+                message: ContentHash([6; 32]),
+                message_bytes: 40,
+                elapsed_ms: 3,
+                memo: false,
+                deadline: false,
+                result: ToolResult::Queried {
+                    sealed: hash(sealed),
+                    implicit: 5,
+                    dead_join: None,
+                    receipt: ContentHash([4; 32]),
+                },
+            }),
+        });
+        let slot = &rig.state().slots[key.slot as usize];
+        let goes_on = slot.generation == before && !super::fsm::is_terminal(slot.state);
+        let counters = &rig.state().counters;
+        (goes_on, counters.m_run, counters.uncountable)
+    };
+    assert_eq!(explore(3), (true, 0, 0), "known, so it is shown again");
+    assert_eq!(
+        explore(MAX_SEALED),
+        (false, 0, 1),
+        "new, and nobody sees it"
     );
 }
 

@@ -88,6 +88,8 @@ pub async fn open_sqlite(
     })
 }
 
+pub use store::sqlite::copy_vault_ledger;
+
 /// One place that can generate text.
 pub struct Route {
     pub backend: Arc<dyn InferenceBackend>,

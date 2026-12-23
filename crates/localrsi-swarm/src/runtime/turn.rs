@@ -43,6 +43,8 @@ const OUTPUT_BYTES: usize = 32 * 1_024;
 const SHOWN_BYTES: usize = 1_024;
 /// Section 8.3: between two tokens.
 const GAP: Duration = Duration::from_secs(10);
+/// A backend keeps the body that it has sent for a retry, but no longer than this (ARC-20).
+const BODY_KEPT: Duration = Duration::from_secs(1);
 /// The estimate of the reducer (section 3.4).
 const BYTES_PER_TOKEN: u32 = 3;
 
@@ -130,12 +132,16 @@ pub(crate) async fn run(
         })) => ended.unwrap_or(Err(Broken::Failed(ErrorClass::Transient, Fault::Deadline, 0))),
     };
     let usage = heard.usage(job.prompt_tokens);
+    let decode_ms = heard.first.map_or(0, millis_since);
     let price = engines.header.routes.get(usize::from(job.route));
     let spend = price.map_or(0, |route| {
         route.price(u64::from(usage.prompt), u64::from(usage.completion))
     });
     match ended {
-        Err(Broken::Cancelled) => none(TurnOutcome::cancelled(usage, spend)),
+        Err(Broken::Cancelled) => none(TurnOutcome {
+            decode_ms,
+            ..TurnOutcome::cancelled(usage, spend)
+        }),
         Err(Broken::Failed(class, fault, retry_after_ms)) => {
             let result = TurnResult::Error {
                 class,
@@ -144,13 +150,19 @@ pub(crate) async fn run(
             };
             none(TurnOutcome {
                 spend,
+                decode_ms,
                 result,
                 ..TurnOutcome::failed(class, fault, usage)
             })
         }
         Ok(()) => {
             served.took(heard.first_ms, u64::from(millis_since(start)));
-            conclude(engines, job, heard, usage, spend).await
+            let (outcome, side) = conclude(engines, job, heard, usage, spend).await;
+            let outcome = TurnOutcome {
+                decode_ms,
+                ..outcome
+            };
+            (outcome, side)
         }
     }
 }
@@ -166,6 +178,8 @@ struct Heard {
     text: String,
     too_long: bool,
     sent: bool,
+    /// The first token, and how long after the request it came.
+    first: Option<Instant>,
     first_ms: u64,
     usage: Option<TokenUsage>,
 }
@@ -201,6 +215,9 @@ impl Heard {
     }
 }
 
+/// Calls `started` as soon as the prompt has left the memory, which is long before the first token.
+/// The permit of the prompt builder waits for that, so only a few prompts exist at a time and any
+/// number of calls can be in flight.
 async fn listen(
     served: &super::engine::Served,
     request: CompletionRequest,
@@ -215,16 +232,30 @@ async fn listen(
     let stalled = || Broken::Failed(ErrorClass::Transient, Fault::Stall, 0);
     heard.sent = true;
     let start = Instant::now();
-    let mut stream: CompletionStream = match timeout(first, served.backend.complete(request)).await
-    {
+    let mut answer = std::pin::pin!(timeout(first, served.backend.complete(request)));
+    let mut started = Some(started);
+    let mut sent = || {
+        if let Some(started) = started.take() {
+            started();
+        }
+    };
+    let answered = match timeout(BODY_KEPT, &mut answer).await {
+        Ok(answered) => answered,
+        // Some servers send their headers together with the first token.
+        Err(_) => {
+            sent();
+            answer.await
+        }
+    };
+    let mut stream: CompletionStream = match answered {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => return Err(failed(&error)),
         Err(_) => return Err(stalled()),
     };
-    let mut started = Some(started);
+    sent();
     loop {
         // The wait for the first token began with the request.
-        let patience = if started.is_some() {
+        let patience = if heard.first.is_none() {
             first.saturating_sub(start.elapsed())
         } else {
             GAP
@@ -235,9 +266,9 @@ async fn listen(
             Ok(Some(Err(error))) => return Err(failed(&error)),
             Ok(Some(Ok(chunk))) => chunk,
         };
-        if let Some(started) = started.take() {
+        if heard.first.is_none() {
+            heard.first = Some(Instant::now());
             heard.first_ms = u64::from(millis_since(start));
-            started();
         }
         match chunk {
             CompletionChunk::Text { delta } => heard.hear(delta.get()),
@@ -440,6 +471,7 @@ async fn conclude(
         spend,
         output: blob.hash,
         output_bytes: blob.raw_bytes as u32,
+        decode_ms: 0,
         result,
     };
     (

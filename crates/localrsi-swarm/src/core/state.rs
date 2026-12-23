@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use localrsi_types::{
-    control::CommandAck,
+    control::{CommandAck, CommandActor, CommandRefusal, ControlCommand},
     id::{AgentId, ContentHash, RunId, StepId},
     swarm::{AgentLimits, BudgetSpec, ControlPolicy, RunPhase, StopReason},
     verify::CheckId,
@@ -37,14 +37,70 @@ use crate::{
 };
 
 /// Raised whenever the reducer gives another state for the same log. A resume needs an equal one.
-pub(crate) const REDUCER_VERSION: u32 = 1;
+///
+/// 2: a wait after a refused call is the server's wait plus jitter, a query whose groups cannot be
+/// counted ends its agent, and commands are told apart by their sender too.
+pub(crate) const REDUCER_VERSION: u32 = 2;
 /// Skeptics that may be live at once, whatever the number of candidates.
 pub(crate) const MAX_SKEPTICS: u32 = 128;
 /// CP-73.
 pub(crate) const SKEPTIC_TURNS: u16 = 6;
 pub(crate) const SKEPTIC_TOOL_CALLS: u16 = 10;
-/// Command IDs that are remembered (CP-161).
+/// Newest answers to commands in memory. All of them are in `control_commands` (CP-161).
 pub(crate) const COMMANDS: usize = 64;
+
+/// The answer to an operator command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Answered {
+    pub(crate) id: u64,
+    pub(crate) actor: CommandActor,
+    /// [`payload_digest`] of the command.
+    pub(crate) digest: ContentHash,
+    pub(crate) ack: CommandAck,
+}
+
+impl Answered {
+    /// What a command with the same sender and ID gets.
+    pub(crate) fn repeat(&self, digest: ContentHash) -> CommandAck {
+        if self.digest == digest {
+            self.ack
+        } else {
+            CommandAck::Refused {
+                reason: CommandRefusal::Conflict,
+            }
+        }
+    }
+}
+
+/// Tells two commands with the same ID apart.
+pub(crate) fn payload_digest(command: &ControlCommand) -> ContentHash {
+    // `u64::MAX` is no value of any field.
+    const NONE: u64 = u64::MAX;
+    let (name, values) = match *command {
+        ControlCommand::Pause => ("pause", [NONE; 3]),
+        ControlCommand::Resume => ("resume", [NONE; 3]),
+        ControlCommand::BoostIsland {
+            island,
+            factor_milli,
+            epochs,
+        } => (
+            "boost_island",
+            [island.into(), factor_milli.into(), epochs.into()],
+        ),
+        ControlCommand::MuteIsland { island, epochs } => (
+            "mute_island",
+            [island.into(), epochs.map_or(NONE, u64::from), NONE],
+        ),
+        ControlCommand::SetLlmConcurrency { lanes } => {
+            ("set_llm_concurrency", [lanes.into(), NONE, NONE])
+        }
+        ControlCommand::TriggerEarlyFreeze => ("trigger_early_freeze", [NONE; 3]),
+        ControlCommand::DrainGracefully => ("drain_gracefully", [NONE; 3]),
+        ControlCommand::DumpDiagnostics => ("dump_diagnostics", [NONE; 3]),
+    };
+    let [a, b, c] = values.map(u64::to_le_bytes);
+    ContentHash::of_parts("localrsi.command.v1", &[name.as_bytes(), &a, &b, &c])
+}
 
 /// Everything that determines the run, apart from the events. First row of the log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +285,8 @@ pub(crate) struct Counters {
     pub(crate) quarantined: u32,
     pub(crate) wasted_tokens: u64,
     pub(crate) migrations: u32,
+    /// Answers that were withheld because their groups could not be added to `M`.
+    pub(crate) uncountable: u64,
 }
 
 /// Why no turn is granted. The run is paused while any bit is set.
@@ -323,7 +381,7 @@ pub(crate) struct SwarmState {
     pub(crate) budget: Budget,
     pub(crate) governor: Governor,
     pub(crate) host: HostState,
-    pub(crate) commands: VecDeque<(u64, CommandAck)>,
+    pub(crate) commands: VecDeque<Answered>,
     pub(crate) early_freeze: bool,
     /// Something waits for the next close: a steering command, a phase, or a lost route.
     pub(crate) boundary: Option<CloseTrigger>,
@@ -457,6 +515,12 @@ impl SwarmState {
 
     pub(crate) fn slot(&self, index: u32) -> Option<&AgentSlot> {
         self.slots.get(index as usize)
+    }
+
+    /// The answer to a command, if it is one of the newest.
+    pub(crate) fn answered(&self, actor: CommandActor, id: u64) -> Option<&Answered> {
+        let same = |known: &&Answered| (known.actor, known.id) == (actor, id);
+        self.commands.iter().find(same)
     }
 
     /// The slot that a completion names, unless the completion is stale (CP-07).

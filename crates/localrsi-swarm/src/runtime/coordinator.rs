@@ -43,7 +43,7 @@ use crate::{
             Action, BackendChange, Cause, ControlEvent, Fault, HostReading, Stamped, TimerKey,
             TurnKey, TurnOutcome, Usage,
         },
-        state::SwarmState,
+        state::{Answered, SwarmState, payload_digest},
     },
     store::control::{ControlStore, Side},
 };
@@ -109,6 +109,13 @@ impl Drop for Reply {
     }
 }
 
+/// The answer to a command whose log row is not on the disk yet.
+struct Waiting {
+    lsn: u64,
+    known: Answered,
+    answer: oneshot::Sender<CommandAck>,
+}
+
 /// Work of the coordinator itself.
 enum Chore {
     Written(Result<(Batch, Vec<SwarmEvent>), StoreError>),
@@ -143,7 +150,7 @@ pub(crate) struct Coordinator {
     chores: JoinSet<Chore>,
     timers: BinaryHeap<Reverse<(i64, TimerKey)>>,
     /// Answers that wait until their command is durable.
-    acks: VecDeque<(u64, CommandAck, oneshot::Sender<CommandAck>)>,
+    acks: VecDeque<Waiting>,
     /// Sent with the batch that it belongs to.
     view: Option<SwarmSnapshot>,
     seq: u64,
@@ -278,7 +285,7 @@ impl Coordinator {
                     }
                 }
                 command = self.ports.commands.recv(), if open && self.commands_open => match command {
-                    Some(command) => self.command(command)?,
+                    Some(command) => self.command(command).await?,
                     None => self.commands_open = false,
                 },
                 () = tokio::time::sleep(wake) => {}
@@ -525,10 +532,10 @@ impl Coordinator {
         while self
             .acks
             .front()
-            .is_some_and(|(lsn, ..)| *lsn <= self.kernel.durable)
+            .is_some_and(|waiting| waiting.lsn <= self.kernel.durable)
         {
-            if let Some((_, ack, answer)) = self.acks.pop_front() {
-                let _ = answer.send(ack);
+            if let Some(Waiting { known, answer, .. }) = self.acks.pop_front() {
+                let _ = answer.send(known.ack);
             }
         }
         for action in actions {
@@ -539,32 +546,58 @@ impl Coordinator {
         Ok(())
     }
 
-    /// CP-161: a repeated ID gets the first answer. All answers wait for the disk.
-    fn command(&mut self, (envelope, answer): PendingCommand) -> Result<(), SwarmError> {
+    /// CP-161: a repeated ID gets the first answer, and is refused if the command is another one.
+    /// All answers of commands wait for the disk.
+    async fn command(&mut self, (envelope, answer): PendingCommand) -> Result<(), SwarmError> {
+        let refuse = |reason| CommandAck::Refused { reason };
         if envelope.schema_version != schema::CONTROL_COMMAND {
-            let _ = answer.send(CommandAck::Refused {
-                reason: CommandRefusal::OutOfRange,
-            });
+            let _ = answer.send(refuse(CommandRefusal::OutOfRange));
             return Ok(());
         }
-        let id = envelope.command_id;
-        let command = Box::new(envelope.command);
-        self.ingest(
-            ControlEvent::Operator {
-                id,
-                actor: envelope.actor,
-                command,
+        let (id, actor) = (envelope.command_id, envelope.actor);
+        let digest = payload_digest(&envelope.command);
+        // Memory has the newest answers and those that still wait for the disk, the store all others.
+        let waiting = |acks: &VecDeque<Waiting>| {
+            let same = |entry: &&Waiting| (entry.known.actor, entry.known.id) == (actor, id);
+            acks.iter().find(same).map(|entry| entry.known)
+        };
+        let recent = self.kernel.state.answered(actor, id).copied();
+        let known = match recent.or_else(|| waiting(&self.acks)) {
+            Some(known) => Some(known),
+            None => match self
+                .ports
+                .store
+                .answered(self.lease.run_id, actor, id)
+                .await
+            {
+                Ok(known) => known,
+                Err(error) => {
+                    // It may have been applied before, so it is not applied now.
+                    tracing::warn!(%error, "the answers to earlier commands cannot be read");
+                    let _ = answer.send(refuse(CommandRefusal::Busy));
+                    return Ok(());
+                }
             },
-            None,
-        )?;
-        let state = &self.kernel.state;
-        let ack = state
-            .commands
-            .iter()
-            .find(|(known, _)| *known == id)
-            .map(|(_, ack)| *ack);
-        let ack = ack.ok_or_else(|| broken("a command without an answer"))?;
-        self.acks.push_back((state.lsn, ack, answer));
+        };
+        let known = match known {
+            Some(known) => Answered {
+                ack: known.repeat(digest),
+                ..known
+            },
+            None => {
+                let command = Box::new(envelope.command);
+                self.ingest(ControlEvent::Operator { id, actor, command }, None)?;
+                let state = &self.kernel.state;
+                let known = state.answered(actor, id).copied();
+                known.ok_or_else(|| broken("a command without an answer"))?
+            }
+        };
+        let lsn = self.kernel.state.lsn;
+        if lsn <= self.kernel.durable {
+            let _ = answer.send(known.ack);
+        } else {
+            self.acks.push_back(Waiting { lsn, known, answer });
+        }
         Ok(())
     }
 

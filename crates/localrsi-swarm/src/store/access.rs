@@ -190,7 +190,7 @@ pub(crate) struct Write<'a> {
     /// Before the guard, so that it is rolled back or committed before the next writer starts.
     pub(crate) tx: Transaction<'static, Sqlite>,
     _writer: MutexGuard<'a, bool>,
-    run: RunId,
+    pub(crate) run: RunId,
     pub(crate) now: i64,
     pub(crate) m_run: u64,
     pub(crate) last_seq: u64,
@@ -199,22 +199,32 @@ pub(crate) struct Write<'a> {
 }
 
 impl Databases {
-    /// `PRAGMA shrink_memory` on every connection that is idle.
-    pub(crate) async fn shrink_memory(&self) -> Result<(), StoreError> {
-        let _writer = self.writer.lock().await;
+    /// `PRAGMA shrink_memory` on every connection. Each has a page cache of its own, so one per
+    /// pool is not enough (`11b`, P2-L1). Returns how many there were.
+    pub(crate) async fn shrink_memory(&self) -> Result<usize, StoreError> {
+        let _one = self.shrinking.lock().await;
+        let mut shrunk = 0;
         for pool in [
             &self.state,
             &self.readers,
+            &self.checkpoints,
             &self.vault_ledger,
             &self.memo,
             &self.project,
         ] {
-            sqlx::query("PRAGMA shrink_memory")
-                .execute(pool)
-                .await
-                .map_err(db)?;
+            // Held together until all are done, or the pool could give the same one twice.
+            let mut held = Vec::new();
+            for _ in 0..pool.options().get_max_connections() {
+                let mut connection = pool.acquire().await.map_err(db)?;
+                sqlx::query("PRAGMA shrink_memory")
+                    .execute(&mut *connection)
+                    .await
+                    .map_err(db)?;
+                held.push(connection);
+            }
+            shrunk += held.len();
         }
-        Ok(())
+        Ok(shrunk)
     }
 
     /// `synced` commits survive power loss, the others only the death of the process.
@@ -306,6 +316,23 @@ impl Write<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P2-L1: one of the two readers and the checkpoint connection kept their page caches.
+    #[tokio::test]
+    async fn p2_l1_shrink_memory_reaches_every_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = RunId::derive(&[b"shrink"]);
+        let store = Databases::open(dir.path(), run).await.unwrap();
+        // One writer, two readers, checkpoints, ledger, memo and project.
+        assert_eq!(store.shrink_memory().await.unwrap(), 7);
+        // Several at once must not wait for each other's connections.
+        let all = tokio::join!(
+            store.shrink_memory(),
+            store.shrink_memory(),
+            store.shrink_memory()
+        );
+        assert_eq!((all.0.unwrap(), all.1.unwrap(), all.2.unwrap()), (7, 7, 7));
+    }
 
     #[test]
     fn blobs_are_packed_and_checked() {

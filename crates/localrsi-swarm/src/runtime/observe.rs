@@ -210,6 +210,7 @@ pub(crate) fn diagnostics(
             "m_run": counters.m_run, "turns": counters.turns, "scouts": counters.scouts, "skeptics": counters.skeptics,
             "candidates": counters.candidates, "survived": counters.survived, "refuted": counters.refuted,
             "quarantined": counters.quarantined, "stale": counters.stale, "illegal": counters.illegal,
+            "uncountable": counters.uncountable,
         },
         "flows": flows,
         "lanes": lanes,

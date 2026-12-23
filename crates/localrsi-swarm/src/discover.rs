@@ -169,7 +169,9 @@ impl From<SwarmDeps> for Deps {
     }
 }
 
-/// Runs or resumes.
+/// Runs or resumes. Every stage is boxed: the state machine of the whole run is several times a
+/// frame, and below the deepest stage the engine still has to plan the queries of the Vault. In an
+/// unoptimized build the two did not fit together into the 2 MiB of a test thread (`11b`, P2-M2).
 pub(crate) async fn drive(
     config: SwarmConfig,
     deps: Deps,
@@ -244,7 +246,7 @@ pub(crate) async fn drive(
         // CP-86: whatever the crash interrupted, the finalists stay the same.
         Some(frozen) => {
             drop((discovery, routes, batches));
-            let front = Front::start(ports, &ctx.lease, Vec::new()).await?;
+            let front = Front::start(ports, &ctx.lease).await?;
             Stage {
                 ctx,
                 data: Freeze { frozen, front },
@@ -259,15 +261,14 @@ pub(crate) async fn drive(
                 clock,
                 nonce_key: ContentHash(nonce_key),
             };
-            Stage::open(ctx, tools, ports, &run)
-                .await?
-                .finish()
-                .await?
-                .freeze()
-                .await?
+            let scout = Box::pin(Stage::open(ctx, tools, ports, &run)).await?;
+            let challenge = Box::pin(scout.finish()).await?;
+            Box::pin(challenge.freeze()).await?
         }
     };
-    freeze.commit().await?.certify(gate).await?.write().await
+    let gating = Box::pin(freeze.commit()).await?;
+    let report = Box::pin(gating.certify(gate)).await?;
+    Box::pin(report.write()).await
 }
 
 /// Rejects what no layer below checks. Exit code 2.
@@ -406,9 +407,8 @@ impl RunContext {
     /// Writes what is left of the search and lets go of everything an agent could use.
     async fn close(&self, coordinator: Coordinator) -> Result<Front, SwarmError> {
         let (state, engines, ports) = coordinator.finish().await?;
-        let known = state.commands.iter().copied().collect();
         drop((state, engines));
-        Ok(Front::start(ports, &self.lease, known).await?)
+        Ok(Front::start(ports, &self.lease).await?)
     }
 
     /// The run ends early, because `why`. Everything done so far is kept, and it can go on later.
@@ -624,13 +624,12 @@ impl Stage<Challenge> {
             .await?;
         let (state, engines, ports) = coordinator.finish().await?;
         let frozen = self.ctx.finalists(&state, &engines).await?;
-        let known = state.commands.iter().copied().collect();
         drop(state);
         // A second owner would be an effect of an agent that still runs.
         let engines = Arc::into_inner(engines)
             .ok_or_else(|| conflict("a quiet run", "a freeze with work in flight"))?;
         drop(engines);
-        let front = Front::start(ports, &self.ctx.lease, known).await?;
+        let front = Front::start(ports, &self.ctx.lease).await?;
         Ok(Stage {
             ctx: self.ctx,
             data: Freeze { frozen, front },

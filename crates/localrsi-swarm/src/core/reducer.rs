@@ -21,9 +21,13 @@ use super::{
         ToolOutcome, ToolResult, TurnKey, TurnOutcome, TurnResult, Usage,
     },
     fsm::{self, Trigger as T},
+    hyps::Counted,
     note::{Known, Note},
     rng::Stream,
-    state::{Applied, AppliedResult, COMMANDS, Ended, Mutant, SwarmState, pause},
+    state::{
+        Answered, Applied, AppliedResult, COMMANDS, Ended, Mutant, SwarmState, pause,
+        payload_digest,
+    },
 };
 use crate::{
     scheduler::{
@@ -154,12 +158,19 @@ pub(crate) fn apply_event(
         ControlEvent::Backend { route, change } => reduce.backend(*route, *change)?,
         ControlEvent::Host { reading } => reduce.host(reading),
         ControlEvent::Operator { id, actor, command } => {
-            if !reduce.state.commands.iter().any(|(known, _)| known == id) {
+            // The coordinator has asked `control_commands` before it logged the event, so this
+            // finds only what one process repeats in one go.
+            if reduce.state.answered(*actor, *id).is_none() {
                 let ack = reduce.operator(command)?;
                 if reduce.state.commands.len() == COMMANDS {
                     reduce.state.commands.pop_front();
                 }
-                reduce.state.commands.push_back((*id, ack));
+                reduce.state.commands.push_back(Answered {
+                    id: *id,
+                    actor: *actor,
+                    digest: payload_digest(command),
+                    ack,
+                });
                 let command = command.clone();
                 reduce.record(Record::Command {
                     id: *id,
@@ -565,11 +576,8 @@ impl Reduce<'_> {
             .and_then(|lane| state.lanes.get(lane))
             .map_or((state.now, 0), |lane| (lane.since, lane.clock));
         let slot = &state.slots[index as usize];
-        let started = if slot.state == SlotState::Generating {
-            slot.state_since_ms
-        } else {
-            state.now
-        };
+        let whole_ms = state.now - granted;
+        let decode_ms = i64::from(outcome.decode_ms).min(whole_ms);
         if usage.prompt > 0 {
             let finished = Finished {
                 prompt: usage.prompt,
@@ -580,8 +588,8 @@ impl Reduce<'_> {
                 dispatched,
                 warm: slot.has(flag::WARM),
                 lingered: slot.has(flag::LINGERED),
-                prefill_ms: started - granted,
-                decode_ms: state.now - started,
+                prefill_ms: whole_ms - decode_ms,
+                decode_ms,
                 now: state.now,
             };
             let kv = &mut state.routes[route].kv;
@@ -1091,6 +1099,16 @@ impl Reduce<'_> {
             });
         }
         let row = self.tool_row(index, stage);
+        // MT-04: the other groups count before anyone sees them. The answer of an agent that is
+        // about to stop is shown to nobody.
+        let counted = match &outcome.result {
+            ToolResult::Queried {
+                sealed, implicit, ..
+            } if *implicit > 0 && stopping.is_none() => {
+                Some((*sealed, *implicit, self.state.hyps.count_sealed(*sealed)))
+            }
+            _ => None,
+        };
         let slot = &mut self.state.slots[index as usize];
         slot.turn = key.turn.wrapping_add(1);
         let route = usize::from(slot.backend);
@@ -1113,6 +1131,8 @@ impl Reduce<'_> {
                 Some((ErrorClass::Cancelled, "swarm.stopped")),
                 outcome.deadline,
             );
+        } else if let Some((_, _, Counted::CapacityExceeded)) = counted {
+            return self.uncountable(index, &row, outcome);
         } else {
             self.end_tool(&row, Some(outcome.message), None, outcome.deadline);
         }
@@ -1128,18 +1148,11 @@ impl Reduce<'_> {
         let row = slot.claims[0];
         match &outcome.result {
             ToolResult::Queried {
-                sealed,
-                implicit,
-                dead_join,
-                receipt,
+                dead_join, receipt, ..
             } => {
-                // MT-04: the other groups count before anyone sees them.
-                if *implicit > 0 && self.state.hyps.count_sealed(*sealed) {
-                    self.state.counters.m_run += u64::from(*implicit);
-                    self.record(Record::Implicit {
-                        sealed: *sealed,
-                        count: *implicit,
-                    });
+                if let Some((sealed, count, Counted::New)) = counted {
+                    self.state.counters.m_run += u64::from(count);
+                    self.record(Record::Implicit { sealed, count });
                 }
                 if !claims {
                     self.message(index, outcome.message, outcome.message_bytes);
@@ -1206,6 +1219,32 @@ impl Reduce<'_> {
             }
             ToolResult::Error { .. } => Ok(()),
         }
+    }
+
+    /// The table of counted queries is full, so the groups of this answer cannot enter `M`. Nobody
+    /// may see them then: the agent gets no answer, and its limit is reached. `M` stays exact, and
+    /// the search ends the way any other limit ends it.
+    fn uncountable(
+        &mut self,
+        index: u32,
+        row: &StepRow,
+        outcome: &ToolOutcome,
+    ) -> Result<(), ReducerError> {
+        let error = (ErrorClass::Budget, "swarm.hypothesis_capacity");
+        self.end_tool(row, None, Some(error), outcome.deadline);
+        self.clear_suspect(index);
+        self.state.counters.uncountable += 1;
+        let slot = &self.state.slots[index as usize];
+        let claim = slot.has(flag::CLAIM).then_some(slot.claims[0]);
+        let result = claim.map_or(AppliedResult::Explored(None), |_| AppliedResult::Abandoned);
+        self.complete(
+            index,
+            Done {
+                claim: claim.unwrap_or(NONE),
+                limit: true,
+                ..Done::of(result)
+            },
+        )
     }
 
     fn end_tool(
@@ -1447,7 +1486,11 @@ impl Reduce<'_> {
         let longest = (1_000u64 << tries.min(6)).min(LONGEST_BACKOFF_MS);
         let step = u64::from(slot.rng_stream) << 32 | u64::from(slot.next_step);
         let mut stream = Stream::new(state.header.seed, "backoff", step, u64::from(slot.turn));
-        let wait = at_least_ms.max(1 + stream.below(longest) as i64);
+        // The jitter comes on top of the server's wait. As a lower bound that wait would hide it:
+        // all agents that one limit refused would come back in the same millisecond (`10b`).
+        let wait = at_least_ms
+            .max(0)
+            .saturating_add(1 + stream.below(longest) as i64);
         self.retry_after(index, wait)
     }
 

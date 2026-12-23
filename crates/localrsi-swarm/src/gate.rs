@@ -181,6 +181,7 @@ impl Gate {
         let ticket = ticket.ok_or_else(|| illegal("the vault ticket was used", "open"))?;
         let (runs, ledger) = (&*self.stores.runs, &*self.stores.vault_ledger);
         let vault = ticket.open(frozen.run_id, runs, ledger).await?;
+        // Both are boxed already, because `VaultTicket` and `SealedVault` are object-safe.
         let evidence = vault.evaluate(frozen, &tests).await?;
         if evidence.len() != frozen.finalists.len() {
             let key = "one result per finalist".to_owned();
@@ -262,12 +263,13 @@ impl VaultGate for Gate {
                     progress.charged = true;
                 }
                 (GateStep::Open, Some(charge)) => {
-                    evidence = Some(self.evaluate(frozen, charge).await?);
+                    evidence = Some(Box::pin(self.evaluate(frozen, charge)).await?);
                     progress.evaluated = true;
                 }
                 (GateStep::Certify, Some(charge)) => {
                     let evidence = evidence.take().unwrap_or_default();
-                    let certification = self.judge(frozen, hash, charge, evidence).await?;
+                    let certification =
+                        Box::pin(self.judge(frozen, hash, charge, evidence)).await?;
                     stores
                         .runs
                         .put_certification(&self.lease, &certification)

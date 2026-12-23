@@ -3,7 +3,10 @@
 use std::{
     fs::{self, File, TryLockError},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -13,7 +16,7 @@ use localrsi_types::{
     time::{Clock, UnixMillis},
 };
 use sqlx::{
-    AssertSqlSafe, SqliteConnection, SqlitePool,
+    AssertSqlSafe, Connection, SqliteConnection, SqlitePool,
     migrate::Migrator,
     sqlite::{
         SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
@@ -36,7 +39,7 @@ pub struct Databases {
     pub state: SqlitePool,
     pub readers: SqlitePool,
     /// The writer never checkpoints, so no commit pays for one (`08`, CP-14).
-    checkpoints: SqlitePool,
+    pub(crate) checkpoints: SqlitePool,
     pub vault_ledger: SqlitePool,
     pub memo: SqlitePool,
     pub project: SqlitePool,
@@ -49,6 +52,10 @@ pub struct Databases {
     pub(crate) writer: tokio::sync::Mutex<bool>,
     /// `false` in tests that end processes and never cut the power.
     pub(crate) syncs: bool,
+    /// Checkpoints in a row that did not copy the whole WAL.
+    blocked: AtomicU32,
+    /// Two at once would each hold a part of a pool and wait for the rest.
+    pub(crate) shrinking: tokio::sync::Mutex<()>,
     /// Released by the kernel when the process ends (ARC-36).
     _lock: File,
 }
@@ -66,6 +73,26 @@ impl Clock for HostClock {
 pub(crate) fn backend(error: impl Into<Cause>) -> StoreError {
     StoreError::Backend(error.into())
 }
+
+/// The row of `PRAGMA wal_checkpoint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// Something kept it from finishing.
+    pub busy: bool,
+    /// Frames in the WAL, and how many of them are in the database now. -1 without a WAL.
+    pub log: i64,
+    pub copied: i64,
+}
+
+impl Checkpoint {
+    #[must_use]
+    pub const fn is_complete(&self) -> bool {
+        !self.busy && self.copied >= self.log
+    }
+}
+
+/// Checkpoints in a row that may stay unfinished. A reader of one is normal: it ends soon.
+const BLOCKED_CLOSES: u32 = 3;
 
 impl Databases {
     pub async fn open(project_dir: &Path, run_id: RunId) -> Result<Self, StoreError> {
@@ -98,6 +125,8 @@ impl Databases {
             run: run_id,
             writer: tokio::sync::Mutex::new(false),
             syncs: true,
+            blocked: AtomicU32::new(0),
+            shrinking: tokio::sync::Mutex::new(()),
             _lock: lock,
         })
     }
@@ -121,14 +150,62 @@ impl Databases {
 
     /// After each epoch close. Copies what no reader blocks from the WAL of `state.db` into the
     /// database. With `truncate` it also waits for readers and empties the file.
-    pub async fn checkpoint(&self, truncate: bool) -> Result<(), StoreError> {
+    ///
+    /// A reader that never ends blocks this every time, and the WAL and its index then grow for
+    /// the whole run (`11b`, P2-M3). After [`BLOCKED_CLOSES`] checkpoints in a row that did not
+    /// finish, the operator is told, and the readers that nobody uses are replaced by new ones.
+    pub async fn checkpoint(&self, truncate: bool) -> Result<Checkpoint, StoreError> {
+        let done = self.copy_wal(truncate).await?;
+        if done.is_complete() {
+            self.blocked.store(0, Ordering::Relaxed);
+            return Ok(done);
+        }
+        let blocked = self.blocked.fetch_add(1, Ordering::Relaxed) + 1;
+        if !blocked.is_multiple_of(BLOCKED_CLOSES) {
+            return Ok(done);
+        }
+        let wal = tokio::fs::metadata(self.dir.join("state.db-wal")).await;
+        let released = self.release_idle_readers().await;
+        tracing::warn!(
+            wal_bytes = wal.map_or(0, |file| file.len()),
+            frames = done.log,
+            copied = done.copied,
+            busy = done.busy,
+            checkpoints = blocked,
+            released,
+            "the write-ahead log of the run cannot be checkpointed, because something still reads it"
+        );
+        self.copy_wal(false).await
+    }
+
+    async fn copy_wal(&self, truncate: bool) -> Result<Checkpoint, StoreError> {
         let mode = if truncate {
             "PRAGMA wal_checkpoint(TRUNCATE)"
         } else {
             "PRAGMA wal_checkpoint(PASSIVE)"
         };
-        let done = sqlx::query(mode).execute(&self.checkpoints).await;
-        done.map(drop).map_err(backend)
+        let (busy, log, copied): (i64, i64, i64) = sqlx::query_as(mode)
+            .fetch_one(&self.checkpoints)
+            .await
+            .map_err(backend)?;
+        Ok(Checkpoint {
+            busy: busy != 0,
+            log,
+            copied,
+        })
+    }
+
+    /// Closes the readers that are in the pool, which opens others when they are needed. One that
+    /// kept a snapshot for some reason loses it. Returns how many there were.
+    async fn release_idle_readers(&self) -> usize {
+        // All are taken first, or the pool could hand out a new one in place of the next old one.
+        let idle: Vec<_> = std::iter::from_fn(|| self.readers.try_acquire()).collect();
+        let count = idle.len();
+        for reader in idle {
+            // It is gone even if it could not say goodbye.
+            drop(reader.close().await);
+        }
+        count
     }
 
     pub async fn close(&self) {
@@ -143,6 +220,33 @@ impl Databases {
             pool.close().await;
         }
     }
+}
+
+/// Copies the Vault ledger of a project into a new file, as it is at one moment. Returns false if
+/// the project has none.
+///
+/// Copying `vault-ledger.db` and its `-wal` as files is a race: another process may checkpoint in
+/// between, and SQLite deletes the WAL when its last connection closes, so the copy failed or
+/// could miss a charge. This is one read transaction.
+pub async fn copy_vault_ledger(from: &Path, to: &Path) -> Result<bool, StoreError> {
+    let file = from.join("vault-ledger.db");
+    if !file.try_exists().map_err(backend)? {
+        return Ok(false);
+    }
+    let copy = to.join("vault-ledger.db");
+    let copy = copy
+        .to_str()
+        .ok_or_else(|| backend("the path of the copy is not UTF-8"))?;
+    let options = settings(&file, 512).create_if_missing(false);
+    let mut ledger = SqliteConnection::connect_with(&options)
+        .await
+        .map_err(backend)?;
+    let copied = sqlx::query("VACUUM INTO ?1")
+        .bind(copy)
+        .execute(&mut ledger)
+        .await;
+    ledger.close().await.map_err(backend)?;
+    copied.map(|_| true).map_err(backend)
 }
 
 /// `0700`, as `02` section 6.1 asks. SQLite creates its side files with the mode of the database,

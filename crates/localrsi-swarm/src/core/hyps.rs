@@ -15,6 +15,21 @@ use super::{
 pub(crate) const MAX_CLAIMS: usize = 24_576;
 /// Load factor below one half.
 const BUCKETS: usize = 65_536;
+/// Sealed queries whose groups can be counted.
+pub(crate) const MAX_SEALED: usize = BUCKETS / 2;
+
+/// Answer of [`Hypotheses::count_sealed`].
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Counted {
+    /// Seen for the first time, and remembered: its groups are to be added to `M`.
+    New,
+    /// Its groups are in `M` already.
+    Duplicate,
+    /// It is new and cannot be remembered. Its groups are not in `M`, so its result must not be
+    /// shown to anyone.
+    CapacityExceeded,
+}
 
 pub(crate) mod mark {
     /// The test has run and the digest is filled in.
@@ -211,23 +226,23 @@ impl Hypotheses {
         }
     }
 
-    /// True the first time a sealed query is seen. Its groups are counted once (MT-04).
-    pub(crate) fn count_sealed(&mut self, sealed: ContentHash) -> bool {
+    /// Whether the groups of a sealed query still have to be added to `M` (MT-04).
+    pub(crate) fn count_sealed(&mut self, sealed: ContentHash) -> Counted {
         let tag = tag(&sealed.0).max(1);
         let mut bucket = tag as usize % BUCKETS;
         while self.sealed[bucket] != 0 {
             if self.sealed[bucket] == tag {
-                return false;
+                return Counted::Duplicate;
             }
             bucket = (bucket + 1) % BUCKETS;
         }
-        // One claim seals one query, so the claim limit bounds this table too.
-        if self.sealed_len >= BUCKETS / 2 {
-            return false;
+        // Queries that only explore have groups too, so the claim limit does not bound this table.
+        if self.sealed_len >= MAX_SEALED {
+            return Counted::CapacityExceeded;
         }
         self.sealed[bucket] = tag;
         self.sealed_len += 1;
-        true
+        Counted::New
     }
 
     /// Adds a hypothesis of a closing epoch to the near-duplicate index.
@@ -305,10 +320,32 @@ pub(crate) mod tests {
         let mut table = Hypotheses::new();
         let hash = |n: u32| ContentHash::of_parts("test", &[&n.to_le_bytes()]);
         for n in 0..1_000 {
-            assert!(table.count_sealed(hash(n)));
-            assert!(!table.count_sealed(hash(n)));
+            assert_eq!(table.count_sealed(hash(n)), Counted::New);
+            assert_eq!(table.count_sealed(hash(n)), Counted::Duplicate);
         }
-        assert!(table.count_sealed(ContentHash([0; 32])));
+        assert_eq!(table.count_sealed(ContentHash([0; 32])), Counted::New);
+    }
+
+    /// `10b`: a new query looked like a known one when the table was full, so `M` was too small.
+    #[test]
+    fn astra_10b_a_full_table_is_not_a_duplicate() {
+        let mut table = Hypotheses::new();
+        let bytes = table.bytes();
+        let hash = |n: usize| ContentHash::of_parts("test", &[&n.to_le_bytes()]);
+        for n in 0..MAX_SEALED {
+            assert_eq!(table.count_sealed(hash(n)), Counted::New, "{n}");
+        }
+        assert_eq!(
+            table.count_sealed(hash(MAX_SEALED)),
+            Counted::CapacityExceeded
+        );
+        assert_eq!(
+            table.count_sealed(hash(MAX_SEALED)),
+            Counted::CapacityExceeded,
+            "refusing it does not make it known"
+        );
+        assert_eq!(table.count_sealed(hash(7)), Counted::Duplicate);
+        assert_eq!(table.bytes(), bytes);
     }
 
     #[test]
