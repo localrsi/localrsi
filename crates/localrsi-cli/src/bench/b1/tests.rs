@@ -254,11 +254,15 @@ async fn every_planned_query_runs_and_names_the_planted_trap() {
         ("L3", &[C::WindowOverlap]),
         ("L4", &[C::EntityOverlap]),
     ];
-    let examined = expected.map(|(scenario, checks)| async move {
-        let db = database(scenario);
-        let scratch = tempfile::tempdir().expect("a directory");
-        let found = examine(&db, &db.injected, scratch.path()).await;
-        (scenario, checks, found)
+    // Boxed: an unoptimized build copies the array of futures in every iterator it passes through,
+    // and thirteen by value do not fit the 2 MiB stack of a test thread.
+    let examined = expected.map(|(scenario, checks)| {
+        Box::pin(async move {
+            let db = database(scenario);
+            let scratch = tempfile::tempdir().expect("a directory");
+            let found = examine(&db, &db.injected, scratch.path()).await;
+            (scenario, checks, found)
+        })
     });
     for (scenario, checks, found) in futures_util::future::join_all(examined).await {
         let rejections = found.rejections();
