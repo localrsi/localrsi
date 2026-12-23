@@ -138,7 +138,9 @@ def _check_field(path: str, spec: Field, value: Any, issues: list[GenomeIssue]) 
             out[name] = float(weight)
         if not out:
             return None
-        if math.fsum(out.values()) <= 0:
+        # Not a float sum: two finite weights of 1e308 overflow it (finding 11d, Medium). The shares
+        # below are exact rationals, so any positive weight is enough.
+        if not any(w > 0 for w in out.values()):
             return bad("sum", "curriculum weights must not all be zero")
         return normalize_weights(out)
     raise AssertionError(f"unknown field kind {spec.kind}")  # pragma: no cover

@@ -461,6 +461,34 @@ impl Seasonal {
     }
 }
 
+impl Seasonal {
+    /// The forecast of each row, `None` where the series has no history and the fallback answers.
+    fn forecasts(&self, frame: &Frame) -> Result<Vec<Option<f64>>, SwarmError> {
+        let clock = times(frame.column(&self.time)?);
+        (0..frame.rows)
+            .map(|row| {
+                let known = self.history.get(&group_name(frame, &self.groups, row)?);
+                Ok(match (known, clock[row]) {
+                    (Some((last, tail)), Some(at)) if !tail.is_empty() => {
+                        let ahead = ((at - last) / self.step).round().max(1.0) as usize;
+                        Some(tail[(ahead - 1) % tail.len()])
+                    }
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+
+    /// Rows of `frame` on which the forecast is the fallback, a constant (`11b`, P2-M7).
+    pub fn fallback_rows(&self, frame: &Frame) -> Result<usize, SwarmError> {
+        Ok(self
+            .forecasts(frame)?
+            .iter()
+            .filter(|f| f.is_none())
+            .count())
+    }
+}
+
 #[async_trait]
 impl Model for Seasonal {
     fn hash(&self) -> ContentHash {
@@ -468,23 +496,14 @@ impl Model for Seasonal {
     }
 
     async fn answer(&self, frame: &Frame) -> Result<Vec<Prediction>, SwarmError> {
-        let clock = times(frame.column(&self.time)?);
-        (0..frame.rows)
-            .map(|row| {
-                let known = self.history.get(&group_name(frame, &self.groups, row)?);
-                let point = match (known, clock[row]) {
-                    (Some((last, tail)), Some(at)) if !tail.is_empty() => {
-                        let ahead = ((at - last) / self.step).round().max(1.0) as usize;
-                        tail[(ahead - 1) % tail.len()]
-                    }
-                    _ => self.fallback,
-                };
-                Ok(Prediction {
-                    point: Some(point),
-                    ..Prediction::default()
-                })
+        Ok(self
+            .forecasts(frame)?
+            .into_iter()
+            .map(|point| Prediction {
+                point: Some(point.unwrap_or(self.fallback)),
+                ..Prediction::default()
             })
-            .collect()
+            .collect())
     }
 }
 
@@ -608,6 +627,10 @@ mod tests {
     use crate::testing::f;
 
     fn series(rows: usize) -> (Frame, Vec<f64>) {
+        named_series(rows, "a")
+    }
+
+    fn named_series(rows: usize, shop: &str) -> (Frame, Vec<f64>) {
         let day = |i: usize| 1_700_000_000_000.0 + i as f64 * 86_400_000.0;
         let target: Vec<f64> = (0..rows).map(|i| 10.0 + (i % 7) as f64 * 3.0).collect();
         let batch = RecordBatch::try_from_iter([
@@ -617,7 +640,7 @@ mod tests {
             ),
             (
                 "shop",
-                Arc::new(StringArray::from(vec!["a"; rows])) as ArrayRef,
+                Arc::new(StringArray::from(vec![shop; rows])) as ArrayRef,
             ),
         ])
         .unwrap();
@@ -637,6 +660,11 @@ mod tests {
         }
         // An unknown shop gets the median, and no name is stored.
         assert!(!format!("{model:?}").contains("\"a\""));
+        assert_eq!(model.fallback_rows(&future).unwrap(), 0);
+        // P2-M7: a shop without history is counted.
+        let (other, _) = named_series(100, "b");
+        let other = other.take(&(75..100).collect::<Vec<_>>());
+        assert_eq!(model.fallback_rows(&other).unwrap(), 25);
     }
 
     #[tokio::test]

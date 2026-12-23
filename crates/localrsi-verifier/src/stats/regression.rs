@@ -91,8 +91,20 @@ pub(super) struct Fit {
     pub(super) classical: Vec<f64>,
     /// `None` if an observation has leverage 1.
     pub(super) hc3: Option<Vec<f64>>,
+    /// The same in the units of the standardized columns, where no scale of the input can round
+    /// them to 0 or to infinity (P5-C2a-fix3 #8). A slope of `1e-320` and its error of `1e-326`
+    /// are `0.9` and `0.004` here, while in the units of the input the error is `0.0`.
+    pub(super) standard: Standard,
     pub(super) df: f64,
     pub(super) r_squared: f64,
+}
+
+/// Slopes and errors of a [`Fit`] in standardized units. Their ratios are those in the input's.
+#[derive(Debug, Clone)]
+pub(super) struct Standard {
+    pub(super) slopes: Vec<f64>,
+    pub(super) classical: Vec<f64>,
+    pub(super) hc3: Option<Vec<f64>>,
 }
 
 /// Householder QR with column pivoting on centered, scaled columns. `XᵀX` is never formed.
@@ -192,6 +204,12 @@ pub(super) fn least_squares(y: &[f64], columns: &[Vec<f64>]) -> Result<Fit, Veri
     let defined = leverage.iter().all(|h| *h <= 1.0 - 1e-10);
     let mut slopes = vec![0.0; k];
     let (mut classical, mut robust) = (vec![0.0; k], vec![0.0; k]);
+    let mut standard = Standard {
+        slopes: vec![0.0; k],
+        classical: vec![0.0; k],
+        hc3: None,
+    };
+    let mut standard_robust = vec![0.0; k];
     for j in 0..k {
         // Row of (XᵀX)⁻¹Xᵀ for this coefficient: Q R⁻ᵀ e_j. Forward substitution in Rᵀ.
         let mut w = vec![0.0; k];
@@ -201,19 +219,25 @@ pub(super) fn least_squares(y: &[f64], columns: &[Vec<f64>]) -> Result<Fit, Veri
             w[i] = (target - known) / diagonal[i];
         }
         let unit = y_norm / norms[order[j]];
-        slopes[order[j]] = solution[j] * unit;
-        classical[order[j]] = (squares / df * sum(w.iter().map(|w| w * w))).sqrt() * unit;
-        robust[order[j]] = sum((0..n).map(|i| {
+        let scatter = (squares / df * sum(w.iter().map(|w| w * w))).sqrt();
+        let hc3 = sum((0..n).map(|i| {
             let weight = sum(w.iter().zip(&thin).map(|(w, q)| w * q[i]));
             (weight * residuals[i] / (1.0 - leverage[i])).powi(2)
         }))
-        .sqrt()
-            * unit;
+        .sqrt();
+        standard.slopes[order[j]] = solution[j];
+        standard.classical[order[j]] = scatter;
+        standard_robust[order[j]] = hc3;
+        slopes[order[j]] = solution[j] * unit;
+        classical[order[j]] = scatter * unit;
+        robust[order[j]] = hc3 * unit;
     }
+    standard.hc3 = defined.then_some(standard_robust);
     Ok(Fit {
         slopes,
         classical,
         hc3: defined.then_some(robust),
+        standard,
         df,
         r_squared: if y_norm > 0.0 {
             (1.0 - squares).clamp(0.0, 1.0)
@@ -223,7 +247,18 @@ pub(super) fn least_squares(y: &[f64], columns: &[Vec<f64>]) -> Result<Fit, Veri
     })
 }
 
-/// Slope of the first regressor.
+/// A robust error this many times smaller than the classical one says that the rows that decide
+/// the slope have no scatter of their own.
+const NEGLIGIBLE_ERROR: f64 = 0.01;
+
+/// Slope of the first regressor. Without an error of the slope there is no test of it: HC3 is 0
+/// if every row that pulls on the slope lies on the line, however the others scatter (P2-M5).
+///
+/// The statistic, its p-value and the check of the error use the standardized fit, which no
+/// scale of the input changes (P5-C2a-fix3 #8). Both errors in the input's units could be rounded
+/// to 0 by an extreme scale, and an error of 0 was read as a perfect fit. A robust error that is
+/// 0 or not finite is refused on its own, whatever the classical one is. The slope in the input's
+/// units is only reported, and refused if it cannot be stated as a number.
 pub(super) fn ols_test(
     y: &[f64],
     regressors: &[Vec<FiniteF64>],
@@ -249,26 +284,40 @@ pub(super) fn ols_test(
         .map(|c| order.iter().map(|i| c[*i].get()).collect())
         .collect();
     let fit = least_squares(&y, &columns)?;
-    let slope = fit.slopes[0];
-    let error = fit.hc3.as_ref().unwrap_or(&fit.classical)[0];
+    let standard = &fit.standard;
+    let (scaled, scatter) = (standard.slopes[0], standard.classical[0]);
+    let error = standard.hc3.as_ref().unwrap_or(&standard.classical)[0];
     let perfect = 1.0 - fit.r_squared <= PERFECT;
-    let (t, ln_two_sided) = if perfect || error == 0.0 {
-        if slope == 0.0 {
+    // An outcome without spread has no slope and nothing to test.
+    let flat = !perfect && scaled == 0.0 && scatter == 0.0;
+    let usable = error.is_finite() && error > 0.0 && scatter.is_finite();
+    if !perfect && !flat && (!usable || error <= NEGLIGIBLE_ERROR * scatter) {
+        return Err(VerifyError::DegenerateVariance);
+    }
+    let (t, ln_two_sided) = if perfect || flat {
+        if scaled == 0.0 {
             (0.0, 0.0)
         } else {
-            (f64::MAX.copysign(slope), LN_P_PERFECT)
+            (f64::MAX.copysign(scaled), LN_P_PERFECT)
         }
     } else {
-        (slope / error, ln_t_two_sided(slope / error, fit.df))
+        (scaled / error, ln_t_two_sided(scaled / error, fit.df))
     };
+    let slope = fit.slopes[0];
+    let margin = t_critical95(fit.df) * fit.hc3.as_ref().unwrap_or(&fit.classical)[0];
+    let stated = (scaled == 0.0 || slope.is_normal()) && (perfect || flat || margin.is_normal());
+    if !stated || !margin.is_finite() {
+        return Err(invalid(
+            "the slope or its error is too small or too large to state in the units of the data",
+        ));
+    }
     let mut outcome = Outcome::new(
         StatTest::OlsSlope,
         y.len() as u64,
         t,
-        directed(ln_two_sided, slope, direction),
+        directed(ln_two_sided, scaled, direction),
     );
     outcome.df = Some(fit.df);
-    let margin = t_critical95(fit.df) * error;
     outcome.effect = effect(
         EffectKind::Slope,
         slope,

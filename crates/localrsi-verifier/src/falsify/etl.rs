@@ -9,6 +9,7 @@ use super::{
     Finding,
     evidence::{Cell, Exposure, Frame, Levels, cells, contrast},
     is_volume,
+    plan::{INCIDENT_ROWS, INCIDENT_SHARE, REFERENCE_KEY},
     repeat::{Answer, repeat},
 };
 use crate::math::ln_normal_sf;
@@ -78,16 +79,20 @@ impl History {
             .next()
             .ok_or_else(missing)?;
         let unit = Unit::parse(name).ok_or_else(missing)?;
-        let buckets = frame.numbers("bucket")?;
+        // A row without a time has no bucket; it is not a row of 1970 (P2-H4).
+        let buckets = frame.optional_numbers("bucket")?;
         let (rows, keys, nulls) = (
-            frame.numbers("n_rows")?,
-            frame.numbers("n_keys")?,
-            frame.numbers("x_null")?,
+            frame.sums("n_rows")?,
+            frame.sums("n_keys")?,
+            frame.sums("x_null")?,
         );
         let mut levels: BTreeMap<Levels, Series> = BTreeMap::new();
         let mut total = Series::new();
         for (i, (level, outcome)) in cells(&frame)?.into_iter().enumerate() {
-            let bucket = buckets[i] as i64;
+            let Some(bucket) = buckets.get(i).copied().flatten() else {
+                continue;
+            };
+            let bucket = bucket as i64;
             let partition = Partition {
                 rows: rows[i],
                 keys: keys[i],
@@ -404,9 +409,11 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
     }
     // The load audit names partitions that are known to be incomplete.
     for (_, frame) in Frame::all(evidence, "fb1.manifest.") {
-        let (expected, loaded) = (frame.numbers("expected")?, frame.numbers("loaded")?);
-        for (i, bucket) in frame.numbers("bucket")?.into_iter().enumerate() {
-            if loaded[i] < 0.99 * expected[i] {
+        let (expected, loaded) = (frame.sums("expected")?, frame.sums("loaded")?);
+        for (i, bucket) in frame.optional_numbers("bucket")?.into_iter().enumerate() {
+            if let Some(bucket) = bucket
+                && loaded[i] < 0.99 * expected[i]
+            {
                 flags.short.insert(bucket as i64);
             }
         }
@@ -484,17 +491,6 @@ fn repaired(
         }
     }
     let mut finding = finding;
-    if let Some(unit) = UnitBreak::find(evidence)? {
-        let answer = repeat(evidence, "fb1", "scaled", false)?;
-        if let Answer::Fails(change) = answer {
-            finding = Finding::reject(
-                CheckId::RowCountCliff,
-                "The effect goes away without a block of values that are in another unit.",
-            )
-            .changed(Some(change));
-        }
-        finding = unit.describe(finding);
-    }
     // The partitions are suspicious and the lineage could not answer. The claim itself did, if
     // every one of them has a defect with a repair.
     let answered = flagged.iter().all(|b| {
@@ -505,12 +501,42 @@ fn repaired(
                     .iter()
                     .any(|other| other.contains(b)))
     });
-    if matches!(finding.verdict, Verdict::Unresolved { .. }) && answered {
+    if matches!(finding.verdict, Verdict::Unresolved { .. }) && !flagged.is_empty() && answered {
         let metrics = finding.metrics;
         finding = Finding::pass(
             "Some partitions have a load defect, and the claim holds without their rows.",
         );
         finding.metrics = metrics;
+    }
+    // Last, because no other repair says anything about these values.
+    if let Some(unit) = UnitBreak::find(evidence)? {
+        let answer = repeat(evidence, "fb1", &format!("scaled_{}", unit.side), false)?;
+        // Taking rows out only answers something if the shifted ones are out.
+        let removed = unit.covered >= UnitBreak::MIN_COVERED;
+        let found = match answer {
+            Answer::Fails(change) if unit.corroborated => Some(
+                Finding::reject(
+                    CheckId::RowCountCliff,
+                    "The effect goes away without a block of values that are in another unit.",
+                )
+                .changed(Some(change)),
+            ),
+            Answer::Fails(change) => Some(
+                Finding::unresolved(
+                    "The effect needs a few values that are a power of ten off on some days, and \
+                     the data does not say whether they are real or in another unit.",
+                )
+                .changed(Some(change)),
+            ),
+            Answer::Same | Answer::Holds(_) if removed => None,
+            _ => Some(Finding::unresolved(
+                "A block of values is in another unit, and the claim could not be repeated \
+                 without it.",
+            )),
+        };
+        // What is refuted already stays refuted.
+        let found = found.filter(|_| !matches!(finding.verdict, Verdict::Reject { .. }));
+        finding = unit.describe(found.unwrap_or(finding));
     }
     Ok(finding)
 }
@@ -525,16 +551,52 @@ struct UnitBreak {
     /// Powers of ten: 2 for cents among dollars.
     factor: f64,
     rows: f64,
+    /// `low` or `high`: the side of the usual values that the shifted ones are on.
+    side: &'static str,
+    /// Days with more of them than chance puts there. The repair removes them on these days.
+    days: f64,
+    /// Share of the shifted rows that are on those days.
+    covered: f64,
+    /// The block is usual values in another unit: it went on for days, has enough rows to have a
+    /// spread, the spread is that of the usual values, its rows took the place of usual ones, and
+    /// either nearly all rows of its days moved or its rows are off their own reference in the
+    /// unit of the outcome. Ten expensive orders on one day have none of that, and thirty that
+    /// replaced ordinary ones on three days only the first four (P5-C2a-fix4 #6): a query cannot
+    /// tell them from an error.
+    corroborated: bool,
+    /// Usual rows that the days of the block lack against a typical day, as a share of its shifted
+    /// rows. A unit break turns usual rows into shifted ones and leaves the day as large as ever;
+    /// real purchases at a hundred times the price come on top of a full day (P5-C2a-fix3 #6).
+    displaced: f64,
+    /// Share of all rows of the days of the block that are shifted to its side.
+    bulk: f64,
+    /// Share of the shifted rows on those days that are off their own reference by the same
+    /// rule, if a reference in the unit of the outcome explains its usual rows.
+    referenced: Option<f64>,
 }
 
 impl UnitBreak {
     const MIN_ROWS: f64 = 10.0;
+    const MIN_COVERED: f64 = 0.8;
+    const SUSTAINED_ROWS: f64 = 30.0;
+    const SUSTAINED_DAYS: f64 = 3.0;
+    /// At least this share of the shifted rows must be missing among the usual ones.
+    const MIN_DISPLACED: f64 = 0.5;
+    /// Days without the block, to say how many rows a day has.
+    const TYPICAL_DAYS: usize = 7;
+    /// A whole day in another unit: at most a tenth of its rows keep the usual scale.
+    const BULK_SHARE: f64 = 0.9;
+    /// Shifted rows that must have a reference, and that must be off it.
+    const REFERENCED_SHARE: f64 = 0.8;
+    /// The ratio to the reference must spread at most this share of the outcome's own spread, or
+    /// the reference does not say what a value should be.
+    const REFERENCE_SPREAD: f64 = 0.5;
 
     fn find(evidence: &EvidenceSet) -> Result<Option<Self>, VerifyError> {
         let Ok(frame) = Frame::get(evidence, "fb1.scale.day") else {
             return Ok(None);
         };
-        let column = |sum: &str, side: &str| frame.numbers(&format!("{sum}_{side}"));
+        let column = |sum: &str, side: &str| frame.sums(&format!("{sum}_{side}"));
         let usual = column("n", "usual")?;
         let sides = [column("n", "low")?, column("n", "high")?];
         let all: Vec<f64> = (0..usual.len())
@@ -566,18 +628,115 @@ impl UnitBreak {
             let error = (2.0 * expected * (1.0 - pair)).sqrt();
             let block = pairs > 1.5 * expected && pairs - expected > 6.0 * error;
             if unit && block {
+                // The same rule as in the repair ([`super::plan`]).
+                let incident = |(n, all): (&f64, &f64)| {
+                    *n >= INCIDENT_ROWS && n * total > INCIDENT_SHARE * rows * all
+                };
+                let on: Vec<usize> = (0..side.len())
+                    .filter(|&day| incident((&side[day], &all[day])))
+                    .collect();
+                let inside: f64 = on.iter().map(|&day| side[day]).sum();
+                let days = on.len() as f64;
+                let displaced = Self::displaced(&usual, &all, &on, inside);
+                let rows_on: f64 = on.iter().map(|&day| all[day]).sum();
+                let bulk = if rows_on > 0.0 { inside / rows_on } else { 0.0 };
+                let buckets = frame.optional_numbers("bucket")?;
+                let days_on: BTreeSet<i64> = on
+                    .iter()
+                    .filter_map(|&day| buckets.get(day).copied().flatten())
+                    .map(|bucket| bucket as i64)
+                    .collect();
+                let referenced = Self::referenced(evidence, name, &days_on, inside)?;
+                let unit_like = bulk >= Self::BULK_SHARE
+                    || referenced.is_some_and(|share| share >= Self::REFERENCED_SHARE);
                 return Ok(Some(Self {
                     factor: factor.copysign(mean),
                     rows,
+                    side: name,
+                    days,
+                    covered: inside / rows,
+                    corroborated: days >= Self::SUSTAINED_DAYS
+                        && inside >= Self::SUSTAINED_ROWS
+                        && deviation >= 0.5 * usually
+                        && displaced >= Self::MIN_DISPLACED
+                        && unit_like,
+                    displaced,
+                    bulk,
+                    referenced,
                 }));
             }
         }
         Ok(None)
     }
 
+    /// The usual rows that the days `on` lack against the median day without the block, as a
+    /// share of the `shifted` rows on them. 0 if too few other days say what a day holds.
+    fn displaced(usual: &[f64], all: &[f64], on: &[usize], shifted: f64) -> f64 {
+        let mut others: Vec<f64> = (0..all.len())
+            .filter(|day| !on.contains(day))
+            .map(|day| all[day])
+            .collect();
+        if others.len() < Self::TYPICAL_DAYS || shifted <= 0.0 {
+            return 0.0;
+        }
+        others.sort_by(f64::total_cmp);
+        let middle = others.len() / 2;
+        let typical = f64::midpoint(others[(others.len() - 1) / 2], others[middle]);
+        let lacking = crate::math::sum(on.iter().map(|&day| typical - usual[day]));
+        lacking / shifted
+    }
+
+    /// Of the `shifted` rows on `days`, the share that is off its own reference on the same side
+    /// ([`REFERENCE_KEY`]). `None` without a reference, if one that explains the usual rows
+    /// lacks for too many of them, or if it does not explain the usual rows: then it says
+    /// nothing about what a value should have been.
+    fn referenced(
+        evidence: &EvidenceSet,
+        side: &str,
+        days: &BTreeSet<i64>,
+        shifted: f64,
+    ) -> Result<Option<f64>, VerifyError> {
+        let Ok(frame) = Frame::get(evidence, REFERENCE_KEY) else {
+            return Ok(None);
+        };
+        let total = |name: &str| -> Result<f64, VerifyError> { Ok(frame.sums(name)?.iter().sum()) };
+        let spread = |n: f64, sum: f64, squares: f64| {
+            (n > 1.0).then(|| (squares / n - (sum / n).powi(2)).max(0.0).sqrt())
+        };
+        let n = total("n_usual")?;
+        let own = spread(n, total("s_usual")?, total("s2_usual")?);
+        let ratio = spread(n, total("q_usual")?, total("q2_usual")?);
+        let explains = matches!((own, ratio), (Some(own), Some(ratio))
+            if own > 0.0 && ratio <= Self::REFERENCE_SPREAD * own);
+        if !explains {
+            return Ok(None);
+        }
+        let buckets = frame.optional_numbers("bucket")?;
+        let (found, off) = (
+            frame.sums(&format!("n_{side}"))?,
+            frame.sums(&format!("r_{side}"))?,
+        );
+        let (mut with, mut disagree) = (0.0, 0.0);
+        for (i, bucket) in buckets.into_iter().enumerate() {
+            if bucket.is_some_and(|bucket| days.contains(&(bucket as i64))) {
+                with += found[i];
+                disagree += off[i];
+            }
+        }
+        Ok((shifted > 0.0 && with >= Self::REFERENCED_SHARE * shifted).then(|| disagree / with))
+    }
+
     fn describe(self, finding: Finding) -> Finding {
+        let finding = match self.referenced {
+            Some(share) => finding.with("unit_break_referenced", share),
+            None => finding,
+        };
         finding
+            .with("unit_break_bulk", self.bulk)
             .with("unit_break_rows", self.rows)
+            .with("unit_break_days", self.days)
+            .with("unit_break_covered", self.covered)
+            .with("unit_break_displaced", self.displaced)
             .with("unit_factor", 10f64.powf(self.factor))
     }
 }
@@ -718,8 +877,11 @@ fn volume(
     let uniform = same as f64 >= 0.9 * ratios.len() as f64;
     let mut sibling = None;
     for (_, frame) in Frame::all(evidence, "fb1.sibling.") {
-        let buckets = frame.numbers("bucket")?.into_iter().map(|b| b as i64);
-        let counts: BTreeMap<i64, f64> = buckets.zip(frame.numbers("n_rows")?).collect();
+        let buckets = frame.optional_numbers("bucket")?.into_iter();
+        let counts: BTreeMap<i64, f64> = buckets
+            .zip(frame.sums("n_rows")?)
+            .filter_map(|(bucket, n)| Some((bucket? as i64, n)))
+            .collect();
         sibling = change(&|b| counts.get(&b).copied().unwrap_or(0.0));
     }
     let still = sibling.is_some_and(|ratio| (ratio - 1.0).abs() <= 0.1);

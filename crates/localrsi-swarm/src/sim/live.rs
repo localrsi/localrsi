@@ -224,6 +224,8 @@ impl DataSource for FakeData {
             grouping: 7,
             sketch: Dice::of(1, 4, &sealed_hash.0).bits(),
             complexity: 2,
+            roles: QueryRoles::default(),
+            parts: None,
         })
     }
 }
@@ -426,6 +428,30 @@ fn tested(sample: &TestSample) -> TestResult {
 }
 
 impl Verifier for FakeVerifier {
+    fn check_roles(
+        &self,
+        _: &Claim,
+        _: &QueryFingerprint,
+        _: &VisibleSchema,
+        _: &OntologyGraph,
+    ) -> Result<(), VerifyError> {
+        Ok(())
+    }
+
+    fn independence_query(
+        &self,
+        _: &Claim,
+        _: &QueryFingerprint,
+        _: &VisibleSchema,
+        _: &OntologyGraph,
+    ) -> Result<Option<EvidenceQuery>, VerifyError> {
+        Ok(None)
+    }
+
+    fn check_independence(&self, _: &QueryResult) -> Result<(), VerifyError> {
+        Ok(())
+    }
+
     fn test(
         &self,
         _: &Registration,
@@ -438,6 +464,7 @@ impl Verifier for FakeVerifier {
     fn plan_evidence(
         &self,
         claim: &Claim,
+        _: &QueryFingerprint,
         schema: &VisibleSchema,
         _: &OntologyGraph,
         proposals: &[CheckSpec],
@@ -487,7 +514,9 @@ impl Verifier for FakeVerifier {
         text: &str,
         _: Option<HypothesisId>,
         values: &[GroundedValue],
+        names: &[String],
     ) -> Result<GroundingReport, VerifyError> {
+        assert!(!names.is_empty(), "the names of the visible schema");
         // The statement cites 0.8, which is the effect of a real difference.
         let known = !self.doubtful.load(Ordering::Relaxed)
             && values
@@ -512,6 +541,19 @@ impl Verifier for FakeVerifier {
 
     fn skeptic_reward(&self, _: &SkepticOutcome) -> Result<SkepticReward, VerifyError> {
         panic!("discovery computes no reward")
+    }
+
+    fn vault_tests(
+        &self,
+        frozen: &FrozenFinalists,
+        _: u64,
+        _: u64,
+    ) -> Result<Vec<Option<StatTest>>, VerifyError> {
+        Ok(frozen
+            .finalists
+            .iter()
+            .map(|f| Some(f.claim.test))
+            .collect())
     }
 
     /// Bonferroni, which is short.
@@ -613,7 +655,9 @@ impl SealedVault for FakeVault {
     async fn evaluate(
         self: Box<Self>,
         frozen: &FrozenFinalists,
+        tests: &[Option<StatTest>],
     ) -> Result<Vec<VaultEvidence>, DataError> {
+        assert_eq!(tests.len(), frozen.finalists.len());
         let evidence = |finalist: &Finalist| {
             assert!(
                 finalist
@@ -1103,6 +1147,9 @@ async fn fr_049_report_from_templates() {
             .count(),
         certified
     );
+    // `11e`, P2-M6: nor are the tables printed, because nothing grounds them.
+    assert_eq!(report.matches("NOT GROUNDED").count(), certified);
+    assert!(!report.contains("\n| Discovery | "), "{report}");
     // The rate counts what the block took out, or it would always be 1.
     let grounding = stores.grounding(run).await.unwrap();
     assert_eq!((grounding.cited, grounding.grounded), (certified as u64, 0));

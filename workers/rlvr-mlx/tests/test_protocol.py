@@ -407,10 +407,12 @@ class Copies(unittest.TestCase):
             "protocol.py": ["rlvr-mlx", "rlvr-cuda", "ml-zoo"],
             "trainer.py": ["rlvr-mlx", "rlvr-cuda"],
             "reference.py": ["rlvr-mlx", "rlvr-cuda"],
+            "snapshot.py": ["rlvr-mlx", "rlvr-cuda"],
             "../tests/core.py": ["rlvr-mlx", "rlvr-cuda", "ml-zoo"],
             "../tests/training.py": ["rlvr-mlx", "rlvr-cuda"],
             "../tests/test_reference.py": ["rlvr-mlx", "rlvr-cuda"],
             "../tests/test_trainer.py": ["rlvr-mlx", "rlvr-cuda"],
+            "../tests/test_snapshot.py": ["rlvr-mlx", "rlvr-cuda"],
         }
         for name, workers in packages.items():
             texts = {

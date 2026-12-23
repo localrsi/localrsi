@@ -148,12 +148,18 @@ pub fn policy(dialect: SqlDialect) -> SealPolicy {
 
 pub const DIALECTS: [SqlDialect; 2] = [SqlDialect::Postgres, SqlDialect::DataFusion];
 
+thread_local! {
+    static POLICY: SealPolicy = policy(SqlDialect::Postgres);
+}
+
 /// Seals for Discovery on PostgreSQL.
 pub fn seal(sql: &str) -> Result<SealedSql, SqlGuardError> {
-    thread_local! {
-        static POLICY: SealPolicy = policy(SqlDialect::Postgres);
-    }
     POLICY.with(|policy| policy.seal(sql, Partition::Discovery, 10_000))
+}
+
+/// The fingerprint of a claim, with its parts.
+pub fn describe(sql: &str) -> Result<QueryFingerprint, SqlGuardError> {
+    POLICY.with(|policy| policy.describe(sql, Partition::Discovery, 10_000))
 }
 
 pub fn code(sql: &str) -> Option<SqlRejection> {

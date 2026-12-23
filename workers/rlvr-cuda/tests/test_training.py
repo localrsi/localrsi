@@ -23,6 +23,7 @@ from .training import GRPO, TrainingTests, request
 
 class Training(TrainingTests, unittest.TestCase):
     package = package
+    loader = "load_base"
 
     @staticmethod
     def engine() -> engine.TorchEngine:
@@ -72,7 +73,9 @@ class Training(TrainingTests, unittest.TestCase):
 
         ours, theirs = self.open(), MlxEngine()
         body = request(GRPO)
-        theirs.load(self.project / "models" / "tiny", body["lora"], 1)
+        folder = self.project / "models" / "tiny"
+        # Under the digest of the files that `ours` was verified to have loaded.
+        theirs.load(body["lora"], 1, self.trainer.base_hash, lambda: folder)
         random = np.random.default_rng(4)
         adapter = {n: random.normal(0, 0.05, w.shape) for n, w in ours.adapters.items()}
         ours.restore({n: self.tensor(v) for n, v in adapter.items()})

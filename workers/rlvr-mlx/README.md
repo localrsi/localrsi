@@ -18,6 +18,7 @@ in the project, from the Hugging Face cache, or from a pinned revision on Huggin
 | `protocol.py` | Frames, Arrow IPC, file handoff, heartbeats, cancel. The same file in all workers |
 | `trainer.py` | Jobs, batches, learning rate, checkpoints, preflight. The same file in `rlvr-cuda` |
 | `reference.py` | The losses in NumPy, which the tests trust. The same file in `rlvr-cuda` |
+| `snapshot.py` | The private copy of the base weights, the only folder the engine reads. The same file in `rlvr-cuda` |
 | `losses.py` | The losses in MLX: our own, as `docs/sdlc/05` TR-32 asks |
 | `engine.py` | Model, LoRA layers, gradients layer by layer, optimizer |
 | `host.py` | Memory pressure, swap and heat of the Mac |

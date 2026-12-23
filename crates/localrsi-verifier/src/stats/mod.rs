@@ -17,7 +17,8 @@ use localrsi_types::{
 };
 
 pub(crate) use groups::{Arm, Welch, cramers_v, welch};
-pub(crate) use resample::{Losses, skill_test};
+pub(crate) use resample::{Losses, MAX_RESAMPLES, MIN_BLOCKS, skill_test};
+pub(crate) use summary::MAX_ROWS_PER_ENTITY;
 pub use summary::{check_independence, gini, required_resamples, wilson_interval};
 
 use crate::math::{finite, invalid, p_from_ln};
@@ -95,13 +96,66 @@ fn sorted(values: &[FiniteF64]) -> Vec<f64> {
     values
 }
 
+/// Fewest rows of a correlation or regression claim (P2-M5). Three points on a line give a
+/// p-value of `1e-301`, which would rank first in any screen.
+pub(crate) const MIN_REGRESSION_ROWS: u64 = 10;
+
+/// P2-M5. A claim about a correlation or a slope needs [`MIN_REGRESSION_ROWS`]. A perfect fit is a
+/// column compared with a copy of itself or a few points on a line, not evidence: it keeps its
+/// warning and gets `p = 1`, so it can never be supported or certified.
+fn regression_claim(mut outcome: Outcome) -> Result<Outcome, VerifyError> {
+    if !matches!(
+        outcome.test,
+        StatTest::Pearson | StatTest::Spearman | StatTest::OlsSlope
+    ) {
+        return Ok(outcome);
+    }
+    if outcome.n < MIN_REGRESSION_ROWS {
+        return Err(VerifyError::InsufficientData {
+            test: format!("{:?}", outcome.test),
+            needed: MIN_REGRESSION_ROWS,
+            found: outcome.n,
+        });
+    }
+    if outcome.warnings.contains(&TestWarning::PerfectCorrelation) {
+        outcome.ln_p = 0.0;
+    }
+    Ok(outcome)
+}
+
 /// Runs the claim's frozen test. Rows are sorted first, so their order never matters (NUM-05).
+/// Correlations and slopes also pass [`regression_claim`].
 pub(crate) fn run(
     hypothesis: HypothesisId,
     test: StatTest,
     direction: Direction,
     sample: &TestSample,
 ) -> Result<TestResult, VerifyError> {
+    let outcome = regression_claim(compute(hypothesis, test, direction, sample)?)?;
+    finish(outcome, direction, sample)
+}
+
+/// The test alone, without the rules for claims: the reference vectors of `05` section 2.
+#[cfg(test)]
+pub(crate) fn run_reference(
+    hypothesis: HypothesisId,
+    test: StatTest,
+    direction: Direction,
+    sample: &TestSample,
+) -> Result<TestResult, VerifyError> {
+    finish(
+        compute(hypothesis, test, direction, sample)?,
+        direction,
+        sample,
+    )
+}
+
+fn compute(
+    hypothesis: HypothesisId,
+    test: StatTest,
+    direction: Direction,
+    sample: &TestSample,
+) -> Result<Outcome, VerifyError> {
     use StatTest as T;
     use TestSample as S;
     let outcome = match (test, sample) {
@@ -157,15 +211,24 @@ pub(crate) fn run(
             T::PairedSkill { resamples, seed },
             S::PairedLosses {
                 block,
-                model,
-                baseline,
+                outcome,
+                prediction,
             },
         ) => {
-            let losses = resample::Losses::new(block, &plain(model), &plain(baseline))?;
+            let losses =
+                crate::falsify::forecast_losses(block, &plain(outcome), &plain(prediction))?;
             resample::skill_test(&losses, direction, resamples, seed, hypothesis)?
         }
         _ => return Err(invalid("the sample does not have the shape of the test")),
     };
+    Ok(outcome)
+}
+
+fn finish(
+    outcome: Outcome,
+    direction: Direction,
+    sample: &TestSample,
+) -> Result<TestResult, VerifyError> {
     Ok(TestResult {
         test: outcome.test,
         direction,
@@ -243,17 +306,19 @@ fn input_hash(sample: &TestSample) -> ContentHash {
         ),
         TestSample::PairedLosses {
             block,
-            model,
-            baseline,
+            outcome,
+            prediction,
         } => (
             "paired_losses",
             vec![rows(
                 block
                     .iter()
-                    .zip(model)
-                    .zip(baseline)
+                    .zip(outcome)
+                    .zip(prediction)
                     .map(|((block, m), b)| {
-                        let mut row = block.to_le_bytes().to_vec();
+                        // The length first, so that no label can stand for a part of a number.
+                        let mut row = (block.len() as u64).to_le_bytes().to_vec();
+                        row.extend(block.as_bytes());
                         row.extend(bits(&[m.get(), b.get()]));
                         row
                     })

@@ -207,6 +207,15 @@ pub fn adjust(p_values: &[PValue], denominator: u64, correction: Correction) -> 
     result
 }
 
+/// What `correction` multiplies the smallest p-value by.
+pub(crate) fn first_rank_factor(denominator: u64, correction: Correction) -> f64 {
+    let d = denominator.max(1) as f64;
+    match correction {
+        Correction::BenjaminiHochberg | Correction::Holm => d,
+        Correction::BenjaminiYekutieli => d * harmonic(d),
+    }
+}
+
 /// `Σ 1/i` for `i` up to `n`.
 fn harmonic(n: f64) -> f64 {
     const EULER: f64 = 0.577_215_664_901_532_9;
@@ -303,32 +312,98 @@ fn detectable(claim: &Claim, sample: &TestSample, level: f64) -> Option<f64> {
     size.is_finite().then_some(size)
 }
 
+/// The look that a freeze uses, and `M` over this run and every earlier one.
+fn look_of(
+    frozen: &FrozenFinalists,
+    m_prior: u64,
+    uses_prior: u64,
+) -> Result<(Look, u64), VerifyError> {
+    let m = frozen
+        .m_run
+        .checked_add(m_prior)
+        .ok_or_else(|| invalid("M overflows"))?;
+    let look = Look::new(
+        frozen.alpha,
+        uses_prior,
+        m,
+        frozen.screen.max_finalists,
+        frozen.finalists.len() as u64,
+    )?;
+    Ok((look, m))
+}
+
+/// ST-18 at the look that was charged (P2-M4), in finalist order. A function of the freeze and the
+/// ledger only, so it is known before the Vault opens. A resampling test runs with at least
+/// [`stats::required_resamples`], so its smallest p-value can pass at rank 1. `None` if that takes
+/// more than [`stats::MAX_RESAMPLES`]: the finalist is refused with `p = 1` and stays in `M`.
+/// Every other test is unchanged.
+pub(crate) fn vault_tests(
+    frozen: &FrozenFinalists,
+    m_prior: u64,
+    uses_prior: u64,
+) -> Result<Vec<Option<StatTest>>, VerifyError> {
+    let (look, _) = look_of(frozen, m_prior, uses_prior)?;
+    let test = |claim: &Claim| {
+        let enough = |chosen: u32| {
+            let needed = stats::required_resamples(
+                look.alpha,
+                look.denominator,
+                frozen.correction,
+                claim.direction,
+            )
+            .ok()?;
+            (needed <= stats::MAX_RESAMPLES).then_some(chosen.max(needed))
+        };
+        Some(match claim.test {
+            StatTest::Permutation { resamples, seed } => StatTest::Permutation {
+                resamples: enough(resamples)?,
+                seed,
+            },
+            StatTest::PairedSkill { resamples, seed } => StatTest::PairedSkill {
+                resamples: enough(resamples)?,
+                seed,
+            },
+            other => other,
+        })
+    };
+    Ok(frozen.finalists.iter().map(|f| test(&f.claim)).collect())
+}
+
 /// Stage 2. Falsifiers, sign and minimum effect set `p = 1` before the correction (MT-09).
 pub(crate) fn certify(input: &CertificationInput<'_>) -> Result<Certification, VerifyError> {
     check_freeze(input)?;
     let frozen = input.frozen;
-    let m = frozen
-        .m_run
-        .checked_add(input.m_prior)
-        .ok_or_else(|| invalid("M overflows"))?;
     let count = frozen.finalists.len() as u64;
-    let look = Look::new(
-        frozen.alpha,
-        input.uses_prior,
-        m,
-        frozen.screen.max_finalists,
-        count,
-    )?;
+    let (look, m) = look_of(frozen, input.m_prior, input.uses_prior)?;
+    // The same function that the gate asked before it opened the Vault.
+    let tests = vault_tests(frozen, input.m_prior, input.uses_prior)?;
     let one = PValue::new(1.0)?;
     let mut measured = Vec::with_capacity(frozen.finalists.len());
-    for (finalist, evidence) in frozen.finalists.iter().zip(input.evidence) {
+    let finalists = frozen.finalists.iter().zip(input.evidence).zip(tests);
+    for ((finalist, evidence), test) in finalists {
         let claim = &finalist.claim;
+        // ST-21 before the test, on the Vault's own rows (P2-H3). Rows that repeat their
+        // entities have no valid p-value, so the finalist gets `p = 1` like one with too little
+        // data. A frozen count that did not come back is caught by FB-1 below.
+        let independent = evidence
+            .checks
+            .get(falsify::INDEPENDENCE_KEY)
+            .is_none_or(|counts| falsify::check_independence(counts).is_ok());
         // A test that cannot run on these rows has too little data; it must not stop the others.
-        let result = evidence.sample.as_ref().and_then(|sample| {
-            let id = finalist.registration.hypothesis_id;
-            stats::run(id, claim.test, claim.direction, sample).ok()
-        });
-        let checks = falsify::on_vault(claim, &finalist.vault_checks, &evidence.checks)?;
+        // So does a resampling test that could not reach rank 1 at this look (P2-M4).
+        let result = evidence
+            .sample
+            .as_ref()
+            .filter(|_| independent)
+            .and_then(|sample| {
+                let id = finalist.registration.hypothesis_id;
+                stats::run(id, test?, claim.direction, sample).ok()
+            });
+        // A refused finalist was never read, so it has no evidence to judge.
+        let checks = match test {
+            Some(_) => falsify::on_vault(claim, &finalist.vault_checks, &evidence.checks)?,
+            None => Vec::new(),
+        };
         let blocked = match &result {
             None => Some(VaultVerdict::InsufficientData),
             Some(_) if checks.iter().any(|c| c.verdict != Verdict::Pass) => {

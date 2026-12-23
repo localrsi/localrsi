@@ -39,6 +39,8 @@ use crate::{
 const VALIDATE_EVERY: u64 = 25;
 const AUDIT_EVERY: u64 = 50;
 const AUDIT_TOP: usize = 20;
+/// The state of the coordinator, in the run directory.
+pub(crate) const STATE: &str = "train_state.json";
 
 /// Adapter versions for the two seats of a game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,9 @@ pub(crate) struct Rollouts {
     pub batches: Vec<BatchId>,
     pub invalid_action_rate: Option<f64>,
     pub abstention_rate: Option<f64>,
+    /// Every task picked for the step was on a database whose inner holdout has given all its
+    /// claims (section 9.6). Nothing more can be learned there (`11b`, P2-M11).
+    pub exhausted: bool,
 }
 
 /// Where trajectories and their rewards come from.
@@ -96,6 +101,9 @@ pub(crate) struct Learner {
     checkpoint: Option<TrainingCheckpoint>,
     current: Option<LoraAdapterRef>,
     pub best: Option<Best>,
+    /// `best` as it was when a reward audit last passed: learned from checked rewards only.
+    #[serde(default)]
+    audited: Option<Best>,
     sigma: SigmaRun,
     kl: KlController,
     monitor: StopMonitor,
@@ -109,6 +117,7 @@ impl Learner {
             checkpoint: None,
             current: parent.clone(),
             best: None,
+            audited: None,
             sigma: SigmaRun::default(),
             kl: KlController::new(grpo.kl_beta.get(), grpo.kl_target.get()),
             monitor: StopMonitor::default(),
@@ -131,7 +140,11 @@ pub(crate) struct State {
     pub stopped: Option<StopRule>,
     /// Batches of the last step, until the store has marked them as used.
     pending: Vec<BatchId>,
+    /// Claims since the last reward audit: reward, `q`, and whether planted truth agrees.
     recent: Vec<(f64, f64, Option<bool>)>,
+    /// Steps up to this one have been through a reward audit.
+    #[serde(default)]
+    audited: u64,
     /// Adapters this job wrote and has not deleted.
     imported: BTreeSet<ContentHash>,
 }
@@ -185,6 +198,17 @@ pub(crate) async fn drive(
     resume: Option<TrainingCheckpoint>,
     cancel: &CancellationToken,
 ) -> Result<TrainingCheckpoint, SwarmError> {
+    let base = request.base_weights_hash;
+    // The trainer hashes the weights it loaded. Others than the job names are another model
+    // (`11e`, M-4).
+    let on_base = |checkpoint: TrainingCheckpoint| {
+        if checkpoint.adapter.base_weights_hash == base {
+            Ok(checkpoint)
+        } else {
+            let reason = "the trainer loaded other base weights than the job names".to_owned();
+            Err(SwarmError::from(TrainerError::Checkpoint { reason }))
+        }
+    };
     let mut events = trainer.train(request, resume).await?;
     loop {
         let event = tokio::select! {
@@ -197,6 +221,7 @@ pub(crate) async fn drive(
                 tracing::debug!(step, loss = metrics.loss.map(|l| l.get()), "training");
             }
             Some(Ok(TrainEvent::Checkpoint { checkpoint })) => {
+                let checkpoint = on_base(*checkpoint)?;
                 ledger
                     .runs
                     .put_checkpoint(&ledger.lease, &checkpoint)
@@ -205,7 +230,7 @@ pub(crate) async fn drive(
             Some(Ok(TrainEvent::Throttled { reason })) => {
                 tracing::warn!(reason, "training is throttled");
             }
-            Some(Ok(TrainEvent::Finished { checkpoint })) => return Ok(*checkpoint),
+            Some(Ok(TrainEvent::Finished { checkpoint })) => return on_base(*checkpoint),
             Some(Err(error)) => return Err(error.into()),
             None => {
                 let reason = "the trainer ended without a final checkpoint".to_owned();
@@ -223,7 +248,7 @@ pub(crate) fn summary(scores: &[f64]) -> Option<(f64, f64)> {
 
 impl Online<'_> {
     fn state_file(&self) -> PathBuf {
-        self.run_dir.join("train_state.json")
+        self.run_dir.join(STATE)
     }
 
     async fn load(&self) -> Result<Option<State>, SwarmError> {
@@ -275,6 +300,7 @@ impl Online<'_> {
             stopped: None,
             pending: vec![],
             recent: vec![],
+            audited: 0,
             imported: BTreeSet::new(),
         }
     }
@@ -389,7 +415,8 @@ impl Online<'_> {
     }
 
     /// Trains until the last step, a stop rule, or cancellation. Continues where an earlier
-    /// process ended.
+    /// process ended. Every way out with a result ends in [`Self::close`], so no policy is offered
+    /// for promotion before the rewards it learned from were audited (`11e`, P2-M8).
     pub async fn run(&self) -> Result<State, SwarmError> {
         let mut state = match self.load().await? {
             Some(state) => state,
@@ -443,9 +470,27 @@ impl Online<'_> {
             } else {
                 self.step(&mut state, role, rollouts, &versions).await?;
             }
+            if state.stopped == Some(StopRule::HoldoutsExhausted) {
+                // No step was trained, so there is nothing new to validate.
+                self.settle(&mut state).await?;
+                break;
+            }
             self.after(&mut state, role, &mut versions).await?;
         }
+        self.close(&mut state).await?;
         Ok(state)
+    }
+
+    /// Audits what no audit has seen yet: the steps and claims of a run that stopped between two
+    /// audits, also when its process ended before this was done.
+    async fn close(&self, state: &mut State) -> Result<(), SwarmError> {
+        if state.step == state.audited && state.recent.is_empty() {
+            return Ok(());
+        }
+        audit(state);
+        tracing::info!(stopped = ?state.stopped, step = state.step, "last reward audit");
+        self.save(state).await?;
+        self.clean(state).await
     }
 
     fn role(&self, step: u64) -> Role {
@@ -478,6 +523,7 @@ impl Online<'_> {
             batches,
             invalid_action_rate,
             abstention_rate,
+            exhausted,
         } = rollouts;
         for s in &sampled {
             if let Some((q, truth)) = s.claim {
@@ -498,6 +544,16 @@ impl Online<'_> {
             .filter(|s| s.row.tokens.model_tokens() > 0)
             .collect();
         if kept.is_empty() {
+            if exhausted {
+                // P2-M11: an ordinary end. The loop stops and the best checkpoint is judged.
+                tracing::info!(
+                    step,
+                    "every inner holdout has given its claims; training ends"
+                );
+                state.stopped = Some(StopRule::HoldoutsExhausted);
+                state.pending = batches;
+                return self.save(state).await;
+            }
             return Err(config("no rollout of this step can be trained on"));
         }
         let rewards: Vec<f64> = kept.iter().map(|s| s.reward).collect();
@@ -622,22 +678,9 @@ impl Online<'_> {
                 state.stopped = state.stopped.or(Some(StopRule::SkepticCollapse));
             }
         }
-        if step.is_multiple_of(AUDIT_EVERY) || step == self.request.hyper.max_steps {
-            state.recent.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let top: Vec<_> = state
-                .recent
-                .iter()
-                .take(AUDIT_TOP)
-                .map(|r| (r.1, r.2))
-                .collect();
-            if let Some(rule) = reward_audit(&top) {
-                // Whatever was learned from a broken reward is worthless.
-                state.stopped = Some(rule);
-                for learner in state.learners.values_mut() {
-                    learner.best = None;
-                }
-            }
-            state.recent.clear();
+        let due = step.is_multiple_of(AUDIT_EVERY) || step == self.request.hyper.max_steps;
+        if due && step > state.audited {
+            audit(state);
         }
         if let Some(rule) = state.stopped {
             tracing::warn!(
@@ -683,8 +726,14 @@ impl Online<'_> {
     async fn clean(&self, state: &mut State) -> Result<(), SwarmError> {
         let mut keep: BTreeSet<ContentHash> = BTreeSet::new();
         for learner in state.learners.values() {
-            let best = learner.best.as_ref().and_then(|b| b.adapter.as_ref());
-            let named = [learner.parent.as_ref(), learner.current.as_ref(), best];
+            let adapter = |b: &'_ Option<Best>| b.as_ref().and_then(|b| b.adapter.clone());
+            let (best, audited) = (adapter(&learner.best), adapter(&learner.audited));
+            let named = [
+                learner.parent.as_ref(),
+                learner.current.as_ref(),
+                best.as_ref(),
+                audited.as_ref(),
+            ];
             keep.extend(named.into_iter().flatten().map(|a| a.adapter_hash));
             keep.extend(learner.snapshots.all().map(|a| a.adapter_hash));
         }
@@ -695,8 +744,70 @@ impl Online<'_> {
     }
 }
 
+/// RW-09 on the claims since the last audit. A broken reward makes everything learned from it
+/// worthless. Too few claims to check say nothing about earlier steps, so then only what was
+/// learned since the last passed audit is given up, and nothing if no step was trained since.
+fn audit(state: &mut State) {
+    let trained = state.step > state.audited;
+    let verdict = reward_audit(&audited(&state.recent))
+        .filter(|rule| trained || *rule != StopRule::AuditUnchecked);
+    for learner in state.learners.values_mut() {
+        match verdict {
+            None => learner.audited = learner.best.clone(),
+            Some(StopRule::AuditUnchecked) => learner.best = learner.audited.clone(),
+            Some(_) => (learner.best, learner.audited) = (None, None),
+        }
+    }
+    state.stopped = verdict.or(state.stopped);
+    state.audited = state.step;
+    state.recent.clear();
+}
+
+/// The claims a reward audit checks: those with planted truth, highest reward first, at most
+/// [`AUDIT_TOP`] (`11b`, P2-M8). Claims on real databases have no truth to check, so they are left
+/// out before the top is taken, not after.
+pub(crate) fn audited(recent: &[(f64, f64, Option<bool>)]) -> Vec<(f64, Option<bool>)> {
+    let mut checked: Vec<&(f64, f64, Option<bool>)> =
+        recent.iter().filter(|r| r.2.is_some()).collect();
+    checked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    checked
+        .into_iter()
+        .take(AUDIT_TOP)
+        .map(|r| (r.1, r.2))
+        .collect()
+}
+
 /// `None` when there is nothing to take a share of.
 #[must_use]
 pub(crate) fn rate(part: usize, whole: usize) -> Option<f64> {
     (whole > 0).then(|| part as f64 / whole as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grpo::{AUDIT_MIN_CHECKED, StopRule, reward_audit};
+
+    /// `11b`, P2-M8: real-database claims with the highest rewards no longer push the checked
+    /// ones out of the top 20.
+    #[test]
+    fn p2_m8_the_audit_keeps_claims_with_truth_before_it_takes_the_top() {
+        let mut recent: Vec<(f64, f64, Option<bool>)> = vec![(0.99, 0.9, None); 30];
+        assert!(audited(&recent).is_empty());
+        assert_eq!(
+            reward_audit(&audited(&recent)),
+            Some(StopRule::AuditUnchecked)
+        );
+        recent.extend((0..AUDIT_MIN_CHECKED).map(|i| (0.5 + i as f64 / 100.0, 0.7, Some(true))));
+        recent.push((0.1, 0.6, Some(false)));
+        let top = audited(&recent);
+        assert_eq!(top.len(), AUDIT_MIN_CHECKED + 1);
+        assert!(top.iter().all(|(_, truth)| truth.is_some()));
+        assert_eq!(reward_audit(&top), Some(StopRule::RewardHacking));
+        // Highest reward first, and at most twenty.
+        let many: Vec<_> = (0..40).map(|i| (f64::from(i), 0.5, Some(true))).collect();
+        let top = audited(&many);
+        assert_eq!(top.len(), AUDIT_TOP);
+        assert_eq!(reward_audit(&top), None);
+    }
 }

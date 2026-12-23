@@ -458,3 +458,20 @@ fn opt_replays() {
     let made = knapsacks(3).remove(2).problem();
     assert_eq!(solve(&made).unwrap(), solve(&made).unwrap());
 }
+
+/// P2-L7: the extreme edge of `i128` refuses instead of overflowing.
+#[test]
+fn extreme_bounds_do_not_overflow() {
+    assert_eq!(ceil(whole(i128::MIN)), None);
+    assert_eq!(ceil(whole(i128::MIN + 1)), Some(i128::MIN + 1));
+    assert_eq!(ceil(decimal("-2.5")), Some(-2));
+    assert_eq!(floor(decimal("-2.5")), Some(-3));
+    let wide = MilpColumn {
+        lower: whole(i128::MIN + 1),
+        upper: Some(whole(i128::MAX)),
+        ..column("1", "-1", None, true)
+    };
+    let problem = problem(Sense::Minimize, vec![wide], Vec::new());
+    // A range wider than `i128` is not split into bits; the solve may refuse, but never panics.
+    let _ = solve(&problem);
+}

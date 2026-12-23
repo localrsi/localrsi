@@ -31,7 +31,7 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
         return Ok(Finding::unresolved("The exposure has too many levels."));
     }
     let rows = cells(&frame)?;
-    let (entities, top) = (frame.numbers("entities")?, frame.numbers("is_top")?);
+    let (entities, top) = (frame.sums("entities")?, frame.numbers("is_top")?);
     let Some((exposure, full)) = Exposure::strongest(&by_level(rows.iter().cloned())) else {
         return Ok(Finding::unresolved(
             "The exposure has fewer than two levels with data.",

@@ -1,8 +1,9 @@
 # CI for the checks that the specifications name (`docs/sdlc/11b-V01-AUDIT-PART2.md`, P2-M18):
 #   fmt, clippy             CLAUDE.md, "Authoritative Commands"
 #   invariants              ARC-04 crate graph and ARC-03 forbidden paths, ST-22 `statrs::stats_tests`
-#                           ban, TR-32 banned trainer (`scripts/check_workspace_invariants.py`), and
-#                           the template registry (`templates/validate.py`, `09` section A.6)
+#                           ban, TR-32 banned trainer (`scripts/check_workspace_invariants.py`), the
+#                           template registry (`templates/validate.py`, `09` section A.6), and the
+#                           release path remapping of `scripts/rustc-wrapper.sh --self-test`
 #   rust-tests              NFR-031: `cargo test --workspace`, no downloads while testing
 #   postgres-integration    `04` sections 3.6, 3.10 and 4.5 against PostgreSQL 16
 #   python-workers          ruff and pytest for every sidecar in `workers/`
@@ -98,6 +99,13 @@ jobs:
         run: python3 scripts/check_workspace_invariants.py
       - name: Research template registry (09, A.6)
         run: python3 templates/validate.py
+      # ARC-27 and 11d: remaps only for a `release` out-dir, every configured root, most specific
+      # last, and sccache only with LOCALRSI_SCCACHE=1. `sh` is dash here, so this also proves the
+      # script is POSIX.
+      - name: Release path remapping wrapper (ARC-27)
+        run: |
+          sh -n scripts/rustc-wrapper.sh
+          sh scripts/rustc-wrapper.sh --self-test
 
   rust-tests:
     name: tests (${{ matrix.os }})
@@ -296,16 +304,57 @@ jobs:
             echo "::warning::localrsi has $bytes bytes, above the 35 MB target (limit 40 MB)"
           fi
           echo "localrsi on ${{ matrix.os }}: $bytes bytes" >> "$GITHUB_STEP_SUMMARY"
+      # Python reads the bytes itself: `strings | grep || true` also passed when `strings` failed
+      # and nothing was scanned (11d). Exit 1 on a build path, 2 when the file is missing,
+      # unreadable or empty. The scanner first proves all three on files it writes.
       - name: No path of the build machine in the binary
         run: |
-          leaks=$(strings -a target/release/localrsi \
-            | grep -F -e "$HOME" -e "$GITHUB_WORKSPACE" -e "/home/runner" -e "/Users/" || true)
-          if [ -n "$leaks" ]; then
-            count=$(printf '%s\n' "$leaks" | wc -l | tr -d ' ')
-            echo "::error::the release binary contains $count strings with a build path"
-            printf '%s\n' "$leaks" | cut -c1-160 | sort -u | head -n 40
-            exit 1
-          fi
+          scan="$RUNNER_TEMP/scan_build_paths.py"
+          cat > "$scan" <<'PY'
+          import os
+          import sys
+
+          path = sys.argv[1]
+          needles = [os.environ.get("HOME"), os.environ.get("GITHUB_WORKSPACE"), "/home/runner", "/Users/"]
+          needles = sorted({os.fsencode(n) for n in needles if n})
+          try:
+              with open(path, "rb") as handle:
+                  data = handle.read()
+          except OSError as error:
+              print(f"::error::cannot read {path}: {error.strerror or error}")
+              sys.exit(2)
+          if not data:
+              print(f"::error::{path} is empty, nothing was scanned")
+              sys.exit(2)
+          hits = {}
+          for needle in needles:
+              at = data.find(needle)
+              while at >= 0:
+                  # The C string around the hit: back to a NUL (at most 40 bytes), then 160 bytes.
+                  start = max(data.rfind(b"\0", max(0, at - 40), at) + 1, at - 40, 0)
+                  end = data.find(b"\0", at, start + 160)
+                  text = data[start : end if end >= 0 else start + 160].decode("utf-8", errors="replace")
+                  hits[at] = "".join(c if c.isprintable() else "?" for c in text)[:160]
+                  at = data.find(needle, at + 1)
+          if hits:
+              print(f"::error::{path} contains {len(hits)} strings with a build path")
+              for snippet in sorted(set(hits.values()))[:40]:
+                  print(f"  {snippet}")
+              sys.exit(1)
+          print(f"{path}: {len(data)} bytes, no build path")
+          PY
+          printf 'abc\0panicked at /home/runner/.cargo/registry/src/x.rs\0' > "$RUNNER_TEMP/leak.bin"
+          printf 'abc\0panicked at /cargo/registry/src/x.rs\0' > "$RUNNER_TEMP/clean.bin"
+          : > "$RUNNER_TEMP/empty.bin"
+          status=0; python3 "$scan" "$RUNNER_TEMP/leak.bin" > /dev/null || status=$?
+          [ "$status" -eq 1 ] || { echo "::error::the scanner missed a build path ($status)"; exit 1; }
+          python3 "$scan" "$RUNNER_TEMP/clean.bin" > /dev/null \
+            || { echo "::error::the scanner failed a clean file"; exit 1; }
+          for unreadable in "$RUNNER_TEMP/missing.bin" "$RUNNER_TEMP/empty.bin"; do
+            status=0; python3 "$scan" "$unreadable" > /dev/null || status=$?
+            [ "$status" -eq 2 ] || { echo "::error::the scanner passed $unreadable ($status)"; exit 1; }
+          done
+          python3 "$scan" target/release/localrsi
 
   nightly-soak:
     name: nightly bench systems (${{ matrix.os }})

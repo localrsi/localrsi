@@ -19,6 +19,7 @@ mod serve;
 mod specialize;
 mod template;
 mod train;
+mod weights;
 
 use std::{io, process::ExitCode};
 

@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicU64},
 };
@@ -134,12 +135,12 @@ fn expand(inputs: &[PathBuf]) -> Result<Vec<(PathBuf, Format)>, DataError> {
     Ok(found.into_iter().collect())
 }
 
-/// A table as Parquet, in place or staged.
+/// A table as Parquet, in the staging directory.
 pub(crate) struct Prepared {
     pub(crate) table: TableRef,
     pub(crate) file: PathBuf,
     malformed: u64,
-    /// `blake3` of the file that the operator supplied.
+    /// `blake3` of the staged copy of the file that the operator supplied.
     content: ContentHash,
 }
 
@@ -149,15 +150,48 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<ContentHash> {
     Ok(ContentHash(*hasher.finalize().as_bytes()))
 }
 
+/// Copies an input into the staging directory, takes away its write permission and hashes the
+/// copy (`11e`, C-1). Everything that follows reads the copy, so the recorded fingerprint always
+/// describes the bytes that were scanned, split and sealed, whatever happens to the original.
+/// The copy is a clone where the file system can share blocks; elsewhere it takes as much disk
+/// as the input, until the source is sealed.
+fn stage(path: &Path, copy: &Path) -> Result<ContentHash, DataError> {
+    fs::copy(path, copy).map_err(|error| file_error("copy", path, &error))?;
+    fs::set_permissions(copy, fs::Permissions::from_mode(0o400))
+        .and_then(|()| hash_file(copy))
+        .map_err(|error| file_error("read", path, &error))
+}
+
+/// [`stage`] of a database and of the log that `duckdb` replays when it opens it.
+fn stage_database(path: &Path, copy: &Path) -> Result<ContentHash, DataError> {
+    let content = stage(path, copy)?;
+    let beside = |file: &Path| {
+        let mut name = file.as_os_str().to_owned();
+        name.push(".wal");
+        PathBuf::from(name)
+    };
+    let log = beside(path);
+    if !log.is_file() {
+        return Ok(content);
+    }
+    let log = stage(&log, &beside(copy))?;
+    Ok(ContentHash::of_parts(
+        "localrsi.duckdb_input.v1",
+        &[&content.0, &log.0],
+    ))
+}
+
+/// Reads the staged `copy` of a text file. `path` is the original, for messages only.
 fn prepare(
     path: &Path,
+    copy: &Path,
+    content: ContentHash,
     format: TextFormat,
     table: TableRef,
     target: PathBuf,
 ) -> Result<Prepared, DataError> {
     let unreadable = |error: io::Error| file_error("read", path, &error);
-    let content = hash_file(path).map_err(unreadable)?;
-    let scanned = TextTable::scan(path, format).map_err(unreadable)?;
+    let scanned = TextTable::scan(copy, format).map_err(unreadable)?;
     if scanned.malformed > 0 {
         tracing::warn!(
             table = %table,
@@ -169,11 +203,13 @@ fn prepare(
     let output = create_file(&target).map_err(|error| file_error("create", &target, &error))?;
     let mut writer = crate::partition::parquet_writer(output, Arc::clone(&scanned.schema))?;
     scanned
-        .convert(path, |batch| writer.write(&batch).map_err(io::Error::other))
+        .convert(copy, |batch| writer.write(&batch).map_err(io::Error::other))
         .map_err(unreadable)?;
     writer
         .close()
         .map_err(|_| connect("cannot finish a staged file"))?;
+    // Its content is in the Parquet file now.
+    fs::remove_file(copy).map_err(|error| file_error("remove the copy of", path, &error))?;
     Ok(Prepared {
         table,
         file: target,
@@ -189,7 +225,7 @@ pub(crate) struct RawFiles {
     pub(crate) intake: Vec<TableIntake>,
     /// One per input file, in order.
     pub(crate) contents: Vec<ContentHash>,
-    /// Converted copies. They hold vault rows, so they go away with this value.
+    /// Copies of the inputs. They hold vault rows, so they go away with this value.
     pub(crate) staging: PrivateDir,
 }
 
@@ -213,15 +249,17 @@ impl RawFiles {
                     .to_string_lossy()
                     .into_owned(),
             };
+            let copy = |extension: &str| {
+                let name = format!("i{number:05}.{extension}");
+                staging.path().join(name)
+            };
             match format {
                 Format::Parquet => {
-                    let file = std::path::absolute(&path)
-                        .map_err(|error| file_error("find", &path, &error))?;
-                    let hashed = file.clone();
-                    let content = tokio::task::spawn_blocking(move || hash_file(&hashed))
+                    let file = copy("parquet");
+                    let staged = file.clone();
+                    let content = tokio::task::spawn_blocking(move || stage(&path, &staged))
                         .await
-                        .map_err(lost_task)?
-                        .map_err(|error| file_error("read", &path, &error))?;
+                        .map_err(lost_task)??;
                     prepared.push(Prepared {
                         table,
                         file,
@@ -230,21 +268,28 @@ impl RawFiles {
                     });
                 }
                 Format::Text(format) => {
-                    let target = staging.path().join(format!("t{number:05}.parquet"));
+                    let (copy, target) = (
+                        copy("text"),
+                        staging.path().join(format!("t{number:05}.parquet")),
+                    );
                     texts.push(async move {
-                        tokio::task::spawn_blocking(move || prepare(&path, format, table, target))
-                            .await
-                            .map_err(lost_task)?
+                        tokio::task::spawn_blocking(move || {
+                            let content = stage(&path, &copy)?;
+                            prepare(&path, &copy, content, format, table, target)
+                        })
+                        .await
+                        .map_err(lost_task)?
                     });
                 }
                 Format::DuckDb => {
-                    let hashed = path.clone();
-                    let content = tokio::task::spawn_blocking(move || hash_file(&hashed))
-                        .await
-                        .map_err(lost_task)?
-                        .map_err(|error| file_error("read", &path, &error))?;
+                    let file = copy("duckdb");
+                    let staged = file.clone();
+                    let content =
+                        tokio::task::spawn_blocking(move || stage_database(&path, &staged))
+                            .await
+                            .map_err(lost_task)??;
                     let target = staging.path().join(format!("d{number:05}"));
-                    let exported = duckdb.export(&path, &target).await?;
+                    let exported = duckdb.export(&file, &target).await?;
                     prepared.extend(exported.into_iter().map(|(table, file)| Prepared {
                         table,
                         file,

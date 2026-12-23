@@ -17,9 +17,8 @@ use datafusion::parquet::{
     file::properties::{EnabledStatistics, WriterProperties},
 };
 use futures_util::{StreamExt, TryStreamExt};
-use localrsi_sql_vault::SealPolicy;
 use localrsi_types::{
-    data::{InnerSplit, Partition, SchemaCatalog, TableRef, VaultSplitSpec},
+    data::{InnerSplit, Partition, SchemaCatalog, TableRef, TableSplit, VaultSplitSpec},
     error::DataError,
     id::ContentHash,
 };
@@ -29,6 +28,7 @@ use crate::{
     backend::Backend,
     engine::{Engine, Statistics},
     files::hash_file,
+    isolate::{Isolation, Sides},
     private::{clear_dir, create_dir, create_file, replace_file},
     reason::{connect, file as file_error, lost_task},
 };
@@ -86,6 +86,9 @@ pub(crate) struct Manifest {
     split_hash: ContentHash,
     split: VaultSplitSpec,
     pub(crate) inner: Option<InnerSplit>,
+    /// The entity rule beside a temporal split (`11e`, P2-H1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    isolation: Option<Isolation>,
     pub(crate) catalog: SchemaCatalog,
     sides: Vec<Side>,
     pub(crate) quarantined_rows: u64,
@@ -95,14 +98,25 @@ pub(crate) struct Manifest {
 #[derive(Clone, Copy)]
 pub(crate) struct Job<'a> {
     pub(crate) source: &'a Backend,
-    pub(crate) policy: &'a SealPolicy,
+    pub(crate) reads: &'a Sides<'a>,
     /// Describes the files. Its dialect can differ from that of `source`.
     pub(crate) catalog: &'a SchemaCatalog,
     pub(crate) split: &'a VaultSplitSpec,
     pub(crate) inner: Option<&'a InnerSplit>,
+    pub(crate) isolation: Option<&'a Isolation>,
     pub(crate) sides: &'a [Partition],
     /// Rows of the tables that the split divides.
     pub(crate) divided_rows: u64,
+}
+
+/// What the partition files of a run have to be made from, to be used again.
+#[derive(Debug, Clone)]
+pub(crate) struct Expected {
+    pub(crate) split: VaultSplitSpec,
+    pub(crate) isolation: Option<Isolation>,
+    /// Fingerprint of the catalog of the source that is open now.
+    pub(crate) dataset: ContentHash,
+    pub(crate) folds: bool,
 }
 
 /// The partition files of one run.
@@ -131,11 +145,15 @@ pub(crate) fn root_of(run_dir: &Path) -> Result<PathBuf, DataError> {
 impl Partitions {
     /// Finds what an earlier process wrote for the same split. Every file is checked against
     /// its hash. A directory for another split is not used.
+    ///
+    /// The files must come from the data that is open now: the same split and table names can
+    /// belong to another dataset, whose rows would then pass for this one's. The fingerprint of
+    /// the stored catalog decides, and a mismatch is refused (`11e`, C-1).
     pub(crate) async fn resume(
         root: PathBuf,
-        split_hash: ContentHash,
-        folds: bool,
+        expected: Expected,
     ) -> Result<Option<Self>, DataError> {
+        let split_hash = crate::plan::split_hash(&expected.split)?;
         let load = move || {
             let path = root.join(MANIFEST);
             let text = match fs::read(&path) {
@@ -149,9 +167,17 @@ impl Partitions {
             let has_folds = manifest.inner.is_some();
             if manifest.schema_version != MANIFEST_VERSION
                 || manifest.split_hash != split_hash
-                || (folds && !has_folds)
+                || manifest.split != expected.split
+                || manifest.isolation != expected.isolation
+                || (expected.folds && !has_folds)
             {
                 return Ok(None);
+            }
+            if manifest.catalog.dataset_fingerprint != expected.dataset {
+                return Err(connect(
+                    "the partition files of this run were made from another dataset than the \
+                     source holds now; they are neither used nor overwritten",
+                ));
             }
             for side in &manifest.sides {
                 for part in &side.parts {
@@ -168,9 +194,24 @@ impl Partitions {
         tokio::task::spawn_blocking(load).await.map_err(lost_task)?
     }
 
-    /// Writes one side after the other. `policy` seals every read, so the predicate that fills a
-    /// file is the predicate that guards queries.
+    /// Writes one side after the other. The policy seals every read, so the predicate that fills a
+    /// file is the predicate that guards queries. An entity rule can only take rows away.
+    ///
+    /// Refuses when `root` already holds a manifest: those are the sealed files of a run, for
+    /// another split or without the folds asked for, and they are its evidence. They are never
+    /// cleared (`11`, C-1). A directory without a manifest is the remains of a killed process.
     pub(crate) async fn write(root: PathBuf, job: Job<'_>) -> Result<Self, DataError> {
+        let manifest = root.join(MANIFEST);
+        let sealed = tokio::task::spawn_blocking(move || manifest.try_exists())
+            .await
+            .map_err(lost_task)?
+            .map_err(|error| file_error("read", Path::new(MANIFEST), &error))?;
+        if sealed {
+            return Err(connect(
+                "the partition files of this run were sealed with another split or without inner \
+                 folds; they are never overwritten",
+            ));
+        }
         let mut written = Vec::new();
         for partition in job.sides {
             let name = directory(*partition);
@@ -185,7 +226,7 @@ impl Partitions {
             .map_err(|error| file_error("create", &target, &error))?;
             let parts = job.split.tables.iter().enumerate().map(|(number, table)| {
                 let file = format!("t{number:05}.parquet");
-                write_table(job, &table.table, *partition, target.join(&file))
+                write_table(job, table, *partition, target.join(&file))
             });
             let parts = futures_util::stream::iter(parts)
                 .buffered(job.source.parallelism())
@@ -202,6 +243,7 @@ impl Partitions {
             split_hash: crate::plan::split_hash(job.split)?,
             split: job.split.clone(),
             inner: job.inner.cloned(),
+            isolation: job.isolation.cloned(),
             catalog: job.catalog.clone(),
             sides: written,
             quarantined_rows: 0,
@@ -257,11 +299,12 @@ impl Manifest {
 
 async fn write_table(
     job: Job<'_>,
-    table: &TableRef,
+    entry: &TableSplit,
     partition: Partition,
     target: PathBuf,
 ) -> Result<Part, DataError> {
-    let sealed = job.policy.seal_partition(table, partition)?;
+    let table = &entry.table;
+    let statement = job.reads.statement(entry, partition)?;
     // The columns of the statement are visible columns, then withheld keys. Their types are
     // looked up by name.
     let schema = job
@@ -270,7 +313,7 @@ async fn write_table(
         .iter()
         .find(|entry| entry.table == *table);
     let columns = schema.map_or(&[][..], |schema| &schema.columns);
-    let (schema, mut batches) = job.source.stream(sealed.as_sql(), columns).await?;
+    let (schema, mut batches) = job.source.stream(&statement, columns).await?;
 
     let (sender, mut receiver) = tokio::sync::mpsc::channel(QUEUE);
     let file = target.file_name().unwrap_or_default().to_string_lossy();

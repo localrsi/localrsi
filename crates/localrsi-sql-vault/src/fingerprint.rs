@@ -26,6 +26,7 @@ use sqlparser::{
 use crate::{
     policy::{Compiled, Origin},
     reject,
+    roles::RoleFacts,
     scope::relation_id,
 };
 
@@ -42,7 +43,7 @@ pub(crate) enum TokenKind {
 }
 
 /// What one pass learns about a query. Holds hashes and names, never values.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Facts {
     /// Hashes of the AST tokens, in walk order.
     tokens: Vec<u64>,
@@ -58,6 +59,8 @@ pub(crate) struct Facts {
     pub(crate) subqueries: u32,
     /// The author wrote an outermost `LIMIT`.
     pub(crate) has_limit: bool,
+    /// What each base column does (P2-C1).
+    pub(crate) roles: RoleFacts,
 }
 
 /// FNV-1a with a final mix. Stable across platforms and releases; not for untrusted keys.
@@ -73,6 +76,10 @@ fn hash64<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
     hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     hash ^ (hash >> 31)
+}
+
+pub(crate) fn hash_text(parts: &[&str]) -> u64 {
+    hash64(parts.iter().map(|part| part.as_bytes()))
 }
 
 fn hash_all(hashes: &[u64]) -> u64 {
@@ -176,14 +183,37 @@ impl Facts {
         u16::try_from(sum).unwrap_or(u16::MAX)
     }
 
+    /// The table behind a relation alias, if the relation is a guard.
+    pub(crate) fn guarded(&self, alias: &str) -> Option<usize> {
+        let relation = relation_id(alias)?;
+        let guards = &self.guards;
+        let at = guards.binary_search_by_key(&relation, |(relation, _)| *relation);
+        at.ok().map(|at| guards[at].1)
+    }
+
+    /// The text of an expression, with each column as `meaning` defines it and relations numbered
+    /// by appearance. Equal texts compute the same value from the same base columns.
+    pub(crate) fn definition(
+        &self,
+        policy: &Compiled,
+        expr: &Expr,
+        meaning: &Meaning<'_>,
+    ) -> String {
+        let mut printer = Printer::new(policy, self, Vec::new());
+        printer.meaning = Some(meaning);
+        printer.expr(expr);
+        printer.out
+    }
+
     pub(crate) fn fingerprint(
-        self,
+        &self,
         policy: &Compiled,
         sealed: &Query,
         sealed_hash: ContentHash,
         memo_key: ContentHash,
     ) -> Result<QueryFingerprint, SqlGuardError> {
-        let canonical = canonical_sql(policy, &self, sealed)?;
+        let canonical = canonical_sql(policy, self, sealed)?;
+        let roles = self.roles.roles(policy);
         Ok(QueryFingerprint {
             schema_version: schema::QUERY_FINGERPRINT,
             sealed_hash,
@@ -192,8 +222,10 @@ impl Facts {
             canonical_sql: Redacted::text(&AlreadyRedacted, &canonical),
             sketch: self.sketch(),
             complexity: self.complexity(),
-            predicate_shape: hash_sorted(self.atoms),
-            grouping: hash_sorted(self.grouping),
+            predicate_shape: hash_sorted(self.atoms.clone()),
+            grouping: hash_sorted(self.grouping.clone()),
+            roles,
+            parts: None,
         })
     }
 }
@@ -280,13 +312,7 @@ fn canonical_sql(
             }
         })
         .collect();
-    let mut printer = Printer {
-        policy,
-        facts,
-        names,
-        out: String::with_capacity(256),
-        complete: true,
-    };
+    let mut printer = Printer::new(policy, facts, names);
     printer.query(sealed, facts.has_limit);
     if printer.complete {
         Ok(printer.out)
@@ -295,16 +321,72 @@ fn canonical_sql(
     }
 }
 
+/// [`canonical_sql`] that keeps the names of columns and calls each base table `b<i>`, its
+/// position in [`Facts::table_refs`]. `None` for a node that the sealer never lets through.
+pub(crate) fn print(policy: &Compiled, facts: &Facts, sealed: &Query) -> Option<Redacted<String>> {
+    let mut printer = Printer::new(policy, facts, Vec::new());
+    printer.bases = Some(facts.table_refs(policy));
+    printer.query(sealed, facts.has_limit);
+    printer
+        .complete
+        .then(|| Redacted::text(&AlreadyRedacted, &printer.out))
+}
+
+/// Definition of the column that `(relation, column)` names, if it is known outside the text.
+pub(crate) type Meaning<'a> = dyn Fn(Option<&str>, &str) -> Option<u64> + 'a;
+
 struct Printer<'a> {
     policy: &'a Compiled,
     facts: &'a Facts,
     names: Vec<(&'a str, String)>,
+    /// Print each base table as `b<i>`, its position here.
+    bases: Option<Vec<TableRef>>,
+    /// Print each column as its definition.
+    meaning: Option<&'a Meaning<'a>>,
+    /// Relations that `meaning` does not know, by appearance.
+    local: Vec<String>,
     out: String,
     /// Cleared when a node appears that the sealer never lets through.
     complete: bool,
 }
 
-impl Printer<'_> {
+impl<'a> Printer<'a> {
+    fn new(policy: &'a Compiled, facts: &'a Facts, names: Vec<(&'a str, String)>) -> Self {
+        Self {
+            policy,
+            facts,
+            names,
+            bases: None,
+            meaning: None,
+            local: Vec::new(),
+            out: String::with_capacity(256),
+            complete: true,
+        }
+    }
+
+    /// Alias of a relation. It holds a counter of the whole statement, which a definition may not
+    /// depend on.
+    fn relation(&mut self, name: &str) {
+        if self.meaning.is_none() {
+            return self.name(name);
+        }
+        let at = self.local.iter().position(|known| known == name);
+        let at = at.unwrap_or_else(|| {
+            self.local.push(name.to_owned());
+            self.local.len() - 1
+        });
+        self.show(&format_args!("r{at}"));
+    }
+
+    /// Whether `meaning` defined the column, and it is printed.
+    fn defined(&mut self, relation: Option<&str>, column: &str) -> bool {
+        let known = self.meaning.and_then(|meaning| meaning(relation, column));
+        if let Some(definition) = known {
+            self.show(&format_args!("#{definition:x}"));
+        }
+        known.is_some()
+    }
+
     fn text(&mut self, text: &str) {
         self.out.push_str(text);
     }
@@ -489,7 +571,7 @@ impl Printer<'_> {
     }
 
     fn alias(&mut self, alias: &TableAlias) {
-        self.name(&alias.name.value);
+        self.relation(&alias.name.value);
         if !alias.columns.is_empty() {
             self.text("(");
             self.list(&alias.columns, |this, column| {
@@ -528,14 +610,6 @@ impl Printer<'_> {
         }
     }
 
-    /// The table behind a relation, if the relation is a guard.
-    fn guarded(&self, alias: &str) -> Option<usize> {
-        let relation = relation_id(alias)?;
-        let guards = &self.facts.guards;
-        let at = guards.binary_search_by_key(&relation, |(relation, _)| *relation);
-        at.ok().map(|at| guards[at].1)
-    }
-
     fn table_factor(&mut self, factor: &TableFactor) {
         match factor {
             // A CTE. Base tables appear only inside guards.
@@ -553,13 +627,20 @@ impl Printer<'_> {
                 alias: Some(alias),
                 ..
             } => {
-                if let Some(table) = self.guarded(&alias.name.value) {
+                if let Some(table) = self.facts.guarded(&alias.name.value) {
                     let table = &self.policy.tables[table];
-                    if let Some(schema) = &table.reference.schema {
-                        self.name(&schema.replace('"', "\"\""));
-                        self.text(".");
+                    if let Some(bases) = &self.bases {
+                        match bases.iter().position(|base| *base == table.reference) {
+                            Some(at) => self.show(&format_args!("b{at}")),
+                            None => self.impossible(),
+                        }
+                    } else {
+                        if let Some(schema) = &table.reference.schema {
+                            self.name(&schema.replace('"', "\"\""));
+                            self.text(".");
+                        }
+                        self.name(&table.name);
                     }
-                    self.name(&table.name);
                 } else {
                     if *lateral {
                         self.text("LATERAL ");
@@ -639,12 +720,18 @@ impl Printer<'_> {
 
     fn expr(&mut self, expr: &Expr) {
         match expr {
-            Expr::Identifier(ident) => self.column_name(ident),
+            Expr::Identifier(ident) => {
+                if !self.defined(None, &ident.value) {
+                    self.column_name(ident);
+                }
+            }
             Expr::CompoundIdentifier(parts) => match parts.as_slice() {
                 [relation, column] => {
-                    self.name(&relation.value);
-                    self.text(".");
-                    self.column_name(column);
+                    if !self.defined(Some(&relation.value), &column.value) {
+                        self.relation(&relation.value);
+                        self.text(".");
+                        self.column_name(column);
+                    }
                 }
                 _ => self.impossible(),
             },

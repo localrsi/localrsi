@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     SpecializeDeps,
     adapter::{AdapterStore, blocking, is_plain, write_atomic},
-    audit::{Audited, run as audit},
+    audit::{Audited, VaultOverlap, add_vault_overlap, describe_vault_overlap, run as audit},
     conformal::{Calibration, Scored, calibrate},
     env::{ChatCodec, default_policy},
     frame::Frame,
@@ -69,11 +69,19 @@ const READ_MS: u64 = 600_000;
 /// Parts of a run that the frozen contracts do not carry (see [`SpecializeDeps::context`]).
 pub struct SpecializeContext {
     pub redactor: Arc<dyn Redactor>,
-    /// Needed for training only. Without one, text tasks stay at prompts.
+    /// The tokenizer of the model server. Needed for training only, which refuses without it.
     pub codec: Option<Arc<dyn ChatCodec>>,
+    /// The hash of the base weights on this machine, from their files, the one that the trainer
+    /// names (`11e`, M-4). Needed for training only. No server or catalog can supply it, and the
+    /// backend must be bound to it (P5-C2a-fix3 #9).
+    pub base_weights: Option<ContentHash>,
     pub hardware: HardwareProfile,
     /// How the data plane sealed the Vault.
     pub split: VaultSplitReport,
+    /// Values of each column that could name an entity with rows in development and in the
+    /// Vault, counted by the data plane where both sides are visible (`11b` and `11e`, P2-H1).
+    /// It refuses any for `--group`; the audit judges the other columns.
+    pub vault_overlap: Vec<VaultOverlap>,
     pub project_dir: PathBuf,
     /// The run's directory inside the project, where workers write.
     pub run_dir: PathBuf,
@@ -213,7 +221,12 @@ async fn stages(
 ) -> Result<RunReceipt, SwarmError> {
     let (table, frame) = read(settings, deps).await?;
     let (copy, vault_rows) = (settings.clone(), deps.context.split.vault_rows);
-    let data = blocking(move || audit(frame, &copy, Scope::Development { vault_rows })).await?;
+    let mut data = blocking(move || audit(frame, &copy, Scope::Development { vault_rows })).await?;
+    add_vault_overlap(
+        &mut data.report,
+        &settings.group,
+        &deps.context.vault_overlap,
+    );
     let split = ContentHash::of_parts(
         "localrsi.specialize_split.v1",
         &[&deps.context.split.split_hash.0, &data.split.hash.0],
@@ -259,6 +272,14 @@ async fn stages(
         tried: vec![],
         data,
     };
+    let split = &pipeline.data.split;
+    if split.straddling + split.purged > 0 {
+        pipeline.notes.push(format!(
+            "The development split in time left out {} rows whose copies lie on both sides of a \
+             boundary and {} rows that end within one step of the next block.",
+            split.straddling, split.purged
+        ));
+    }
     pipeline.scale = pipeline.mase()?;
     pipeline.finish(gate).await
 }
@@ -368,6 +389,25 @@ impl Pipeline<'_> {
                 rows.rows(),
                 &values,
             )?;
+            // A series without history gets the median: above a fifth of Validation, the
+            // comparison would be against a constant, and it is refused (`11b`, P2-M7).
+            let exam = self.examples(self.data.split.validation().rows());
+            let fell = model.fallback_rows(&exam.frame)?;
+            let total = exam.frame.rows.max(1);
+            if fell * 5 > total {
+                return Err(SwarmError::Config {
+                    reason: format!(
+                        "the seasonal baseline has no history for {fell} of {total} Validation \
+                         rows and would answer them with a constant; the comparison is refused \
+                         above 20%. Give every series rows before the Validation period"
+                    ),
+                });
+            }
+            self.notes.push(format!(
+                "The seasonal baseline used its fallback, the median of Fit, on {fell} of {total} \
+                 Validation rows ({:.1}%; refused above 20%).",
+                100.0 * fell as f64 / total as f64
+            ));
             let next = self
                 .contend(
                     "seasonal naive",
@@ -598,12 +638,21 @@ impl Pipeline<'_> {
         parent: Option<LoraAdapterRef>,
     ) -> Result<TrainRequest, SwarmError> {
         let descriptor = backend.descriptor();
+        // P5-C2a-fix3 #9: the base is what the files on this machine hash to, never what a model
+        // server says, and the server is bound to it, so that its adapters are judged on it.
+        let unsupported = |capability: &str| TrainerError::Unsupported {
+            capability: capability.to_owned(),
+        };
         let base_weights_hash =
-            descriptor
-                .weights_hash
-                .ok_or_else(|| TrainerError::Unsupported {
-                    capability: "training a model whose weights are not on this machine".to_owned(),
-                })?;
+            self.deps.context.base_weights.ok_or_else(|| {
+                unsupported("training a model whose weights are not on this machine")
+            })?;
+        if descriptor.weights_hash != Some(base_weights_hash) {
+            return Err(unsupported(
+                "training through a model server that is not bound to the weights on this machine",
+            )
+            .into());
+        }
         let online = matches!(method, TrainMethod::Grpo { .. });
         Ok(TrainRequest {
             schema_version: schema::TRAIN_REQUEST,
@@ -1115,8 +1164,9 @@ impl Pipeline<'_> {
             "# Model card: `{}`\n\n\
              - Ships: **{}**\n- Task: {:?}, metric {:?} (fixed before training)\n\
              - Route: {}\n- Data: `{}`, {} development rows\n\
-             - Split: Fit {}, Calibration {}, Validation {}, Vault {}; {} groups shared; `{}`\n\
-             - Vault isolation: {:?}\n- Seed: {}\n",
+             - Split: Fit {}, Calibration {}, Validation {}, Vault {}; `{}`\n\
+             - Groups shared within development: {}; between development and Vault: {}\n\
+             - Vault isolation: {:?}; quarantined rows: {}\n- Seed: {}\n",
             self.settings.target,
             shipped.name,
             report.task,
@@ -1128,9 +1178,11 @@ impl Pipeline<'_> {
             size.calibration_rows,
             size.validation_rows,
             size.vault_rows,
-            size.groups_shared,
             report.split_hash,
+            size.groups_shared,
+            describe_vault_overlap(&self.settings.group, &self.deps.context.vault_overlap),
             self.deps.context.split.isolation,
+            self.deps.context.split.quarantined_rows,
             self.settings.seed,
         );
         // Writing to a string cannot fail.

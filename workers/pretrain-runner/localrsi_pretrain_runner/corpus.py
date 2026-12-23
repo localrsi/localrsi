@@ -5,10 +5,13 @@ what a model learns: `prose` is template English, `records` is key=value lines w
 Every document has a unique ID and unique content, and every sentence or line carries a random
 number, so no two documents share a span long enough to trip the contamination audit.
 
-`load_directory` is the only code here that touches the file system. It walks the tree through
-directory descriptors with `O_NOFOLLOW`, so a symbolic link (the root or anything below it) is
-refused rather than followed, accepts regular files only, and checks the per-file, total-byte and
-document budgets against `fstat` BEFORE a byte is read into memory.
+`load_directory` is the only code here that touches the file system. It opens the root one path
+component at a time, each relative to the descriptor of the one before and with `O_NOFOLLOW`, then
+walks the tree depth first through directory descriptors, so a symbolic link (the root, any
+component of its path, or anything below it) is refused rather than followed. It accepts regular
+files only, holds at most one descriptor per level of the current path (never one per sibling),
+counts every directory entry against one budget for the whole tree, and checks the per-file,
+total-byte and document budgets against `fstat` BEFORE a byte is read into memory.
 """
 
 from __future__ import annotations
@@ -33,6 +36,9 @@ MAX_FILE_BYTES = 8 * 1024 * 1024 - 4096
 MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 MAX_DOCUMENTS = 200_000
 MAX_DEPTH = 64
+# Directory entries listed over the whole tree, files and directories alike (finding 11d, High:
+# entries were listed and sorted without a bound).
+MAX_DIRECTORY_ENTRIES = 2 * MAX_DOCUMENTS
 MAX_ID_BYTES = 4096
 MAX_DOMAIN_BYTES = 64
 MAX_SYNTHETIC_DOCUMENTS = 100_000
@@ -133,6 +139,49 @@ def _read_file(dir_fd: int, name: str, expected: os.stat_result, budget: int) ->
         os.close(fd)
 
 
+MAX_ROOT_LINKS = 16
+
+
+def _open_root(path: str, expected: os.stat_result) -> int:
+    """The root directory, opened one component at a time from `/`, each relative to the descriptor
+    of its parent and with `O_NOFOLLOW | O_DIRECTORY` (finding 11d, High: root components could
+    traverse links). A link among the components is followed only when the link and the directory
+    holding it both belong to root, which is how a system aliases its own directories (`/var` and
+    `/tmp` on macOS); a link anyone else could plant refuses the corpus. The opened root must be
+    the directory that `lstat` described."""
+    pending = [c for c in os.path.abspath(path).split(os.sep) if c]
+    fd = os.open(os.sep, _O_DIR)
+    links = 0
+    try:
+        while pending:
+            name = pending.pop(0)
+            if name == ".":
+                continue
+            if name == "..":
+                raise CorpusError("corpus_unreadable", "the corpus path is not plain")
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISLNK(st.st_mode):
+                links += 1
+                if not pending or links > MAX_ROOT_LINKS or st.st_uid != 0 or os.fstat(fd).st_uid != 0:
+                    raise CorpusError("corpus_symlink", "the corpus path goes through a symbolic link")
+                target = os.readlink(name, dir_fd=fd)
+                pending = [c for c in target.split(os.sep) if c] + pending
+                if target.startswith(os.sep):
+                    os.close(fd)
+                    fd = os.open(os.sep, _O_DIR)
+                continue
+            child = os.open(name, _O_DIR, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (expected.st_dev, expected.st_ino):
+            raise CorpusError("corpus_changed", "the corpus root changed while it was opened")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def load_directory(
     root: str | pathlib.Path,
     domain_from_parent: bool = True,
@@ -140,12 +189,14 @@ def load_directory(
     max_file_bytes: int = MAX_FILE_BYTES,
     max_total_bytes: int = MAX_TOTAL_BYTES,
     max_documents: int = MAX_DOCUMENTS,
+    max_entries: int = MAX_DIRECTORY_ENTRIES,
 ) -> list[Document]:
     """Every regular file below `root` is one document. Its ID is the relative path; its domain
     is the first directory below `root`, or `default`. Names starting with `.` at the top level
-    are skipped, as the Rust core does. A symbolic link anywhere (the root included), a device,
-    socket or FIFO, a name that is not UTF-8, a tree deeper than `MAX_DEPTH`, and any budget
-    overrun refuse the whole corpus with `CorpusError`."""
+    are skipped, as the Rust core does. A symbolic link anywhere (the root and its path included),
+    a device, socket or FIFO, a name that is not UTF-8, a tree deeper than `MAX_DEPTH`, more than
+    `max_entries` directory entries and any budget overrun refuse the whole corpus with
+    `CorpusError`."""
     path = os.fspath(root)
     try:
         st = os.lstat(path)
@@ -156,58 +207,74 @@ def load_directory(
     if not stat.S_ISDIR(st.st_mode):
         raise CorpusError("corpus_not_directory", "the corpus root is not a directory")
     try:
-        root_fd = os.open(path, _O_DIR)
+        root_fd = _open_root(path, st)
     except OSError:
-        raise CorpusError("corpus_unreadable", "the corpus root cannot be opened") from None
+        raise CorpusError(
+            "corpus_symlink", "the corpus root cannot be opened without following links"
+        ) from None
     docs: list[Document] = []
     total = 0
-    stack: list[tuple[int, tuple[str, ...]]] = [(root_fd, ())]
+    entries_seen = 0
+
+    def listing(dir_fd: int) -> list[tuple[str, os.DirEntry[str]]]:
+        nonlocal entries_seen
+        out = []
+        with os.scandir(dir_fd) as it:
+            for entry in it:
+                entries_seen += 1
+                if entries_seen > max_entries:
+                    raise CorpusError("corpus_too_large", f"the corpus has more than {max_entries} entries")
+                out.append((_name(entry.name), entry))
+        out.sort(key=lambda pair: pair[0])
+        return out
+
+    # Depth first. A frame is one open directory, its relative path and the entries not yet visited;
+    # only the directories of the current path are open, at most `MAX_DEPTH` descriptors.
+    stack: list[tuple[int, tuple[str, ...], list[tuple[str, os.DirEntry[str]]], int]] = []
     try:
+        stack.append((root_fd, (), [], 0))  # owned by the stack from here: `finally` closes it
+        stack[-1] = (root_fd, (), listing(root_fd), 0)
         while stack:
-            dir_fd, prefix = stack.pop()
-            try:
-                with os.scandir(dir_fd) as it:
-                    entries = sorted((_name(e.name), e) for e in it)
-                for name, entry in entries:
-                    if not prefix and name.startswith("."):
-                        continue
-                    est = entry.stat(follow_symlinks=False)
-                    rel = (*prefix, name)
-                    if stat.S_ISLNK(est.st_mode):
-                        raise CorpusError("corpus_symlink", "the corpus contains a symbolic link")
-                    if stat.S_ISDIR(est.st_mode):
-                        if len(rel) >= MAX_DEPTH:
-                            raise CorpusError("corpus_too_deep", f"the corpus is deeper than {MAX_DEPTH}")
-                        child = os.open(name, _O_DIR, dir_fd=dir_fd)
-                        cst = os.fstat(child)
-                        if (cst.st_dev, cst.st_ino) != (est.st_dev, est.st_ino):
-                            os.close(child)
-                            raise CorpusError(
-                                "corpus_changed", "a corpus directory changed while it was read"
-                            )
-                        stack.append((child, rel))
-                        continue
-                    if not stat.S_ISREG(est.st_mode):
-                        raise CorpusError("corpus_special_file", "the corpus contains a non-regular file")
-                    if len(docs) >= max_documents:
-                        raise CorpusError(
-                            "corpus_too_large", f"the corpus has more than {max_documents} files"
-                        )
-                    doc_id = "/".join(rel)
-                    if len(doc_id.encode()) > MAX_ID_BYTES:
-                        raise CorpusError("corpus_name", "a corpus path is too long")
-                    data = _read_file(dir_fd, name, est, min(max_file_bytes, max_total_bytes - total))
-                    total += len(data)
-                    domain = rel[0] if domain_from_parent and len(rel) > 1 else "default"
-                    if len(domain.encode()) > MAX_DOMAIN_BYTES:
-                        raise CorpusError("corpus_name", "a domain directory name is too long")
-                    docs.append(Document(doc_id, data, domain))
-            finally:
+            dir_fd, prefix, entries, index = stack[-1]
+            if index >= len(entries):
+                stack.pop()
                 os.close(dir_fd)
+                continue
+            stack[-1] = (dir_fd, prefix, entries, index + 1)
+            name, entry = entries[index]
+            if not prefix and name.startswith("."):
+                continue
+            est = entry.stat(follow_symlinks=False)
+            rel = (*prefix, name)
+            if stat.S_ISLNK(est.st_mode):
+                raise CorpusError("corpus_symlink", "the corpus contains a symbolic link")
+            if stat.S_ISDIR(est.st_mode):
+                if len(rel) >= MAX_DEPTH:
+                    raise CorpusError("corpus_too_deep", f"the corpus is deeper than {MAX_DEPTH}")
+                child = os.open(name, _O_DIR, dir_fd=dir_fd)
+                stack.append((child, rel, [], 0))
+                cst = os.fstat(child)
+                if (cst.st_dev, cst.st_ino) != (est.st_dev, est.st_ino):
+                    raise CorpusError("corpus_changed", "a corpus directory changed while it was read")
+                stack[-1] = (child, rel, listing(child), 0)
+                continue
+            if not stat.S_ISREG(est.st_mode):
+                raise CorpusError("corpus_special_file", "the corpus contains a non-regular file")
+            if len(docs) >= max_documents:
+                raise CorpusError("corpus_too_large", f"the corpus has more than {max_documents} files")
+            doc_id = "/".join(rel)
+            if len(doc_id.encode()) > MAX_ID_BYTES:
+                raise CorpusError("corpus_name", "a corpus path is too long")
+            data = _read_file(dir_fd, name, est, min(max_file_bytes, max_total_bytes - total))
+            total += len(data)
+            domain = rel[0] if domain_from_parent and len(rel) > 1 else "default"
+            if len(domain.encode()) > MAX_DOMAIN_BYTES:
+                raise CorpusError("corpus_name", "a domain directory name is too long")
+            docs.append(Document(doc_id, data, domain))
     except OSError:
         raise CorpusError("corpus_unreadable", "the corpus tree cannot be read") from None
     finally:
-        for fd, _ in stack:
+        for fd, _, _, _ in stack:
             os.close(fd)
     docs.sort(key=lambda d: d.doc_id)
     return docs

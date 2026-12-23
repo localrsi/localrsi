@@ -6,6 +6,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import os
 import tempfile
 from pathlib import Path
 from unittest import mock
@@ -71,7 +72,9 @@ def request(method: dict, **hyper) -> dict:
         "job_id": "ab" * 16,
         "method": method,
         "base_model": "tiny",
-        "base_weights_hash": "00" * 32,
+        # The core always names the hash it computed (TR-07). The tests change the files, so they
+        # name it only where they test the comparison.
+        "base_weights_hash": None,
         "init_adapter": None,
         "lora": {"rank": 4, "alpha": 4.0, "target_modules": ["q_proj", "v_proj"]},
         "hyper": {
@@ -106,7 +109,8 @@ GRPO = {
 
 
 class TrainingTests:
-    """Mixed into a `unittest.TestCase` that sets `package` and `engine()`."""
+    """Mixed into a `unittest.TestCase` that sets `package`, `engine()`, and `loader`: the name of
+    the function in `engine.py` that reads a base folder."""
 
     def setUp(self):
         self.trainer_module, self.protocol = self.package.trainer, self.package.protocol
@@ -121,9 +125,11 @@ class TrainingTests:
     def fresh(self, pressure=lambda: None):
         """A trainer as in a new process."""
         job = self.protocol.Job(3, 4 << 30, self.run_dir)
-        return self.trainer_module.Trainer(
+        trainer = self.trainer_module.Trainer(
             job, self.engine(), self.package.models.resolve, pressure
         )
+        self.addCleanup(trainer.snapshots.close)
+        return trainer
 
     def rows(self, count: int, seed: int = 0, **fields) -> list:
         random = np.random.default_rng(seed)
@@ -383,6 +389,28 @@ class TrainingTests:
         # P2-L9: the count reaches the core, which writes it into the step's receipt.
         self.assertEqual(checkpoint["metrics"]["off_policy"], 4)
 
+    def test_11d_a_step_whose_rows_are_all_dropped_leaves_adam_alone(self):
+        """`11d`, Medium. After a real step Adam has momentum, which an update with a zero
+        gradient still applies. A step whose rows are all off-policy updates nothing."""
+        self.train(request(GRPO))
+        engine = self.trainer.engine
+        rows = self.on_policy(engine, self.rows(4), lambda i: 1.0 if i % 2 else -1.0)
+        first = self.step(0, rows)
+        before = self.weights(engine)
+        stale = self.on_policy(engine, self.rows(4, 1), lambda i: 1.0)
+        for row in stale:
+            row["logprobs"] = [p - 1.0 if p else 0.0 for p in row["logprobs"]]
+        second = self.step(first["step"], stale)
+        for name, value in self.weights(engine).items():
+            np.testing.assert_array_equal(value, before[name], err_msg=name)
+        self.assertEqual(second["metrics"]["off_policy"], 4)
+        # Moments and Adam's step count are those of the first step, and so is the job's step.
+        self.assertEqual(second["optimizer_hash"], first["optimizer_hash"])
+        self.assertEqual(second["step"], first["step"])
+        # The next step with rows to train on follows from there.
+        rows = self.on_policy(engine, self.rows(4, 2), lambda i: 1.0 if i % 2 else -1.0)
+        self.assertEqual(self.step(second["step"], rows)["step"], first["step"] + 1)
+
     def test_p2_l12_a_huge_ratio_on_a_dropped_row_keeps_the_loss_finite(self):
         """`exp` of a log-ratio above 88.7 is `inf` in float32. That row is dropped before the
         loss, so `inf * 0 = NaN` never stops the step, and the other rows still train."""
@@ -483,7 +511,6 @@ class TrainingTests:
         body = request({"method": "rft"})
         first = self.train(body, self.rows(4))[-1]["checkpoint"]["adapter"]
         self.assertEqual(first["base_weights_hash"], wanted())
-        self.assertNotEqual(first["base_weights_hash"], body["base_weights_hash"])
         (base / "notes.txt").write_text("not read by any engine")
         config = json.loads((base / "config.json").read_text())
         (base / "config.json").write_text(json.dumps(config | {"localrsi_note": 1}))
@@ -491,6 +518,100 @@ class TrainingTests:
         second = self.train(body, self.rows(4), trainer=other)[-1]["checkpoint"]["adapter"]
         self.assertEqual(second["base_weights_hash"], wanted())
         self.assertNotEqual(second["base_weights_hash"], first["base_weights_hash"])
+        # TR-07: a job that names the earlier hash is another model now.
+        with self.assertRaises(self.protocol.WorkerError) as caught:
+            self.train(body | {"base_weights_hash": first["base_weights_hash"]}, self.rows(4))
+        self.assertEqual(caught.exception.code, "trainer.base_weights")
+
+    def test_11d_an_engine_reuses_a_base_only_under_its_digest(self):
+        """`11d`, High: by digest, not by path. A read that fails verification leaves nothing to
+        reuse."""
+        engine = self.engine()
+        base, lora = self.project / "models" / "tiny", request(GRPO)["lora"]
+        reads = []
+
+        def refuse():
+            raise self.protocol.WorkerError("trainer.base_weights", "changed while copied")
+
+        def copy(name: str):
+            def verified() -> Path:
+                reads.append(name)
+                return base
+
+            return verified
+
+        with self.assertRaises(self.protocol.WorkerError):
+            engine.load(lora, 1, "a", refuse)
+        engine.load(lora, 1, "a", copy("a"))
+        engine.load(lora, 1, "a", copy("reused"))
+        engine.load(lora, 1, "b", copy("b"))
+        self.assertEqual(reads, ["a", "b"])
+
+    def test_11e_the_loader_reads_the_private_copy_and_not_the_base_folder(self):
+        """`11e`, High (P5-C2a-fix3 #14). The loader read the base folder, which others can
+        write, and the files were hashed again after the read: swapped for the read and back
+        before the hash, other weights stayed in memory. The loader is now handed a private copy
+        whose bytes were hashed as they were written, and no change to the folder reaches it."""
+        module = self.package.engine
+        real = getattr(module, self.loader)
+        base = self.project / "models" / "tiny"
+        original = {n: (base / n).read_bytes() for n in ("config.json", "model.safetensors")}
+        (self.project / "elsewhere.json").write_bytes(original["config.json"])
+        seen = []
+
+        def load(folder, *rest):
+            folder = Path(folder)
+            seen.append((folder, {p.name: p.read_bytes() for p in folder.iterdir()}))
+            # While the engine reads: other weights, a link in place of a file, a file more.
+            (base / "model.safetensors").write_bytes(bytes(len(original["model.safetensors"])))
+            (base / "config.json").unlink()
+            (base / "config.json").symlink_to(self.project / "elsewhere.json")
+            (base / "added.json").write_text("{}")
+            return real(folder, *rest)
+
+        with mock.patch.object(module, self.loader, load):
+            engine = self.open({"method": "rft"})
+        ((folder, files),) = seen
+        self.assertFalse(folder.is_relative_to(self.project))
+        self.assertEqual(folder.parent, self.trainer.snapshots.root)
+        self.assertEqual(files, original)
+        parts = [part for n, content in original.items() for part in (n.encode(), content)]
+        verified = self.protocol.hash_parts("localrsi.base_weights.v1", parts)
+        self.assertEqual((self.trainer.base_hash, folder.name), (verified, verified))
+        # In memory are the verified weights: the scores of a new engine on the original files.
+        rows = self.parsed(self.rows(2))
+        loaded = engine.score(rows)[0]
+        for name in ("config.json", "added.json"):
+            (base / name).unlink()
+        for name, content in original.items():
+            (base / name).write_bytes(content)
+        other = self.fresh()
+        clean = self.open({"method": "rft"}, trainer=other).score(rows)[0]
+        for a, b in zip(loaded, clean, strict=True):
+            np.testing.assert_allclose(a, b, rtol=0, atol=1e-6)
+
+    def test_11d_a_base_rewritten_with_the_same_size_and_time_is_loaded_again(self):
+        """`11d`, High. Before, the hash was cached by size and change time and the engine kept
+        its weights by path, so both survived this rewrite: the checkpoint named the old hash
+        and the old weights went on training."""
+        from safetensors.numpy import load_file, save_file
+
+        file = self.project / "models" / "tiny" / "model.safetensors"
+        engine = self.open({"method": "rft"})
+        first = self.trainer.base_hash
+        rows = self.parsed(self.rows(2))
+        before = engine.score(rows)[0]
+        old = file.stat()
+        tensors = load_file(file)
+        tensors["model.norm.weight"] = tensors["model.norm.weight"] * 2
+        save_file(tensors, file, {"format": "pt"})
+        os.utime(file, ns=(old.st_atime_ns, old.st_mtime_ns))
+        new = file.stat()
+        self.assertEqual((new.st_size, new.st_mtime_ns), (old.st_size, old.st_mtime_ns))
+        self.assertIs(self.open({"method": "rft"}), engine)
+        self.assertNotEqual(self.trainer.base_hash, first)
+        after = engine.score(rows)[0]
+        self.assertFalse(all(np.allclose(a, b) for a, b in zip(before, after, strict=True)))
 
     def test_a_damaged_checkpoint_is_refused(self):
         body = request({"method": "rft"})

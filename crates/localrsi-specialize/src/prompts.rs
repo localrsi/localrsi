@@ -126,7 +126,8 @@ pub async fn evolve_prompts(
     deps: &TrainDeps,
     cancel: CancellationToken,
 ) -> Result<(ContentHash, PromptFile), SwarmError> {
-    let mut curriculum = Curriculum::new(deps, request.seed, 1)?;
+    let mut curriculum =
+        Curriculum::new(deps, request.seed, 1, 1, &std::collections::BTreeSet::new())?;
     let job = TrainingJobId::derive(&[
         b"tier 0",
         request.base_model.as_bytes(),
@@ -165,7 +166,8 @@ pub async fn evolve_prompts(
         request.seed,
         curriculum,
         default_policy()?,
-    );
+    )
+    .await?;
     let agents = Agents {
         table,
         tasks,

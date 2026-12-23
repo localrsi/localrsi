@@ -1691,6 +1691,10 @@ pub enum VerifyError {
     /// Rows repeat entities; aggregate per entity first (ST-21).
     #[error("rows are not independent: {rows_per_entity:.2} rows per entity")]
     PseudoReplication { rows_per_entity: f64 },
+    /// The claim's declared lineage disagrees with what its SQL measures, or the SQL gives a
+    /// column a role that would make the test circular or adaptive (P2-C1, P2-H2, P2-H5).
+    #[error("the claim does not match its SQL: {reason}")]
+    ClaimRoles { reason: String },
     #[error("evidence `{key}` required by the plan is missing")]
     MissingEvidence { key: String },
     #[error("evidence for {hypothesis} does not match its plan hash")]
@@ -2312,7 +2316,9 @@ pub enum Cardinality {
 pub struct Inference {
     pub confidence: UnitF64,
     pub declared: bool,
-    /// E.g. `["name_match", "containment=0.998"]`. Statistics only, never data values.
+    /// E.g. `["name_match", "containment=0.998"]`. Statistics only, never data values. For a
+    /// relation, `unique_target` says that the target columns were counted in the whole table and
+    /// do not repeat. Without it, or a primary key, no falsifier joins on the relation (P5-A).
     pub evidence: Vec<String>,
 }
 
@@ -2536,6 +2542,158 @@ pub struct QueryFingerprint {
     pub sketch: u64,
     /// `(tables - 1) + predicate atoms + grouping columns + 2 * subqueries`.
     pub complexity: u16,
+    /// What each base column does in the query, read from the sealed AST (`05` section 6,
+    /// P2-C1). Older documents have none.
+    #[serde(default)]
+    pub roles: QueryRoles,
+    /// The query taken apart, for a claim. Only `DataSource::fingerprint` fills it, and `None`
+    /// means that nothing about the measured rows is proven.
+    #[serde(default)]
+    pub parts: Option<QueryParts>,
+}
+
+/// A sealed query in pieces that can be put together again without parsing SQL.
+///
+/// In each text a base table is called `b0`, `b1`, ...: its position in `tables`. The reader
+/// defines those names in a `WITH` clause, over the tables or over repaired copies of them. The
+/// text is author SQL without guards, so it is sealed again before it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryParts {
+    /// Sorted, like `QueryFingerprint::tables`.
+    pub tables: Vec<TableRef>,
+    /// The whole query, with its own output names.
+    pub body: Redacted<String>,
+    /// The rows that the outputs summarize, once for each table whose rows can be followed there.
+    pub measured: Vec<MeasuredRows>,
+}
+
+/// One row for each row that a query measures, after its joins, filters and inner aggregation,
+/// and before the outermost aggregation (`05` section 2.9, P2-H3).
+///
+/// The columns of `sql` are the outputs of the query, each with the argument of its aggregate in
+/// place of the aggregate (`1` for `count(*)`), then `unit_key_<i>` for each of `columns`. If
+/// the measured value is itself a number of rows, these are the rows that were counted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredRows {
+    pub table: TableRef,
+    /// Columns of `table` that still have one value in each measured row. Without those that an
+    /// inner `GROUP BY` lost.
+    pub columns: Vec<String>,
+    pub sql: Redacted<String>,
+}
+
+/// A column of a base table, as the guard resolved it. A name, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BaseColumn {
+    pub table: TableRef,
+    pub column: String,
+}
+
+/// One output column of the outermost query and every base column its value depends on, through
+/// any CTE, derived table or branch of a set operation.
+///
+/// Everything after `reads` is filled together with `QueryFingerprint::parts`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OutputRole {
+    pub name: String,
+    /// Sorted, distinct.
+    pub reads: Vec<BaseColumn>,
+    /// What tells one value of this column from another: `reads`, without the columns that only
+    /// link a row to the key of another table. If the branches of a set operation define the
+    /// column differently, also what their filters read, except filters that all branches share.
+    #[serde(default)]
+    pub contrast: Vec<BaseColumn>,
+    /// Pairs of columns that a condition behind this column compares and that the catalog has not
+    /// as a key, like `touch.order_id = orders.order_id` while order numbers repeat. They link two
+    /// tables if the ontology says so. Otherwise both columns belong to `contrast`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<[BaseColumn; 2]>,
+    #[serde(default)]
+    pub form: OutputForm,
+    /// Identity of the aggregated expression in terms of base columns, or of the column itself if
+    /// it aggregates nothing. Equal numbers mean the same expression.
+    #[serde(default)]
+    pub argument: u64,
+    /// Identity of the rows that were aggregated. Zero if there is no aggregate.
+    #[serde(default)]
+    pub population: u64,
+    /// The value depends on a number of rows, which no column holds.
+    #[serde(default)]
+    pub counts_rows: bool,
+}
+
+/// How an output column is computed, as far as the AST proves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputForm {
+    /// Reads no column and counts no row.
+    Constant,
+    /// An expression over one row.
+    Value,
+    /// `count(*)`.
+    Rows,
+    /// `count(x)`.
+    Count,
+    /// `sum(x)`, or `coalesce(sum(x), 0)`.
+    Sum,
+    /// `avg(x)`.
+    Mean,
+    /// `var_samp(x)`, `variance(x)`, `var_pop(x)`, or the square of a standard deviation.
+    Variance,
+    /// Anything else, such as an expression over aggregates.
+    #[default]
+    Other,
+}
+
+/// A construct that can choose groups or rows from the data it runs on, so that the same text
+/// would pick a different winner on another partition (`05` section 5.2, P2-H2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Selection {
+    /// `LIMIT` or `OFFSET` written by the author, at any depth.
+    Limit,
+    /// `ORDER BY` inside a CTE or subquery, or over anything but output names at the top.
+    OrderBy,
+    /// `row_number`, `rank`, `dense_rank`, `ntile`, `percent_rank` or `cume_dist`.
+    RankingWindow,
+    /// Any function with an `OVER` clause, at any depth. Its value for one row depends on the
+    /// other rows of the partition the query runs on, so it can mark a winner without a rank.
+    Window,
+    /// `SELECT DISTINCT ON`, which keeps one row of each group.
+    DistinctOn,
+    /// A filter on the groups that the query compares, by `HAVING` or around the aggregation.
+    /// Filled together with `QueryFingerprint::parts`.
+    Having,
+}
+
+/// Column roles of one query, collected while the guard seals it. Every list holds base columns,
+/// sorted and distinct, and counts reads at any depth.
+///
+/// A predicate read excludes `IS NOT NULL` on an unchanged base column, which removes rows
+/// without looking at their values. A derived column carries the reads of the expression that
+/// defines it, so a group label built in a CTE still reads what it was built from, and a null
+/// test of it is a predicate like any other.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QueryRoles {
+    /// In output order.
+    pub outputs: Vec<OutputRole>,
+    /// Read inside the arguments of an aggregate function.
+    pub aggregated: Vec<BaseColumn>,
+    /// Read by `GROUP BY`, `DISTINCT`, `DISTINCT ON`, a set operation that drops equal rows, or a
+    /// window's `PARTITION BY`.
+    pub grouping: Vec<BaseColumn>,
+    /// Read by `WHERE`, `HAVING`, `ON`, `USING`, `FILTER`, `EXCEPT` or `INTERSECT`.
+    pub predicates: Vec<BaseColumn>,
+    /// Read by a scalar, `IN`, `EXISTS` or quantified subquery, including whatever decides the
+    /// rows of the relations it reads.
+    pub subqueries: Vec<BaseColumn>,
+    /// Read by `ORDER BY` anywhere, or by a window's `ORDER BY`.
+    pub ordering: Vec<BaseColumn>,
+    pub selection: Vec<Selection>,
+    /// A filter depends on a number of rows, like `HAVING count(*) > 5`. Filled together with
+    /// `QueryFingerprint::parts`.
+    #[serde(default)]
+    pub filters_by_count: bool,
 }
 
 /// Untrusted SQL plus its limits.
@@ -2858,7 +3016,8 @@ pub enum StatTest {
         resamples: u32,
         seed: u64,
     },
-    /// Paired bootstrap of `baseline_loss - model_loss`, for predictive claims (FB-4).
+    /// Paired bootstrap of `baseline_loss - model_loss`, for predictive claims (FB-4). Both
+    /// losses are computed by the verifier: the claim gives outcomes and predictions only.
     PairedSkill {
         resamples: u32,
         seed: u64,
@@ -2881,8 +3040,11 @@ pub enum SampleShape {
     Pairs,
     /// `y DOUBLE, x1 DOUBLE, ..., xk DOUBLE`, `1 <= k <= 32`. OLS slope of `x1`.
     Design,
-    /// `block TEXT, model_loss DOUBLE, baseline_loss DOUBLE`. Paired skill; blocks are
-    /// resampled whole.
+    /// `block TEXT, outcome DOUBLE, prediction DOUBLE`. Paired skill. A block is a period of the
+    /// event time, and its label is the date, timestamp or month of that period, or its number.
+    /// The verifier orders the blocks by what the labels say, checks them against the event time,
+    /// and scores the prediction against the best naive forecast from earlier blocks only
+    /// (`05` section 6.4, P2-H4).
     PairedLosses,
 }
 
@@ -2935,11 +3097,12 @@ pub enum TestSample {
         y: Vec<FiniteF64>,
         regressors: Vec<Vec<FiniteF64>>,
     },
-    /// `block[i]` numbers the resampling unit of row `i`.
+    /// `block[i]` is the label of row `i` as the query returned it. Rows without a label are left
+    /// out. Whoever builds the sample does not order them: the verifier does.
     PairedLosses {
-        block: Vec<u32>,
-        model: Vec<FiniteF64>,
-        baseline: Vec<FiniteF64>,
+        block: Vec<String>,
+        outcome: Vec<FiniteF64>,
+        prediction: Vec<FiniteF64>,
     },
 }
 
@@ -3252,9 +3415,11 @@ pub struct GroundingReport {
 }
 
 impl GroundingReport {
+    /// Every number has a receipt, and there is at least one. A text in which no number was found
+    /// proves nothing (P2-M6).
     #[must_use]
     pub const fn is_fully_grounded(&self) -> bool {
-        self.grounded == self.total
+        self.total > 0 && self.grounded == self.total
     }
 }
 
@@ -3527,6 +3692,36 @@ pub struct CertificationInput<'a> {
 /// Deterministic verification. All methods are CPU-bound: call through `spawn_blocking`.
 /// None of them can reach data, a model or a vault handle.
 pub trait Verifier: Send + Sync {
+    /// Refuses a claim whose lineage disagrees with the roles its sealed SQL gives each column,
+    /// whose key is not one of the ontology, whose sample is not computed the way its shape says,
+    /// or whose SQL is circular or selects on the rows it runs on (P2-C1, P2-H2, P2-H5). `sealed`
+    /// is `DataSource::fingerprint` of the claim's own SQL. Called at registration, before any
+    /// test, by every caller that registers claims.
+    fn check_roles(
+        &self,
+        claim: &Claim,
+        sealed: &QueryFingerprint,
+        schema: &VisibleSchema,
+        ontology: &OntologyGraph,
+    ) -> Result<(), VerifyError>;
+
+    /// ST-21 (`05` section 2.9): the query whose result [`Verifier::check_independence`] reads.
+    /// It counts the rows that the claim's own SQL measures, after its filters, joins and missing
+    /// values, and their distinct entities. `None` when `sealed` does not prove which rows those
+    /// are, which [`Verifier::check_roles`] refuses.
+    fn independence_query(
+        &self,
+        claim: &Claim,
+        sealed: &QueryFingerprint,
+        schema: &VisibleSchema,
+        ontology: &OntologyGraph,
+    ) -> Result<Option<EvidenceQuery>, VerifyError>;
+
+    /// Refuses rows that repeat their entities, an `n` that is larger than the number of measured
+    /// values, and successes that are not 0 or 1. Call it before [`Verifier::test`], on the same
+    /// partition, with the result of [`Verifier::independence_query`].
+    fn check_independence(&self, counts: &QueryResult) -> Result<(), VerifyError>;
+
     /// The only way to obtain a p-value.
     fn test(
         &self,
@@ -3539,6 +3734,7 @@ pub trait Verifier: Send + Sync {
     fn plan_evidence(
         &self,
         claim: &Claim,
+        sealed: &QueryFingerprint,
         schema: &VisibleSchema,
         ontology: &OntologyGraph,
         proposals: &[CheckSpec],
@@ -3551,12 +3747,14 @@ pub trait Verifier: Send + Sync {
         evidence: &EvidenceSet,
     ) -> Result<FalsificationReport, VerifyError>;
 
-    /// `finding` is the section being checked; `None` for run-level text.
+    /// `finding` is the section being checked; `None` for run-level text. `names` are the tables
+    /// and columns of the visible schema: only one of those is exempt in a code span (GR-09).
     fn ground(
         &self,
         text: &str,
         finding: Option<HypothesisId>,
         values: &[GroundedValue],
+        names: &[String],
     ) -> Result<GroundingReport, VerifyError>;
 
     fn reward(
@@ -3566,6 +3764,18 @@ pub trait Verifier: Send + Sync {
     ) -> Result<RewardBreakdown, VerifyError>;
 
     fn skeptic_reward(&self, outcome: &SkepticOutcome) -> Result<SkepticReward, VerifyError>;
+
+    /// The test of each finalist on the Vault, in order (ST-18, P2-M4): the frozen one, with enough
+    /// resamples for the look that was charged, its denominator, the correction and the number of
+    /// tails. `None` if that takes more resamples than the limit: the gate runs nothing for that
+    /// finalist, and [`Verifier::certify`] gives it `p = 1` and keeps it in `M`. The gate calls
+    /// this after the charge and before the Vault opens.
+    fn vault_tests(
+        &self,
+        frozen: &FrozenFinalists,
+        m_prior: u64,
+        uses_prior: u64,
+    ) -> Result<Vec<Option<StatTest>>, VerifyError>;
 
     /// Stage 2 of spec `05` §5, in this order: vault falsifiers, sign and minimum effect (each
     /// failure sets `p = 1`), then the correction with the look's denominator and `alpha_look`.
@@ -5272,6 +5482,10 @@ pub struct TrainMetrics {
     pub abstention_rate: Option<UnitF64>,
     pub tokens_per_second: Option<FiniteF64>,
     pub active_memory_bytes: Option<u64>,
+    /// Rows the worker left out of the loss because their importance ratio was too far from 1
+    /// (TR-41). `None` when the worker did not count them (`11b`, P2-L9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_policy: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6644,10 +6858,13 @@ impl MemoCache {
 pub trait SealedVault: Send + Sync {
     fn report(&self) -> &VaultSplitReport;
 
-    /// Runs each frozen measurement and its vault checks once, in finalist order.
+    /// Runs each frozen measurement and its vault checks once, in finalist order. `tests` is
+    /// `Verifier::vault_tests` for the charge: a finalist without a test gets an entry without a
+    /// sample or checks, and none of its queries runs (P2-M4).
     async fn evaluate(
         self: Box<Self>,
         frozen: &FrozenFinalists,
+        tests: &[Option<StatTest>],
     ) -> Result<Vec<VaultEvidence>, DataError>;
 
     async fn open_comparison(
@@ -6862,6 +7079,13 @@ impl OpenSource {
         preference: SplitPreference,
     ) -> Result<VaultSplitSpec, DataError>;
 
+    /// Values of each key-like column with rows in Discovery and in the Vault (`04`, 3.4).
+    /// Counts only, and for the operator and the audit: they include Vault rows.
+    pub async fn entity_overlap(
+        &self,
+        split: &VaultSplitSpec,
+    ) -> Result<Vec<EntityOverlap>, DataError>;
+
     /// Phase `Seal`. Consumes the unsealed source, so nothing can query it afterwards.
     /// Idempotent: a resumed run finds its partition files by `split_hash`. Statistics and the
     /// ontology are computed here, from Discovery only.
@@ -6872,8 +7096,19 @@ impl OpenSource {
     ) -> Result<SealedSource, DataError>;
 }
 
+pub struct EntityOverlap {
+    /// Every divided table with the column for the `--group` column, else one table.
+    pub tables: Vec<TableRef>,
+    pub column: String,
+    pub rows: u64,
+    pub distinct: u64,
+    pub shared: u64,
+}
+
 pub struct SealedSource {
     pub report: VaultSplitReport,
+    /// Shared values of the `--group` column: `Some(0)`, or `None` without one.
+    pub groups_shared: Option<u64>,
     pub discovery: DiscoveryHandle,
     /// Four entries when `with_inner_folds` was set, else empty.
     pub folds: Vec<FoldSources>,

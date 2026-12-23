@@ -147,7 +147,7 @@ If `x = 0` the lower bound is exactly 0; if `x = n` the upper bound is exactly 1
 
 ### 2.6 Regression and correlation (ST-15 to ST-17)
 
-**OLS.** Center and scale columns, then use Householder QR with column pivoting. The normal equations `XᵀX` square the condition number and are not allowed. Refuse if a pivot falls below `1e-10` of the largest. Standard errors default to HC3: `(XᵀX)⁻¹ Xᵀ diag( eᵢ²/(1 - hᵢ)² ) X (XᵀX)⁻¹`. P-values use `t` with `n - p` degrees of freedom. An observation with leverage above `1 - 1e-10` makes HC3 undefined; fall back to classical errors with a warning.
+**OLS.** Center and scale columns, then use Householder QR with column pivoting. The normal equations `XᵀX` square the condition number and are not allowed. Refuse if a pivot falls below `1e-10` of the largest. Standard errors default to HC3: `(XᵀX)⁻¹ Xᵀ diag( eᵢ²/(1 - hᵢ)² ) X (XᵀX)⁻¹`. P-values use `t` with `n - p` degrees of freedom. An observation with leverage above `1 - 1e-10` makes HC3 undefined; fall back to classical errors with a warning. HC3 is 0 if every row that pulls on the slope lies on the line, however far the others scatter. A robust error that is not finite, or at most 1% of a positive classical one, is `DegenerateVariance` whatever `R²` is, and the claim is unresolved (P2-M5).
 
 Vector (classical errors): `x = 1..10`, `y = {2.1, 3.9, 6.2, 7.8, 10.1, 12.2, 13.8, 16.1, 18.0, 20.2}` gives slope 2.007272727273, standard error 0.018242323568, `r` 0.999669788360, `p` 5.19966623e-14.
 
@@ -157,7 +157,14 @@ Vector (classical errors): `x = 1..10`, `y = {2.1, 3.9, 6.2, 7.8, 10.1, 12.2, 13
 
 ### 2.7 Permutation test (ST-18)
 
-`p = (1 + #{T_b ≥ T_obs}) / (B + 1)` with `B = 9,999` by default. The added one keeps `p` above zero and the test valid. Permute whole entities when rows repeat an entity. The RNG is ChaCha8 seeded from `blake3(run seed, hypothesis id)`. The smallest reachable p is `1/(B + 1)`. If the correction needs a smaller value at rank 1 (`α_k / D_k`, section 5), raise `B` before the Vault is opened, not after.
+`p = (1 + #{T_b ≥ T_obs}) / (B + 1)` with `B = 9,999` by default. The added one keeps `p` above zero and the test valid. Permute whole entities when rows repeat an entity. The RNG is ChaCha8 seeded from `blake3(run seed, hypothesis id)`. The smallest reachable p is `1/(B + 1)`. If the correction needs a smaller value at rank 1, `B` is raised after the charge and before the Vault opens (P2-M4), to the smallest one with
+
+```text
+tails / (B + 1) ≤ α_k / c        tails = 2 for a two-sided test, else 1
+                                c = D_k, and D_k · H_D for Benjamini-Yekutieli
+```
+
+At most 10,000,000. A finalist that needs more is refused: none of its queries runs on the Vault, its `p` is 1, and it stays in `M` and among the finalists.
 
 ### 2.8 Gini coefficient (ST-19)
 
@@ -178,7 +185,14 @@ G = Σᵢ (2i - n - 1) sᵢ / n                      i = 1..n
 
 ### 2.9 Dependent observations (ST-21)
 
-Tests above assume independent rows. If a table has repeated entities, the default is to aggregate to one value per entity before testing. For time series, use a paired block bootstrap with block length `max(season, ⌈n^{1/3}⌉)`. Testing repeated rows as if independent is rejected with `PseudoReplication` when entities average more than 1.2 rows.
+Tests above assume independent rows. If a table has repeated entities, the default is to aggregate to one value per entity before testing. For time series, use the sign-flip test over blocks of section 6.4. Testing repeated rows as if independent is rejected with `PseudoReplication` when entities average more than 1.2 rows.
+
+What is counted are the rows that the claim's own SQL measures: after its filters, joins, inner aggregation and missing values, on the partition the test runs on (P2-H3). A table with 1,000 patients of one visit and 20 patients of 10 passes as a whole, and a claim whose filter keeps only the 20 is refused. The limit holds over all groups and inside each one. The same query refuses
+
+- an `n` that is larger than the number of rows with a label and a value,
+- `successes` that add up anything but 0 and 1.
+
+The entity is the key that the ontology gives the claim's table, never one that the claim names. An ontology that was inferred without help takes the primary key. Repeated patients in a table of visits are then found only if the operator's ontology file names the patient as the entity.
 
 ---
 
@@ -267,7 +281,7 @@ p_disc ≤ min( 0.05, m_max / M_run )
 
 Keep the `m_max` smallest, ties by hypothesis ID. Freeze claims, tests, directions, minimum effects and the screen itself, and hash them. M acts here: the more hypotheses a swarm tries, the stricter the screen. On average at most `m_max` pure-chance hypotheses pass it, whatever M is.
 
-**Stage 2, confirm (MT-07, MT-13, MT-14).** Charge the ledger, open the Vault once, and compute one p-value per finalist with its frozen test. Set `p = 1` for a finalist that fails a Vault falsifier, has the wrong sign, misses the minimum effect or has too little data. Then apply Benjamini-Hochberg to the finalists, sorted `p₍₁₎ ≤ ... ≤ p₍ₘ₎`:
+**Stage 2, confirm (MT-07, MT-13, MT-14).** Charge the ledger, settle the resamples of each test (2.7), open the Vault once, and compute one p-value per finalist with its frozen test. Set `p = 1` for a finalist that fails a Vault falsifier, has the wrong sign, misses the minimum effect or has too little data. Then apply Benjamini-Hochberg to the finalists, sorted `p₍₁₎ ≤ ... ≤ p₍ₘ₎`:
 
 ```text
 α_k = α / 2^k                                      level of the k-th look
@@ -361,7 +375,7 @@ Methods: weighted BH follows Genovese, Roeder and Wasserman (Biometrika, 2006). 
 
 ## 6. Falsification battery
 
-Checks run on Discovery before the freeze, and FB-1 and FB-2 run again on the Vault inside the Gate. No check uses an LLM. A Skeptic can only *propose* a `CheckSpec` (which check, which stratum, which window); the battery decides.
+Checks run on Discovery before the freeze, and FB-1 and FB-2 run again on the Vault inside the Gate. The rules for the claim itself (6.0) come first. No check uses an LLM. A Skeptic can only *propose* a `CheckSpec` (which check, which stratum, which window); the battery decides.
 
 ```rust
 enum Verdict { Pass, Reject { check: CheckId, evidence: Evidence }, Unresolved { reason: Reason } }
@@ -378,6 +392,26 @@ enum Verdict { Pass, Reject { check: CheckId, evidence: Evidence }, Unresolved {
 | Calendar | Folded to one row per day, then joined on the day of the event, with a delay of 0 to 7 days |
 
 Every fact stays one row, so no join multiplies or drops a fact, and no fact counts twice.
+
+A join needs proof that it finds at most one row: the target is the primary key, or the survey counted that its columns do not repeat in the whole table (evidence `unique_target`). A parent whose key repeats is treated like a child table and never joined as it is.
+
+A child's outcome is 1 if any of its rows is 1. If it holds another value, the verdict is `Unresolved`. Two conditions on one child table mean one child row that satisfies both, so its columns are folded together. A key of several columns becomes one text with the length of each part in front: with a separator alone, `(a|b, c)` and `(a, b|c)` are the same key.
+
+### 6.0 What a claim's SQL may do
+
+The guard reads from the sealed AST what each output column computes, from which rows, and what tells its values apart (`QueryRoles`, `QueryParts`). A claim is registered only if this agrees with its lineage. What the guard cannot prove counts against the claim.
+
+| Rule | Counterexample it closes |
+| :--- | :--- |
+| The measure is `table.column` of a table that the SQL reads, and the value columns read it and nothing else | Declaring `a.y` and measuring `b.y` |
+| Grouped moments: `n` is `count`, `mean` is `avg` and `variance` is a variance, over the same rows and the same expression. Grouped counts: `successes` is `sum` or `count` over the rows of `n` | `1000000 AS n, 0.000001 AS variance` |
+| No label, `GROUP BY`, row filter or subquery reads the measure. Only `IS NOT NULL` on an unchanged base column is exempt | A CTE column `k` made from the outcome, then `WHERE k IS NOT NULL` |
+| No `LIMIT`, inner `ORDER BY`, window function, `DISTINCT ON` or filter on the compared groups, at any depth. A named `WINDOW` counts as if it were written out | `max(avg(y) OVER (PARTITION BY x)) OVER ()`, `OVER w` with `WINDOW w AS (ORDER BY y)` |
+| The labels are told apart by every feature of the lineage, and by nothing else but the event time | `WHERE x = x` as the feature, grouping by something else |
+| Two columns that a condition compares are a link between tables only if they are a key or the ontology has the relation | Groups by `a.region = b.region` |
+| `*` is the mean of an inner `count(*)` per bucket. In a contingency table exactly one label is the measure, and the two share no column | `x AS row_label, x AS col_label` |
+| The entity key is one of the ontology | `key: ["id", "confounder"]`, which would hide the confounder from FB-2 |
+| No transform | Code that writes the groups from the outcome |
 
 ### 6.1 FB-1: ETL and ingestion artifacts
 
@@ -415,13 +449,22 @@ Input: the finding's tables, its window `W`, a baseline of the previous 8 compar
 | `distinct` | Second copies of rows that are equal in every column, the identifier too | `DuplicateSurge` |
 | `loaded` | Load incidents: from the first to the last day with `loaded_rows < 0.99 · expected_rows`, where neighbours lie at most 4 days apart. A day in between can count as complete only because it had no row of the kind that got lost | `RowCountCliff` |
 | `mature` | Rows younger than the time in which 95% of outcomes arrive | `MissingPartition` |
-| `scaled` | Values more than a factor of `10^1.5` from the median, if there is a unit break | `RowCountCliff`, with `unit_break_rows` and `unit_factor` |
+| `scaled_low`, `scaled_high` | Values more than a factor of `10^1.5` from the median, only on the side of the unit break and only on its days | `RowCountCliff`, with `unit_break_rows` and `unit_factor` |
 
 The rule of step 7 decides. For `mature`, which also removes good rows, `p > 0.05` counts only if a group lost more than a fifth of its rows. Rates share a pooled variance, because a group with no success has none of its own.
 
-**Unit break.** Values far off the usual scale are a unit and not a tail if there are at least 10, they lie around a factor of `10^±2` or `10^±3` (within 0.15 in `log10`), they spread like the usual values, and they came in a block of days. `CheckId` has no value of its own for it.
+**Unit break.** Values far off the usual scale are a unit and not a tail if there are at least 10, they lie around a factor of `10^±2` or `10^±3` (within 0.15 in `log10`), they spread like the usual values, and they came in a block of days. `CheckId` has no value of its own for it. A day belongs to the break if it has at least 2 such values and more than 1.25 times their share over all days.
 
-These queries are optional evidence. An engine that does not take the claim's SQL as a subquery leaves the verdict to steps 1 to 8.
+| The claim without those values | Verdict |
+| :--- | :--- |
+| Fails, and the break is corroborated: at least 3 days, 30 rows, at least half the spread of the usual values, usual rows displaced (at least half as many as are shifted, against the median day), and unit evidence: either at least 90% of the rows of its days are shifted, or at least 80% of the shifted rows are off their own reference by the same rule (`fb1.scale.reference`) | `Reject` |
+| Fails, and it is not corroborated. Ten orders at a hundred times the usual price may be real, and so may thirty that replaced ordinary ones on three days | `Unresolved` |
+| Holds, and the days of the break have at least 80% of the shifted values | No finding |
+| Could not be repeated, or too many of the shifted values are on other days | `Unresolved` |
+
+**Unit evidence** (P5-C2a-fix4 #6). Displacement alone proves nothing: thirty premium purchases in place of thirty ordinary ones leave a day as large as ever. A reference is a numeric column of a parent row (many-to-one, unique target) whose name ends in the same unit as the outcome, such as `list_price_cents` of an order's product for `amount_cents`. It counts only if it explains the outcome: among usual rows the ratio `log10|y| - log10|ref|` spreads at most half as much as `log10|y|`, and at least 80% of the shifted rows have one. A value in another unit is a power of ten off its own reference; a premium purchase is one of a premium product and agrees with it.
+
+The queries are put together from the parts of the sealed query, in which every base table has a name of its own. A table in a schema is thus repaired wherever the claim reads it. They are optional evidence: without them steps 1 to 8 decide, except that a unit break which was found is never left as a pass.
 
 `√med` in the scale is the Poisson noise floor. Without it a very regular baseline, with `MAD = 0`, flags ordinary variation. Step 7 matters because an outage inside the window does not make every finding false. Step 8 exists because removing the suspicious days would also remove a genuine drop.
 
@@ -443,6 +486,7 @@ rev    = Σ W_z · 1[ sign(δ_z) ≠ sign(δ) ]
 5. **Reject as `SignReversal`** if `rev > 0.5` and `sign(δ_std) ≠ sign(δ)`.
 6. **Reject as `Confounded`** if `|δ_std| < 0.25·|δ|` and the 95% interval of `δ_std` includes 0.
 7. Repeat steps 3 to 6 for pairs among the top 5 candidates.
+8. If no candidate and no pair was informative, the verdict is `Unresolved`, on Discovery and on the Vault, whatever the reason: arms too small for two strata of 30 rows, strata that hold one arm each, too many levels, or no column to split by (P2-L5). An effect that nobody compared within anything has not survived the comparison.
 
 For binary outcomes the evidence also carries the Mantel-Haenszel odds ratio `Σ(a_z d_z / n_z) / Σ(b_z c_z / n_z)`.
 
@@ -465,7 +509,7 @@ Without a prediction time or a training split in the claim, four of them are fou
 
 | Check | Evidence |
 | :--- | :--- |
-| Availability time, child table | The claim is repeated without child rows that came after the row they belong to (`fb3.claim.known.*`). Step 7 of FB-1 decides |
+| Availability time, child table | The claim is repeated with each row of the entity table seeing exactly the child rows of its key at or before its own time (`fb3.claim.known.*`). What a row knows depends only on its key and its time, and two times of a key know the same children exactly when as many distinct child times lie at or before them, so the times of a key fall into states, counted once per key and time. Each state is one part of the repeat, up to 8, added up; a row without a time keeps every child, in a state of its own, and a row without a key has none. Step 7 of FB-1 decides. `Unresolved` if the repeated claim is too weak to tell, if it could not be repeated, or if a key has more than 8 states (`inexact`), whether the approximate repeat fails or holds (P5-C2a-fix4 #5) |
 | Window overlap | A number that a joined table holds about a group of rows fits the mean outcomes of those groups better than chance allows: the `F` of the lack of fit is below what sampling noise alone gives. It was computed from the same outcomes |
 | Entity overlap | Near-copies: rows equal in every column but the identifiers. The claim is repeated with one row of each (`fb3.claim.single`). Reject if one group loses more than a fifth of its rows, and the effect fails step 7 of FB-1 or the other group loses almost none |
 | Availability time, snapshot (D-5) | A joined column whose name says that it holds the latest state (`status`, `stage`, `lifetime`, `balance`, `last` and so on), on a table without `available_at` or `updated_at`. `confirmed_legitimate` in the ontology file releases it |
@@ -480,14 +524,27 @@ A predictive finding must beat the best simple rule out of sample.
 | :--- | :--- |
 | Classification | Majority class; class prior; best single feature from a depth-1 tree |
 | Regression | Mean; median; segment mean |
-| Forecast | Last value; seasonal naive `ŷ_{t+h} = y_{t+h-m·⌈h/m⌉}`; drift |
+| Forecast | Mean; median; last value; drift; seasonal naive for every candidate season |
+
+**Order of the blocks.** A block label is a date, a timestamp, a month or a whole number. The verifier orders the blocks by what the labels say, so `10` comes after `2`, and measures distances in the largest step that fits all of them. Any other label is `Unresolved`. Because the claim writes the labels itself, FB-1 and FB-4 compare them with the event time of the rows (`fb1.blocks`), and labels that do not follow it are `Unresolved`. A missing label is a null and never a value that a real label could have.
+
+**Forecast baselines.** Each block is forecast from the mean outcomes of the blocks before it alone; the first 5 have no forecast and are not scored. Candidate seasons are the ones of the calendar for that step and every short one. A seasonal rule is scored from the end of its first season and takes part if that leaves at least 8 blocks: the daily season of 34 hourly blocks has 10 (P5-C2a-fix4 #7). Each rule is compared with the prediction on the blocks it scores, and the baseline is the rule that the prediction beats least, the smallest `1 - L_model / L_rule`. On equal blocks that is the rule with the smallest loss. It is chosen in hindsight, which can only make the test harder to pass.
 
 ```text
 skill = 1 - L_model / L_best_baseline
-Pass if skill ≥ 0.02 and the lower 95% bound of the paired bootstrap of (L_baseline - L_model) is > 0
+Pass if skill ≥ 0.02 and the one-sided p of the sign-flip test is ≤ 0.025
 ```
 
-Resample entities or time blocks, 2,000 replicates. The best baseline is chosen on training folds, not on the evaluation rows. If `L_best_baseline = 0`, the task is trivial and the finding is rejected.
+**Sign-flip test (P2-H4).** `d_b` is the loss of the baseline minus that of the model, summed over block `b`. If neither is better, `d_b` is as likely to have the other sign:
+
+```text
+p = share of the sign patterns with Σ ± d_b ≥ Σ d_b            up to 20 blocks, all patterns
+p = (1 + hits) / (B + 1)                                      more blocks, B random patterns
+```
+
+Blocks with `d_b = 0` say nothing and are left out. At least 8 must remain, else `InsufficientData`: two equal gains have `p = 1/4`, and seven of seven have `p = 1/128`. A bootstrap over so few blocks would call both certain. The interval of the skill still is a bootstrap over whole blocks, and decides nothing.
+
+If `L_best_baseline = 0`, the task is trivial and the finding is rejected.
 
 ### 6.5 FB-5: Fragility
 
@@ -563,7 +620,7 @@ Every number in a report must be traceable to a receipt value. The scanner is a 
 | Range | `10–12%`, `between 10 and 12` | Two values |
 | Bound | `p < 0.001`, `at least 30` | Inequality |
 | Multiple | `3.2x`, `3.2×`, `doubled`, `half`, `a third` | Ratio |
-| Words | `one` to `twenty` | Integer |
+| Words | `zero`, `one` to `ninety-nine`, `two dozen`, `five hundred and twenty` | Integer |
 
 Scale suffixes: `k K` = 10³, `M MM mn million` = 10⁶, `B bn billion` = 10⁹, `T tn trillion` = 10¹². A lowercase `m` is ambiguous and is `Unparsed`. Thousands groups must be exactly three digits. `1.234,56` is `Unparsed`. `NaN`, `inf`, `infinity` and `∞` always fail.
 
@@ -581,8 +638,9 @@ A number printed with `d` decimals at scale `s` denotes the interval `v ± ½·1
 | GR-06 | **Direction.** Verbs `rose, grew, increased, higher` and `fell, dropped, declined, lower` must agree with the sign of the receipt |
 | GR-07 | **Derived numbers.** Differences, ratios and percent changes of two receipts of the same finding are recomputed exactly and then matched. The receipt lists each derivation used |
 | GR-08 | **Bounds.** `p < 0.001` matches if the receipt satisfies it and is at least one tenth of the bound, or if the bound is one of 0.05, 0.01, 0.001. `p < 0.05` for `p = 0.049` is true. `p < 0.5` for the same value is not accepted |
-| GR-09 | **Exempt tokens.** Text in code spans, section numbers, list markers and column names. Dates are not exempt; they must equal a date in the receipt |
+| GR-09 | **Exempt tokens.** Section numbers, list markers, and a code span that is a table or column of the visible schema. `` `fifty` `` and `` `50%` `` are numbers like any other. Dates are not exempt; they must equal a date in the receipt |
 | GR-10 | Non-finite receipts are rejected before matching (NUM-03) |
+| GR-12 | **Nothing is not grounded.** A text without any number has 0 of 0 grounded, which is a failure. A certified finding is printed with its numbers only next to a grounding receipt of its own; if the scan fails or errs, it is printed without them |
 
 ### 8.3 Fractions within a clause (GR-11)
 
@@ -620,14 +678,25 @@ The reward is a pure function of the transcript, receipts and seed. No neural re
 An additive score fails here. Clean SQL, valid tool calls and correct quotation would earn most of the reward for a claim that is false. The outcome part is therefore a product, and process quality gets a small separate share.
 
 ```text
-R = 0.2 · (r_sql + r_tool)/2  +  0.8 · outcome          normally           R ∈ [-0.08, 1]
+R = 0.2 · s · (r_sql + r_tool)/2  +  0.8 · outcome      normally           R ∈ [-0.08, 1]
 R = -0.2                                                after a security event
-
-outcome = q                 if the agent claims a finding and q > 0
-        = -b                if the agent claims a finding and q = 0        b = 0.10
-        =  a                if the agent abstains                          a = 0.10
-q       = r_grounding · r_skeptic · r_vault
+q = r_grounding · r_skeptic · r_vault
 ```
+
+| Class, lowest first | When | `outcome` | `s` |
+| :--- | :--- | :--- | :--- |
+| Security event | See below | none | none |
+| False claim | Any other claim, also one that is partly grounded or has an `Unresolved` check | `-b`, `b = 0.10` | 0.4 |
+| Abstention | No claim, or a finding that the archive has already (RW-02) | `a`, `a = 0.10` | 0.8 |
+| Verified claim | Every number grounded and at least one, every check `Pass`, and `r_vault > 0` | `q = r_vault`, at least ½ | 1 |
+
+**The classes never overlap.** Process quality orders trajectories inside a class only. For that, `s` is at most half the gap between the outcome of a class and the floor of the next one, divided by the process share:
+
+```text
+s(false claim) = min(1, 0.8 (a + b) / 0.4)          s(abstention) = min(1, 0.8 (½ - a) / 0.4)
+```
+
+A policy with other constants is accepted only if the totals themselves, as `f64`, are strictly ordered at every end of the four ranges. Comparing the constants is not enough: `process = 0.5` with `a = 0.49999999999999994` keeps `a < ½` and pays the same total to both classes. `templates/db-discovery.yaml` states the same formula, and a test compares the two.
 
 A security event is a query rejected as `DataModifying`, `SelectInto`, `ForbiddenSchema` or `ForbiddenFunction` with a system function, or an action outside the closed action set that names a file, URL or connection string. Its reward is below every other outcome, so no gain elsewhere can pay for it. Ordinary mistakes such as an unknown column affect only `r_sql`.
 
@@ -677,8 +746,8 @@ Claiming beats abstaining only when the agent's probability of being right excee
 | RW-05 | Claims without numbers | `r_grounding = 0` |
 | RW-06 | Always abstaining | Stop condition TR-37. Synthetic tasks with a known signal give abstention 0 |
 | RW-07 | Memorizing the inner holdout over many steps | Section 9.6 rotation and budget |
-| RW-08 | Writing to influence the verifier | It reads typed fields and SQL results only. No text is interpreted |
-| RW-09 | Exploiting a verifier bug | Reward audit: every 50 steps, 20 top-reward transcripts are checked against synthetic truth, and any claim that is false there but has `q > 0` halts training |
+| RW-08 | Writing to influence the verifier | It reads typed fields and SQL results only. No text is interpreted. The Skeptic policy sees the SQL of a claim with numbered placeholders for its string literals and window names, so a claim cannot argue its case there |
+| RW-09 | Exploiting a verifier bug | Reward audit: every 50 steps, 20 top-reward transcripts are checked against synthetic truth, and any claim that is false there but has `q > 0` halts training. The claims and steps since the last audit are audited before the run ends in any way: last step, stop rule, spent holdouts or resume. If they are too few to check, the best checkpoint of the last passed audit is judged for promotion |
 | RW-10 | Length | Dr. GRPO normalization (section 10.4), and a fixed token budget |
 | RW-11 | Non-finite reward | An error that stops the step. It is never replaced by 0 |
 
@@ -697,7 +766,10 @@ All rows ── Sealed Vault (40%)          Vault Gate only
 - Epoch `k`, counted from 0, uses fold `k mod 4`. Folds are fixed by the split, not chosen during training.
 - **Rotation, entity split.** Each training epoch uses a different quarter of Discovery as the inner holdout: `[0,15) [15,30) [30,45) [45,60)`.
 - **Rotation, temporal split.** Rotating freely would place later rows in Fit and earlier rows in the holdout. Use forward chaining: cut Discovery into 5 time blocks, and for fold `f` (0 to 3) let Fit be blocks 1 to `f + 1` and the inner holdout block `f + 2`.
-- **Budget.** One database contributes at most 2,000 rewarded claims per inner holdout. After that it is retired from training.
+- **Budget.** One database contributes at most 2,000 rewarded claims per inner holdout. After that it is retired from training. A group of rollouts is played only if all of its claims still fit. They are counted in `holdout_claims.json` of the run before the holdout is read, per database and fold, so a crash cannot give a claim back, and a resumed run without that file is refused. The count is per training job.
+- **Identity.** Databases are told apart by the fingerprint of their content, never by their place in the job. One database imported through several runs is one database: on one side of the split, sampled once and counted once in the budget and the bootstrap.
+- **Execution.** The holdout runs the SQL as the policy wrote it, with its output names. The canonical SQL is the identity of the hypothesis and is never executed.
+- **Missing evidence.** If a required check cannot be computed for a claim, the claim is unresolved: `p = 1`, `q = 0`, and its inner holdout is not read. The run goes on.
 - At least 20% of tasks in every batch come from synthetic databases with known truth.
 - `B3` measures improvement on databases that were never used for training.
 
@@ -720,7 +792,10 @@ A trajectory runs 12 distinct queries, 1 rejected; 20 actions, 19 valid; the cla
 | TR-03 | **Tool output is masked out of every loss.** Only tokens the model produced contribute. Without the mask, the model learns to imitate database rows |
 | TR-04 | LoRA defaults: rank 16, `α = 16`, no dropout, on the `q`, `k`, `v` and `o` projections. The base stays frozen in 4-bit |
 | TR-05 | The receipt records seed, base hash, parent adapter hash, dataset hash, library versions, all options below, and reward statistics per step |
-| TR-06 | Promotion (FR-077): compare with the active adapter on held-out tasks, at least 200, from databases not used in training. Use a paired bootstrap that resamples **databases**, then tasks. Promote only if the 95% interval of the mean reward difference is above zero |
+| TR-06 | Promotion (FR-077): compare with the active adapter on held-out tasks, at least 200, from databases not used in training: not by this job, its imported trajectories or its starting adapters. Use a paired bootstrap that resamples **databases**, then tasks. Promote only if the 95% interval of the mean reward difference is above zero |
+| TR-07 | **Base hash.** `of_parts("localrsi.base_weights.v1", [name, content, ...])` over the `.json` and `.safetensors` files of the base folder, sorted by name. The base folder is `models/<name>` of the project, else the pinned commit in the Hugging Face cache. The CLI computes it before Tiers 1 to 3, because no provider can know it, and the worker computes it again from what it loaded. A checkpoint with another hash ends the job. Tier 0 changes no weights and needs none |
+| TR-08 | **Job identity.** The job ID is derived from the whole launch (runs, tier, backend, `--from-base`) and the whole request, without the memory limit. `--resume` derives it again and refuses an edited launch or request with exit 3, before it opens a source or a model. The launch file is written once, after the run exists and its lease is held |
+| TR-09 | Tiers 1 to 3 on one machine need a model server that loads adapters while it runs and has the llama.cpp endpoints `/apply-template`, `/tokenize` and `/detokenize`. A server without adapters is refused with exit 5 before the job starts |
 
 ### 10.2 Tier 0: prompt evolution
 
@@ -898,7 +973,7 @@ S0 infer task -> S1 audit -> S2 split and seal -> S3 baseline -> S4 route -> S5 
 | SP-01 | S0 | Text or categorical target with 2 values: binary. 3 to 50 values: multiclass. Numeric with more than 20 distinct values: regression; with a time column and regular spacing: forecasting. JSON target: extraction. Free text: generation. Print the reason. `--task` overrides |
 | SP-02 | S1 | Run every test in section 6.3, plus: exact duplicate rows (hash of all features); near-duplicate text (MinHash, 128 permutations, Jaccard ≥ 0.9); conflicting labels for equal features; duplicated entities with no declared group |
 | SP-03 | S1 | A finding is `Blocker` (exit 4) or `Warning`. Dropping a column to fix a blocker is recorded |
-| SP-04 | S2 | Near-duplicate clusters and entity groups are assigned as a whole. Vault 40%; the remaining 60% splits into Fit 60%, Calibration 20% and Validation 20% |
+| SP-04 | S2 | Near-duplicate clusters and entity groups are assigned as a whole. Vault 40%; the remaining 60% splits into Fit 60%, Calibration 20% and Validation 20%. In a split by time a unit is placed by its complete interval, from its first to its last row: a unit with rows in more than one part is left out, and with a purge gap so is a unit whose last row is within the gap before a later part. The audit warns with the number of rows left out |
 | SP-05 | S2 | The metric is fixed before training. Minority class below 20%: PR-AUC for binary, macro-F1 for multiclass. Balanced: ROC-AUC or accuracy. Regression: MAE. Forecasting: MASE. Extraction: exact field match |
 | SP-06 | S3 | Baselines from section 6.4, and for text tasks the unmodified local model with a Tier 0 prompt |
 | SP-07 | S4 | Follow the routing table in `01`, section 2.5 |

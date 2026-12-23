@@ -27,6 +27,7 @@ mod leakage;
 mod plan;
 mod repeat;
 mod simpson;
+mod timeline;
 
 use std::collections::BTreeMap;
 
@@ -39,8 +40,61 @@ use localrsi_types::{
     verify::*,
 };
 
+pub(crate) use baseline::forecast_losses;
 pub use baseline::{NaiveForecast, best_naive_forecast};
-pub(crate) use plan::plan;
+pub(crate) use plan::{INDEPENDENCE_KEY, independence, plan};
+
+/// ST-21 on the result of [`independence`]: more than 1.2 rows per entity are not independent
+/// rows, over all groups or inside one of them (P2-H3). Nor may the claim report more rows than
+/// have a value, or successes that are not 0 or 1. A result without its two counts, or with
+/// nulls, is an error.
+pub(crate) fn check_independence(
+    counts: &localrsi_types::data::QueryResult,
+) -> Result<(), VerifyError> {
+    let refuse = |reason: &str| {
+        Err(VerifyError::ClaimRoles {
+            reason: reason.to_owned(),
+        })
+    };
+    let frame = evidence::Frame::of(counts);
+    let one = |column: &str| -> Result<u64, VerifyError> {
+        match frame.optional_numbers(column)?.as_slice() {
+            [Some(value)] if *value >= 0.0 && value.fract() == 0.0 => Ok(*value as u64),
+            _ => Err(crate::math::invalid(format!(
+                "the independence count `{column}` is not one whole number"
+            ))),
+        }
+    };
+    let optional = |column: &str| {
+        if frame.has(column) {
+            one(column)
+        } else {
+            Ok(0)
+        }
+    };
+    let (rows, entities) = (one("n")?, one("entities")?);
+    if optional("claimed")? > rows {
+        return refuse(
+            "`n` counts rows without a label or a value; use count of the measured column, or \
+             leave those rows out in WHERE",
+        );
+    }
+    if optional("other")? > 0 {
+        return refuse("`successes` adds up values that are not 0 or 1, so it is no count");
+    }
+    if rows == 0 {
+        // No rows, no repetition. The test itself finds the sample too small.
+        return Ok(());
+    }
+    crate::stats::check_independence(rows, entities)?;
+    if frame.has("crowded") {
+        let rows_per_entity = frame.numbers("crowded")?.first().copied().unwrap_or(0.0);
+        if rows_per_entity > crate::stats::MAX_ROWS_PER_ENTITY {
+            return Err(VerifyError::PseudoReplication { rows_per_entity });
+        }
+    }
+    Ok(())
+}
 
 /// What one falsifier concluded.
 #[derive(Debug)]
@@ -103,10 +157,12 @@ impl Finding {
     }
 }
 
-/// The claim counts rows and has no outcome column.
+const NOTHING_APPLIED: &str = "No falsifier applies to this claim, so nothing was checked.";
+
+/// The claim counts rows and has no outcome column. No other measure may say so: an outcome that
+/// is called the entity key would switch the batteries off.
 fn is_volume(claim: &Claim) -> bool {
-    let lineage = &claim.lineage;
-    lineage.measure == "*" || lineage.entity_key.contains(&lineage.measure)
+    claim.lineage.measure == crate::roles::ROW_COUNT
 }
 
 fn is_predictive(claim: &Claim) -> bool {
@@ -119,6 +175,27 @@ fn check(
     claim: &Claim,
     evidence: &EvidenceSet,
 ) -> Result<Finding, VerifyError> {
+    // An outcome of related rows was folded as "any of them is 1". With another value in it, no
+    // number of any battery means anything.
+    if let Ok(frame) = evidence::Frame::get(evidence, plan::DOMAIN_KEY) {
+        let other = frame.sum("other")?;
+        if other > 0.0 {
+            return Ok(Finding::unresolved(
+                "The outcome of the related rows has values that are not 0 or 1.",
+            )
+            .with("values_outside_domain", other));
+        }
+    }
+    let ordered = matches!(
+        falsifier,
+        FalsifierKind::EtlOutage | FalsifierKind::NaiveBaseline
+    );
+    if ordered
+        && is_predictive(claim)
+        && let Some(finding) = baseline::chronology(evidence)?
+    {
+        return Ok(finding);
+    }
     match falsifier {
         FalsifierKind::EtlOutage => etl::check(claim, evidence),
         FalsifierKind::SimpsonParadox => simpson::check(claim, evidence),
@@ -166,13 +243,22 @@ pub(crate) fn falsify(
     claim: &Claim,
     evidence: &EvidenceSet,
 ) -> Result<FalsificationReport, VerifyError> {
-    let results = FalsifierKind::ALL
+    let mut results = FalsifierKind::ALL
         .into_iter()
         .map(|falsifier| {
             let finding = check(falsifier, registration.hypothesis_id, claim, evidence)?;
             Ok(result(falsifier, finding, evidence))
         })
         .collect::<Result<Vec<_>, VerifyError>>()?;
+    // A claim that no falsifier could examine has not survived anything (P2-C1).
+    if results.iter().all(|line| !line.applicable) {
+        for line in &mut results {
+            line.verdict = Verdict::Unresolved {
+                reason: NOTHING_APPLIED.to_owned(),
+            };
+            line.explanation = Redacted::literal(NOTHING_APPLIED);
+        }
+    }
     Ok(FalsificationReport {
         schema_version: schema::FALSIFICATION_REPORT,
         hypothesis_id: registration.hypothesis_id,

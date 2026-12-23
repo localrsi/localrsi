@@ -6,7 +6,7 @@
 )]
 
 use localrsi_types::{
-    data::{OntologyGraph, VisibleSchema},
+    data::{OntologyGraph, QueryFingerprint, QueryResult, VisibleSchema},
     error::VerifyError,
     id::HypothesisId,
     num::{FiniteF64, UnitF64},
@@ -23,7 +23,9 @@ pub mod link_check;
 mod math;
 mod milp;
 mod multiplicity;
+mod names;
 mod reward;
+mod roles;
 mod stats;
 #[cfg(test)]
 mod testing;
@@ -34,6 +36,7 @@ pub use attribution::{
 pub use falsify::{NaiveForecast, best_naive_forecast, vault_checks};
 pub use multiplicity::{Candidate, Look, adjust, discovery_screen, select_finalists};
 pub use reward::{HoldoutError, holdout_source};
+pub use roles::ROW_COUNT;
 pub use stats::{check_independence, gini, required_resamples, wilson_interval};
 
 /// Implements [`Verifier`] and [`Analytics`]. Stateless.
@@ -82,6 +85,30 @@ fn registered(registration: &Registration, claim: &Claim) -> Result<(), VerifyEr
 }
 
 impl Verifier for StandardVerifier {
+    fn check_roles(
+        &self,
+        claim: &Claim,
+        sealed: &QueryFingerprint,
+        schema: &VisibleSchema,
+        ontology: &OntologyGraph,
+    ) -> Result<(), VerifyError> {
+        roles::check(claim, sealed, schema, ontology)
+    }
+
+    fn independence_query(
+        &self,
+        claim: &Claim,
+        sealed: &QueryFingerprint,
+        schema: &VisibleSchema,
+        ontology: &OntologyGraph,
+    ) -> Result<Option<EvidenceQuery>, VerifyError> {
+        falsify::independence(claim, sealed, schema, ontology)
+    }
+
+    fn check_independence(&self, counts: &QueryResult) -> Result<(), VerifyError> {
+        falsify::check_independence(counts)
+    }
+
     fn test(
         &self,
         registration: &Registration,
@@ -100,11 +127,12 @@ impl Verifier for StandardVerifier {
     fn plan_evidence(
         &self,
         claim: &Claim,
+        sealed: &QueryFingerprint,
         schema: &VisibleSchema,
         ontology: &OntologyGraph,
         proposals: &[CheckSpec],
     ) -> Result<EvidencePlan, VerifyError> {
-        falsify::plan(claim, schema, ontology, proposals)
+        falsify::plan(claim, sealed, schema, ontology, proposals)
     }
 
     fn falsify(
@@ -122,8 +150,9 @@ impl Verifier for StandardVerifier {
         text: &str,
         finding: Option<HypothesisId>,
         values: &[GroundedValue],
+        names: &[String],
     ) -> Result<GroundingReport, VerifyError> {
-        grounding::ground(text, finding, values)
+        grounding::ground(text, finding, values, names)
     }
 
     fn reward(
@@ -136,6 +165,15 @@ impl Verifier for StandardVerifier {
 
     fn skeptic_reward(&self, outcome: &SkepticOutcome) -> Result<SkepticReward, VerifyError> {
         reward::skeptic_reward(outcome)
+    }
+
+    fn vault_tests(
+        &self,
+        frozen: &FrozenFinalists,
+        m_prior: u64,
+        uses_prior: u64,
+    ) -> Result<Vec<Option<StatTest>>, VerifyError> {
+        multiplicity::vault_tests(frozen, m_prior, uses_prior)
     }
 
     fn certify(&self, input: &CertificationInput<'_>) -> Result<Certification, VerifyError> {

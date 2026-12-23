@@ -15,7 +15,7 @@ use support::{
 fn falsify(claim: &Claim, data: &Data) -> FalsificationReport {
     let verifier = StandardVerifier;
     let plan = verifier
-        .plan_evidence(claim, &data.schema(), &data.ontology(), &[])
+        .plan_evidence(claim, &data.sealed(), &data.schema(), &data.ontology(), &[])
         .unwrap();
     let evidence = evidence(&plan, claim, data);
     verifier
@@ -110,6 +110,27 @@ fn assert_caught(traps: &[(&str, &[CheckId], World)]) {
     );
 }
 
+/// P5-C2a-fix4 #6: a tenth of the amounts of the window a hundred times larger, with nothing that
+/// says what an amount should be, is no proven unit break. FB-1 leaves it undecided on every seed,
+/// so the claim stops, and never names it a load defect.
+#[test]
+fn fb_a_partial_unit_break_without_a_reference_is_undecided() {
+    for seed in 0..10 {
+        let report = run(worlds::tenth_of_window_in_cents, seed);
+        let etl = &report.results[0];
+        assert_eq!(etl.falsifier, FalsifierKind::EtlOutage);
+        assert!(
+            matches!(etl.verdict, Verdict::Unresolved { .. }),
+            "{seed}: {etl:#?}"
+        );
+        assert!(
+            etl.metrics["unit_break_bulk"].get() < 0.9,
+            "{seed}: {etl:#?}"
+        );
+        assert!(!report.survived, "{seed}");
+    }
+}
+
 /// Catching traps is easy for a battery that rejects everything.
 #[test]
 fn fb_honest_findings_pass() {
@@ -168,7 +189,13 @@ fn fb_incomplete_evidence() {
     let (claim, data) = HONEST[1].1(&mut Dice::new(1));
     let verifier = StandardVerifier;
     let plan = verifier
-        .plan_evidence(&claim, &data.schema(), &data.ontology(), &[])
+        .plan_evidence(
+            &claim,
+            &data.sealed(),
+            &data.schema(),
+            &data.ontology(),
+            &[],
+        )
         .unwrap();
     let full = evidence(&plan, &claim, &data);
     let id = registration(&claim);
@@ -215,7 +242,13 @@ fn fb_is_deterministic() {
     let (claim, data) = TRAPS[7].2(&mut Dice::new(3));
     let plan = |proposals: &[CheckSpec]| {
         StandardVerifier
-            .plan_evidence(&claim, &data.schema(), &data.ontology(), proposals)
+            .plan_evidence(
+                &claim,
+                &data.sealed(),
+                &data.schema(),
+                &data.ontology(),
+                proposals,
+            )
             .unwrap()
     };
     assert_eq!(plan(&[]), plan(&[]));

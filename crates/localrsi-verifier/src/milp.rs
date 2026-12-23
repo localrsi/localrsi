@@ -130,7 +130,11 @@ fn floor(value: ExactDecimal) -> Option<i128> {
 
 fn ceil(value: ExactDecimal) -> Option<i128> {
     let (numerator, denominator) = shifted(value, 0)?;
-    Some(-(-numerator).div_euclid(denominator))
+    // `i128::MIN` has no negation (P2-L7).
+    numerator
+        .checked_neg()?
+        .checked_div_euclid(denominator)?
+        .checked_neg()
 }
 
 impl Row {
@@ -767,7 +771,9 @@ impl Expansion {
         for column in &original.columns {
             let first = problem.columns.len();
             let limits = ceil(column.lower).zip(column.upper.and_then(floor));
-            let small = limits.filter(|(l, u)| column.integer && u - l <= MAX_RANGE);
+            let small = limits.filter(|(l, u)| {
+                column.integer && u.checked_sub(*l).is_some_and(|range| range <= MAX_RANGE)
+            });
             let Some((lower, upper)) = small else {
                 problem.columns.push(column.clone());
                 parts.push((zero, vec![(first, 1)]));

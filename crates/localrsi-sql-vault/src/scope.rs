@@ -6,7 +6,7 @@ use localrsi_types::error::{SqlGuardError, SqlRejection};
 use sqlparser::ast::Ident;
 
 use crate::{
-    policy::{Column, Columns, Origin},
+    policy::{Column, Columns, Origin, Reads, reads},
     reject, reject_name,
 };
 
@@ -82,8 +82,9 @@ pub(crate) struct Chain<'a> {
 
 pub(crate) enum Resolved<'a> {
     Column(&'a Relation, &'a Column),
-    /// Merged or ambiguous. Valid names only; the engine applies its own rule.
-    Shared(Option<Origin>),
+    /// Merged or ambiguous. Valid names only; the engine applies its own rule. The reads are
+    /// those of every column the name could mean.
+    Shared(Option<Origin>, Reads),
 }
 
 fn levels<'a>(chain: Option<&'a Chain<'a>>) -> impl Iterator<Item = &'a Scope> {
@@ -107,9 +108,12 @@ pub(crate) fn resolve_bare<'a>(
         let Some((relation, column)) = found.next() else {
             continue;
         };
-        let shared = found.next().is_some() || scope.merged.iter().any(|merged| **merged == *name);
+        let others: Vec<&Column> = found.map(|(_, other)| other).collect();
+        let shared = !others.is_empty() || scope.merged.iter().any(|merged| **merged == *name);
         return Ok(if shared {
-            Resolved::Shared(column.origin)
+            let all = std::iter::once(column).chain(others);
+            let all = all.flat_map(|column| column.reads.iter().copied());
+            Resolved::Shared(column.origin, reads(all))
         } else {
             Resolved::Column(relation, column)
         });

@@ -27,15 +27,16 @@ use crate::{
     backend::Backend,
     dsn::Dsn,
     files::{DuckDb, RawFiles, TableIntake},
+    isolate::{self, EntityOverlap, Isolation, Sides},
     names,
     net::{Resolve, SystemResolver},
     ontology::{self, Contained, Overrides},
-    partition::{Partitions, root_of},
+    partition::{Expected, Partitions, root_of},
     plan,
     postgres::{Declared, DeclaredLink, Frozen, Live, Server},
     private::{PrivateDir, create_dir, replace_file},
     profile::{Profiler, TableProfile, binary_columns},
-    reason::{connect, file as file_error, lost_task},
+    reason::{connect, file as file_error, lost_task, split as split_error},
     source::{DataPlane, Guarded, Plane},
     sql,
     survey::{Survey, Surveyed},
@@ -64,9 +65,25 @@ pub struct SourceConfig {
     pub run_dir: PathBuf,
 }
 
+/// Columns the operator named for the split, as `specialize --group/--time` (`11b`, P2-H1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SplitPins {
+    /// The entity: one value never has rows on both sides of the Vault, which
+    /// [`SealedSource::groups_shared`] counts. Alone it makes an entity split by this column.
+    pub group: Option<String>,
+    /// The event time. It makes the split temporal on this column: every Vault row is at or
+    /// after the cutoff, every Discovery row before it. Beside a group both rules hold
+    /// (`11e`, P2-H1): an entity with rows on both sides of the cutoff keeps those of the side
+    /// that its hash bucket names, and its other rows are quarantined. Every divided table then
+    /// needs both columns, and a live server needs `snapshot`.
+    pub time: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct FabricDeps {
     pub redactor: Arc<dyn Redactor>,
+    /// For frozen transforms in the Vault Gate (SBX-13). The gate runs none today: a claim with a
+    /// transform is refused (`11e`, 1.7).
     pub sandbox: Arc<dyn SandboxExecutor>,
     pub clock: Arc<dyn Clock>,
     pub memo: Option<Arc<dyn MemoStore>>,
@@ -269,10 +286,31 @@ pub async fn open_with(
     deps: FabricDeps,
     outside: &Outside,
 ) -> Result<OpenSource, DataError> {
+    open_pinned_with(config, SplitPins::default(), deps, outside).await
+}
+
+/// [`open`] with split columns the operator chose. They are placements of their own, applied
+/// before the survey, so the event time and the entity are the operator's (`11b`, P2-H1).
+pub async fn open_pinned(
+    config: SourceConfig,
+    pins: SplitPins,
+    deps: FabricDeps,
+) -> Result<OpenSource, DataError> {
+    open_pinned_with(config, pins, deps, &Outside::default()).await
+}
+
+/// [`open_pinned`] with another resolver or another `duckdb` program.
+pub async fn open_pinned_with(
+    config: SourceConfig,
+    pins: SplitPins,
+    deps: FabricDeps,
+    outside: &Outside,
+) -> Result<OpenSource, DataError> {
     let mut raw = open_raw(&config, outside).await?;
     not_empty(&raw.declared.tables)?;
     let mut tables = std::mem::take(&mut raw.declared.tables);
-    let overrides = overrides_of(&config, &tables)?;
+    let mut overrides = overrides_of(&config, &tables)?;
+    overrides.pin(&tables, &pins)?;
     mask_by_name(&mut tables, &config, &overrides)?;
     let mut links = std::mem::take(&mut raw.declared.links);
     let supplied = |link: &DeclaredLink| {
@@ -317,7 +355,14 @@ pub async fn open_with(
         raw,
         config,
         deps,
+        pins,
     })
+}
+
+/// `split_hash` of a split, as [`OpenSource::seal`] reports it. Lets a caller compare a split with
+/// the one a run recorded before anything is written (`11`, C-1).
+pub fn split_hash(split: &VaultSplitSpec) -> Result<ContentHash, DataError> {
+    plan::split_hash(split)
 }
 
 /// Structure only: column names, types, keys and declared constraints. It has no `query`.
@@ -329,6 +374,7 @@ pub struct OpenSource {
     raw: Raw,
     config: SourceConfig,
     deps: FabricDeps,
+    pins: SplitPins,
 }
 
 impl OpenSource {
@@ -346,13 +392,22 @@ impl OpenSource {
 
     /// The same source, seed and ontology file always give the same split. Tables that are not
     /// in the result are invisible to agents.
+    ///
+    /// With a pinned time the split is temporal on that column, whatever `preference` says; with
+    /// a pinned group alone it is an entity split by that column. Anything else is refused.
     pub fn propose_split(
         &self,
         seed: u64,
         preference: SplitPreference,
     ) -> Result<VaultSplitSpec, DataError> {
         let dataset = self.catalog.dataset_fingerprint;
+        let preference = match (&self.pins.group, &self.pins.time) {
+            (_, Some(_)) => SplitPreference::Temporal,
+            (Some(_), None) => SplitPreference::Entity,
+            (None, None) => preference,
+        };
         let split = plan::propose(&self.survey, &self.overrides, seed, preference, dataset)?;
+        plan::check_pins(&self.survey, &split, &self.pins)?;
         let hidden = self.catalog.tables.len() - split.tables.len();
         if hidden > 0 {
             tracing::warn!(
@@ -372,6 +427,17 @@ impl OpenSource {
         with_inner_folds: bool,
     ) -> Result<SealedSource, DataError> {
         let live = matches!(self.raw.backend, Backend::Frozen(_)) && !self.config.snapshot;
+        // Before anything is written: a split that cannot hold leaves no files behind.
+        let isolation = self.isolation(&split)?;
+        if isolation.is_some() && (live || with_inner_folds) {
+            return Err(split_error(if live {
+                "a split by entity and time drops rows, which a live server cannot do for every \
+                 query; add --snapshot"
+            } else {
+                "a split by entity and time has no inner folds; use one of --group and --time"
+            }));
+        }
+        let groups_shared = self.groups_shared(&split, isolation.as_ref()).await?;
         let plane = Arc::new(Plane::new(
             self.deps.memo_memory_bytes,
             self.deps.memo.clone(),
@@ -379,7 +445,7 @@ impl OpenSource {
         let (mut catalog, inner, place, counts) = if live {
             self.seal_live(&split, with_inner_folds).await?
         } else {
-            self.seal_files(&split, with_inner_folds).await?
+            self.seal_files(&split, isolation, with_inner_folds).await?
         };
         // Nothing can read the raw source from here on, except the vault ticket of a live server.
         let Self {
@@ -387,7 +453,6 @@ impl OpenSource {
             overrides,
             raw,
             config,
-            deps,
             lineage,
             ..
         } = self;
@@ -462,7 +527,7 @@ impl OpenSource {
                 holdout: holdout.ok_or_else(wrong_scope)?,
             });
         }
-        let (sandbox, closed) = (deps.sandbox, report.clone());
+        let closed = report.clone();
         let memory = Arc::clone(&plane.memory);
         let vault = GateTicket::new(report.clone(), move |_permit| async move {
             // The first moment at which anything can read a vault row.
@@ -470,7 +535,6 @@ impl OpenSource {
                 backend: place.vault(memory).await?,
                 report: closed,
                 policy,
-                sandbox,
             };
             Ok(Box::new(vault) as Box<dyn localrsi_sql_vault::SealedVault>)
         });
@@ -481,7 +545,77 @@ impl OpenSource {
             vault: Box::new(vault),
             data_plane: DataPlane(plane),
             profile,
+            groups_shared,
         })
+    }
+
+    /// The entity rule beside a temporal split, when both columns are pinned.
+    fn isolation(&self, split: &VaultSplitSpec) -> Result<Option<Isolation>, DataError> {
+        let (Some(group), Some(_)) = (&self.pins.group, &self.pins.time) else {
+            return Ok(None);
+        };
+        plan::check_pins(&self.survey, split, &self.pins)?;
+        let dataset = self.catalog.dataset_fingerprint;
+        Ok(Some(Isolation::new(group, split, dataset)))
+    }
+
+    /// Counts, for each column that could name an entity, the values with rows in Discovery and
+    /// in the Vault under `split`, whether a column was pinned or not (`11e`, P2-H1). Counted
+    /// here, where both sides are visible. For the operator and the audit, not for a prompt: the
+    /// counts include Vault rows. A column with too many values to count is left out.
+    pub async fn entity_overlap(
+        &self,
+        split: &VaultSplitSpec,
+    ) -> Result<Vec<EntityOverlap>, DataError> {
+        let isolation = self.isolation(split)?;
+        self.overlap(split, isolation.as_ref(), false).await
+    }
+
+    async fn overlap(
+        &self,
+        split: &VaultSplitSpec,
+        isolation: Option<&Isolation>,
+        only_group: bool,
+    ) -> Result<Vec<EntityOverlap>, DataError> {
+        isolate::overlap(
+            &self.raw.backend,
+            &self.catalog,
+            &self.survey,
+            split,
+            self.pins.group.as_deref(),
+            isolation,
+            only_group,
+        )
+        .await
+    }
+
+    /// Values of the pinned group that have rows in Discovery and in the Vault, over every table
+    /// that has the column. Counted here, where both sides are visible, before anything is
+    /// written or handed out (`11b`, P2-H1). Above 0 the seal is refused. `None` without a
+    /// pinned group.
+    async fn groups_shared(
+        &self,
+        split: &VaultSplitSpec,
+        isolation: Option<&Isolation>,
+    ) -> Result<Option<u64>, DataError> {
+        let Some(group) = &self.pins.group else {
+            return Ok(None);
+        };
+        let found = self.overlap(split, isolation, true).await?;
+        if found.is_empty() {
+            return Err(split_error(format!(
+                "`{group}` is in no table that the split divides, so nothing can be said about it"
+            )));
+        }
+        let shared = found.iter().map(|entry| entry.shared).sum::<u64>();
+        if shared > 0 {
+            return Err(split_error(format!(
+                "{shared} values of `{group}` have rows in Discovery and in the Vault, counting \
+                 text that differs only by case or spaces as one value; the split must keep every \
+                 group on one side (FR-063)"
+            )));
+        }
+        Ok(Some(shared))
     }
 
     /// Masks that depend on the split, then on a sample of Discovery values.
@@ -522,27 +656,27 @@ impl OpenSource {
     async fn seal_files(
         &self,
         split: &VaultSplitSpec,
+        isolation: Option<Isolation>,
         folds: bool,
     ) -> Result<(SchemaCatalog, Option<InnerSplit>, Place, Counts), DataError> {
         let root = root_of(&self.config.run_dir)?;
-        let split_hash = plan::split_hash(split)?;
-        let partitions = match Partitions::resume(root.clone(), split_hash, folds).await? {
-            Some(partitions) => {
-                let names = |catalog: &SchemaCatalog| {
-                    let tables = catalog.tables.iter().map(|table| table.table.clone());
-                    tables.collect::<Vec<_>>()
-                };
-                if names(&partitions.manifest.catalog) != names(&self.catalog) {
-                    return Err(connect(
-                        "the tables of the source changed since the run began",
-                    ));
-                }
-                partitions
-            }
+        let expected = Expected {
+            split: split.clone(),
+            isolation: isolation.clone(),
+            dataset: self.catalog.dataset_fingerprint,
+            folds,
+        };
+        let partitions = match Partitions::resume(root.clone(), expected).await? {
+            Some(partitions) => partitions,
             None => {
                 let catalog = self.masked(split).await?;
                 let inner = self.inner(split, folds)?;
                 let policy = SealPolicy::compile(&catalog, split, inner.as_ref())?;
+                let reads = Sides::new(&policy, &catalog, split, isolation.as_ref())?;
+                if let Some(rule) = &isolation {
+                    self.both_sides(split, &catalog, &reads, &rule.column)
+                        .await?;
+                }
                 let mut sides = vec![Partition::Discovery, Partition::SealedVault];
                 for fold in 0..inner.as_ref().map_or(0, |inner| inner.folds.len()) {
                     let fold = u8::try_from(fold).unwrap_or(u8::MAX);
@@ -555,10 +689,11 @@ impl OpenSource {
                 };
                 let job = crate::partition::Job {
                     source: &self.raw.backend,
-                    policy: &policy,
+                    reads: &reads,
                     catalog: &stored,
                     split,
                     inner: inner.as_ref(),
+                    isolation: isolation.as_ref(),
                     sides: &sides,
                     divided_rows: self.divided_rows(split),
                 };
@@ -578,6 +713,38 @@ impl OpenSource {
             Place::Files(Box::new(partitions)),
             counts,
         ))
+    }
+
+    /// A split by entity and time takes rows away, so each side must have some left. The group
+    /// must also be visible, or neither the audit nor the reader could check it.
+    async fn both_sides(
+        &self,
+        split: &VaultSplitSpec,
+        catalog: &SchemaCatalog,
+        reads: &Sides<'_>,
+        group: &str,
+    ) -> Result<(), DataError> {
+        let mut columns = catalog.tables.iter().flat_map(|table| &table.columns);
+        if columns.any(|c| c.name == *group && c.access == ColumnAccess::Withheld) {
+            return Err(split_error(format!(
+                "`{group}` holds personal data and is withheld, so it cannot be the group beside \
+                 --time; use a key without personal data"
+            )));
+        }
+        for side in [Partition::Discovery, Partition::SealedVault] {
+            if isolate::placed(&self.raw.backend, reads, split, side).await? == 0 {
+                return Err(split_error(format!(
+                    "no split keeps each `{group}` on one side of the cutoff in time and leaves \
+                     rows in {}; use --group alone",
+                    if side == Partition::Discovery {
+                        "Discovery"
+                    } else {
+                        "the Vault"
+                    }
+                )));
+            }
+        }
+        Ok(())
     }
 
     async fn seal_live(
@@ -716,6 +883,11 @@ pub struct SealedSource {
     pub data_plane: DataPlane,
     /// Statistics of the visible columns, from Discovery rows (FR-011).
     pub profile: Vec<TableProfile>,
+    /// Values of the pinned group with rows on both sides of the Vault split, counted across
+    /// both sides before anything was written. Always `Some(0)` with a pin, since more is
+    /// refused; `None` without one (`11b`, P2-H1). [`OpenSource::entity_overlap`] counts the
+    /// other columns that could name an entity.
+    pub groups_shared: Option<u64>,
 }
 
 pub struct FoldSources {

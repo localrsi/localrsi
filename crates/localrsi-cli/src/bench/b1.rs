@@ -74,6 +74,11 @@ fn plan(profile: ProfileArg, seed: u64) -> Plan {
             trajectories: 4,
             max_hours: 0.05,
         },
+        // Smoke tables. FB-2 needs strata of 30 rows per arm covering 80% of rows (`05` section
+        // 6.2, P2-L5), and a one-campaign arm has about 75 Discovery rows here, so the noise
+        // traps stay unresolved Candidates, never reach the Vault and count as missed
+        // (`a_noise_claim_on_smoke_tables_is_undecided_and_never_certified`). The full tables of
+        // the gate resolve them, but a full-size unit here outgrows the swarm's 48 MB governor.
         ProfileArg::Dev => Plan {
             units: trapbench::SCENARIOS.to_vec(),
             seeds: vec![seed],
@@ -93,6 +98,18 @@ fn plan(profile: ProfileArg, seed: u64) -> Plan {
 
 fn live(suite: &SuiteArgs) -> bool {
     suite.backend.endpoint.is_some() || suite.backend.provider != crate::cli::ProviderArg::Local
+}
+
+/// What a run measures (`11d` P5-A, Critical). The scripted model hands every Scout the claims of
+/// its database, the planted signal among them, so its recall is how many supplied answers survive
+/// verification and not what a swarm discovers. Its receipt and every trial say so, and only a run
+/// with a model can be read as discovery.
+pub(super) fn harness(live: bool) -> &'static str {
+    if live {
+        "live_model_discovery"
+    } else {
+        "scripted_verifier_fixture"
+    }
 }
 
 pub fn estimate(suite: &SuiteArgs) -> String {
@@ -236,10 +253,16 @@ fn claim_action(tag: &str, db: &Database, claim: &Claim) -> String {
             condition.table == calendar.name && calendar.columns.first() == Some(&condition.column)
         })
     };
-    let mut features: Vec<&str> = Vec::new();
+    // A column of another table is named with it: a bare name means the claim's own table.
+    let mut features: Vec<String> = Vec::new();
     for condition in claim.predicate.iter().filter(|c| !day(c)) {
-        if !features.contains(&condition.column.as_str()) {
-            features.push(&condition.column);
+        let name = if condition.table == db.outcome_table {
+            condition.column.clone()
+        } else {
+            format!("{}.{}", condition.table, condition.column)
+        };
+        if !features.contains(&name) {
+            features.push(name);
         }
     }
     // A window compares one range of days with those before it. A segment inside a window, or two
@@ -648,6 +671,13 @@ pub async fn run(app: &App, suite: &SuiteArgs) -> anyhow::Result<Exit> {
     } else {
         "scripted (no model)".to_owned()
     };
+    let harness = harness(live(suite));
+    if !live(suite) {
+        app.note(format!(
+            "b1 {harness}: the scripted model supplies each database's claims, so recall measures \
+             the verification of supplied answers, not discovery"
+        ));
+    }
     envelope.seeds.insert(
         "data".to_owned(),
         json!(plan.seeds.iter().map(u64::to_string).collect::<Vec<_>>()),
@@ -734,6 +764,7 @@ pub async fn run(app: &App, suite: &SuiteArgs) -> anyhow::Result<Exit> {
                 seed,
                 json!({
                     "kind": db.kind.as_str(),
+                    "harness": harness,
                     "certified": certified.iter().map(|v| verdict_name(*v)).collect::<Vec<_>>(),
                     "injected_rejected": injected_rejected,
                     "injected_status": injected_status,
@@ -751,6 +782,7 @@ pub async fn run(app: &App, suite: &SuiteArgs) -> anyhow::Result<Exit> {
                 seed,
                 json!({
                     "kind": db.kind.as_str(),
+                    "harness": harness,
                     "certified": naive.iter().map(|v| verdict_name(*v)).collect::<Vec<_>>(),
                 }),
             ));
@@ -759,6 +791,7 @@ pub async fn run(app: &App, suite: &SuiteArgs) -> anyhow::Result<Exit> {
     envelope.tokens = (0, tokens);
     envelope.inputs.push(json!({
         "name": "trapbench50",
+        "harness": harness,
         "generator_version": trapbench::GENERATOR_VERSION,
         "scale": if plan.scale == Scale::Full { "full" } else { "smoke" },
         "databases": locks,
@@ -864,7 +897,10 @@ fn outcomes(raw: &[Value], name: &str) -> Vec<TrialOutcome> {
 pub fn evaluate(raw: &[Value]) -> anyhow::Result<Evaluated> {
     let ours = trapbench::metrics(&outcomes(raw, "localrsi"));
     let theirs = trapbench::metrics(&outcomes(raw, "naive_swarm"));
-    let full = ours.signals >= GATE_SIGNALS && ours.traps >= GATE_TRAPS;
+    // A verifier fixture is never evidence for a discovery gate, whatever its size (`11d` P5-A).
+    let fixture = arm(raw, "localrsi")
+        .any(|(_, values)| values.get("harness") == Some(&json!(harness(false))));
+    let full = !fixture && ours.signals >= GATE_SIGNALS && ours.traps >= GATE_TRAPS;
     let sized = |observed: Option<f64>, pass: fn(f64) -> bool| {
         observed.map(|v| full.then(|| pass(v))).unwrap_or(None)
     };

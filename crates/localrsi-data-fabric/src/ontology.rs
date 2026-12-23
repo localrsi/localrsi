@@ -266,6 +266,85 @@ impl Overrides {
         Ok(())
     }
 
+    /// The operator's `--group` and `--time` (`specialize`, `11b` P2-H1), as placements of every
+    /// table that has the column. A group alone makes an entity split by that column, a time
+    /// makes a temporal split. Both make a temporal split in which each entity is on one side
+    /// too, so a table with only one of the two columns is refused. Refused as well when the
+    /// ontology file splits such a table otherwise, or when no table has the column. Static and
+    /// hidden tables are kept.
+    pub(crate) fn pin(
+        &mut self,
+        tables: &[TableSchema],
+        pins: &crate::fabric::SplitPins,
+    ) -> Result<(), DataError> {
+        let holding = |column: &str| {
+            let tables = tables.iter().filter(|table| {
+                let mut columns = table.columns.iter();
+                columns.any(|entry| entry.name == column)
+            });
+            tables.map(|table| table.table.clone()).collect::<Vec<_>>()
+        };
+        let missing = |flag: &str, column: &str| {
+            connect(format!(
+                "no table has the column `{column}` that {flag} names"
+            ))
+        };
+        let grouped = pins.group.as_deref().map(holding).unwrap_or_default();
+        let timed = pins.time.as_deref().map(holding).unwrap_or_default();
+        if let Some(group) = pins.group.as_deref().filter(|_| grouped.is_empty()) {
+            return Err(missing("--group", group));
+        }
+        if let Some(time) = pins.time.as_deref().filter(|_| timed.is_empty()) {
+            return Err(missing("--time", time));
+        }
+        // Reference data and hidden tables stay as the ontology file declares them.
+        let kept = |placements: &BTreeMap<TableRef, Placement>, table: &TableRef| {
+            let found = placements.get(table);
+            matches!(found, Some(Placement::Static { .. } | Placement::Hidden))
+        };
+        if let (Some(group), Some(time)) = (&pins.group, &pins.time) {
+            let lacks = |table: &&TableRef| {
+                grouped.contains(table) != timed.contains(table) && !kept(&self.placements, table)
+            };
+            if let Some(table) = grouped.iter().chain(&timed).find(lacks) {
+                let why = crate::plan::both_needed(table, group, time);
+                return Err(crate::reason::split(why));
+            }
+        }
+        // Whether the table has the placement now.
+        let mut place = |table: TableRef, placement: Placement| -> Result<bool, DataError> {
+            match self.placements.get(&table) {
+                _ if kept(&self.placements, &table) => Ok(false),
+                Some(found) if *found != placement => Err(connect(format!(
+                    "the ontology file gives `{table}` another split class than --group or --time"
+                ))),
+                _ => {
+                    self.placements.insert(table, placement);
+                    Ok(true)
+                }
+            }
+        };
+        match (&pins.group, &pins.time) {
+            (Some(group), None) => {
+                for table in grouped {
+                    let column = group.clone();
+                    place(table, Placement::Entity { column })?;
+                }
+            }
+            (_, Some(time)) => {
+                for table in timed {
+                    let column = time.clone();
+                    if place(table.clone(), Placement::Temporal { column })? {
+                        self.anchor.get_or_insert_with(|| table.clone());
+                        self.event_times.insert(table, time.clone());
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
     /// Puts supplied keys and times into the survey. A key that is not unique is refused: the
     /// guards rely on it when they decide the side of a child row.
     pub(crate) async fn apply(
@@ -428,6 +507,10 @@ pub(crate) fn graph(
         if let Some(share) = share {
             evidence.push(format!("containment={share:.3}"));
         }
+        if link.unique {
+            // The verifier joins a parent only by a key that is known to be unique.
+            evidence.push("unique_target".to_owned());
+        }
         let confidence = if link.declared {
             1.0
         } else {
@@ -438,7 +521,9 @@ pub(crate) fn graph(
             from_columns: link.from_columns.clone(),
             to: to.table.clone(),
             to_columns: link.to_columns.clone(),
-            cardinality: if from.primary_key == link.from_columns {
+            cardinality: if !link.unique {
+                Cardinality::ManyToMany
+            } else if from.primary_key == link.from_columns {
                 Cardinality::OneToOne
             } else {
                 Cardinality::ManyToOne

@@ -3,10 +3,12 @@
 //!
 //! ```text
 //! adapters/<hash>/<file>.safetensors   imported once, never changed
+//! adapters/<hash>/ancestry.json        the databases it and its parents were trained on
 //! adapters/promotions.jsonl            which adapter was active when, in order
 //! ```
 
 use std::{
+    collections::BTreeSet,
     fs,
     io::Write,
     path::{Component, Path, PathBuf},
@@ -22,6 +24,17 @@ use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
 const LOG: &str = "promotions.jsonl";
+const ANCESTRY: &str = "ancestry.json";
+
+/// `11b`, P2-M10: what an adapter has seen. A database in here is never held out to judge the
+/// adapter or one of its descendants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Ancestry {
+    schema_version: u32,
+    adapter: ContentHash,
+    /// Sorted.
+    databases: Vec<ContentHash>,
+}
 
 /// `LoraAdapterRef::adapter_hash` of a safetensors file. The same function as in
 /// `localrsi-inference`, which refuses to load an adapter whose bytes do not match.
@@ -205,6 +218,43 @@ impl AdapterStore {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The training databases of an adapter and of all its parents, or `None` if it was never
+    /// recorded (`11b`, P2-M10).
+    pub(crate) fn ancestry(
+        &self,
+        adapter: ContentHash,
+    ) -> Result<Option<BTreeSet<ContentHash>>, SwarmError> {
+        let path = self.folder().join(adapter.to_string()).join(ANCESTRY);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io("read adapter ancestry")(error)),
+        };
+        let ancestry: Ancestry =
+            serde_json::from_slice(&bytes).map_err(|e| SwarmError::from(StoreError::Corrupt(e)))?;
+        if ancestry.schema_version != 1 || ancestry.adapter != adapter {
+            return Err(bad("the ancestry file belongs to another adapter"));
+        }
+        Ok(Some(ancestry.databases.into_iter().collect()))
+    }
+
+    /// Records what `adapter` was trained on, its parents included. Written before the adapter
+    /// is offered for promotion, so a promoted adapter always has one.
+    pub(crate) fn record_ancestry(
+        &self,
+        adapter: ContentHash,
+        databases: &BTreeSet<ContentHash>,
+    ) -> Result<(), SwarmError> {
+        let body = Ancestry {
+            schema_version: 1,
+            adapter,
+            databases: databases.iter().copied().collect(),
+        };
+        let bytes = serde_json::to_vec_pretty(&body).map_err(StoreError::Corrupt)?;
+        let path = self.folder().join(adapter.to_string()).join(ANCESTRY);
+        write_atomic(&path, &bytes)
     }
 
     fn log(&self) -> Result<Vec<Entry>, SwarmError> {

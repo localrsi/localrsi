@@ -351,6 +351,13 @@ impl Engines {
         priority: Priority,
     ) -> Result<Fetched, DataError> {
         let _place = self.shared.sql.enter(priority).await;
+        // SQL-61: once a layer behind the guard has failed, no further query reaches the source.
+        // The ones already under way finish; the run is stopping.
+        if self.shared.breach.told.is_cancelled() {
+            return Err(DataError::Execute {
+                kind: QueryFailure::SourceUnavailable,
+            });
+        }
         let result = self.discovery.query(request).await;
         let result = result
             .and_then(discovery_only)

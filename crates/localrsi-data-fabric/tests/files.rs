@@ -11,7 +11,8 @@ use std::{
 use common::*;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use localrsi_data_fabric::{
-    DuckDb, OpenSource, Outside, SourceLocation, open, open_production, open_with,
+    DuckDb, OpenSource, Outside, SourceLocation, SplitPins, open, open_pinned, open_production,
+    open_with,
 };
 use localrsi_sql_vault::entity_bucket;
 use localrsi_types::{data::*, error::DataError, swarm::SplitPreference, verify::*};
@@ -113,6 +114,53 @@ async fn the_planner_finds_keys_links_and_classes() {
         panic!("a temporal split was expected");
     };
     assert_eq!(cutoff.0, (FIRST_DAY + 60) * 86_400_000);
+}
+
+/// `11d`, P5-A: a declared link is a promise. Whether its target columns repeat is counted, so that
+/// no join on them counts an order once per price.
+#[tokio::test]
+async fn d1_a_link_to_columns_that_repeat_leads_to_many_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    fs::create_dir_all(&data).unwrap();
+    let rows = |n: i64, row: &dyn Fn(i64) -> String| (0..n).map(row).collect::<String>();
+    let orders = rows(400, &|n| {
+        let (month, day) = (1 + n / 2 / 28, 1 + n / 2 % 28);
+        format!(
+            "{n},s{},2026-{month:02}-{day:02}T08:00:00Z,{}\n",
+            n % 40,
+            n * 7 % 90
+        )
+    });
+    // Two prices per article, and one article per code although the code is not its key.
+    let prices = rows(80, &|n| format!("{n},s{},{}\n", n % 40, 5 + n % 9));
+    let articles = rows(40, &|n| format!("{n},s{n},{}\n", n % 4));
+    for (name, head, rows) in [
+        ("orders", "order_id,sku,event_ts,amount", orders),
+        ("prices", "price_id,sku,list_price", prices),
+        ("articles", "article_id,sku,shelf", articles),
+    ] {
+        fs::write(data.join(format!("{name}.csv")), format!("{head}\n{rows}")).unwrap();
+    }
+    let ontology = "version: 1\ntables:\n  - {name: prices, class: static}\n  \
+                    - {name: articles, class: static}\nrelations:\n  \
+                    - {from: orders, columns: [sku], to: prices, to_columns: [sku]}\n  \
+                    - {from: prices, columns: [sku], to: articles, to_columns: [sku]}\n";
+    let source = opened(&data, &run, Some(ontology)).await;
+    let split = source.propose_split(7, SplitPreference::Temporal).unwrap();
+    let sealed = source.seal(split, false).await.unwrap();
+    let relations = &sealed.discovery.ontology().relations;
+    let to = |name: &str| relations.iter().find(|r| r.to == table(name)).unwrap();
+    let proven = |name: &str| {
+        to(name)
+            .inference
+            .evidence
+            .contains(&"unique_target".to_owned())
+    };
+    assert_eq!(to("prices").cardinality, Cardinality::ManyToMany);
+    assert!(!proven("prices"));
+    assert_eq!(to("articles").cardinality, Cardinality::ManyToOne);
+    assert!(proven("articles"));
 }
 
 /// All tests of an entity split with inner folds, over one sealed source.
@@ -295,6 +343,452 @@ async fn a_resumed_run_uses_the_files_it_wrote() {
     assert!(error.to_string().contains("changed"), "{error}");
 }
 
+/// A second seal of a finished run, with another split, is refused and clears nothing (`11`, C-1).
+#[tokio::test]
+async fn c1_sealed_partitions_are_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    Shop::new().write(&data);
+    let source = opened(&data, &run, None).await;
+    let split = source.propose_split(7, SplitPreference::Entity).unwrap();
+    source.seal(split.clone(), false).await.unwrap();
+    let file = run.join("partitions/vault/t00002.parquet");
+    let before = fs::read(&file).unwrap();
+
+    let source = opened(&data, &run, None).await;
+    let other = source.propose_split(8, SplitPreference::Entity).unwrap();
+    assert_ne!(
+        localrsi_data_fabric::split_hash(&other).unwrap(),
+        localrsi_data_fabric::split_hash(&split).unwrap()
+    );
+    let error = source.seal(other, false).await.err().unwrap();
+    assert!(error.to_string().contains("never overwritten"), "{error}");
+    let source = opened(&data, &run, None).await;
+    let error = source.seal(split.clone(), true).await.err().unwrap();
+    assert!(error.to_string().contains("never overwritten"), "{error}");
+    assert_eq!(fs::read(&file).unwrap(), before);
+
+    // The run itself still resumes from its own files.
+    let source = opened(&data, &run, None).await;
+    source.seal(split, false).await.unwrap();
+}
+
+async fn pinned(data: &Path, run: &Path, group: Option<&str>, time: Option<&str>) -> OpenSource {
+    let location = SourceLocation::Files(vec![data.to_owned()]);
+    let pins = SplitPins {
+        group: group.map(str::to_owned),
+        time: time.map(str::to_owned),
+    };
+    // `customers.score` could change later: a temporal split needs it declared static.
+    let ontology = group.is_none().then_some(STATIC_CUSTOMERS);
+    let config = config(location, run.to_owned(), ontology);
+    open_pinned(config, pins, deps(None)).await.unwrap()
+}
+
+/// `--group` alone: an entity split by that column, whatever the preference (`11b`, P2-H1).
+#[tokio::test]
+async fn p2_h1_a_pinned_group_makes_an_entity_split_that_shares_no_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    Shop::new().write(&data);
+    let source = pinned(&data, &run, Some("customer_id"), None).await;
+    let split = source.propose_split(7, SplitPreference::Temporal).unwrap();
+    assert!(matches!(split.rule, SplitRule::Entity { .. }));
+    let by = TableClass::Entity {
+        column: "customer_id".to_owned(),
+    };
+    assert_eq!(class(&split, "orders"), Some(&by));
+    assert_eq!(class(&split, "customers"), Some(&by));
+    let sealed = source.seal(split, false).await.unwrap();
+    assert_eq!(sealed.groups_shared, Some(0));
+}
+
+/// `--time` alone: a temporal split on that column.
+#[tokio::test]
+async fn p2_h1_a_pinned_time_alone_makes_a_temporal_split() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    Shop::new().write(&data);
+    let source = pinned(&data, &run, None, Some("event_ts")).await;
+    let split = source.propose_split(7, SplitPreference::Entity).unwrap();
+    assert!(matches!(split.rule, SplitRule::Temporal { .. }));
+    assert!(
+        matches!(class(&split, "orders"), Some(TableClass::Temporal { column }) if column == "event_ts")
+    );
+    let sealed = source.seal(split, false).await.unwrap();
+    assert_eq!(sealed.groups_shared, None);
+}
+
+/// Visits of 120 patients: patients 1 to 80 come every 25 days over 200 days, the others once.
+fn visits() -> String {
+    let mut text = String::from("visit_id,patient_id,admit_ts,cost\n");
+    let mut id = 0;
+    let mut add = |patient: i64, day: i64| {
+        id += 1;
+        let (m, d) = (1 + day / 28, 1 + day % 28);
+        text.push_str(&format!(
+            "{id},{patient},2026-{m:02}-{d:02}T08:00:00Z,{}\n",
+            id * 3
+        ));
+    };
+    for patient in 1..=80 {
+        for visit in 0..8 {
+            add(patient, (patient * 7) % 25 + visit * 25);
+        }
+    }
+    for patient in 81..=120 {
+        add(patient, (patient * 5) % 200);
+    }
+    text
+}
+
+fn write_visits(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    let file = dir.join("visits.csv");
+    fs::write(&file, visits()).unwrap();
+    file
+}
+
+async fn pinned_visits(file: &Path, run: &Path, group: Option<&str>) -> OpenSource {
+    let location = SourceLocation::Files(vec![file.to_owned()]);
+    let pins = SplitPins {
+        group: group.map(str::to_owned),
+        time: Some("admit_ts".to_owned()),
+    };
+    open_pinned(config(location, run.to_owned(), None), pins, deps(None))
+        .await
+        .unwrap()
+}
+
+/// `11e`, P2-H1: with `--group` and `--time` both rules hold in the partition files. No patient
+/// is on both sides, and every Vault row is later than every Discovery row. Before, the pair made
+/// an entity split without any time rule for the Vault.
+#[tokio::test]
+async fn p2_h1_a_group_and_a_time_enforce_both_on_the_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_visits(&dir.path().join("data"));
+    let run = dir.path().join("run");
+    let source = pinned_visits(&file, &run, Some("patient_id")).await;
+    let split = source.propose_split(7, SplitPreference::Entity).unwrap();
+    let SplitRule::Temporal { cutoff, .. } = split.rule else {
+        panic!("a temporal split was expected");
+    };
+    let overlap = source.entity_overlap(&split).await.unwrap();
+    let patients = overlap.iter().find(|o| o.column == "patient_id").unwrap();
+    assert_eq!(patients.shared, 0);
+    let sealed = source.seal(split.clone(), false).await.unwrap();
+    assert_eq!(sealed.groups_shared, Some(0));
+
+    let root = run.join("partitions");
+    let side = async |name: &str, sql: &str| read(root.join(name), &["visits"], sql).await;
+    let ids = "SELECT DISTINCT CAST(patient_id AS VARCHAR) FROM visits";
+    let (seen, held) = (side("discovery", ids).await, side("vault", ids).await);
+    let seen = seen.into_iter().collect::<BTreeSet<_>>();
+    let held = held.into_iter().collect::<BTreeSet<_>>();
+    assert!(seen.is_disjoint(&held), "{:?}", seen.intersection(&held));
+    // Patients who cross the cutoff are on both sides of the choice, not all on one.
+    let regular = |ids: &BTreeSet<String>| {
+        let ids = ids.iter().filter(|id| id.parse::<i64>().unwrap() <= 80);
+        ids.count()
+    };
+    assert_eq!(regular(&seen) + regular(&held), 80);
+    assert!(regular(&seen) > 30 && regular(&held) > 15);
+    let millis = |edge: &str| {
+        format!("SELECT CAST(EXTRACT(EPOCH FROM {edge}(admit_ts)) * 1000 AS BIGINT) FROM visits")
+    };
+    let last = side("discovery", &millis("MAX")).await[0]
+        .parse::<i64>()
+        .unwrap();
+    let first = side("vault", &millis("MIN")).await[0]
+        .parse::<i64>()
+        .unwrap();
+    assert!(
+        last < cutoff.0 && cutoff.0 <= first,
+        "{last} {cutoff:?} {first}"
+    );
+    // Rows on the wrong side of their patient are counted, not hidden.
+    let report = &sealed.report;
+    assert!(report.quarantined_rows > 100);
+    assert_eq!(
+        report.discovery_rows + report.vault_rows + report.quarantined_rows,
+        680
+    );
+
+    // The same command finds its files again; without the group they are another split's.
+    let source = pinned_visits(&file, &run, Some("patient_id")).await;
+    let again = source.seal(split.clone(), false).await.unwrap();
+    assert_eq!(again.report, sealed.report);
+    let source = pinned_visits(&file, &run, None).await;
+    let error = source.seal(split, false).await.err().unwrap();
+    assert!(error.to_string().contains("never overwritten"), "{error}");
+}
+
+/// An entity is one in all tables: patients whose early rows are in one table and whose late rows
+/// are in another are on both sides too, though no table alone shows it.
+#[tokio::test]
+async fn p2_h1_an_entity_is_kept_on_one_side_across_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    fs::create_dir_all(&data).unwrap();
+    // 200 visits and 200 bills, one of each for 200 patients. The bills of the first 60 patients
+    // come 190 days after their visits, on the other side of any cutoff.
+    let day = |day: i64| format!("2026-{:02}-{:02}T08:00:00Z", 1 + day / 28, 1 + day % 28);
+    let late = |n: i64| if n < 60 { n + 190 } else { n };
+    let table = |id: &str, at: &dyn Fn(i64) -> i64| {
+        let rows = (0..200).map(|n| format!("{n},{n},{}\n", day(at(n))));
+        format!("{id},patient_id,admit_ts\n{}", rows.collect::<String>())
+    };
+    fs::write(data.join("visits.csv"), table("visit_id", &|n| n)).unwrap();
+    fs::write(data.join("bills.csv"), table("bill_id", &late)).unwrap();
+    let source = pinned_visits(&data, &run, Some("patient_id")).await;
+    let split = source.propose_split(7, SplitPreference::Auto).unwrap();
+    let overlap = source.entity_overlap(&split).await.unwrap();
+    let patients = overlap.iter().find(|o| o.column == "patient_id").unwrap();
+    assert_eq!((patients.tables.len(), patients.shared), (2, 0));
+    let sealed = source.seal(split, false).await.unwrap();
+    assert_eq!(sealed.groups_shared, Some(0));
+    assert_eq!(sealed.report.quarantined_rows, 60);
+
+    let root = run.join("partitions");
+    let ids = "SELECT CAST(patient_id AS VARCHAR) FROM visits \
+               UNION SELECT CAST(patient_id AS VARCHAR) FROM bills";
+    let of = async |side: &str| {
+        let ids = read(root.join(side), &["visits", "bills"], ids).await;
+        ids.into_iter().collect::<BTreeSet<_>>()
+    };
+    let (seen, held) = (of("discovery").await, of("vault").await);
+    assert!(seen.is_disjoint(&held), "{:?}", seen.intersection(&held));
+    assert_eq!(seen.len() + held.len(), 200);
+}
+
+/// `11e`, P2-H1: `--time` alone lets patients recur across the cutoff. They are counted, so that
+/// the caller can refuse, and no zero is reported.
+#[tokio::test]
+async fn p2_h1_a_time_alone_counts_the_entities_on_both_sides() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_visits(&dir.path().join("data"));
+    let source = pinned_visits(&file, &dir.path().join("run"), None).await;
+    let split = source.propose_split(7, SplitPreference::Auto).unwrap();
+    let overlap = source.entity_overlap(&split).await.unwrap();
+    let of = |column: &str| {
+        let found = overlap.iter().find(|entry| entry.column == column).unwrap();
+        (found.rows, found.distinct, found.shared)
+    };
+    assert_eq!(of("patient_id"), (680, 120, 80));
+    // A row number never repeats, so its zero says nothing about patients.
+    assert_eq!(of("visit_id"), (680, 680, 0));
+    let sealed = source.seal(split, false).await.unwrap();
+    assert_eq!(sealed.groups_shared, None);
+}
+
+/// Values that differ only by case or spaces are one entity for the count, whatever the column is
+/// called, so the seal is refused before any file is written.
+#[tokio::test]
+async fn p2_h1_a_group_that_is_spelled_in_two_ways_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, run) = (dir.path().join("wards.csv"), dir.path().join("run"));
+    let rows = (0..400).map(|n| {
+        let ward = format!("ward {}", n % 40);
+        let ward = if n < 200 { ward } else { ward.to_uppercase() };
+        let (m, d) = (1 + n / 2 / 28, 1 + n / 2 % 28);
+        format!("{n},{ward},2026-{m:02}-{d:02}T08:00:00Z\n")
+    });
+    let text = format!("row,ward,admit_ts\n{}", rows.collect::<String>());
+    fs::write(&file, text).unwrap();
+    let source = pinned_visits(&file, &run, Some("ward")).await;
+    let split = source.propose_split(7, SplitPreference::Auto).unwrap();
+    let error = source.seal(split, false).await.err().unwrap();
+    assert!(error.to_string().contains("case or spaces"), "{error}");
+    assert!(!run.join("partitions/vault").exists());
+}
+
+/// Both rules need both columns in every table that the split divides, and rows on both sides.
+#[tokio::test]
+async fn p2_h1_a_group_and_a_time_that_cannot_both_hold_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    Shop::new().write(&data);
+    let open = |ontology: Option<&str>| {
+        let location = SourceLocation::Files(vec![data.clone()]);
+        let pins = SplitPins {
+            group: Some("customer_id".to_owned()),
+            time: Some("event_ts".to_owned()),
+        };
+        open_pinned(config(location, run.clone(), ontology), pins, deps(None))
+    };
+    // `customers` has the group and no time.
+    let error = open(None).await.err().unwrap().to_string();
+    assert!(error.contains("`customers` lacks one"), "{error}");
+    // `order_items` has neither, and would follow its order.
+    let ontology = "version: 1\ntables:\n  - {name: customers, class: hidden}\n";
+    let source = open(Some(ontology)).await.unwrap();
+    let error = source.propose_split(7, SplitPreference::Auto).unwrap_err();
+    assert!(
+        error.to_string().contains("`order_items` lacks one"),
+        "{error}"
+    );
+    let ontology = "version: 1\ntables:\n  - {name: customers, class: hidden}\n  \
+                    - {name: order_items, class: hidden}\n";
+    let source = open(Some(ontology)).await.unwrap();
+    let split = source.propose_split(7, SplitPreference::Auto).unwrap();
+    // Inner folds have no such rule yet, so they are refused instead of leaking.
+    let error = source.seal(split, true).await.err().unwrap();
+    assert!(error.to_string().contains("no inner folds"), "{error}");
+    let source = open(Some(ontology)).await.unwrap();
+    let split = source.propose_split(7, SplitPreference::Auto).unwrap();
+    let sealed = source.seal(split, false).await.unwrap();
+    assert_eq!(sealed.groups_shared, Some(0));
+}
+
+/// `11e`, C-1: files with the split hash and the table names of this run, made from other data,
+/// are not taken for this run's.
+#[tokio::test]
+async fn c1_a_foreign_partition_manifest_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    // The same schema, row counts and event times, so the same temporal split.
+    let mut shop = Shop::new();
+    shop.write(&at("data"));
+    for order in &mut shop.orders {
+        order.amount += 1;
+    }
+    shop.write(&at("foreign"));
+    let foreign = opened(&at("foreign"), &at("foreign-run"), Some(STATIC_CUSTOMERS)).await;
+    let split = foreign.propose_split(7, SplitPreference::Temporal).unwrap();
+    foreign.seal(split.clone(), false).await.unwrap();
+    fs::create_dir_all(at("run")).unwrap();
+    fs::rename(at("foreign-run/partitions"), at("run/partitions")).unwrap();
+    let manifest = fs::read(at("run/partitions/manifest.json")).unwrap();
+
+    let source = opened(&at("data"), &at("run"), Some(STATIC_CUSTOMERS)).await;
+    assert_eq!(
+        source.propose_split(7, SplitPreference::Temporal).unwrap(),
+        split
+    );
+    let error = source.seal(split, false).await.err().unwrap();
+    assert!(error.to_string().contains("another dataset"), "{error}");
+    assert_eq!(
+        fs::read(at("run/partitions/manifest.json")).unwrap(),
+        manifest
+    );
+}
+
+const TOTAL: &str = "SELECT SUM(v) FROM events";
+
+fn events(value: i64, rows: i64) -> String {
+    let rows = (0..rows).map(|n| format!("{n},2026-{:02}-{:02},{value}\n", n % 6 + 1, n % 28 + 1));
+    format!("event_id,event_ts,v\n{}", rows.collect::<String>())
+}
+
+/// `11e`, C-1: an input that is replaced after it was hashed, by one with the same schema and row
+/// count, does not reach the partitions under the recorded fingerprint.
+#[tokio::test]
+async fn c1_a_file_replaced_after_opening_is_not_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    Shop::new().write(&data);
+    let mut other = Shop::new();
+    for order in &mut other.orders {
+        order.amount = 777_777;
+    }
+    let swapped = dir.path().join("swapped");
+    other.write(&swapped);
+    // Every input, as Parquet, CSV and JSON lines.
+    let source = opened(&data, &dir.path().join("run"), None).await;
+    let fingerprint = source.catalog().dataset_fingerprint;
+    for entry in fs::read_dir(&swapped).unwrap() {
+        let entry = entry.unwrap();
+        fs::rename(entry.path(), data.join(entry.file_name())).unwrap();
+    }
+    let split = source.propose_split(7, SplitPreference::Entity).unwrap();
+    let sealed = source.seal(split.clone(), false).await.unwrap();
+    let sql = request("SELECT MAX(amount) FROM orders");
+    let largest = cell(&sealed.discovery.query(&sql).await.unwrap());
+    assert_ne!(largest, "7777.77", "the replaced file was sealed");
+    // And the replaced data has another fingerprint, so it cannot continue the run.
+    let source = opened(&data, &dir.path().join("run"), None).await;
+    assert_ne!(source.catalog().dataset_fingerprint, fingerprint);
+    let error = source.seal(split, false).await.err().unwrap();
+    assert!(error.to_string().contains("another dataset"), "{error}");
+}
+
+/// `11e`, C-1: while another process keeps replacing a CSV file, one fingerprint always stands
+/// for one content. The hash and the two scans used to read the file three times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c1_one_fingerprint_is_one_content_while_a_file_is_replaced() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const ROWS: i64 = 20_000;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("events.csv");
+    fs::write(&data, events(1, ROWS)).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let (stop, data, next) = (Arc::clone(&stop), data.clone(), dir.path().join("next"));
+        let contents = [events(2, ROWS), events(1, ROWS)];
+        move || {
+            for text in contents.iter().cycle() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                fs::write(&next, text).unwrap();
+                fs::rename(&next, &data).unwrap();
+            }
+        }
+    });
+    let mut seen = std::collections::BTreeMap::<_, BTreeSet<String>>::new();
+    for run in 0..12 {
+        let run = dir.path().join(format!("run-{run}"));
+        let source = opened(&data, &run, None).await;
+        let fingerprint = source.catalog().dataset_fingerprint;
+        let split = source.propose_split(7, SplitPreference::Entity).unwrap();
+        let sealed = source.seal(split, false).await.unwrap();
+        let discovery = cell(&sealed.discovery.query(&request(TOTAL)).await.unwrap());
+        let rows = sealed.report.discovery_rows.to_string();
+        // One value in all rows: either content gives the row count or its double.
+        let value = if discovery == rows { "1" } else { "2" };
+        let double = (sealed.report.discovery_rows * 2).to_string();
+        assert!(
+            discovery == rows || discovery == double,
+            "{discovery} {rows}"
+        );
+        seen.entry(fingerprint)
+            .or_default()
+            .insert(value.to_owned());
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    for (fingerprint, contents) in seen {
+        assert_eq!(contents.len(), 1, "{fingerprint} stands for {contents:?}");
+    }
+}
+
+/// A column that no table has, or an ontology file that places the table otherwise, is refused.
+#[tokio::test]
+async fn p2_h1_pins_that_cannot_hold_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    Shop::new().write(&data);
+    let open = |group: Option<&str>, time: Option<&str>, ontology: Option<&str>| {
+        let location = SourceLocation::Files(vec![data.clone()]);
+        let pins = SplitPins {
+            group: group.map(str::to_owned),
+            time: time.map(str::to_owned),
+        };
+        open_pinned(config(location, run.clone(), ontology), pins, deps(None))
+    };
+    let error = open(Some("nobody"), None, None).await.err().unwrap();
+    assert!(error.to_string().contains("--group"), "{error}");
+    let error = open(None, Some("never"), None).await.err().unwrap();
+    assert!(error.to_string().contains("--time"), "{error}");
+    let temporal = "version: 1\ntables:\n  - {name: orders, class: temporal, column: event_ts}\n";
+    let error = open(Some("customer_id"), None, Some(temporal))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("another split class"), "{error}");
+}
+
 #[tokio::test]
 async fn the_vault_opens_once_for_frozen_finalists() {
     let dir = tempfile::tempdir().unwrap();
@@ -309,14 +803,26 @@ async fn the_vault_opens_once_for_frozen_finalists() {
     let failing =
         "SELECT 'a' AS grp, CAST(CAST(status AS INT) AS DOUBLE PRECISION) AS value FROM orders";
     let checks = [("rows", "SELECT COUNT(*) FROM orders"), ("bad", failing)];
+    // `11e`, 1.7: code that would write the groups from the outcomes, on both partitions.
+    let mut rewritten = gate::finalist(3, values, SampleShape::GroupedValues, &checks);
+    rewritten.claim.measurement.transform = Some(gate::transform(
+        "df['grp'] = ['a' if v > 5 else 'b' for v in df['value']]",
+    ));
     let finalists = vec![
         gate::finalist(1, values, SampleShape::GroupedValues, &checks),
         gate::finalist(2, failing, SampleShape::GroupedValues, &[]),
+        rewritten,
+        // P2-M4: no test could be chosen for it before the Vault opened.
+        gate::finalist(4, values, SampleShape::GroupedValues, &checks),
     ];
     let frozen = gate::frozen(&sealed.report, finalists);
     let disk = gate::Disk::ready(frozen.clone());
     let vault = sealed.vault.open(gate::RUN, &disk, &disk).await.unwrap();
-    let evidence = vault.evaluate(&frozen).await.unwrap();
+    let test = Some(StatTest::WelchT);
+    let evidence = vault
+        .evaluate(&frozen, &[test, test, test, None])
+        .await
+        .unwrap();
 
     let SplitRule::Temporal { cutoff, .. } = split.rule else {
         panic!("a temporal split was expected");
@@ -341,6 +847,12 @@ async fn the_vault_opens_once_for_frozen_finalists() {
         evidence[1].sample.is_none(),
         "a failed measurement has no sample"
     );
+    // Neither the code nor the query of the last two ran. They stay in the answer, for `M`.
+    for refused in &evidence[2..] {
+        assert!(refused.sample.is_none() && refused.checks.is_empty());
+        assert_eq!(refused.receipt.rows, 0);
+    }
+    assert_eq!(evidence.len(), 4);
 }
 
 #[tokio::test]
@@ -536,6 +1048,37 @@ async fn personal_values_are_found_whatever_the_column_is_called() {
         let sealed = source.seal(split, false).await.unwrap();
         assert_eq!(sealed.discovery.schema().tables[0].columns.len(), visible);
     }
+}
+
+/// `11e`, C-1: a database that is replaced while `duckdb` works is exported from the copy that
+/// was hashed, together with the log that belongs to it.
+#[tokio::test]
+async fn c1_a_replaced_database_is_exported_from_the_hashed_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    Shop::new().write(dir.path());
+    let read_by = r#"for last; do :; done
+cat "$last" "$last.wal" >> "$(dirname "$0")/read"
+echo SWAPPED > "$(dirname "$0")/shop.duckdb"
+"#;
+    let program = FAKE_DUCKDB.replace("#!/bin/sh\n", &format!("#!/bin/sh\n{read_by}"));
+    fs::write(at("duckdb"), program).unwrap();
+    fs::set_permissions(at("duckdb"), fs::Permissions::from_mode(0o755)).unwrap();
+    let open = async |log: &str| {
+        fs::write(at("shop.duckdb"), "DUCK").unwrap();
+        fs::write(at("shop.duckdb.wal"), log).unwrap();
+        let location = SourceLocation::Files(vec![at("shop.duckdb")]);
+        let outside = Outside {
+            duckdb: DuckDb::at(at("duckdb")),
+            ..Outside::default()
+        };
+        let source = open_with(config(location, at("run"), None), deps(None), &outside).await;
+        source.unwrap().catalog().dataset_fingerprint
+    };
+    let first = open("LOG1").await;
+    assert_eq!(fs::read_to_string(at("read")).unwrap(), "DUCKLOG1DUCKLOG1");
+    assert_eq!(first, open("LOG1").await);
+    assert_ne!(first, open("LOG2").await, "the log is part of the content");
 }
 
 /// Answers like `duckdb`: a list of tables as JSON, then a copy of a file for each `COPY`.

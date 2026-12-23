@@ -32,6 +32,17 @@ BUDGET_KEYS = frozenset(
     }
 )
 SEALED_REQUEST_KEYS = frozenset({"op", "manifest", "freeze_hash", "finalists", "baseline"})
+# Every key each operation reads, and nothing else (finding 11d, Medium: the standalone audit sent
+# `fit_lock` and `inner_lock`, the operation read `train_lock` and `eval_lock`, and a wrong Inner lock
+# passed unchecked). One spelling everywhere: `fit_lock` and `inner_lock`.
+REQUEST_KEYS: dict[str, frozenset[str]] = {
+    "preflight": frozenset({"op", "genome", "budget", "backend"}),
+    "fingerprint": frozenset({"op", "genome"}),
+    "audit_corpus": frozenset({"op", "fit_lock", "inner_lock", "ngram_bytes", "max_contaminated_fraction"}),
+    "train_rung": frozenset({"op", "genome", "budget", "seed", "backend", "fit_lock", "inner_lock",
+                             "eval_window", "ngram_bytes", "max_contaminated_fraction", "reference_bpb"}),
+    "evaluate_sealed": SEALED_REQUEST_KEYS,
+}  # fmt: skip
 
 
 class RunnerError(Exception):
@@ -180,6 +191,13 @@ def _partitions(docs: dict[str, list[Document]], names: Sequence[str]) -> dict[s
     return out
 
 
+def check_keys(op: str, req: dict[str, Any]) -> None:
+    """Refuses a request with a key its operation does not read."""
+    unknown = sorted(set(req) - REQUEST_KEYS[op])
+    if unknown:
+        raise RunnerError("request_invalid", f"{op} does not take {unknown}")
+
+
 def _receipt(kind: str, body: dict[str, Any]) -> dict[str, Any]:
     out = {
         "schema_version": SCHEMA_VERSION,
@@ -203,12 +221,14 @@ def _cancelled(cancel: threading.Event | None) -> None:
 def op_fingerprint(
     req: dict[str, Any], docs: dict[str, list[Document]] | None = None, **_: Any
 ) -> dict[str, Any]:
+    check_keys("fingerprint", req)
     return genome.summary(_genome(req.get("genome", {})))
 
 
 def op_preflight(
     req: dict[str, Any], docs: dict[str, list[Document]] | None = None, **_: Any
 ) -> dict[str, Any]:
+    check_keys("preflight", req)
     g = _genome(req.get("genome", {}))
     budget = budget_from(req.get("budget", {"max_steps": 1}))
     try:
@@ -228,8 +248,9 @@ def op_audit_corpus(
     """Fit against the inner holdout. The Sealed side is audited inside `evaluate_sealed` only.
 
     `passed` needs bytes on both sides (an empty audit proves nothing), no contamination above the
-    tolerance, matching locks when given, and PE-02's certified policy: 50-byte windows and zero
-    tolerance (finding 11c, Medium)."""
+    tolerance, both locks, which must match, and PE-02's certified policy: 50-byte windows and
+    zero tolerance (finding 11c, Medium)."""
+    check_keys("audit_corpus", req)
     if docs.get(SEALED):
         raise RunnerError("vault_bytes_refused", "audit_corpus never accepts Sealed Vault bytes", "security")
     train = docs.get(FIT, [])
@@ -237,9 +258,10 @@ def op_audit_corpus(
     ngram = _int(req, "ngram_bytes", eval_gate.DEFAULT_NGRAM, 8, 4096) or eval_gate.DEFAULT_NGRAM
     tolerance = _tolerance(req)
     problems: list[str] = []
-    for key, part, partition in (("train_lock", train, FIT), ("eval_lock", evaluation, INNER)):
-        if key in req:
-            problems += [f"{key}_{p}" for p in _check_lock(key, req[key], part, partition)[1]]
+    for key, part, partition in (("fit_lock", train, FIT), ("inner_lock", evaluation, INNER)):
+        if key not in req:
+            raise RunnerError("request_invalid", f"{key} is required")
+        problems += [f"{key}_{p}" for p in _check_lock(key, req[key], part, partition)[1]]
     report = eval_gate.audit_overlap(train, evaluation, ngram, cancel)
     if report.empty:
         problems.append("empty_corpus")
@@ -268,6 +290,7 @@ def op_train_rung(
     on_step: Callable[[int, float], None] | None = None,
 ) -> dict[str, Any]:
     """Train one genome for one rung, score it on the inner holdout, return the receipt."""
+    check_keys("train_rung", req)
     if docs.get(SEALED):
         raise RunnerError("vault_bytes_refused", "train_rung never accepts Sealed Vault bytes", "security")
     g = _genome(req.get("genome", {}))
@@ -279,6 +302,13 @@ def op_train_rung(
     ngram = _int(req, "ngram_bytes", eval_gate.DEFAULT_NGRAM, 8, 4096) or eval_gate.DEFAULT_NGRAM
     window = _window(req)
     reference = _number(req, "reference_bpb", None)
+    if reference is not None and reference <= 0:
+        raise RunnerError("request_invalid", "reference_bpb must be positive")
+    # PE-02: only the certified audit (n = 50, tolerance 0) can make a trial promotion-eligible.
+    # A relaxed audit is an integrity failure of the request, never an accepted trial with a
+    # freeze entry (finding 11d, High: a 100-byte shared span with n = 4096 was accepted).
+    certified = ngram == eval_gate.CERTIFIED_NGRAM and tolerance == 0.0
+    policy_problems = [] if certified else ["policy_not_certified"]
     parts = _partitions(docs, (FIT, INNER))
     fit, inner = parts[FIT], parts[INNER]
     for key in ("fit_lock", "inner_lock"):
@@ -288,7 +318,7 @@ def op_train_rung(
     lock_problems += [f"fit_{p}" for p in _check_lock("fit_lock", req["fit_lock"], fit, FIT)[1]]
     overlap = eval_gate.audit_overlap(fit, inner, ngram, cancel)
     try:
-        if lock_problems or overlap.empty or overlap.fraction > tolerance:
+        if lock_problems or policy_problems or overlap.empty or overlap.fraction > tolerance:
             # Integrity fails before any compute is spent; the receipt says why.
             result = engine.TrainResult(status="skipped", backend=engine.resolve(backend))
         else:
@@ -300,7 +330,9 @@ def op_train_rung(
     if result.model is not None and result.status == "ok" and not lock_problems:
         evaluation = engine.evaluate(result.model, inner, window, cancel)
     policy = policy_for(budget, tolerance)
-    verdict = eval_gate.assess(result.facts(), evaluation, policy, reference, overlap, lock_problems)
+    verdict = eval_gate.assess(
+        result.facts(), evaluation, policy, reference, overlap, lock_problems, policy_problems
+    )
     _cancelled(cancel)
     exact = genome.fingerprint(g).exact
     return _receipt(
@@ -314,6 +346,7 @@ def op_train_rung(
             if math.isfinite(policy.wall_seconds)
             else {**policy.as_dict(), "wall_seconds": None},
             "eval_protocol": eval_gate.eval_protocol(window),
+            "audit_policy": {"ngram_bytes": ngram, "tolerance": tolerance, "certified": certified},
             "corpus": {
                 "fit": eval_gate.lock(FIT, fit).as_dict(),
                 "inner_holdout": eval_gate.lock(INNER, inner).as_dict(),
@@ -396,49 +429,75 @@ def op_evaluate_sealed(
     if dirty:
         raise RunnerError("contamination", "partitions overlap: " + ",".join(dirty), "security")
     fit, sealed = parts[FIT], parts[SEALED]
-    expected = frozen.locks[SEALED].bytes
     window = frozen.eval_window
     wall = float(frozen.wall_seconds_max) if frozen.wall_seconds_max is not None else None
+    # The replay keeps the ceilings of the rung the recipes were ranked on: wall, step and memory
+    # are frozen, and every PE-01 to PE-08 gate of `assess` runs on the baseline and on every
+    # finalist BEFORE any comparison (finding 11d, High: injected losses [1, 2, 2, 2, 2] failed
+    # ordinary assessment and stayed Sealed-certifiable; the step ceiling was infinite).
+    policy = eval_gate.Policy(
+        wall_seconds=wall if wall is not None else math.inf,
+        step_seconds_ceiling=frozen.step_seconds_max,
+        memory_bytes_ceiling=frozen.memory_bytes_max,
+        max_contaminated_fraction=0.0,
+    )
+    audit = audits[f"{FIT}:{SEALED}"]
 
     def score(
         g: dict[str, Any], run: eval_gate.FrozenRun
-    ) -> tuple[eval_gate.BpbResult, eval_gate.ClusterScores | None, engine.TrainResult]:
+    ) -> tuple[eval_gate.BpbResult, eval_gate.ClusterScores | None, engine.TrainResult, eval_gate.Assessment]:
         budget = engine.Budget(
             max_steps=run.steps,
             schedule_steps=run.schedule_steps,
-            step_seconds_ceiling=math.inf,
+            step_seconds_ceiling=frozen.step_seconds_max,
             memory_bytes_ceiling=frozen.memory_bytes_max,
             wall_ceiling_seconds=wall,
         )
         result = engine.train(g, fit, budget, frozen.seed, frozen.backend, clock, cancel)
         _cancelled(cancel)
-        if result.model is None or result.status != "ok" or result.steps != run.steps:
-            failed = eval_gate.BpbResult(math.inf, math.inf, math.inf, 0, ("training_" + result.status,))
-            return failed, None, result
-        logp, aligned = engine.score(result.model, sealed, window, cancel)
-        bpb = eval_gate.bits_per_byte(logp, expected if aligned else expected + 1)
-        clusters = eval_gate.cluster_scores(sealed, logp) if bpb.valid else None
-        return bpb, clusters, result
+        bpb: eval_gate.BpbResult | None = None
+        clusters = None
+        if result.model is not None and result.status == "ok" and result.steps == run.steps:
+            bpb, clusters = engine.score_clusters(result.model, sealed, window, cancel)
+        verdict = eval_gate.assess(result.facts(), bpb, policy, None, audit)
+        if result.steps != run.steps:
+            verdict.failures.append("pinned_steps")
+            if verdict.verdict == "accepted":
+                verdict.verdict, verdict.reward = "failed", eval_gate.PENALTY_FAILURE
+        accepted = verdict.verdict == "accepted" and not verdict.failures and bpb is not None and bpb.valid
+        if bpb is None:
+            bpb = eval_gate.BpbResult(math.inf, math.inf, math.inf, 0, ("training_" + result.status,))
+        return bpb, (clusters if accepted else None), result, verdict
 
-    def trained(result: engine.TrainResult) -> dict[str, Any]:
-        return {"status": result.status, "steps": result.steps, "loss_digest": result.loss_digest}
+    def trained(result: engine.TrainResult, verdict: eval_gate.Assessment) -> dict[str, Any]:
+        return {
+            "status": result.status,
+            "steps": result.steps,
+            "loss_digest": result.loss_digest,
+            "verdict": verdict.verdict,
+            "integrity": verdict.integrity,
+            "failures": verdict.failures,
+        }
 
-    base_bpb, base_clusters, base_result = score(baseline, frozen.baseline)
+    base_bpb, base_clusters, base_result, base_verdict = score(baseline, frozen.baseline)
     if base_clusters is None:
-        raise RunnerError("baseline_failed", "the baseline recipe did not produce a valid score")
+        raise RunnerError("baseline_failed", "the baseline recipe did not pass the frozen gates on replay")
+    source = eval_gate.source_clusters(sealed)
     rows = []
     for index, (g, run) in enumerate(zip(finalists, frozen.finalists, strict=True)):
-        bpb, clusters, result = score(g, run)
+        bpb, clusters, result, verdict = score(g, run)
         row: dict[str, Any] = {
             **run.as_dict(),
             "status": result.status,
-            "train": trained(result),
+            "train": trained(result, verdict),
             "sealed": bpb.as_dict(),
         }
         if clusters is not None:
             comparison = eval_gate.paired_cluster_test(
                 clusters, base_clusters, frozen.seed + index, frozen.test, cancel
             )
+            if comparison.source_clusters != source:
+                raise RunnerError("cluster_mismatch", "the clusters differ from the Sealed lock")
             row["comparison"] = comparison.as_dict()
             row["p_value"] = comparison.p_value
             row["certifiable"] = comparison.status == "tested"
@@ -458,12 +517,14 @@ def op_evaluate_sealed(
             "audits": {pair: report.as_dict() for pair, report in audits.items()},
             "baseline": {
                 **frozen.baseline.as_dict(),
-                "train": trained(base_result),
+                "train": trained(base_result, base_verdict),
                 "sealed": base_bpb.as_dict(),
             },
+            "source_clusters": source,
             "finalists": rows,
-            "note": "p-values are one-sided and unadjusted; the verifier applies BH at alpha_k with D_k from "
-            "the ledger, and only to rows with certifiable = true",
+            "note": "p-values are one-sided and unadjusted; the verifier applies the frozen multiplicity "
+            f"correction ({frozen.multiplicity}) at alpha_k with D_k from the ledger, and only to rows with "
+            "certifiable = true",
         },
     )
 

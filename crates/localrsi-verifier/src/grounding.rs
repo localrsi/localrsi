@@ -73,6 +73,17 @@ impl Ratio {
     fn compare(&self, other: &Self) -> std::cmp::Ordering {
         self.n.times(&other.d).cmp(&other.n.times(&self.d))
     }
+
+    fn absolute(&self) -> Self {
+        Self {
+            n: self.n.absolute(),
+            d: self.d.clone(),
+        }
+    }
+
+    fn sign(&self) -> std::cmp::Ordering {
+        self.n.cmp(&Big::default())
+    }
 }
 
 /// GR-02: `u` lies in the closed interval of half a unit of the last printed digit.
@@ -226,9 +237,20 @@ impl Matcher<'_> {
                 _ => true,
             };
             sided
-                && match number.bound {
-                    Some(bound) => satisfies(bound, signed, &u, p_value),
-                    None => rounds_to(signed, &u),
+                && match (number.bound, number.direction) {
+                    // P2-L4: in "fell more than 5%" the verb gives the sign and the bound the
+                    // size, so the receipt must have that sign and its size satisfy the bound.
+                    (Some(bound), Some(up)) if !number.multiple => {
+                        let size = Value {
+                            mantissa: printed.mantissa.abs(),
+                            ..printed
+                        };
+                        let sign = u.sign();
+                        (if up { sign.is_gt() } else { sign.is_lt() })
+                            && satisfies(bound, size, &u.absolute(), p_value)
+                    }
+                    (Some(bound), _) => satisfies(bound, signed, &u, p_value),
+                    (None, _) => rounds_to(signed, &u),
                 }
         });
         let found = distinct(direct.map(|(receipt, _)| receipt.receipt));
@@ -317,8 +339,9 @@ pub(crate) fn ground(
     text: &str,
     finding: Option<HypothesisId>,
     values: &[GroundedValue],
+    names: &[String],
 ) -> Result<GroundingReport, VerifyError> {
-    let numbers = lexer::numbers(text);
+    let numbers = lexer::numbers(text, names);
     let matcher = Matcher {
         text,
         values: values

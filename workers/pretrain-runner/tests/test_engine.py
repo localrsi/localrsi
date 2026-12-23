@@ -6,6 +6,7 @@ import math
 import threading
 import time
 import unittest
+from unittest import mock
 
 from _support import HAVE_NUMPY, backend, parts, small
 
@@ -13,6 +14,8 @@ from localrsi_pretrain_runner import engine as E
 from localrsi_pretrain_runner import eval_gate as V
 from localrsi_pretrain_runner import genome as G
 from localrsi_pretrain_runner._util import FakeClock, SplitMix64
+
+EVAL_DOCS = 300
 
 
 class ScheduleTest(unittest.TestCase):
@@ -181,6 +184,16 @@ class TrainingTest(unittest.TestCase):
             self.assertLess(sum(result.recent_losses), sum(result.first_losses), over)
 
 
+class ScriptedClock:
+    """Returns the given instants in order, then repeats the last one."""
+
+    def __init__(self, *instants: float) -> None:
+        self.instants = list(instants)
+
+    def now(self) -> float:
+        return self.instants.pop(0) if len(self.instants) > 1 else self.instants[0]
+
+
 class BudgetTest(unittest.TestCase):
     def test_time_mode_never_starts_a_step_it_cannot_finish(self):
         # Every clock read advances 0.1 s, so each step measures 0.1 s.
@@ -192,6 +205,9 @@ class BudgetTest(unittest.TestCase):
         self.assertGreater(result.steps, 5)
         self.assertEqual(len(result.step_seconds), result.steps)
         self.assertEqual(result.tokens_seen, result.steps * result.tokens_per_step)
+        # P5-C2a-fix4 #11: every step trains on exactly the tokens of a full batch.
+        self.assertEqual(result.tokens_per_step, result.step_tokens)
+        self.assertGreater(result.step_tokens, 0)
 
     def test_step_ceiling_stops_the_run(self):
         clock = FakeClock(tick=2.0)
@@ -237,6 +253,38 @@ class BudgetTest(unittest.TestCase):
         self.assertEqual((replay.steps, replay.loss_digest), (timed.steps, timed.loss_digest))
         other = E.train(g, fit, E.Budget(max_steps=timed.steps), 1, backend())  # another horizon
         self.assertNotEqual(other.loss_digest, timed.loss_digest)
+
+    def test_a_step_that_ends_after_the_wall_ceiling_is_not_ok(self):
+        # 11e, High: max_steps = 1, a 1 s ceiling and one step of 2 s (within its 2 s step ceiling)
+        # returned `ok`, so the run could be accepted and certified. The ceiling is checked after
+        # the step too. Clock reads: start, loop, before the step, after it, then the stop.
+        budget = E.Budget(max_steps=1, wall_ceiling_seconds=1.0, step_seconds_ceiling=2.0)
+        result = E.train(small(), parts()["fit"], budget, 1, backend(), ScriptedClock(0, 0, 0, 2.0))
+        self.assertEqual((result.status, result.steps), ("wall_clock", 1))
+        self.assertEqual(result.wall_seconds, 2.0)
+        policy = V.Policy(wall_seconds=1.0, step_seconds_ceiling=2.0, memory_bytes_ceiling=2**31)
+        evaluation = E.evaluate(result.model, parts()["inner_holdout"], 32)
+        verdict = V.assess(result.facts(), evaluation, policy, None)
+        self.assertEqual(verdict.verdict, "failed")
+        self.assertIn("wall_clock", verdict.failures)
+        self.assertIsNone(verdict.as_dict()["bpb"])
+
+    def test_memory_is_counted_from_before_the_model_is_built(self):
+        # 11d, High: accounting started after construction, so a model that allocated 96 MiB while
+        # it was built ran under an 80 MiB ceiling. Construction counts now, and no step runs.
+        real = E.build
+        held: list[bytearray] = []
+
+        def heavy(*args, **kwargs):
+            held.append(bytearray(96 * 1024 * 1024))
+            return real(*args, **kwargs)
+
+        budget = E.Budget(max_steps=5, memory_bytes_ceiling=80 * 1024 * 1024)
+        with mock.patch.object(E, "build", heavy):
+            result = E.train(small(), parts()["fit"], budget, 1, "python")
+        held.clear()
+        self.assertEqual((result.status, result.steps), ("oom", 0))
+        self.assertGreaterEqual(result.peak_memory_bytes, 96 * 1024 * 1024)
 
     def test_the_wall_ceiling_stops_a_step_run_at_once(self):
         # 11c High: a three-step run with a one-second ceiling ran five seconds before rejection.
@@ -318,6 +366,53 @@ class EvalWindowTest(unittest.TestCase):
                 return [-8.0] * (sum(len(w) for w in windows) - 1)
 
         self.assertIn("coverage", E.evaluate(Short(), parts()["inner_holdout"], 32).problems)
+
+    def test_a_misaligned_answer_is_refused_even_when_another_balances_it(self):
+        # 11d, Medium: one call with a score too many and the next with one too few summed to the
+        # right count and passed coverage. Each call must answer exactly its own bytes.
+        class Shifted:
+            calls = 0
+
+            def log2_probs(self, windows):
+                Shifted.calls += 1
+                extra = 1 if Shifted.calls == 1 else -1 if Shifted.calls == 2 else 0
+                return [-8.0] * (sum(len(w) for w in windows) + extra)
+
+        docs = [V.Document(f"d{i:03d}", bytes(range(32)) * 2) for i in range(EVAL_DOCS)]
+        result = E.evaluate(Shifted(), docs, 32)
+        self.assertIn("alignment", result.problems)
+        self.assertFalse(result.valid)
+
+    def test_evaluation_streams_a_bounded_chunk_at_a_time(self):
+        # 11d, High: every window and every score of the corpus was materialized before summing.
+        # The backend now sees at most EVAL_CHUNK windows per call, and the exact running sum equals
+        # math.fsum over all scores, so streaming never changes the BPB.
+        seen: list[int] = []
+        scores: list[float] = []
+
+        class Recording:
+            def log2_probs(self, windows):
+                seen.append(len(windows))
+                out = [-(1.0 + (b % 7) / 3.0) for w in windows for b in w]
+                scores.extend(out)
+                return out
+
+        docs = [
+            V.Document(f"d{i:03d}", bytes((i * 31 + j) % 256 for j in range(100))) for i in range(EVAL_DOCS)
+        ]
+        result, clusters = E.score_clusters(Recording(), docs, 32)
+        windows = EVAL_DOCS * 4  # 100 bytes in windows of 32: 32 + 32 + 32 + 4
+        self.assertEqual(sum(seen), windows)
+        self.assertLessEqual(max(seen), E.EVAL_CHUNK)
+        self.assertEqual(len(seen), -(-windows // E.EVAL_CHUNK))
+        self.assertTrue(result.valid)
+        self.assertEqual(result.bpb, -math.fsum(scores) / (EVAL_DOCS * 100))
+        self.assertEqual(result.scored_bytes, EVAL_DOCS * 100)
+        self.assertAlmostEqual(math.fsum(clusters.bits), -math.fsum(scores), delta=1e-9)
+        exact = V.ExactSum()
+        for value in scores:
+            exact.add(value)
+        self.assertEqual(exact.value(), math.fsum(scores))
 
 
 class BackendRegistryTest(unittest.TestCase):

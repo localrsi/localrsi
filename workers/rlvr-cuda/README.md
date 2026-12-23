@@ -1,7 +1,8 @@
 # rlvr-cuda
 
 LoRA training on one NVIDIA GPU for `localrsi`: RFT, DPO, GRPO and Dr. GRPO. It speaks the same
-protocol as `rlvr-mlx` and shares its `protocol.py`, `trainer.py` and `reference.py`.
+protocol as `rlvr-mlx` and shares its `protocol.py`, `trainer.py`, `reference.py` and
+`snapshot.py`.
 
 ```sh
 uv sync --extra unsloth                                 # or without, for plain transformers

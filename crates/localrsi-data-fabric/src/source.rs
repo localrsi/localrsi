@@ -200,7 +200,8 @@ impl DataSource for Guarded {
     }
 
     async fn fingerprint(&self, request: &SqlRequest) -> Result<QueryFingerprint, DataError> {
-        Ok(self.seal(request)?.fingerprint().clone())
+        let (sql, rows) = (request.sql.get(), request.limits.max_rows);
+        Ok(self.policy.describe(sql, self.partition(), rows)?)
     }
 }
 

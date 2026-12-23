@@ -391,6 +391,9 @@ struct World {
     backend: Arc<EchoBackend>,
     tiers: Vec<ResearchTier>,
     codec: bool,
+    /// The weights that the command hashed on this machine.
+    base: Option<ContentHash>,
+    overlap: Vec<VaultOverlap>,
 }
 
 /// A policy with a skill: it reads that share of the tickets correctly. Good advice helps.
@@ -549,6 +552,8 @@ impl World {
             skills,
             tiers: vec![],
             codec: true,
+            base: Some(ContentHash::of_parts("test", &[])),
+            overlap: vec![],
             home,
         }
     }
@@ -587,6 +592,7 @@ impl World {
                 codec: self
                     .codec
                     .then(|| Arc::new(Characters) as Arc<dyn ChatCodec>),
+                base_weights: self.base,
                 hardware: hardware(),
                 split: VaultSplitReport {
                     split_hash: hash("split"),
@@ -597,6 +603,7 @@ impl World {
                     vault_rows: self.gate.vault.rows as u64,
                     quarantined_rows: 0,
                 },
+                vault_overlap: self.overlap.clone(),
                 project_dir: self.home.path().to_owned(),
                 run_dir: self.home.path().join("runs/r"),
             },
@@ -661,6 +668,7 @@ async fn fr066_fr067_a_better_tabular_model_ships_after_one_look() {
         "one-split tree",
         "Physical",
         "## Limitations",
+        "between development and Vault: no guarantee without --group",
     ] {
         assert!(card.contains(part), "{part} is missing:\n{card}");
     }
@@ -774,6 +782,133 @@ async fn sp06_a_seasonal_series_keeps_the_seasonal_baseline() {
     );
 }
 
+/// Ten weekly shops, each from day `start(shop)` to day 120, in time order: the test world seals
+/// the latest 40% of rows.
+fn shops(start: impl Fn(usize) -> usize) -> Data {
+    let day = |i: usize| 1_700_000_000_000 + i as i64 * 86_400_000;
+    let mut random = Random::new("test.shops", &[]);
+    let (mut days, mut names, mut x, mut z, mut y) = (vec![], vec![], vec![], vec![], vec![]);
+    for d in 0..120 {
+        for shop in (0..10).filter(|shop| d >= start(*shop)) {
+            days.push(day(d));
+            names.push(format!("shop{shop}"));
+            x.push(random.unit() * 4.0);
+            z.push(random.normal());
+            y.push(50.0 + shop as f64 + (d % 7) as f64 * 10.0 + random.normal());
+        }
+    }
+    Data {
+        columns: vec![
+            (
+                "day",
+                Arc::new(arrow_array::TimestampMillisecondArray::from_iter_values(
+                    days,
+                )),
+            ),
+            ("shop", Arc::new(arrow_array::StringArray::from(names))),
+            ("x", Arc::new(Float64Array::from(x))),
+            ("z", Arc::new(Float64Array::from(z))),
+            ("sales", Arc::new(Float64Array::from(y))),
+        ],
+        target: "sales",
+    }
+}
+
+fn counted(column: &str, rows: u64, distinct: u64, shared: u64) -> VaultOverlap {
+    VaultOverlap {
+        column: column.to_owned(),
+        rows,
+        distinct,
+        shared,
+    }
+}
+
+/// `11e`, P2-H1: patients on both sides of a cutoff in time block the run before any model, even
+/// when each has a single development row, where the rows alone show nothing.
+#[tokio::test]
+async fn p2_h1_an_entity_on_both_sides_of_the_vault_blocks_without_a_group() {
+    let mut data = table(1_000, false);
+    let clinics = StringArray::from_iter_values((0..1_000).map(|r| format!("c{}", r % 40)));
+    data.columns.push(("clinic", Arc::new(clinics)));
+    let mut world = World::new(&data);
+    world.overlap = vec![
+        counted("patient_id", 1_000, 800, 200),
+        // A type code repeats on both sides and is no entity.
+        counted("admission_type_id", 1_000, 3, 3),
+        counted("age", 1_000, 60, 60),
+    ];
+    let error = world.run().await.unwrap_err();
+    assert_eq!(exit_code(&error), 4);
+    let text = error.to_string();
+    assert!(text.contains("patient_id"), "{text}");
+    assert!(
+        !text.contains("admission_type_id") && !text.contains("(age)"),
+        "{text}"
+    );
+    assert_eq!(world.looks(), 0);
+    assert!(lock(&world.zoo_calls).is_empty());
+
+    // The same count beside a declared group is a warning, and the card repeats it.
+    world.settings.group = vec!["clinic".to_owned()];
+    world.overlap.push(counted("clinic", 1_000, 40, 0));
+    world.run().await.unwrap();
+    let (_, card) = world.artifact();
+    assert!(
+        card.contains(
+            "Vault: 0 of 40 `clinic` values, counted on both sides; 200 of 800 `patient_id`"
+        ),
+        "{card}"
+    );
+}
+
+/// `11e`, P2-H1: "zero shared" is printed only for a declared key that names entities, with a
+/// measured count.
+#[test]
+fn p2_h1_no_zero_overlap_guarantee_without_a_verified_entity_key() {
+    let group = ["visit_id".to_owned()];
+    let zero = |rows, distinct| [counted("visit_id", rows, distinct, 0)];
+    let line = describe_vault_overlap(&group, &zero(900, 300));
+    assert_eq!(line, "0 of 300 `visit_id` values, counted on both sides");
+    for (group, overlap) in [
+        (&[][..], &zero(900, 300)[..]),
+        (&group[..], &[][..]),
+        (&group[..], &zero(900, 900)[..]),
+    ] {
+        let line = describe_vault_overlap(group, overlap);
+        assert!(line.starts_with("no guarantee"), "{line}");
+    }
+}
+
+/// P2-M7: with `--group`, every series keeps its own history before Validation, so the seasonal
+/// baseline forecasts each shop's week instead of a constant, and the card reports its fallback.
+#[tokio::test]
+async fn p2_m7_grouped_forecasts_compare_against_each_series_history() {
+    let mut world = World::new(&shops(|_| 0));
+    world.settings.time = Some("day".into());
+    world.settings.group = vec!["shop".into()];
+    world.settings.task = Some(TaskKind::Forecasting);
+    world.run().await.unwrap();
+    let (manifest, card) = world.artifact();
+    assert_eq!(manifest["model"]["kind"], "seasonal");
+    assert_eq!(manifest["model"]["model"]["season"], 7);
+    assert!(
+        card.contains("used its fallback, the median of Fit, on 0 of"),
+        "{card}"
+    );
+}
+
+/// P2-M7: when more than a fifth of Validation has no series history, the comparison is refused.
+#[tokio::test]
+async fn p2_m7_a_baseline_that_is_mostly_a_constant_is_refused() {
+    // Half of the shops open after the Fit period, so a third of Validation has no history.
+    let mut world = World::new(&shops(|shop| if shop < 5 { 0 } else { 70 }));
+    world.settings.time = Some("day".into());
+    world.settings.group = vec!["shop".into()];
+    world.settings.task = Some(TaskKind::Forecasting);
+    let error = world.run().await.unwrap_err();
+    assert!(error.to_string().contains("refused above 20%"), "{error}");
+}
+
 #[tokio::test]
 async fn fr070_few_labels_evolve_the_prompt() {
     let world = World::new(&tickets(500));
@@ -836,6 +971,33 @@ async fn fr069_a_model_that_does_not_fit_is_exit_5_before_training() {
     assert!(lock(&world.trainer.calls).is_empty());
     world.codec = false;
     assert_eq!(exit_code(&world.run().await.unwrap_err()), 5);
+}
+
+/// P5-C2a-fix3 #9: the base of an adapter was whatever the model server's descriptor said. It is
+/// the hash of the files on this machine, and the server must be bound to it.
+#[tokio::test]
+async fn fix3_9_training_needs_the_weights_on_this_machine_and_a_server_bound_to_them() {
+    let mut world = World::new(&tickets(1_500));
+    world.tiers = vec![ResearchTier::Tier1Rft];
+    let verified = ContentHash::of_parts("test", &[]);
+    for (base, refusal) in [
+        (None, "whose weights are not on this machine"),
+        (
+            Some(ContentHash::of_parts("other", &[])),
+            "not bound to the weights on this machine",
+        ),
+    ] {
+        world.base = base;
+        let error = world.run().await.unwrap_err();
+        assert_eq!(exit_code(&error), 5, "{error}");
+        assert!(error.to_string().contains(refusal), "{error}");
+        assert!(lock(&world.trainer.calls).is_empty());
+    }
+    world.base = Some(verified);
+    world.run().await.unwrap();
+    let calls = lock(&world.trainer.calls);
+    assert!(!calls.is_empty());
+    assert!(calls.iter().all(|r| r.base_weights_hash == verified));
 }
 
 #[tokio::test]

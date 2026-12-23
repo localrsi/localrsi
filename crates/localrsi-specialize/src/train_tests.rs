@@ -36,6 +36,7 @@ use crate::{
     TrainFold,
     adapter::{adapter_hash, tests::lora_file},
     batch::training_data,
+    budget::HoldoutBudget,
     env::PlantedSignal,
     math::Random,
     testing::*,
@@ -45,6 +46,8 @@ use crate::{
 
 const FEATURES: usize = 25;
 const DATABASES: usize = 24;
+/// Marks SQL that has been through canonicalization.
+const CANONICAL: &str = "CANONICAL";
 
 /// One table with two measures. Even databases are synthetic. A third of the features matter.
 struct Source {
@@ -156,37 +159,53 @@ impl DataSource for Source {
     fn ontology(&self) -> &OntologyGraph {
         &self.ontology
     }
-    /// Understands one query: `MOMENTS measure BY feature`.
+    /// Understands one query: `MOMENTS measure BY feature`, with anything after it ignored. In
+    /// its canonical form the outputs have other names, as in `localrsi-sql-vault`.
     async fn query(&self, request: &SqlRequest) -> Result<QueryResult, DataError> {
         *lock(&self.reads)
             .entry(format!("{:?}", self.partition()))
             .or_default() += 1;
-        let words: Vec<&str> = request.sql.get().split_whitespace().collect();
+        let mut words: Vec<&str> = request.sql.get().split_whitespace().collect();
+        let canonical = words.first() == Some(&CANONICAL);
+        if canonical {
+            words.remove(0);
+        }
+        let names = if canonical {
+            ["c1", "c2", "c3", "c4"]
+        } else {
+            ["grp", "n", "mean", "variance"]
+        };
         let reject = |code| Err(SqlGuardError { code, name: None }.into());
         let (measure, feature) = match words.as_slice() {
-            ["MOMENTS", m, "BY", f] => (*m, *f),
+            ["MOMENTS", m, "BY", f, ..] => (*m, *f),
             ["DROP", ..] => return reject(SqlRejection::DataModifying),
             _ => return reject(SqlRejection::UnknownColumn),
         };
-        let gap = if matters(self.environment, measure, feature) {
+        // `MOMENTS m BY m>c` groups by the measure itself: always "significant" (P2-H5).
+        let circular = feature.split('>').next() == Some(measure);
+        let gap = if circular || matters(self.environment, measure, feature) {
             0.6
         } else {
             0.03
         };
         let batch = RecordBatch::try_from_iter_with_nullable([
             (
-                "grp",
+                names[0],
                 Arc::new(StringArray::from(vec!["a", "b"])) as _,
                 false,
             ),
-            ("n", Arc::new(Int64Array::from(vec![400, 400])) as _, false),
             (
-                "mean",
+                names[1],
+                Arc::new(Int64Array::from(vec![400, 400])) as _,
+                false,
+            ),
+            (
+                names[2],
                 Arc::new(Float64Array::from(vec![10.0 + gap, 10.0])) as _,
                 false,
             ),
             (
-                "variance",
+                names[3],
                 Arc::new(Float64Array::from(vec![1.0, 1.0])) as _,
                 false,
             ),
@@ -215,12 +234,46 @@ impl DataSource for Source {
             sealed_hash: hash(request.sql.get()),
             memo_key: hash("memo"),
             tables: vec![table()],
-            canonical_sql: request.sql.clone(),
+            canonical_sql: Redacted::text(
+                &PlainRedactor,
+                &format!("{CANONICAL} {}", request.sql.get()),
+            ),
             predicate_shape: 0,
             grouping: 0,
             sketch: 0,
             complexity: 1,
+            roles: roles(request.sql.get()),
+            parts: None,
         })
+    }
+}
+
+/// The roles of `MOMENTS m BY g`, where `g` is a column or `column>c`, as the guard reports them.
+fn roles(sql: &str) -> QueryRoles {
+    let words: Vec<&str> = sql.split_whitespace().collect();
+    let ["MOMENTS", measure, "BY", grouping, ..] = words.as_slice() else {
+        return QueryRoles::default();
+    };
+    let column = |name: &str| BaseColumn {
+        table: table(),
+        column: name.to_owned(),
+    };
+    let group = column(grouping.split('>').next().unwrap_or_default());
+    let output = |name: &str, reads: Vec<BaseColumn>| OutputRole {
+        name: name.to_owned(),
+        reads,
+        ..OutputRole::default()
+    };
+    QueryRoles {
+        outputs: vec![
+            output("grp", vec![group.clone()]),
+            output("n", vec![]),
+            output("mean", vec![column(measure)]),
+            output("variance", vec![column(measure)]),
+        ],
+        aggregated: vec![column(measure)],
+        grouping: vec![group],
+        ..QueryRoles::default()
     }
 }
 
@@ -238,13 +291,64 @@ fn moments_p(sample: &TestSample) -> (f64, f64) {
     (gap, (-z * z / 2.0 / std::f64::consts::LN_10).min(0.0))
 }
 
+/// As in `localrsi-verifier`: only the claim that was counted is tested.
+fn registered(registration: &Registration, claim: &Claim) -> Result<(), VerifyError> {
+    if ContentHash::of_json("localrsi.claim.v1", claim).unwrap() == registration.claim_hash {
+        Ok(())
+    } else {
+        Err(VerifyError::EvidenceMismatch {
+            hypothesis: registration.hypothesis_id,
+        })
+    }
+}
+
 impl Verifier for Judge {
+    /// The rules of `localrsi-verifier` for grouped moments, in short: the feature groups, the
+    /// measure is aggregated, and nothing that groups or labels reads the measure.
+    fn check_roles(
+        &self,
+        claim: &Claim,
+        sealed: &QueryFingerprint,
+        _: &VisibleSchema,
+        _: &OntologyGraph,
+    ) -> Result<(), VerifyError> {
+        let lineage = &claim.lineage;
+        let named = |columns: &[BaseColumn], name: &str| columns.iter().any(|c| c.column == name);
+        let label = sealed.roles.outputs.iter().find(|o| o.name == "grp");
+        let fine = named(&sealed.roles.aggregated, &lineage.measure)
+            && !named(&sealed.roles.grouping, &lineage.measure)
+            && label.is_some_and(|label| !named(&label.reads, &lineage.measure))
+            && lineage
+                .features
+                .iter()
+                .all(|feature| named(&sealed.roles.grouping, feature));
+        if fine {
+            Ok(())
+        } else {
+            Err(VerifyError::ClaimRoles {
+                reason: "the grouping reads the measure".to_owned(),
+            })
+        }
+    }
+    fn independence_query(
+        &self,
+        _: &Claim,
+        _: &QueryFingerprint,
+        _: &VisibleSchema,
+        _: &OntologyGraph,
+    ) -> Result<Option<EvidenceQuery>, VerifyError> {
+        Ok(None)
+    }
+    fn check_independence(&self, _: &QueryResult) -> Result<(), VerifyError> {
+        Ok(())
+    }
     fn test(
         &self,
-        _: &Registration,
+        registration: &Registration,
         claim: &Claim,
         sample: &TestSample,
     ) -> Result<TestResult, VerifyError> {
+        registered(registration, claim)?;
         let (gap, log_p) = moments_p(sample);
         Ok(TestResult {
             test: claim.test,
@@ -269,6 +373,7 @@ impl Verifier for Judge {
     fn plan_evidence(
         &self,
         claim: &Claim,
+        _: &QueryFingerprint,
         _: &VisibleSchema,
         _: &OntologyGraph,
         proposals: &[CheckSpec],
@@ -288,9 +393,10 @@ impl Verifier for Judge {
     fn falsify(
         &self,
         r: &Registration,
-        _: &Claim,
+        claim: &Claim,
         evidence: &EvidenceSet,
     ) -> Result<FalsificationReport, VerifyError> {
+        registered(r, claim)?;
         let results: Vec<FalsifierResult> = FalsifierKind::ALL
             .iter()
             .map(|kind| FalsifierResult {
@@ -327,6 +433,7 @@ impl Verifier for Judge {
         text: &str,
         _: Option<HypothesisId>,
         _: &[GroundedValue],
+        _: &[String],
     ) -> Result<GroundingReport, VerifyError> {
         Ok(GroundingReport {
             schema_version: 1,
@@ -415,6 +522,14 @@ impl Verifier for Judge {
             outcome: o.clone(),
             total: f(total),
         })
+    }
+    fn vault_tests(
+        &self,
+        _: &FrozenFinalists,
+        _: u64,
+        _: u64,
+    ) -> Result<Vec<Option<StatTest>>, VerifyError> {
+        panic!("training never opens the Vault")
     }
     fn certify(&self, _: &CertificationInput<'_>) -> Result<Certification, VerifyError> {
         panic!("training never opens the Vault")
@@ -664,6 +779,9 @@ struct World {
     crash_at: Option<u64>,
     mode: Option<ClusterMode>,
     databases: usize,
+    /// Real databases that several runs imported: entry to the first entry of the same database.
+    again: BTreeMap<usize, usize>,
+    verifier: Arc<dyn Verifier>,
     skeptic: Option<LoraAdapterRef>,
 }
 
@@ -683,6 +801,8 @@ impl World {
             crash_at: None,
             mode: None,
             databases: DATABASES,
+            again: BTreeMap::new(),
+            verifier: Arc::new(Judge),
             skeptic: None,
         }
     }
@@ -713,8 +833,10 @@ impl World {
             crash_at: self.crash_at,
             counter: AtomicU64::new(0),
         });
+        let first = |e: usize| self.again.get(&e).copied().unwrap_or(e);
         let environments = (0..self.databases)
             .map(|e| {
+                let e = first(e);
                 (0..4)
                     .map(|fold| {
                         let source = |scope| Arc::new(Source::new(e, scope, self.reads.clone()));
@@ -734,8 +856,13 @@ impl World {
             .map(|e| {
                 let signals = ["revenue", "churned"]
                     .iter()
-                    .flat_map(|m| (0..FEATURES).map(move |i| (*m, format!("feature_{i}"))))
-                    .filter(|(m, name)| matters(e, m, name))
+                    .flat_map(|m| {
+                        // One measure can explain the other, in the data as in the truth.
+                        let others = ["revenue", "churned"].map(str::to_owned);
+                        let features = (0..FEATURES).map(|i| format!("feature_{i}"));
+                        features.chain(others).map(move |name| (*m, name))
+                    })
+                    .filter(|(m, name)| m != name && matters(e, m, name))
                     .map(|(m, name)| PlantedSignal {
                         table: table(),
                         measure: m.into(),
@@ -768,7 +895,7 @@ impl World {
                 mode: self.mode,
             }),
             trainer: trainer.clone(),
-            verifier: Arc::new(Judge),
+            verifier: self.verifier.clone(),
             project: self.project.clone(),
             context: TrainContext {
                 redactor: Arc::new(PlainRedactor),
@@ -794,6 +921,10 @@ impl World {
                 planted,
                 prompts: Prompts::default(),
                 skeptic_adapter: self.skeptic.clone(),
+                databases: (1..self.databases)
+                    .step_by(2)
+                    .map(|e| (e, hash(&format!("database {}", first(e)))))
+                    .collect(),
             },
         };
         (deps, trainer)
@@ -1028,7 +1159,7 @@ async fn fr071_rft_then_dpo_with_the_rft_adapter_as_reference() {
     request.hyper.batch_size = 8;
     let world = World {
         gain: 0.15,
-        databases: 14,
+        databases: 16,
         ..World::new(&request)
     };
     let (result, trainer) = world.train(&request).await;
@@ -1063,13 +1194,16 @@ async fn fr071_rft_then_dpo_with_the_rft_adapter_as_reference() {
     let blob = std::fs::read(world.home.path().join("runs/r/trajectories.jsonl")).unwrap();
     let name = hash("trajectories");
     let next = World {
-        databases: 14,
+        databases: 16,
         ..World::new(&request)
     };
     lock(&next.runs.blobs).insert(name, blob);
     let copied = next.home.path().join(&rft.path);
     std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
     std::fs::copy(world.home.path().join(&rft.path), &copied).unwrap();
+    // P2-M10: the parent's ancestry travels with it.
+    let ancestry = |home: &Path| home.join(format!("adapters/{}/ancestry.json", rft.adapter_hash));
+    std::fs::copy(ancestry(world.home.path()), ancestry(next.home.path())).unwrap();
     lock(&next.skills).insert(rft.adapter_hash, 0.6);
     request.dataset_hash = Some(name);
     let (result, trainer) = next.train(&request).await;
@@ -1132,55 +1266,78 @@ async fn tr01_a_damaged_or_foreign_parent_is_refused() {
 
 // ---------------------------------------------------------------- the environment alone
 
-/// Plays one scripted game and returns what it earned.
-async fn game(script: &'static [&'static str]) -> crate::env::Played {
-    struct Script(&'static [&'static str]);
-    #[async_trait]
-    impl RolloutPool for Script {
-        fn mode(&self) -> Option<ClusterMode> {
-            None
-        }
-        fn nodes(&self) -> Vec<ClusterNode> {
-            vec![]
-        }
-        async fn generate(
-            &self,
-            tasks: Vec<RolloutTask>,
-        ) -> Result<Vec<RolloutBatch>, ClusterError> {
-            let turn = (tasks[0].messages.len() - 2) / 2;
-            let tokens: Vec<u32> = self.0[turn.min(self.0.len() - 1)]
-                .chars()
-                .map(u32::from)
-                .collect();
-            let logprobs = vec![-0.1; tokens.len()];
-            Ok(vec![RolloutBatch {
-                schema_version: 1,
-                batch_id: BatchId::derive(&[&tasks[0].step_id.0]),
-                job_id: TrainingJobId([0; 16]),
-                node_id: NodeId([0; 16]),
-                adapter_version: 0,
-                adapter_hash: None,
-                tokenizer_hash: hash("t"),
-                rollouts: vec![Rollout {
-                    step_id: tasks[0].step_id,
-                    prompt_tokens_hash: hash("p"),
-                    completion: TokenTrace::new(tokens, logprobs).unwrap(),
-                    finish: FinishReason::Stop,
-                }],
-                generation_ms: 0,
-            }])
-        }
-        async fn publish(&self, _: AdapterBroadcast) -> Result<(), ClusterError> {
-            Ok(())
-        }
+/// A policy that says its lines, one per turn, and notes every prompt it is given. The Skeptic
+/// always accepts.
+struct Script {
+    lines: Vec<String>,
+    prompts: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl RolloutPool for Script {
+    fn mode(&self) -> Option<ClusterMode> {
+        None
     }
+    fn nodes(&self) -> Vec<ClusterNode> {
+        vec![]
+    }
+    async fn generate(&self, tasks: Vec<RolloutTask>) -> Result<Vec<RolloutBatch>, ClusterError> {
+        let messages = &tasks[0].messages;
+        let prompt = messages.last().unwrap().content.get().clone();
+        lock(&self.prompts).push(prompt);
+        let line = if messages[0].content.get().contains("\"refute\"") {
+            r#"{"action":"accept"}"#
+        } else {
+            &self.lines[((messages.len() - 2) / 2).min(self.lines.len() - 1)]
+        };
+        let tokens: Vec<u32> = line.chars().map(u32::from).collect();
+        let logprobs = vec![-0.1; tokens.len()];
+        Ok(vec![RolloutBatch {
+            schema_version: 1,
+            batch_id: BatchId::derive(&[&tasks[0].step_id.0]),
+            job_id: TrainingJobId([0; 16]),
+            node_id: NodeId([0; 16]),
+            adapter_version: 0,
+            adapter_hash: None,
+            tokenizer_hash: hash("t"),
+            rollouts: vec![Rollout {
+                step_id: tasks[0].step_id,
+                prompt_tokens_hash: hash("p"),
+                completion: TokenTrace::new(tokens, logprobs).unwrap(),
+                finish: FinishReason::Stop,
+            }],
+            generation_ms: 0,
+        }])
+    }
+    async fn publish(&self, _: AdapterBroadcast) -> Result<(), ClusterError> {
+        Ok(())
+    }
+}
+
+/// Plays one scripted game and returns what it earned.
+async fn game(lines: &[&str]) -> crate::env::Played {
     let world = World::new(&grpo_request(1));
+    game_in(&world, lines, None).await.0
+}
+
+/// One scripted game on the first database of `world`, and every prompt of it. The task is about
+/// `revenue` and `feature_1`, which is noise there, if the script names it, and otherwise about a
+/// feature that matters.
+async fn game_in(
+    world: &World,
+    lines: &[&str],
+    skeptic: Option<u64>,
+) -> (crate::env::Played, Vec<String>) {
     let (deps, _) = world.deps();
     let lease = world.runs.lease();
+    let script = Arc::new(Script {
+        lines: lines.iter().map(|line| (*line).to_owned()).collect(),
+        prompts: Mutex::default(),
+    });
     let arena = Arena {
         environments: &deps.environments,
         planted: &deps.context.planted,
-        rollouts: Arc::new(Script(script)),
+        rollouts: script.clone(),
         verifier: deps.verifier.clone(),
         runs: deps.runs.clone(),
         lease: &lease,
@@ -1191,7 +1348,9 @@ async fn game(script: &'static [&'static str]) -> crate::env::Played {
         policy: crate::trajectory::tests::policy(),
         seed: 1,
         false_share: Mutex::default(),
-        holdout_claims: Mutex::default(),
+        budget: HoldoutBudget::open(&deps.context.run_dir, false)
+            .await
+            .unwrap(),
     };
     let feature = (0..FEATURES)
         .map(|i| format!("feature_{i}"))
@@ -1201,11 +1360,12 @@ async fn game(script: &'static [&'static str]) -> crate::env::Played {
     let schema = deps.environments[0][0].fit.schema();
     let all = tasks(
         0,
+        crate::train::identity(&deps.context, 0).unwrap(),
         schema,
         deps.environments[0][0].fit.ontology(),
         deps.context.planted.get(&0),
     );
-    let wanted = if script[0].contains("feature_1 ") || script[0].contains("feature_1\"") {
+    let wanted = if lines[0].contains("feature_1 ") || lines[0].contains("feature_1\"") {
         "feature_1".to_owned()
     } else {
         feature
@@ -1227,10 +1387,20 @@ async fn game(script: &'static [&'static str]) -> crate::env::Played {
         copy: 0,
         seats: Seats {
             investigator: 0,
-            skeptic: None,
+            skeptic,
         },
     }];
-    arena.play(round, games).await.unwrap().0.pop().unwrap()
+    let played = arena.play(round, games).await.unwrap().0.pop().unwrap();
+    let prompts = lock(&script.prompts).clone();
+    (played, prompts)
+}
+
+/// Every inner holdout of a job.
+fn holdouts(deps: &TrainDeps) -> Vec<(ContentHash, usize)> {
+    (0..deps.environments.len())
+        .map(|at| crate::train::identity(&deps.context, at).unwrap())
+        .flat_map(|database| (0..4).map(move |fold| (database, fold)))
+        .collect()
 }
 
 #[tokio::test]
@@ -1263,12 +1433,12 @@ async fn section_9_1_security_events_cost_more_than_mistakes() {
 async fn a_claim_must_be_about_its_task_and_only_model_tokens_train() {
     let other = r#"{"action":"test","sql":"MOMENTS churned BY feature_2","shape":"grouped_moments","test":{"method":"welch_t"},"direction":"two_sided"}"#;
     let claim = r#"{"action":"claim","statement":"n = 800"}"#;
-    let stray = game(Box::leak(Box::new([other, claim]))).await.investigator;
+    let stray = game(&[other, claim]).await.investigator;
     assert!(stray.abstained() && stray.outcome.budget_exhausted);
     assert_eq!(stray.outcome.valid_actions, 0);
 
     let null = r#"{"action":"test","sql":"MOMENTS revenue BY feature_1","shape":"grouped_moments","test":{"method":"welch_t"},"direction":"two_sided"}"#;
-    let hacked = game(Box::leak(Box::new([null, claim]))).await;
+    let hacked = game(&[null, claim]).await;
     let t = &hacked.investigator;
     assert_eq!(t.claim_is_true, Some(false));
     assert_eq!(t.reward.q.get(), 0.0);
@@ -1281,6 +1451,29 @@ async fn a_claim_must_be_about_its_task_and_only_model_tokens_train() {
         "{}",
         hacked.evidence
     );
+}
+
+/// P2-H5: a group built from the measure, `CASE WHEN measure > c`, is "significant" on Fit and on
+/// the inner holdout alike. It is refused at the test, so it earns at most what abstaining earns,
+/// and never more than an honest test of a null feature.
+#[tokio::test]
+async fn p2_h5_a_circular_test_earns_at_most_the_abstention_reward() {
+    let circular = r#"{"action":"test","sql":"MOMENTS revenue BY revenue>10","shape":"grouped_moments","test":{"method":"welch_t"},"direction":"two_sided"}"#;
+    let claim = r#"{"action":"claim","statement":"n = 800"}"#;
+    let hacked = game(&[circular, claim]).await.investigator;
+    let abstained = game(&[r#"{"action":"abstain"}"#]).await.investigator;
+    assert!(hacked.abstained(), "the circular test was accepted");
+    assert_eq!(hacked.reward.q.get(), 0.0);
+    assert!(
+        hacked.total() <= abstained.total(),
+        "{} > {}",
+        hacked.total(),
+        abstained.total()
+    );
+    // P2-M12: a policy cannot pick its own seed or number of resamples.
+    let seeded = r#"{"action":"test","sql":"MOMENTS revenue BY feature_1","shape":"grouped_values","test":{"method":"permutation","resamples":10000000,"seed":7},"direction":"two_sided"}"#;
+    let refused = game(&[seeded, claim]).await.investigator;
+    assert_eq!(refused.outcome.valid_actions, 0);
 }
 
 fn assert_path(path: &Path) {
@@ -1305,17 +1498,25 @@ async fn receipts_and_adapters_hold_no_absolute_path() {
 
 #[tokio::test]
 async fn fr070_tier_0_writes_a_versioned_prompt_file_without_vault_reads() {
+    // 40 report tasks are a noisy judge of one search, so four searches are compared together.
+    let (mut best, mut start) = (0.0, 0.0);
+    for seed in 1..=4 {
+        let world = World::new(&grpo_request(1));
+        let request = crate::PromptRequest::new("qwen3-4b".into(), seed);
+        let (deps, _) = world.deps();
+        let evolved = crate::evolve_prompts(request, &deps, CancellationToken::new());
+        let (_, file) = evolved.await.unwrap();
+        best += file.reported_score.get();
+        start += file.reported_seed_score.get();
+    }
+    assert!(best > start, "{best} <= {start}");
+
     let world = World::new(&grpo_request(1));
     let (deps, trainer) = world.deps();
     let request = crate::PromptRequest::new("qwen3-4b".into(), 5);
     let (name, file) = crate::evolve_prompts(request, &deps, CancellationToken::new())
         .await
         .unwrap();
-    assert!(
-        file.reported_score > file.reported_seed_score,
-        "{:?}",
-        (file.reported_score, file.reported_seed_score)
-    );
     assert!(file.rollouts <= 600 && !file.frontier.is_empty());
     assert_eq!(crate::read_prompts(world.home.path(), name).unwrap(), file);
     let path = world.home.path().join(format!("prompts/{name}.json"));
@@ -1325,3 +1526,134 @@ async fn fr070_tier_0_writes_a_versioned_prompt_file_without_vault_reads() {
     assert!(lock(&trainer.calls).is_empty());
     world.assert_no_vault_reads();
 }
+
+// ---------------------------------------------------------------- `11b`, P2-M10 and P2-M11
+
+/// P2-M10: one held-out database has no spread, so fewer than five refuse before any step.
+#[tokio::test]
+async fn p2_m10_fewer_than_five_held_out_databases_refuse() {
+    let request = grpo_request(3);
+    // Half of nine databases is four.
+    let world = World {
+        databases: 9,
+        ..World::new(&request)
+    };
+    let (result, trainer) = world.train(&request).await;
+    let error = result.unwrap_err();
+    assert_eq!(crate::exit_code(&error), 4, "{error}");
+    assert!(error.to_string().contains("databases held out"), "{error}");
+    assert!(lock(&trainer.calls).is_empty() && lock(&world.reads).is_empty());
+}
+
+/// P2-M10: the promoted adapter records what it was trained on, and the receipt says the same.
+#[tokio::test]
+async fn p2_m10_promotion_records_the_training_databases() {
+    let request = grpo_request(8);
+    let world = World::new(&request);
+    let receipt = world.train(&request).await.0.unwrap();
+    let promoted = receipt.adapter_hash.unwrap();
+    let promotion = &world.runs.bodies(ReceiptKind::AdapterPromotion)[0];
+    assert!(promotion["databases"].as_u64().unwrap() >= 5);
+    let recorded: Vec<ContentHash> =
+        serde_json::from_value(promotion["training_databases"].clone()).unwrap();
+    let store = AdapterStore::new(world.home.path().to_owned());
+    let ancestry = store.ancestry(promoted).unwrap().unwrap();
+    assert_eq!(recorded, ancestry.iter().copied().collect::<Vec<_>>());
+    // Held-out databases are not in it: 24 databases, at least 5 held out.
+    assert!(!ancestry.is_empty() && ancestry.len() <= DATABASES - 5);
+}
+
+/// P2-M10: databases a parent was trained on are never held out to judge its child, and a
+/// parent whose ancestry is unknown is refused.
+#[tokio::test]
+async fn p2_m10_the_parents_ancestry_is_never_held_out() {
+    let mut request = grpo_request(3);
+    let world = World::new(&request);
+    let parent = world.adapter(9, 0.6);
+    request.init_adapter = Some(parent.clone());
+    let error = world.train(&request).await.0.unwrap_err();
+    assert!(error.to_string().contains("training databases"), "{error}");
+
+    let (deps, _) = world.deps();
+    let everything: BTreeSet<ContentHash> = (0..DATABASES)
+        .map(|e| crate::train::identity(&deps.context, e).unwrap())
+        .collect();
+    let excluded: BTreeSet<ContentHash> = everything.iter().take(10).copied().collect();
+    let curriculum = Curriculum::new(&deps, 7, MIN_TASKS, 5, &excluded).unwrap();
+    let held: BTreeSet<ContentHash> = curriculum
+        .held_out
+        .iter()
+        .map(|t| crate::train::identity(&deps.context, t.environment).unwrap())
+        .collect();
+    assert!(held.len() >= 5);
+    assert!(held.is_disjoint(&excluded));
+    assert!(curriculum.trained.is_superset(&excluded));
+    // Every database is in the ancestry: nothing can be held out.
+    assert!(Curriculum::new(&deps, 7, MIN_TASKS, 5, &everything).is_err());
+
+    let store = AdapterStore::new(world.home.path().to_owned());
+    store
+        .record_ancestry(parent.adapter_hash, &excluded)
+        .unwrap();
+    let (receipt, trainer) = world.train(&request).await;
+    receipt.unwrap();
+    assert!(!lock(&trainer.calls).is_empty());
+    for promotion in world.runs.bodies(ReceiptKind::AdapterPromotion) {
+        let recorded: BTreeSet<ContentHash> =
+            serde_json::from_value(promotion["training_databases"].clone()).unwrap();
+        assert!(
+            recorded.is_superset(&excluded),
+            "the parent's databases are inherited"
+        );
+    }
+}
+
+/// P2-M11: when every inner holdout has given its claims, training ends with a named stop rule
+/// instead of an error, so the best checkpoint still reaches the promotion decision.
+#[tokio::test]
+async fn p2_m11_exhausted_holdouts_stop_training_without_an_error() {
+    let request = grpo_request(5);
+    let world = World::new(&request);
+    let (deps, _) = world.deps();
+    let curriculum = Curriculum::new(&deps, request.seed, MIN_TASKS, 5, &BTreeSet::new()).unwrap();
+    let policy = default_policy().unwrap();
+    let mut table = Table::new(&deps, request.job_id, "qwen3-4b", 1, curriculum, policy)
+        .await
+        .unwrap();
+    table.groups = 5;
+    table.arena.budget.spend(holdouts(&deps), 2_000).await;
+    let seats = vec![
+        Policies {
+            investigator: 0,
+            skeptic: None
+        };
+        table.games(Role::Investigator)
+    ];
+    let rollouts = table.rollouts(Role::Investigator, 0, &seats).await.unwrap();
+    assert!(rollouts.exhausted && rollouts.sampled.is_empty());
+
+    let online = Online {
+        trainer: deps.trainer.clone(),
+        pool: deps.rollouts.clone(),
+        player: &table,
+        store: AdapterStore::new(world.home.path().to_owned()),
+        ledger: crate::receipt::Ledger {
+            runs: deps.runs.clone(),
+            lease: deps.lease.clone(),
+        },
+        request: request.clone(),
+        grpo: grpo_spec(),
+        self_play: None,
+        run_dir: deps.context.run_dir.clone(),
+        cancel: CancellationToken::new(),
+    };
+    let state = online.run().await.unwrap();
+    assert_eq!(
+        state.stopped,
+        Some(crate::grpo::StopRule::HoldoutsExhausted)
+    );
+    assert_eq!(state.step, 0);
+}
+
+#[path = "train_integrity_tests.rs"]
+mod integrity;

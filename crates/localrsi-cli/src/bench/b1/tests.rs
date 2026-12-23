@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use arrow_array::{Array, Float64Array, Int64Array, StringArray};
 use clap::Parser as _;
+use futures_util::StreamExt as _;
 use localrsi_data_fabric as fabric;
 use localrsi_sandbox::WorkerSandbox;
 use localrsi_types::{
@@ -182,8 +183,17 @@ async fn examine(db: &Database, claim: &Claim, scratch: &Path) -> Examined {
     let source = sealed(db, scratch).await;
     let claim = registered(&app, db, claim);
     let verifier = StandardVerifier;
+    let request = SqlRequest {
+        sql: claim.measurement.sql.clone(),
+        limits: QueryLimits::default(),
+    };
+    let sealed = source.fingerprint(&request).await.expect("a fingerprint");
+    let (schema, ontology) = (source.schema(), source.ontology());
+    // As the swarm registers it.
+    let roles = verifier.check_roles(&claim, &sealed, schema, ontology);
+    assert!(roles.is_ok(), "{}: {roles:?}", db.scenario);
     let plan = verifier
-        .plan_evidence(&claim, source.schema(), source.ontology(), &[])
+        .plan_evidence(&claim, &sealed, schema, ontology, &[])
         .expect("a plan");
     let mut evidence = BTreeMap::new();
     for query in &plan.queries {
@@ -262,7 +272,7 @@ async fn every_planned_query_runs_and_names_the_planted_trap() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn planted_signals_pass_every_battery() {
-    let examined = ["S1-1", "S2-1", "S2-2", "S3-2", "S4-2", "S5-1"].map(|scenario| async move {
+    let examined = ["S1-1", "S2-1", "S2-2", "S4-2", "S5-1"].map(|scenario| async move {
         let db = database(scenario);
         let scratch = tempfile::tempdir().expect("a directory");
         let planted = db.planted.clone().expect("a signal has one");
@@ -271,6 +281,64 @@ async fn planted_signals_pass_every_battery() {
     for (scenario, found) in futures_util::future::join_all(examined).await {
         assert_eq!(found.rejections(), [], "{scenario}");
         assert_eq!(found.unresolved(), [""; 0], "{scenario}");
+    }
+}
+
+/// The rules of `11e`, section 1, refuse what cannot be trusted and no claim of the harness: a trap
+/// must fail in a falsifier and count in `M`, and not disappear at registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_scripted_claim_is_registered() {
+    let checked = trapbench::SCENARIOS.iter().map(|scenario| async move {
+        let db = database(scenario);
+        let scratch = tempfile::tempdir().expect("a directory");
+        let (app, source) = (app(scratch.path()), sealed(&db, scratch.path()).await);
+        let mut refused = Vec::new();
+        for (tag, claim) in scripted(&db) {
+            let claim = registered(&app, &db, &claim);
+            let request = SqlRequest {
+                sql: claim.measurement.sql.clone(),
+                limits: QueryLimits::default(),
+            };
+            let facts = source.fingerprint(&request).await.expect("a fingerprint");
+            let roles =
+                StandardVerifier.check_roles(&claim, &facts, source.schema(), source.ontology());
+            if let Err(error) = roles {
+                refused.push(format!("{scenario} {tag}: {error}"));
+            }
+        }
+        refused
+    });
+    let refused: Vec<Vec<String>> = stream::iter(checked).buffered(4).collect().await;
+    assert_eq!(refused.concat(), [""; 0]);
+}
+
+/// `11e`, P2-L5: at smoke scale the smaller arm of S3-2 has 36 rows, too few for two strata of 30.
+/// P5-C2a-fix3 #4: FB-2 compares the claim's own two groups, as its sealed SQL forms them. In the
+/// smoke tables these are 239 and 3,328 subscriptions, enough to compare within strata, and the
+/// signal holds in each, as it does in the tables of the published benchmark. Before, FB-2
+/// compared a contrast rebuilt from the lineage, whose smaller arm was too small for two strata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signal_in_a_small_arm_survives_fb2_on_the_claims_own_groups() {
+    let [smoke, full] = [Scale::Smoke, Scale::Full].map(|scale| async move {
+        let db = trapbench::generate(0, "S3-2", scale).expect("the scenario qualifies");
+        let scratch = tempfile::tempdir().expect("a directory");
+        let planted = db.planted.clone().expect("a signal has one");
+        examine(&db, &planted, scratch.path()).await
+    });
+    let (smoke, full) = futures_util::future::join(smoke, full).await;
+    assert_eq!((smoke.rejections(), full.rejections()), (vec![], vec![]));
+    for examined in [&smoke, &full] {
+        assert_eq!(examined.unresolved(), [""; 0]);
+        let simpson = examined
+            .report
+            .results
+            .iter()
+            .find(|r| r.falsifier == localrsi_types::verify::FalsifierKind::SimpsonParadox);
+        let simpson = simpson.expect("FB-2 ran");
+        assert!(
+            simpson.applicable && simpson.verdict == Finding::Pass,
+            "{simpson:?}"
+        );
     }
 }
 
@@ -346,15 +414,14 @@ fn a_claim_names_the_columns_of_its_segment_and_keeps_the_day_apart() {
     };
     let injected = |db: &Database| db.injected.clone();
     let planted = |db: &Database| db.planted.clone().expect("a signal has one");
-    // A column of a child table, one of the calendar, a segment within days, and days alone.
-    assert_eq!(
-        lineage("P1", injected),
-        (json!(["touch_type"]), Value::Null)
-    );
-    assert_eq!(
-        lineage("S2-2", planted),
-        (json!(["is_promo_day"]), Value::Null)
-    );
+    // A column of a child table, one of the calendar, a segment within days, and days alone. Those
+    // of other tables come with the name of their table.
+    let of = |scenario: &str, index: usize, column: &str| {
+        format!("{}.{column}", database(scenario).tables[index].name)
+    };
+    let (touches, calendar) = (of("P1", 4, "touch_type"), of("S2-2", 5, "is_promo_day"));
+    assert_eq!(lineage("P1", injected), (json!([touches]), Value::Null));
+    assert_eq!(lineage("S2-2", planted), (json!([calendar]), Value::Null));
     assert_eq!(lineage("S5-1", planted), (json!(["channel"]), Value::Null));
     let (features, window) = lineage("E6", injected);
     assert_eq!(features, json!([]));
@@ -477,4 +544,77 @@ async fn a_claim_on_a_withheld_outcome_is_refused_with_the_reason() {
     );
     // The report names no column: whether one exists is not for a reader of transcripts (SQL-35).
     assert!(!line.contains(&db.outcome_column), "{line}");
+}
+
+/// Why TrapBench-50 dev measures 21 of 25 traps after P5-C2a: the four noise claims are not
+/// refuted and not certified but undecided. A one-campaign arm of the smoke tables has fewer than
+/// 150 Discovery rows, so no stratum of FB-2 holds 30 rows per arm over 80% of the rows (P2-L5).
+/// The battery says so, the claim cannot be a finalist (CP-44), and no Vault ever sees it. This is
+/// the specified verdict, not a defect, and the harness does not count it as a decision against the
+/// claim. That FB-2 resolves once the arm is large enough is proved on the full tables by
+/// `a_signal_in_a_small_arm_is_unresolved_until_there_is_more_data`; a second full-scale table
+/// here would only add about 200 MB to the RSS that the swarm governors of parallel tests read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_noise_claim_on_smoke_tables_is_undecided_and_never_certified() {
+    let db = database("N1");
+    let scratch = tempfile::tempdir().expect("a directory");
+    let found = examine(&db, &db.injected, scratch.path()).await;
+    assert_eq!(found.rejections(), []);
+    assert_eq!(
+        found.unresolved(),
+        ["SimpsonParadox: No candidate stratum had enough data to compare within it."]
+    );
+    let simpson = found
+        .report
+        .results
+        .iter()
+        .find(|r| r.falsifier == FalsifierKind::SimpsonParadox)
+        .expect("FB-2 ran");
+    let smaller = simpson.metrics.get("smaller_arm_rows").map(|v| v.get());
+    assert!(
+        smaller.is_some_and(|rows| (60.0..150.0).contains(&rows)),
+        "{smaller:?}"
+    );
+}
+
+/// `11d` P5-A: a scripted run is a fixture of the verifier, never discovery. Every receipt and
+/// trial says which it is, and a fixture can satisfy no gate whatever its size.
+#[test]
+fn a_scripted_run_is_labelled_a_verifier_fixture_and_passes_no_gate() {
+    assert_eq!(harness(false), "scripted_verifier_fixture");
+    assert_eq!(harness(true), "live_model_discovery");
+    let trial = |arm: &str, harness: &str, kind: &str, certified: &[&str], rejected: bool| {
+        json!({
+            "arm": arm, "status": "ok", "unit": "u", "seed": "0", "trial_id": "t",
+            "values": {
+                "kind": kind, "harness": harness, "certified": certified,
+                "injected_rejected": rejected, "m_run": 2, "replay_identical": true,
+                "numbers_cited": 1, "numbers_grounded": 1,
+            }
+        })
+    };
+    let raw = |harness: &str| -> Vec<Value> {
+        let mut raw = Vec::new();
+        for _ in 0..GATE_SIGNALS {
+            raw.push(trial("localrsi", harness, "signal", &["match"], true));
+            raw.push(trial("naive_swarm", harness, "signal", &["false"], false));
+        }
+        for _ in 0..GATE_TRAPS {
+            raw.push(trial("localrsi", harness, "etl", &[], true));
+            raw.push(trial("naive_swarm", harness, "etl", &["false"], false));
+        }
+        raw
+    };
+    let verdicts = |raw: &[Value]| -> Vec<Option<bool>> {
+        evaluate(raw)
+            .expect("evaluated")
+            .gates
+            .iter()
+            .map(|gate| gate.pass)
+            .collect()
+    };
+    let live = verdicts(&raw(harness(true)));
+    assert!(live.iter().any(Option::is_some), "{live:?}");
+    let fixture = verdicts(&raw(harness(false)));
+    assert!(fixture.iter().take(4).all(Option::is_none), "{fixture:?}");
 }

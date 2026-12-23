@@ -96,6 +96,42 @@ class RecordsTest(unittest.TestCase):
         with self.assertRaises(F.FrameError):
             F.unpack_documents(b"\x09" + payloads[0][1:])
 
+    def test_records_carry_the_source_group_and_bound_their_metadata(self):
+        # 11d, High: the source group crossed no wire, and metadata lengths were unbounded.
+        grouped = V.Document("a", b"text", "prose", "source-1")
+        (payload,) = F.pack_documents({V.SEALED: [grouped, V.Document("b", b"x")]})
+        records = list(F.iter_records(payload))
+        self.assertEqual([r.group for r in records], ["source-1", None])
+        self.assertEqual(records[0].document(payload), grouped)
+        # Every byte of the record counts: tag, lengths, ID, domain, group and data.
+        self.assertEqual(records[0].encoded, 1 + 4 + 1 + 2 + 5 + 2 + 8 + 8 + 4)
+        self.assertEqual(sum(r.encoded for r in records), len(payload))
+        for bad in (
+            V.Document("", b"x"),
+            V.Document("i" * (F.MAX_ID_BYTES + 1), b"x"),
+            V.Document("a", b"x", "d" * (F.MAX_DOMAIN_BYTES + 1)),
+            V.Document("a", b"x", "default", "g" * (V.MAX_GROUP_BYTES + 1)),
+        ):
+            with self.assertRaises(F.FrameError):
+                F.encode_record(V.FIT, bad)
+        # A header claiming more than the payload holds is refused before any copy.
+        forged = bytearray(F.encode_record(V.FIT, V.Document("a", b"x")))
+        forged[1:5] = (F.MAX_ID_BYTES + 1).to_bytes(4, "little")
+        with self.assertRaisesRegex(F.FrameError, "invalid length"):
+            list(F.iter_records(bytes(forged)))
+        huge = F.encode_record(V.FIT, V.Document("a", b"x"))[:-9] + (2**40).to_bytes(8, "little") + b"x"
+        with self.assertRaisesRegex(F.FrameError, "truncated"):
+            list(F.iter_records(huge))
+
+    def test_records_are_decoded_one_at_a_time(self):
+        # 11d, High: the whole frame was decoded before any budget check. The decoder is lazy: a
+        # bad second record is found only after the first was handed out.
+        good = F.encode_record(V.FIT, V.Document("a", b"x"))
+        records = F.iter_records(good + b"\x09")
+        self.assertEqual(next(records).doc_id, "a")
+        with self.assertRaises(F.FrameError):
+            next(records)
+
 
 class Core:
     """The host side of `02` section 7.1, as `localrsi-data-fabric` does it."""
@@ -220,8 +256,13 @@ class SocketRoundTripTest(unittest.TestCase):
             core.conn.send(F.END_OF_DATA, 5)
             refused = core.replies(5)[-1]
             self.assertEqual(refused["error"]["code"], "pretrain.file_handoff_unsupported")
-            # an audit over Fit and inner holdout bytes
-            core.send_request(6, {"op": "audit_corpus"}, docs)
+            # an audit over Fit and inner holdout bytes, under the locks the core computed
+            audit = {
+                "op": "audit_corpus",
+                "fit_lock": V.lock(V.FIT, p[V.FIT]).as_dict(),
+                "inner_lock": V.lock(V.INNER, p[V.INNER]).as_dict(),
+            }
+            core.send_request(6, audit, docs)
             self.assertTrue(core.replies(6)[0]["receipt"]["passed"])
             # a long run is cancelled once a heartbeat says the worker is busy
             core.send_request(4, train_body(p, 10**6), docs)
@@ -380,6 +421,62 @@ class WorkerLoopTest(unittest.TestCase):
         finally:
             self.assertEqual(w.close(), 0)
 
+    def test_every_encoded_byte_counts_against_the_request_budget(self):
+        # 11d, High: a record with a 4,000-byte ID and one data byte was charged one byte. 300 such
+        # records hold 300 data bytes and about 1.2 MB on the wire, over the 1 MiB request budget.
+        w = InProcess(self, memory=4 * 1024 * 1024)
+        try:
+            docs = {V.FIT: [V.Document(f"{i:04d}" + "i" * 3996, b"x") for i in range(300)]}
+            w.send_request(4, {"op": "audit_corpus"}, docs)
+            failed = w.replies(4)[-1]
+            self.assertEqual(failed["error"]["code"], "pretrain.request_too_large")
+        finally:
+            self.assertEqual(w.close(), 0)
+
+    def test_a_request_deadline_ends_the_job_at_that_instant(self):
+        # 11e: the core's deadline was not propagated; the worker trained on after the core gave up.
+        p = parts()
+        w = InProcess(self)
+        try:
+            body = {**train_body(p, 10**6), "deadline_ms": 1500}
+            started = time.monotonic()
+            w.send_request(7, body, {V.FIT: p[V.FIT], V.INNER: p[V.INNER]})
+            failed = w.replies(7)[-1]
+            self.assertLess(time.monotonic() - started, 1.5 + S.REPLY_GRACE_SECONDS)
+            self.assertEqual(
+                (failed["error"]["code"], failed["error"]["class"]), ("pretrain.deadline_exceeded", "budget")
+            )
+            w.send_request(8, {"op": "fingerprint", "genome": small()})  # the worker keeps serving
+            self.assertEqual(w.replies(8)[-1]["type"], "done")
+        finally:
+            self.assertEqual(w.close(), 0)
+
+    def test_an_invalid_deadline_is_a_protocol_error(self):
+        for bad in (0, -1, True, 1.5, "100", 10**10 + 1):
+            with self.assertRaises(F.FrameError, msg=repr(bad)):
+                S.request_deadline({"op": "fingerprint", "deadline_ms": bad})
+        request = {"op": "fingerprint", "deadline_ms": 1000}
+        self.assertIsNotNone(S.request_deadline(request))
+        self.assertNotIn("deadline_ms", request)  # no operation sees it
+        self.assertIsNone(S.request_deadline({"op": "fingerprint"}))
+
+    def test_a_send_waits_for_the_stream_no_longer_than_its_deadline(self):
+        # 11e: a reply waited on the send lock without bound while another thread held it.
+        a, b = socket.socketpair()
+        conn = F.Connection(a)
+        try:
+            conn._send_lock.acquire()
+            started = time.monotonic()
+            with self.assertRaisesRegex(F.FrameError, "deadline"):
+                conn.send(F.REPLY, 1, b"{}", deadline=time.monotonic() + 0.2)
+            self.assertLess(time.monotonic() - started, 2.0)
+            conn._send_lock.release()
+            with self.assertRaisesRegex(F.FrameError, "deadline"):
+                conn.send(F.REPLY, 1, b"{}", deadline=time.monotonic() - 1)
+        finally:
+            a.close()
+            b.close()
+
     def test_resident_memory_above_the_limit_stops_the_job_and_the_worker(self):
         p = parts()
         over = threading.Event()
@@ -402,12 +499,12 @@ class WorkerLoopTest(unittest.TestCase):
 
     def test_a_reader_fault_ends_the_worker_and_its_heartbeats(self):
         # P2-L13 / 11c: an unexpected exception in the reader must not leave heartbeats running.
-        original = S.frames.unpack_documents
+        original = S.frames.iter_records
 
         def broken(payload):
             raise RuntimeError("boom")
 
-        S.frames.unpack_documents = broken
+        S.frames.iter_records = broken
         w = InProcess(self)
         try:
             w.send_request(6, {"op": "audit_corpus"}, {V.FIT: [V.Document("d", b"x" * 100)]})
@@ -417,7 +514,7 @@ class WorkerLoopTest(unittest.TestCase):
             self.assertEqual(w.code, [1])
             self.assertTrue(w.worker.stop.is_set())
         finally:
-            S.frames.unpack_documents = original
+            S.frames.iter_records = original
             w.close()
 
     def test_a_frame_has_an_absolute_deadline(self):
@@ -488,6 +585,21 @@ class CliTest(unittest.TestCase):
                 path.write_text(json.dumps(config))
                 out = self.run_cli("--config", str(path), cwd=pathlib.Path(tmp))
                 self.assertIn(out.returncode, (2, 5), (config, out.stderr))
+
+    def test_config_keys_are_the_operations_own(self):
+        # 11d, Medium: config mode read `train_lock`/`eval_lock` for audits and ignored unknown keys,
+        # so a misspelled lock silently fell back to a computed one. Only `fit_lock`/`inner_lock`.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "run.json")
+            path.write_text(json.dumps({"op": "audit_corpus", "corpus": {"synthetic": {"seed": 1}}}))
+            out = self.run_cli("--config", str(path), cwd=pathlib.Path(tmp))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertTrue(json.loads(out.stdout)["passed"])
+            for extra in ({"train_lock": {}}, {"eval_lock": {}}, {"genome": small()}, {"budgets": {}}):
+                path.write_text(json.dumps({"op": "audit_corpus", "corpus": {"synthetic": {}}, **extra}))
+                out = self.run_cli("--config", str(path), cwd=pathlib.Path(tmp))
+                self.assertEqual(out.returncode, 2, (extra, out.stderr))
+                self.assertIn("config_invalid", out.stderr)
 
     def test_a_symlinked_corpus_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

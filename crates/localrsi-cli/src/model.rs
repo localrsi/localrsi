@@ -144,6 +144,20 @@ pub async fn connect(
     hardware: Option<&HardwareProfile>,
     plan: Option<&TierPlan>,
 ) -> anyhow::Result<Backends> {
+    connect_base(app, args, model, hardware, plan, None).await
+}
+
+/// [`connect`] for training. `weights` is the hash of the base weights on this machine
+/// ([`crate::weights`]): no catalog or provider can supply it, and with it the router refuses
+/// adapters of another base (`11e`, M-4).
+pub async fn connect_base(
+    app: &App,
+    args: &BackendArgs,
+    model: Option<&str>,
+    hardware: Option<&HardwareProfile>,
+    plan: Option<&TierPlan>,
+    weights: Option<ContentHash>,
+) -> anyhow::Result<Backends> {
     check_egress(app, args)?;
     let governor = DollarBudgetGovernor::new(args.max_dollars)
         .map_err(|_| refuse(Exit::Usage, "--max-dollars is not a valid amount"))?;
@@ -157,12 +171,12 @@ pub async fn connect(
             "no model fits this machine and none was named: pass `--model`",
         ));
     };
-    let cheap = one(app, args, &name, hardware, slots, &governor).await?;
+    let cheap = one(app, args, &name, hardware, slots, &governor, weights).await?;
     let mut priced = is_priced(cheap.descriptor());
     let routes = match &args.hybrid_frontier {
         None => vec![route(&cheap, slots, 1_000, true)],
         Some(frontier) => {
-            let frontier = one(app, args, frontier, hardware, slots, &governor).await?;
+            let frontier = one(app, args, frontier, hardware, slots, &governor, None).await?;
             priced |= is_priced(frontier.descriptor());
             let hybrid = HybridRouter::new(
                 cheap.clone(),
@@ -212,9 +226,11 @@ async fn one(
     hardware: Option<&HardwareProfile>,
     slots: u32,
     governor: &Arc<DollarBudgetGovernor>,
+    weights: Option<ContentHash>,
 ) -> anyhow::Result<Arc<dyn InferenceBackend>> {
     let preset = preset(args.provider);
-    let descriptor = descriptor(args, preset, name, hardware)?;
+    let mut descriptor = descriptor(args, preset, name, hardware)?;
+    descriptor.weights_hash = weights.or(descriptor.weights_hash);
     let key_name = args
         .api_key_env
         .clone()

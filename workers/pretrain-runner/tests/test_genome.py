@@ -59,6 +59,15 @@ class ValidationTest(unittest.TestCase):
         self.assertIn("data.curriculum:range", codes({"data": {"curriculum": {"a": -1}}}))
         self.assertIn("data.curriculum:type", codes({"data": {"curriculum": {}}}))
 
+    def test_huge_finite_weights_are_a_valid_curriculum(self):
+        # 11d, Medium: the weights were summed as floats, so two weights of 1e308 overflowed to
+        # infinity. Any positive weight is enough, and the shares are exact.
+        g = G.validate({"data": {"curriculum": {"a": 1e308, "b": 1e308}}})
+        self.assertEqual(g["data"]["curriculum"], {"a": 0.5, "b": 0.5})
+        g = G.validate({"data": {"curriculum": {"a": 1.7976931348623157e308, "b": 0, "c": 5e-324}}})
+        self.assertEqual(g["data"]["curriculum"]["a"], 1.0)
+        self.assertIn("data.curriculum:sum", codes({"data": {"curriculum": {"a": 0, "b": 0.0}}}))
+
     def test_canonical_genome_is_idempotent(self):
         # 11c Medium: 1,1,4 normalized to .166667,.166667,.666667, then .666666 on revalidation.
         g = G.validate({"data": {"curriculum": {"a": 1, "b": 1, "c": 4}}})

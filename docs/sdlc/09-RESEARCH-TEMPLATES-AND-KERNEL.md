@@ -51,7 +51,7 @@ The Python gate misses the 50 µs p99 of NFR-041 at 100,000 entries. NFR-041 is 
 | X-3 | `03` `SidecarKind` has no pretraining worker and `SidecarRequest` no pretraining operation. `localrsi-types` is frozen (`CLAUDE.md` invariant 6) | Section A.7 gives the exact proposed diff. Nothing in `crates/` is edited in this wave | A contract change note in `03` section 1 |
 | X-4 | `02` section 2 plans a shared Python framing module, `workers/protocol/` | The runner carries its own `frames.py`, byte-identical in behavior to `02` section 7.2 and `localrsi_types::sidecar::FrameHeader`. It moves to `workers/protocol/` when that module exists | Nothing; temporary |
 | X-5 | `02` section 2 lists LightGBM and TabPFN v2 as the only `ml-zoo` models | `classical-ml` also names TimesFM, Ridge and ensembles. They are planned `ml-zoo` operations owned by the `ml-zoo` branch. Until they exist, genomes that select them are rejected at preflight with exit 5, and the template still runs on the two existing models | `02` section 2 worker table |
-| X-6 | `02` section 7.2: a `Data` frame carries whole Arrow IPC stream messages | Byte corpora travel as `raw_bytes_v1` records (section B.3.6) inside `Data` frames until `localrsi_types::columns` defines a corpus schema (`doc_id: Utf8`, `partition: UInt8`, `bytes: Binary`). The worker then switches to Arrow without a protocol version change | A corpus schema in `03` |
+| X-6 | `02` section 7.2: a `Data` frame carries whole Arrow IPC stream messages | Byte corpora travel as `raw_bytes_v2` records (section B.3.6) inside `Data` frames until `localrsi_types::columns` defines a corpus schema (`doc_id: Utf8`, `partition: UInt8`, `bytes: Binary`). The worker then switches to Arrow without a protocol version change | A corpus schema in `03` |
 | X-7 | `01` section 7 lists "General code evolution" as out of scope | Genomes are typed, declarative configurations validated against a closed schema. The only agent code is `monty` feature code, which already runs in `__sandbox-worker` (`04` SBX-01). No template evolves Python or Rust source | Nothing |
 
 ### 0.3 Proposed requirements
@@ -280,8 +280,8 @@ Each template is one YAML file in `templates/`, checked by `templates/validate.p
 +pub enum PretrainRequest {
 +    Preflight { genome: serde_json::Value, budget: RungBudget, backend: Option<String> },
 +    Fingerprint { genome: serde_json::Value },
-+    /// Input data: `raw_bytes_v1` records of Fit and eval documents.
-+    AuditCorpus { train_lock: Option<CorpusLock>, eval_lock: Option<CorpusLock>,
++    /// Input data: `raw_bytes_v2` records of Fit and inner holdout documents.
++    AuditCorpus { fit_lock: CorpusLock, inner_lock: CorpusLock,
 +                  ngram_bytes: u32, max_contaminated_fraction: FiniteF64 },
 +    /// Input data: Fit and inner holdout records. Sealed records are refused (security).
 +    TrainRung { genome: serde_json::Value, budget: RungBudget, seed: u64, backend: Option<String>,
@@ -552,25 +552,27 @@ r_time = the same shape on the median step time against the step ceiling
 | :--- | :--- | :--- | :--- |
 | `preflight` | Genome, budget | Parameter count, FLOPs per token, memory estimate, backend, accept or refuse | None |
 | `fingerprint` | Genome | Canonical genome, exact, coarse and sketch keys, descriptor | None |
-| `audit_corpus` | Locks, `n`, tolerance; `Data` with Fit and eval documents | Duplicate and n-gram findings, pass or fail | Fit, inner holdout |
-| `train_rung` | Genome, budget, seed, reference BPB, inner lock, optional Fit lock; `Data` with Fit and inner holdout | Receipt with curve, pinned steps, BPB, gates, reward. A lock mismatch or contamination skips training and scores -0.2. Sealed records are refused with class `security` | Fit, inner holdout |
-| `evaluate_sealed` | Frozen finalists `{genome, steps}`, baseline `{genome, steps}`, `freeze_hash`, sealed lock, replicates, chunk size, seed; `Data` with Fit and Sealed documents | Re-trains each for its pinned steps, then per-finalist Sealed BPB, paired chunk bootstrap interval and one-sided p-value against the baseline. A failed finalist gets `p = 1`. Refuses with class `security` on a freeze mismatch, a lock mismatch or contamination | Fit, Sealed Vault, from the Vault Gate only |
+| `audit_corpus` | `fit_lock`, `inner_lock`, `n`, tolerance; `Data` with Fit and inner holdout documents | Duplicate and n-gram findings, pass or fail. Passes only with both locks matching and PE-02's certified policy | Fit, inner holdout |
+| `train_rung` | Genome, budget, seed, reference BPB, `fit_lock`, `inner_lock`; `Data` with Fit and inner holdout | Receipt with curve, pinned steps, BPB, gates, reward and `audit_policy`. A lock mismatch, contamination or an uncertified audit policy (anything but `n = 50`, tolerance 0) skips training and scores -0.2. Sealed records are refused with class `security` | Fit, inner holdout |
+| `evaluate_sealed` | Exactly `{manifest, freeze_hash, finalists: [{genome}], baseline: {genome}}`; every setting comes from the version-2 freeze manifest; `Data` with all three partitions | Re-trains each for its pinned steps under the frozen wall, step and memory ceilings, runs every PE-01 to PE-08 gate on each, then per-finalist Sealed BPB, a paired sign-flip test over independent clusters and a one-sided p-value against the baseline. A failed finalist gets `p = 1`; a failed baseline stops the gate. Refuses with class `security` on a freeze mismatch, a lock mismatch or contamination | Fit, inner holdout, Sealed Vault, from the Vault Gate only |
 
-`raw_bytes_v1`, one record after another inside `Data` payloads (X-6):
+`raw_bytes_v2`, one record after another inside `Data` payloads (X-6; `11d`: v1 carried no source group and bounded no metadata):
 
 | Size | Field |
 | :--- | :--- |
 | 1 | Partition tag: 1 Fit, 2 inner holdout, 3 Sealed Vault |
-| 4 | `doc_id` length, u32 LE |
+| 4 | `doc_id` length, u32 LE, 1 to 4096 |
 | n | `doc_id`, UTF-8 |
-| 2 | Domain length, u16 LE |
+| 2 | Domain length, u16 LE, at most 64 |
 | k | Domain, UTF-8; empty means `default`. The curriculum tag of PR-03 |
+| 2 | Source group length, u16 LE, at most 256; 0 means no group |
+| g | Source group, UTF-8. Documents with the same group, or with identical content, form one independent cluster of the Sealed test, and the group is bound into the partition lock and so into the freeze |
 | 8 | Document length, u64 LE |
 | m | Document bytes |
 
-A `Data` payload holds whole records only and stays within 8 MiB, so a document above that size has to wait for the Arrow corpus schema and `File` hand-off (X-6).
+A `Data` payload holds whole records only and stays within 8 MiB, so a document above that size has to wait for the Arrow corpus schema and `File` hand-off (X-6). The worker decodes one record header at a time and charges the whole encoded record against the request budget before it builds the document.
 
-`evaluate_sealed` returns p-values; the Rust verifier applies BH with `α_k = α / 2^k`, `D_1 = min(M, 64)`, `D_k = M` from the ledger (`05` section 5). The runner never decides certification.
+`evaluate_sealed` returns p-values; the Rust verifier applies the correction frozen in the manifest (`multiplicity.method`: BH, BY or Holm, chosen by `--fdr-method` or `--fwer`) with `α_k = α / 2^k`, `D_1 = min(M, 64)`, `D_k = M` from the ledger (`05` section 5), through `localrsi_verifier::adjust`. No other method is ever substituted. The runner never decides certification.
 
 **Backends.** `auto` chooses `mlx` on Apple Silicon when it is installed, else `numpy`, else `python`. It never picks `torch`, whose import alone takes seconds; a request names `torch` explicitly on NVIDIA hosts. MLX and PyTorch are imported lazily, so the package imports and its tests run with only the standard library. The accelerator limit from `Welcome` (0.80 of `memory_limit_bytes`, TR-51) is applied when the backend is built.
 

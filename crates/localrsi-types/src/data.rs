@@ -163,7 +163,9 @@ pub enum Cardinality {
 pub struct Inference {
     pub confidence: UnitF64,
     pub declared: bool,
-    /// E.g. `["name_match", "containment=0.998"]`. Statistics only, never data values.
+    /// E.g. `["name_match", "containment=0.998"]`. Statistics only, never data values. For a
+    /// relation, `unique_target` says that the target columns were counted in the whole table and
+    /// do not repeat. Without it, or a primary key, no falsifier joins on the relation (P5-A).
     pub evidence: Vec<String>,
 }
 
@@ -387,6 +389,158 @@ pub struct QueryFingerprint {
     pub sketch: u64,
     /// `(tables - 1) + predicate atoms + grouping columns + 2 * subqueries`.
     pub complexity: u16,
+    /// What each base column does in the query, read from the sealed AST (`05` section 6,
+    /// P2-C1). Older documents have none.
+    #[serde(default)]
+    pub roles: QueryRoles,
+    /// The query taken apart, for a claim. Only `DataSource::fingerprint` fills it, and `None`
+    /// means that nothing about the measured rows is proven.
+    #[serde(default)]
+    pub parts: Option<QueryParts>,
+}
+
+/// A sealed query in pieces that can be put together again without parsing SQL.
+///
+/// In each text a base table is called `b0`, `b1`, ...: its position in `tables`. The reader
+/// defines those names in a `WITH` clause, over the tables or over repaired copies of them. The
+/// text is author SQL without guards, so it is sealed again before it runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryParts {
+    /// Sorted, like `QueryFingerprint::tables`.
+    pub tables: Vec<TableRef>,
+    /// The whole query, with its own output names.
+    pub body: Redacted<String>,
+    /// The rows that the outputs summarize, once for each table whose rows can be followed there.
+    pub measured: Vec<MeasuredRows>,
+}
+
+/// One row for each row that a query measures, after its joins, filters and inner aggregation,
+/// and before the outermost aggregation (`05` section 2.9, P2-H3).
+///
+/// The columns of `sql` are the outputs of the query, each with the argument of its aggregate in
+/// place of the aggregate (`1` for `count(*)`), then `unit_key_<i>` for each of `columns`. If
+/// the measured value is itself a number of rows, these are the rows that were counted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeasuredRows {
+    pub table: TableRef,
+    /// Columns of `table` that still have one value in each measured row. Without those that an
+    /// inner `GROUP BY` lost.
+    pub columns: Vec<String>,
+    pub sql: Redacted<String>,
+}
+
+/// A column of a base table, as the guard resolved it. A name, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BaseColumn {
+    pub table: TableRef,
+    pub column: String,
+}
+
+/// One output column of the outermost query and every base column its value depends on, through
+/// any CTE, derived table or branch of a set operation.
+///
+/// Everything after `reads` is filled together with `QueryFingerprint::parts`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OutputRole {
+    pub name: String,
+    /// Sorted, distinct.
+    pub reads: Vec<BaseColumn>,
+    /// What tells one value of this column from another: `reads`, without the columns that only
+    /// link a row to the key of another table. If the branches of a set operation define the
+    /// column differently, also what their filters read, except filters that all branches share.
+    #[serde(default)]
+    pub contrast: Vec<BaseColumn>,
+    /// Pairs of columns that a condition behind this column compares and that the catalog has not
+    /// as a key, like `touch.order_id = orders.order_id` while order numbers repeat. They link two
+    /// tables if the ontology says so. Otherwise both columns belong to `contrast`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<[BaseColumn; 2]>,
+    #[serde(default)]
+    pub form: OutputForm,
+    /// Identity of the aggregated expression in terms of base columns, or of the column itself if
+    /// it aggregates nothing. Equal numbers mean the same expression.
+    #[serde(default)]
+    pub argument: u64,
+    /// Identity of the rows that were aggregated. Zero if there is no aggregate.
+    #[serde(default)]
+    pub population: u64,
+    /// The value depends on a number of rows, which no column holds.
+    #[serde(default)]
+    pub counts_rows: bool,
+}
+
+/// How an output column is computed, as far as the AST proves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputForm {
+    /// Reads no column and counts no row.
+    Constant,
+    /// An expression over one row.
+    Value,
+    /// `count(*)`.
+    Rows,
+    /// `count(x)`.
+    Count,
+    /// `sum(x)`, or `coalesce(sum(x), 0)`.
+    Sum,
+    /// `avg(x)`.
+    Mean,
+    /// `var_samp(x)`, or the square of `stddev_samp(x)`. A population variance is [`Self::Other`].
+    Variance,
+    /// Anything else, such as an expression over aggregates.
+    #[default]
+    Other,
+}
+
+/// A construct that can choose groups or rows from the data it runs on, so that the same text
+/// would pick a different winner on another partition (`05` section 5.2, P2-H2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Selection {
+    /// `LIMIT` or `OFFSET` written by the author, at any depth.
+    Limit,
+    /// `ORDER BY` inside a CTE or subquery, or over anything but output names at the top.
+    OrderBy,
+    /// `row_number`, `rank`, `dense_rank`, `ntile`, `percent_rank` or `cume_dist`.
+    RankingWindow,
+    /// Any function with an `OVER` clause, at any depth. Its value for one row depends on the
+    /// other rows of the partition the query runs on, so it can mark a winner without a rank.
+    Window,
+    /// `SELECT DISTINCT ON`, which keeps one row of each group.
+    DistinctOn,
+    /// A filter on the groups that the query compares, by `HAVING` or around the aggregation.
+    /// Filled together with `QueryFingerprint::parts`.
+    Having,
+}
+
+/// Column roles of one query, collected while the guard seals it. Every list holds base columns,
+/// sorted and distinct, and counts reads at any depth.
+///
+/// A predicate read excludes `IS NOT NULL` on an unchanged base column, which removes rows
+/// without looking at their values. A derived column carries the reads of the expression that
+/// defines it, so a group label built in a CTE still reads what it was built from, and a null
+/// test of it is a predicate like any other.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QueryRoles {
+    /// In output order.
+    pub outputs: Vec<OutputRole>,
+    /// Read inside the arguments of an aggregate function.
+    pub aggregated: Vec<BaseColumn>,
+    /// Read by `GROUP BY`, `DISTINCT`, `DISTINCT ON`, a set operation that drops equal rows, or a
+    /// window's `PARTITION BY`.
+    pub grouping: Vec<BaseColumn>,
+    /// Read by `WHERE`, `HAVING`, `ON`, `USING`, `FILTER`, `EXCEPT` or `INTERSECT`.
+    pub predicates: Vec<BaseColumn>,
+    /// Read by a scalar, `IN`, `EXISTS` or quantified subquery, including whatever decides the
+    /// rows of the relations it reads.
+    pub subqueries: Vec<BaseColumn>,
+    /// Read by `ORDER BY` anywhere, or by a window's `ORDER BY`.
+    pub ordering: Vec<BaseColumn>,
+    pub selection: Vec<Selection>,
+    /// A filter depends on a number of rows, like `HAVING count(*) > 5`. Filled together with
+    /// `QueryFingerprint::parts`.
+    #[serde(default)]
+    pub filters_by_count: bool,
 }
 
 /// Untrusted SQL plus its limits.

@@ -41,7 +41,7 @@ from typing import Any
 
 from . import corpus, engine, eval_gate
 from ._util import dumps
-from .runner import OPERATIONS, RunnerError
+from .runner import OPERATIONS, REQUEST_KEYS, RunnerError
 
 EXIT = {"permanent": 1, "transient": 1, "cancelled": 1, "security": 3, "budget": 5}
 MAX_CONFIG_BYTES = 1024 * 1024
@@ -93,7 +93,13 @@ def run_config(config: dict[str, Any]) -> dict[str, Any]:
         )
     if not isinstance(op, str) or op not in OPERATIONS:
         raise RunnerError("config_invalid", f"unknown op {op!r}")
+    # Every key is one the operation or this command reads; `fit_lock` and `inner_lock` are the
+    # only lock names, for `audit_corpus` as for `train_rung` (finding 11d, Medium).
+    unknown = sorted(set(config) - REQUEST_KEYS[op] - CONFIG_KEYS)
+    if unknown:
+        raise RunnerError("config_invalid", f"{op} does not take {unknown}")
     request = {k: v for k, v in config.items() if k not in CONFIG_KEYS}
+    request["op"] = op
     if op in ("preflight", "fingerprint"):
         return OPERATIONS[op](request, {})
     split_seed = _config_int(config, "split_seed", 0, 0, 2**64 - 1)
@@ -105,7 +111,8 @@ def run_config(config: dict[str, Any]) -> dict[str, Any]:
     request.setdefault("inner_lock", eval_gate.lock(eval_gate.INNER, usable[eval_gate.INNER]).as_dict())
     if op == "train_rung" and "baseline_genome" in config and "reference_bpb" not in request:
         base = OPERATIONS[op]({**request, "genome": config["baseline_genome"]}, usable)
-        request["reference_bpb"] = base["assessment"]["bpb"]
+        if base["assessment"]["bpb"] is not None:
+            request["reference_bpb"] = base["assessment"]["bpb"]
     return OPERATIONS[op](request, usable)
 
 

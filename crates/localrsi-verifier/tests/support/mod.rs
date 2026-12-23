@@ -71,7 +71,7 @@ pub struct Data {
     pub sibling: Option<Vec<i64>>,
     /// `(day, expected rows, loaded rows)`.
     pub manifest: Option<Vec<(i64, i64, i64)>>,
-    /// `(block, model loss, baseline loss)`, what the claim's own query returns.
+    /// `(block, outcome, prediction)`, what the claim's own query returns.
     pub losses: Option<Vec<(String, f64, f64)>>,
     /// `(column, ontology note)`.
     pub notes: Vec<(String, String)>,
@@ -235,6 +235,38 @@ impl Data {
         }
     }
 
+    /// What the guard says about a claim's query: here it reads every table and loses no column.
+    pub fn sealed(&self) -> QueryFingerprint {
+        let tables = self.schema().tables;
+        let names: Vec<TableRef> = tables.iter().map(|t| t.table.clone()).collect();
+        let hash = ContentHash::of_parts("test", &[]);
+        let body = Redacted::literal("SELECT * FROM b0 AS t1");
+        QueryFingerprint {
+            schema_version: schema::QUERY_FINGERPRINT,
+            sealed_hash: hash,
+            memo_key: hash,
+            tables: names.clone(),
+            canonical_sql: Redacted::literal("SELECT 1"),
+            predicate_shape: 0,
+            grouping: 0,
+            sketch: 0,
+            complexity: 0,
+            roles: QueryRoles::default(),
+            parts: Some(QueryParts {
+                tables: names,
+                body: body.clone(),
+                measured: tables
+                    .into_iter()
+                    .map(|table| MeasuredRows {
+                        table: table.table,
+                        columns: table.columns.into_iter().map(|c| c.name).collect(),
+                        sql: body.clone(),
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
     pub fn ontology(&self) -> OntologyGraph {
         let inference = |evidence: Vec<String>| Inference {
             confidence: localrsi_types::num::UnitF64::ONE,
@@ -257,6 +289,15 @@ impl Data {
                 })
                 .collect(),
         };
+        // A link to a table that this run may not see. It makes `user_id` a key to cluster by.
+        graph.relations.push(OntologyRelation {
+            from: table_ref(EVENTS),
+            from_columns: vec!["user_id".to_owned()],
+            to: table_ref("users"),
+            to_columns: vec!["user_id".to_owned()],
+            cardinality: Cardinality::ManyToOne,
+            inference: inference(Vec::new()),
+        });
         if self.sibling.is_some() {
             graph.entities.push(OntologyEntity {
                 name: "pageview".to_owned(),
@@ -317,7 +358,7 @@ pub fn claim(measure: &str, features: &[&str], window: Option<(i64, i64)>) -> Cl
             window: window.map(|(a, b)| (UnixMillis(a * DAY), UnixMillis(b * DAY))),
         },
         measurement: Measurement {
-            sql: Redacted::literal("SELECT block, model_loss, baseline_loss FROM losses"),
+            sql: Redacted::literal("SELECT block, outcome, prediction FROM losses"),
             transform: None,
             shape: SampleShape::GroupedMoments,
         },
@@ -375,6 +416,86 @@ fn text(values: impl IntoIterator<Item = String>) -> ArrayRef {
 
 /// Sums by group: `n`, `Σy`, `Σy²`, and up to three more.
 type Sums = [f64; 6];
+
+/// `t` of Welch for `[n, Σy, Σy²]` of two groups, `None` with fewer than two rows on a side.
+fn welch_t(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    let moments = |[n, sum, squares]: [f64; 3]| {
+        let mean = sum / n;
+        (n, mean, ((squares - sum * mean) / (n - 1.0)).max(0.0))
+    };
+    if a[0] < 2.0 || b[0] < 2.0 {
+        return None;
+    }
+    let ((na, ma, va), (nb, mb, vb)) = (moments(a), moments(b));
+    let error = (va / na + vb / nb).sqrt();
+    Some(if error > 0.0 {
+        (ma - mb) / error
+    } else {
+        f64::MAX.copysign(ma - mb)
+    })
+}
+
+/// A condition on a level of the planner, as a claim's SQL would state it.
+#[derive(Debug, Clone, PartialEq)]
+enum Cut {
+    Any,
+    Is(String),
+    AtLeast(String),
+    Below(String),
+    Has(u32),
+}
+
+impl Cut {
+    fn holds(&self, level: &str) -> bool {
+        let set = |level: &str| level.strip_prefix('&')?.parse::<u64>().ok();
+        match self {
+            Self::Any => true,
+            Self::Is(wanted) => level == wanted,
+            Self::AtLeast(cut) => level.starts_with('#') && level >= cut.as_str(),
+            Self::Below(cut) => level.starts_with('#') && level < cut.as_str(),
+            Self::Has(bit) => set(level).is_some_and(|set| set >> bit & 1 == 1),
+        }
+    }
+
+    fn candidates<'a>(levels: impl Iterator<Item = &'a String>) -> Vec<Self> {
+        let mut levels: Vec<&String> = levels.filter(|level| *level != "!").collect();
+        levels.sort_unstable();
+        levels.dedup();
+        if levels.len() < 2 {
+            return vec![Self::Any];
+        }
+        let sets: Option<Vec<u64>> = levels
+            .iter()
+            .map(|l| l.strip_prefix('&')?.parse().ok())
+            .collect();
+        if let Some(sets) = sets {
+            let any = sets.iter().fold(0, |all, set| all | set);
+            let all = sets.iter().fold(u64::MAX, |all, set| all & set);
+            let bits = (0..u64::BITS).filter(|bit| (any & !all) >> bit & 1 == 1);
+            return bits.map(Self::Has).collect();
+        }
+        if levels.iter().all(|level| level.starts_with('#')) {
+            return levels[1..]
+                .iter()
+                .flat_map(|cut| [Self::AtLeast((*cut).clone()), Self::Below((*cut).clone())])
+                .collect();
+        }
+        if levels.len() == 2 {
+            levels.truncate(1);
+        }
+        levels.into_iter().cloned().map(Self::Is).collect()
+    }
+
+    fn pairs(rows: &[(usize, String, String)]) -> Vec<(Self, Self)> {
+        let first = Self::candidates(rows.iter().map(|r| &r.1));
+        let second = Self::candidates(rows.iter().map(|r| &r.2));
+        first
+            .iter()
+            .flat_map(|a| second.iter().map(|b| (a.clone(), b.clone())))
+            .filter(|pair| *pair != (Self::Any, Self::Any))
+            .collect()
+    }
+}
 
 fn add<K: Ord>(groups: &mut BTreeMap<K, Sums>, key: K, values: Sums) {
     let sums = groups.entry(key).or_default();
@@ -504,6 +625,51 @@ impl Engine<'_> {
             .collect()
     }
 
+    /// FB-2's rows: the claim's own two groups, `=a` and `=b`, as its SQL would write them
+    /// (P5-C2a-fix3 #4). A planted claim is the one an analyst reports: of the conditions on the
+    /// levels of its lineage, the one with the largest `|t|`. The verifier gets the groups and no
+    /// longer chooses.
+    fn cohort(&self) -> Vec<(usize, String, String)> {
+        let rows = self.exposed();
+        let best = Cut::pairs(&rows)
+            .into_iter()
+            .filter_map(|(first, second)| {
+                let (mut a, mut b) = ([0.0; 3], [0.0; 3]);
+                for (i, x1, x2) in &rows {
+                    let y = self.y(*i).unwrap();
+                    let side = if first.holds(x1) && second.holds(x2) {
+                        &mut a
+                    } else {
+                        &mut b
+                    };
+                    side.iter_mut()
+                        .zip([1.0, y, y * y])
+                        .for_each(|(s, v)| *s += v);
+                }
+                Some((welch_t(a, b)?, first, second))
+            })
+            .reduce(|best, next| {
+                if next.0.abs() > best.0.abs() {
+                    next
+                } else {
+                    best
+                }
+            });
+        let Some((_, first, second)) = best else {
+            return rows;
+        };
+        rows.into_iter()
+            .map(|(i, x1, x2)| {
+                let group = if first.holds(&x1) && second.holds(&x2) {
+                    "=a"
+                } else {
+                    "=b"
+                };
+                (i, group.to_owned(), String::new())
+            })
+            .collect()
+    }
+
     fn series(&self, unit: &str, sql: &str) -> QueryResult {
         let step = step(unit);
         let rows: Vec<usize> = (0..self.data.rows())
@@ -566,7 +732,7 @@ impl Engine<'_> {
     }
 
     fn grouped(&self, strata: &[&str]) -> QueryResult {
-        let rows = self.exposed();
+        let rows = self.cohort();
         let positions: Vec<usize> = rows.iter().map(|r| r.0).collect();
         let levels: Vec<Vec<String>> = strata
             .iter()
@@ -593,9 +759,12 @@ impl Engine<'_> {
     }
 
     /// Sums per exposure level and entity.
-    fn by_entity(&self) -> BTreeMap<(String, String, String), Sums> {
+    fn by_entity(
+        &self,
+        rows: Vec<(usize, String, String)>,
+    ) -> BTreeMap<(String, String, String), Sums> {
         let mut groups = BTreeMap::new();
-        for (i, a, b) in self.exposed() {
+        for (i, a, b) in rows {
             let y = self.y(i).unwrap();
             let user = self.data.text("user_id", i).unwrap();
             add(&mut groups, (a, b, user), [1.0, y, y * y, 0.0, 0.0, 0.0]);
@@ -605,7 +774,7 @@ impl Engine<'_> {
 
     fn base(&self) -> QueryResult {
         let mut groups: BTreeMap<(String, String), Sums> = BTreeMap::new();
-        for ((a, b, _), s) in self.by_entity() {
+        for ((a, b, _), s) in self.by_entity(self.cohort()) {
             let rate = s[1] / s[0];
             add(
                 &mut groups,
@@ -618,6 +787,7 @@ impl Engine<'_> {
             ("x1", text(groups.keys().map(|k| k.0.clone()))),
             ("x2", text(groups.keys().map(|k| k.1.clone()))),
             ("n", whole(groups.values().map(|s| s[0]))),
+            ("cohort", whole(groups.values().map(|_| 1.0))),
             ("sum_y", sums(1)),
             ("sum_y2", sums(2)),
             ("entities", whole(groups.values().map(|s| s[3]))),
@@ -627,7 +797,7 @@ impl Engine<'_> {
     }
 
     fn entities(&self) -> QueryResult {
-        let entities = self.by_entity();
+        let entities = self.by_entity(self.exposed());
         let mut means: BTreeMap<(String, String), Sums> = BTreeMap::new();
         for ((a, b, _), s) in &entities {
             add(&mut means, (a.clone(), b.clone()), *s);
@@ -863,9 +1033,28 @@ impl Engine<'_> {
                 };
                 rows.retain(|i| !incident(self.ts(*i).div_euclid(DAY)));
             }
-            "scaled" => {
+            "scaled_low" | "scaled_high" => {
                 let sizes = self.sizes();
-                rows.retain(|i| sizes[*i].is_none_or(|s| s.abs() <= 1.5));
+                let off = |i: usize| {
+                    let size = sizes[i].unwrap_or(0.0);
+                    if repair == "scaled_low" {
+                        size < -1.5
+                    } else {
+                        size > 1.5
+                    }
+                };
+                // Days with more of them than their share, and at least two.
+                let mut days: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+                for i in (0..self.data.rows()).filter(|i| sizes[*i].is_some()) {
+                    let day = days.entry(self.ts(i).div_euclid(DAY)).or_default();
+                    day.0 += f64::from(u8::from(off(i)));
+                    day.1 += 1.0;
+                }
+                let (all, rows_all) = days
+                    .values()
+                    .fold((0.0, 0.0), |s, d| (s.0 + d.0, s.1 + d.1));
+                days.retain(|_, (n, rows)| *n >= 2.0 && *n * rows_all > 1.25 * all * *rows);
+                rows.retain(|i| !(off(*i) && days.contains_key(&self.ts(*i).div_euclid(DAY))));
             }
             _ => {}
         }
@@ -945,6 +1134,32 @@ impl Engine<'_> {
         result(vec![
             ("n", whole([late.len() as f64])),
             ("late", whole([late.iter().filter(|l| **l).count() as f64])),
+            // An event has its own key, so no later event shares its contacts: one state a key.
+            ("inexact", whole([0.0])),
+        ])
+    }
+
+    /// Every row counts for itself: `event_id` is the key of the table.
+    fn independence(&self) -> QueryResult {
+        let n = (0..self.data.rows()).filter(|i| self.y(*i).is_some());
+        let n = n.count() as f64;
+        result(vec![
+            ("n", whole([n])),
+            ("entities", whole([n])),
+            ("crowded", real([1.0])),
+            ("claimed", whole([n])),
+            ("other", whole([0.0])),
+        ])
+    }
+
+    /// The block `i` of a forecast happened on day `i`.
+    fn blocks(&self) -> QueryResult {
+        let losses = self.data.losses.as_ref().unwrap();
+        let day = |l: &(String, f64, f64)| l.0.parse::<f64>().unwrap() * 86_400.0;
+        result(vec![
+            ("block", text(losses.iter().map(|l| l.0.clone()))),
+            ("first", real(losses.iter().map(day))),
+            ("last", real(losses.iter().map(|l| day(l) + 3_600.0))),
         ])
     }
 
@@ -952,8 +1167,8 @@ impl Engine<'_> {
         let losses = self.data.losses.as_ref().unwrap();
         result(vec![
             ("block", text(losses.iter().map(|l| l.0.clone()))),
-            ("model_loss", real(losses.iter().map(|l| l.1))),
-            ("baseline_loss", real(losses.iter().map(|l| l.2))),
+            ("outcome", real(losses.iter().map(|l| l.1))),
+            ("prediction", real(losses.iter().map(|l| l.2))),
         ])
     }
 }
@@ -983,6 +1198,8 @@ pub fn evidence(plan: &EvidencePlan, claim: &Claim, data: &Data) -> EvidenceSet 
                 ["fb1", "manifest", unit] => engine.manifest(unit),
                 ["fb1" | "fb3", "claim", repair, ..] => engine.repeated(repair)?,
                 ["fb1", "scale", _] => engine.scale(),
+                ["fb1", "independence"] => engine.independence(),
+                ["fb1", "blocks"] => engine.blocks(),
                 ["fb2", "base"] => engine.base(),
                 ["fb2", "z", _] => engine.grouped(&[&own(name)]),
                 ["fb2", "pair", _, _] => {

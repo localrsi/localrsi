@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    data::{OntologyGraph, QueryResult, TableRef, VaultEvidence, VaultIsolation, VisibleSchema},
+    data::{
+        OntologyGraph, QueryFingerprint, QueryResult, TableRef, VaultEvidence, VaultIsolation,
+        VisibleSchema,
+    },
     error::{SwarmError, VerifyError},
     id::{ContentHash, HypothesisId, RunId},
     num::{ExactDecimal, FiniteF64, PValue, UnitF64},
@@ -36,7 +39,8 @@ pub enum StatTest {
         resamples: u32,
         seed: u64,
     },
-    /// Paired bootstrap of `baseline_loss - model_loss`, for predictive claims (FB-4).
+    /// Paired bootstrap of `baseline_loss - model_loss`, for predictive claims (FB-4). Both
+    /// losses are computed by the verifier: the claim gives outcomes and predictions only.
     PairedSkill {
         resamples: u32,
         seed: u64,
@@ -59,8 +63,11 @@ pub enum SampleShape {
     Pairs,
     /// `y DOUBLE, x1 DOUBLE, ..., xk DOUBLE`, `1 <= k <= 32`. OLS slope of `x1`.
     Design,
-    /// `block TEXT, model_loss DOUBLE, baseline_loss DOUBLE`. Paired skill; blocks are
-    /// resampled whole.
+    /// `block TEXT, outcome DOUBLE, prediction DOUBLE`. Paired skill. A block is a period of the
+    /// event time, and its label is the date, timestamp or month of that period, or its number.
+    /// The verifier orders the blocks by what the labels say, checks them against the event time,
+    /// and scores the prediction against the best naive forecast from earlier blocks only
+    /// (`05` section 6.4, P2-H4).
     PairedLosses,
 }
 
@@ -113,11 +120,12 @@ pub enum TestSample {
         y: Vec<FiniteF64>,
         regressors: Vec<Vec<FiniteF64>>,
     },
-    /// `block[i]` numbers the resampling unit of row `i`.
+    /// `block[i]` is the label of row `i` as the query returned it. Rows without a label are left
+    /// out. Whoever builds the sample does not order them: the verifier does.
     PairedLosses {
-        block: Vec<u32>,
-        model: Vec<FiniteF64>,
-        baseline: Vec<FiniteF64>,
+        block: Vec<String>,
+        outcome: Vec<FiniteF64>,
+        prediction: Vec<FiniteF64>,
     },
 }
 
@@ -430,9 +438,11 @@ pub struct GroundingReport {
 }
 
 impl GroundingReport {
+    /// Every number has a receipt, and there is at least one. A text in which no number was found
+    /// proves nothing (P2-M6).
     #[must_use]
     pub const fn is_fully_grounded(&self) -> bool {
-        self.grounded == self.total
+        self.total > 0 && self.grounded == self.total
     }
 }
 
@@ -705,6 +715,36 @@ pub struct CertificationInput<'a> {
 /// Deterministic verification. All methods are CPU-bound: call through `spawn_blocking`.
 /// None of them can reach data, a model or a vault handle.
 pub trait Verifier: Send + Sync {
+    /// Refuses a claim whose lineage disagrees with the roles its sealed SQL gives each column,
+    /// whose key is not one of the ontology, whose sample is not computed the way its shape says,
+    /// or whose SQL is circular or selects on the rows it runs on (P2-C1, P2-H2, P2-H5). `sealed`
+    /// is `DataSource::fingerprint` of the claim's own SQL. Called at registration, before any
+    /// test, by every caller that registers claims.
+    fn check_roles(
+        &self,
+        claim: &Claim,
+        sealed: &QueryFingerprint,
+        schema: &VisibleSchema,
+        ontology: &OntologyGraph,
+    ) -> Result<(), VerifyError>;
+
+    /// ST-21 (`05` section 2.9): the query whose result [`Verifier::check_independence`] reads.
+    /// It counts the rows that the claim's own SQL measures, after its filters, joins and missing
+    /// values, and their distinct entities. `None` when `sealed` does not prove which rows those
+    /// are, which [`Verifier::check_roles`] refuses.
+    fn independence_query(
+        &self,
+        claim: &Claim,
+        sealed: &QueryFingerprint,
+        schema: &VisibleSchema,
+        ontology: &OntologyGraph,
+    ) -> Result<Option<EvidenceQuery>, VerifyError>;
+
+    /// Refuses rows that repeat their entities, an `n` that is larger than the number of measured
+    /// values, and successes that are not 0 or 1. Call it before [`Verifier::test`], on the same
+    /// partition, with the result of [`Verifier::independence_query`].
+    fn check_independence(&self, counts: &QueryResult) -> Result<(), VerifyError>;
+
     /// The only way to obtain a p-value.
     fn test(
         &self,
@@ -717,6 +757,7 @@ pub trait Verifier: Send + Sync {
     fn plan_evidence(
         &self,
         claim: &Claim,
+        sealed: &QueryFingerprint,
         schema: &VisibleSchema,
         ontology: &OntologyGraph,
         proposals: &[CheckSpec],
@@ -729,12 +770,14 @@ pub trait Verifier: Send + Sync {
         evidence: &EvidenceSet,
     ) -> Result<FalsificationReport, VerifyError>;
 
-    /// `finding` is the section being checked; `None` for run-level text.
+    /// `finding` is the section being checked; `None` for run-level text. `names` are the tables
+    /// and columns of the visible schema: only one of those is exempt in a code span (GR-09).
     fn ground(
         &self,
         text: &str,
         finding: Option<HypothesisId>,
         values: &[GroundedValue],
+        names: &[String],
     ) -> Result<GroundingReport, VerifyError>;
 
     fn reward(
@@ -744,6 +787,18 @@ pub trait Verifier: Send + Sync {
     ) -> Result<RewardBreakdown, VerifyError>;
 
     fn skeptic_reward(&self, outcome: &SkepticOutcome) -> Result<SkepticReward, VerifyError>;
+
+    /// The test of each finalist on the Vault, in order (ST-18, P2-M4): the frozen one, with enough
+    /// resamples for the look that was charged, its denominator, the correction and the number of
+    /// tails. `None` if that takes more resamples than the limit: the gate runs nothing for that
+    /// finalist, and [`Verifier::certify`] gives it `p = 1` and keeps it in `M`. The gate calls
+    /// this after the charge and before the Vault opens.
+    fn vault_tests(
+        &self,
+        frozen: &FrozenFinalists,
+        m_prior: u64,
+        uses_prior: u64,
+    ) -> Result<Vec<Option<StatTest>>, VerifyError>;
 
     /// Stage 2 of spec `05` §5, in this order: vault falsifiers, sign and minimum effect (each
     /// failure sets `p = 1`), then the correction with the look's denominator and `alpha_look`.

@@ -207,6 +207,7 @@ mod tests {
             groups: None,
             times: None,
             classes: None,
+            series: false,
         })
         .unwrap()
     }

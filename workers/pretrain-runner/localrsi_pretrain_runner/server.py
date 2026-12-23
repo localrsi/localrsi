@@ -30,6 +30,7 @@ import signal
 import socket
 import sys
 import threading
+import time
 from typing import Any
 
 from . import WORKER_KIND, __version__, engine, frames
@@ -39,6 +40,11 @@ from .runner import OPERATIONS, RunnerError
 
 POLL_SECONDS = 0.2
 DEFAULT_HEARTBEAT_MS = 1000
+# The core may name how long a request may take (`deadline_ms`, at most ~115 days). The worker then
+# cancels the job itself at that instant and every reply of the job shares the same deadline plus
+# `REPLY_GRACE_SECONDS` (finding 11d, Medium: the request lifecycle was unbounded).
+MAX_DEADLINE_MS = 10**10
+REPLY_GRACE_SECONDS = 5.0
 MAX_REQUEST_DOCUMENTS = 200_000
 MAX_REQUEST_BYTES = 1024 * 1024 * 1024  # and at most a quarter of the Welcome memory limit
 TOKEN_CHARS = frozenset("0123456789abcdefABCDEF")
@@ -89,20 +95,32 @@ class _Job:
     """One request. Its own cancel event, so a Cancel that arrives right after the Request can
     never be erased by the end of the previous job (finding 11c Low, P2-L13)."""
 
-    def __init__(self, request_id: int) -> None:
+    def __init__(self, request_id: int, deadline: float | None = None) -> None:
         self.request_id = request_id
         self.cancel = threading.Event()
         self.steps = 0
         self.loss: float | None = None
+        self.deadline = deadline  # time.monotonic() instant, or None
+        self.overdue = threading.Event()
+
+    @property
+    def reply_deadline(self) -> float | None:
+        return None if self.deadline is None else self.deadline + REPLY_GRACE_SECONDS
+
+    def check_deadline(self, now: float) -> None:
+        if self.deadline is not None and now >= self.deadline and not self.overdue.is_set():
+            self.overdue.set()
+            self.cancel.set()
 
 
 class _Pending:
     """A request whose Data frames are arriving. Counts its documents and bytes against the
     aggregate budget, and remembers a refusal or a Cancel to answer at EndOfData."""
 
-    def __init__(self, request_id: int, request: dict[str, Any]) -> None:
+    def __init__(self, request_id: int, request: dict[str, Any], deadline: float | None = None) -> None:
         self.request_id = request_id
         self.request = request
+        self.deadline = deadline
         self.docs: dict[str, list[Document]] = {}
         self.documents = 0
         self.bytes = 0
@@ -159,6 +177,8 @@ class Worker:
         while not self.stop.wait(period):
             resident = self.measure()
             job = self.active
+            if job is not None:
+                job.check_deadline(time.monotonic())
             if self.memory_limit and resident > self.memory_limit and not self.over_memory.is_set():
                 # The process ceiling is the core's to enforce; the worker also stops itself.
                 self.over_memory.set()
@@ -177,12 +197,12 @@ class Worker:
             }
             try:
                 self.conn.send(frames.HEARTBEAT, 0, dumps(beat).encode())
-            except (OSError, ValueError):
+            except (OSError, ValueError, frames.FrameError):
                 self.stop.set()
                 return
 
-    def _reply(self, request_id: int, body: dict[str, Any]) -> None:
-        self.conn.send(frames.REPLY, request_id, dumps(body).encode())
+    def _reply(self, request_id: int, body: dict[str, Any], deadline: float | None = None) -> None:
+        self.conn.send(frames.REPLY, request_id, dumps(body).encode(), deadline=deadline)
 
     # -- requests -----------------------------------------------------------------------------
 
@@ -200,21 +220,27 @@ class Worker:
             receipt = handler(request, docs, clock=self.clock, cancel=job.cancel, on_step=on_step)
             if self.over_memory.is_set():
                 raise RunnerError("memory_limit", "resource limit", "budget")
-            self._reply(rid, {"type": "pretrain", "receipt": receipt})
-            self._reply(rid, {"type": "done"})
+            job.check_deadline(time.monotonic())
+            if job.overdue.is_set():
+                raise RunnerError("deadline_exceeded", "the request missed its deadline", "budget")
+            self._reply(rid, {"type": "pretrain", "receipt": receipt}, job.reply_deadline)
+            self._reply(rid, {"type": "done"}, job.reply_deadline)
         except RunnerError as error:
-            final = (
-                RunnerError("memory_limit", "resource limit", "budget")
-                if self.over_memory.is_set()
-                else error
-            )
-            self._safe_failed(rid, final.report())
+            if self.over_memory.is_set():
+                final = RunnerError("memory_limit", "resource limit", "budget")
+            elif job.overdue.is_set():
+                final = RunnerError("deadline_exceeded", "the request missed its deadline", "budget")
+            else:
+                final = error
+            self._safe_failed(rid, final.report(), job.reply_deadline)
         except (MemoryError, engine.PreflightError) as error:
             code = getattr(error, "code", "out_of_memory")
-            self._safe_failed(rid, RunnerError(code, "resource limit", "budget").report())
+            self._safe_failed(rid, RunnerError(code, "resource limit", "budget").report(), job.reply_deadline)
+        except frames.FrameError:
+            self.stop.set()  # a reply missed its deadline: the stream is in an unknown state
         except Exception as error:  # noqa: BLE001 - the worker must answer, never crash silently
             report = RunnerError("internal", f"internal error: {type(error).__name__}").report()
-            self._safe_failed(rid, report)
+            self._safe_failed(rid, report, job.reply_deadline)
         finally:
             self.active = None
             self.busy.clear()
@@ -222,27 +248,30 @@ class Worker:
                 self.exit_code = 1  # resident memory does not shrink reliably: stop serving
                 self.stop.set()
 
-    def _safe_failed(self, request_id: int, report: dict[str, Any]) -> None:
+    def _safe_failed(self, request_id: int, report: dict[str, Any], deadline: float | None = None) -> None:
         try:
-            self._reply(request_id, {"type": "failed", "error": report})
-        except (OSError, ValueError):
+            self._reply(request_id, {"type": "failed", "error": report}, deadline)
+        except (OSError, ValueError, frames.FrameError):
             self.stop.set()
 
     def _ingest(self, pending: _Pending, payload: bytes) -> None:
         """Adds one Data frame to the pending request, within the document and byte budgets.
-        Over a budget, the request is refused at EndOfData and its documents are dropped."""
+        Every encoded byte of a record counts, its ID, domain and group included, and the budget is
+        charged from the record header BEFORE the document is built (finding 11d, High: a 1,523-byte
+        record counted as one byte). Over a budget, the request is refused at EndOfData and its
+        documents are dropped."""
         if pending.refusal is not None:
             return
-        for partition, doc in frames.unpack_documents(payload):
+        for record in frames.iter_records(payload):
             pending.documents += 1
-            pending.bytes += len(doc.data)
+            pending.bytes += record.encoded
             if pending.documents > MAX_REQUEST_DOCUMENTS or pending.bytes > self.request_byte_budget():
                 pending.refusal = RunnerError(
                     "request_too_large", "the request exceeds the document or byte budget", "budget"
                 )
                 pending.docs = {}
                 return
-            pending.docs.setdefault(partition, []).append(doc)
+            pending.docs.setdefault(record.partition, []).append(record.document(payload))
 
     def serve(self, install_signals: bool = False) -> int:
         """Reads frames until Shutdown, SIGTERM, end of stream, a protocol error or a reader fault."""
@@ -282,7 +311,7 @@ class Worker:
                     request = json.loads(payload)
                     if not isinstance(request, dict):
                         raise frames.FrameError("a request is not a JSON object")
-                    pending = _Pending(request_id, request)
+                    pending = _Pending(request_id, request, request_deadline(request))
                     continue
                 if kind == frames.DATA:
                     if pending is None or pending.request_id != request_id:
@@ -307,7 +336,7 @@ class Worker:
                     if done.refusal is not None:
                         self._safe_failed(done.request_id, done.refusal.report())
                         continue
-                    job = _Job(done.request_id)
+                    job = _Job(done.request_id, done.deadline)
                     self.active = job
                     self.busy.set()
                     self.job = threading.Thread(
@@ -335,6 +364,18 @@ class Worker:
         if job is not None:
             job.cancel.set()
         self.stop.set()
+
+
+def request_deadline(request: dict[str, Any]) -> float | None:
+    """Removes `deadline_ms` from the request (no operation reads it) and returns the absolute
+    `time.monotonic()` instant it names, counted from the Request frame. An invalid value is a
+    protocol error."""
+    if "deadline_ms" not in request:
+        return None
+    value = request.pop("deadline_ms")
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_DEADLINE_MS:
+        raise frames.FrameError("deadline_ms must be an integer from 1 to 10^10")
+    return time.monotonic() + value / 1000.0
 
 
 def connect(path: str) -> frames.Connection:

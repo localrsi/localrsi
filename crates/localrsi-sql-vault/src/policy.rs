@@ -38,11 +38,25 @@ pub(crate) struct Column {
     pub(crate) name: Arc<str>,
     /// The base column it came from, unchanged. Used for fingerprints only.
     pub(crate) origin: Option<Origin>,
+    /// Every base column its value depends on, sorted and distinct (P2-C1). A base column reads
+    /// itself.
+    pub(crate) reads: Reads,
 }
 
 pub(crate) type Columns = Arc<[Column]>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Sorted and distinct.
+pub(crate) type Reads = Arc<[Origin]>;
+
+/// `origins` sorted and without repeats.
+pub(crate) fn reads(origins: impl IntoIterator<Item = Origin>) -> Reads {
+    let mut origins: Vec<Origin> = origins.into_iter().collect();
+    origins.sort_unstable();
+    origins.dedup();
+    origins.into()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Origin {
     pub(crate) table: usize,
     pub(crate) column: usize,
@@ -294,12 +308,14 @@ impl Compiled {
             {
                 continue;
             }
+            let origin = Origin {
+                table,
+                column: columns.len(),
+            };
             columns.push(Column {
                 name: escape(&column.name),
-                origin: Some(Origin {
-                    table,
-                    column: columns.len(),
-                }),
+                origin: Some(origin),
+                reads: reads([origin]),
             });
             types.push(type_name(&column.logical_type));
             visible.push(VisibleColumn {

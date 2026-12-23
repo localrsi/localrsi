@@ -46,6 +46,13 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# `openat`, `fstatat`, `fstat`, `readlinkat` and `Dir::read_from` for the descriptor-relative
+# corpus walk of `pretrain-research`, the same on macOS and Linux (P5-C2a-fix4 #13). This is the
+# workspace's `rustix` 1.1.7, already in the lock file through localrsi-sandbox, with its `fs`
+# feature: no new crate or version.
+rustix = { workspace = true, features = ["fs"] }
+
 [features]
 default = []
 embedded-lora = ["localrsi-inference/embedded-lora"]

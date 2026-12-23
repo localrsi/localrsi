@@ -105,7 +105,7 @@ fn grounding(c: &mut Criterion) {
     c.bench_function("ground_1kb", |b| {
         b.iter(|| {
             StandardVerifier
-                .ground(black_box(&text), None, &values)
+                .ground(black_box(&text), None, &values, &[])
                 .unwrap()
         });
     });

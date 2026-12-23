@@ -306,6 +306,18 @@ const ID_WORDS: [&str; 9] = [
     "id", "ids", "nbr", "uuid", "guid", "key", "number", "num", "no",
 ];
 
+/// Does the name say that the values are entities? `Some(true)` when it names a kind of entity,
+/// `Some(false)` when it only names some identifier.
+fn entity_name(name: &str) -> Option<bool> {
+    let words = words_of(name);
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    if has(&ENTITY_WORDS) && !has(&["type", "status", "count", "age", "segment", "tier"]) {
+        Some(true)
+    } else {
+        has(&ID_WORDS).then_some(false)
+    }
+}
+
 /// Does this column name repeat entities across rows? Names decide first, then the shape of the
 /// values: an admission-type code repeats too, but has few levels for its rows.
 fn is_entity(column: &Column, distinct: usize, rows: usize) -> bool {
@@ -315,16 +327,116 @@ fn is_entity(column: &Column, distinct: usize, rows: usize) -> bool {
     {
         return false;
     }
-    let words = words_of(&column.name);
-    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
-    let strong = has(&ENTITY_WORDS);
-    let generic = has(&ID_WORDS) && distinct * 100 >= rows;
+    let named = match entity_name(&column.name) {
+        Some(strong) => strong || distinct * 100 >= rows,
+        None => false,
+    };
     // A free-text column that mostly repeats itself is a claim, a question or a document. A few
     // copied texts are duplicates instead, and are clustered.
     let repeated_text = is_free_text(column) && distinct * 2 <= rows;
-    strong && !has(&["type", "status", "count", "age", "segment", "tier"])
-        || generic
-        || repeated_text
+    named || repeated_text
+}
+
+/// Values of one column with rows in development and in the Vault, counted by the data plane,
+/// which alone can see both sides (`11e`, P2-H1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultOverlap {
+    pub column: String,
+    /// Rows of both sides that have a value.
+    pub rows: u64,
+    /// Different values on both sides together.
+    pub distinct: u64,
+    /// Values with rows on both sides.
+    pub shared: u64,
+}
+
+/// What the counts prove about entities across the Vault split, in one line for the operator and
+/// the model card. A guarantee needs a declared key that really names entities, which a value of
+/// its own in every row does not, and a measured count of zero. Everything else says that there
+/// is no guarantee.
+#[must_use]
+pub fn describe_vault_overlap(group: &[String], overlap: &[VaultOverlap]) -> String {
+    let mut out = match group {
+        [] => "no guarantee without --group".to_owned(),
+        [group] => match overlap.iter().find(|entry| entry.column == *group) {
+            None => format!("no guarantee, `{group}` was not counted"),
+            Some(entry) if entry.distinct >= entry.rows => format!(
+                "no guarantee, `{group}` is different in every row and so names rows, not entities"
+            ),
+            Some(entry) => format!(
+                "{} of {} `{group}` values, counted on both sides",
+                entry.shared, entry.distinct
+            ),
+        },
+        _ => "no guarantee for more than one --group".to_owned(),
+    };
+    for entry in overlap {
+        let named = entity_name(&entry.column).is_some() && !group.contains(&entry.column);
+        if named && entry.shared > 0 {
+            out.push_str(&format!(
+                "; {} of {} `{}` values are on both sides",
+                entry.shared, entry.distinct, entry.column
+            ));
+        }
+    }
+    out
+}
+
+/// Adds what the data plane counted across the Vault split to the report. Without `--group`, an
+/// entity on both sides blocks like one that repeats inside development: the Vault would score
+/// entities that the model has seen. The development rows alone cannot show this, because an
+/// entity may have a single row there. Beside a group it is a warning.
+pub(crate) fn add_vault_overlap(
+    report: &mut DatasetAuditReport,
+    group: &[String],
+    overlap: &[VaultOverlap],
+) {
+    let mut added = Report(vec![]);
+    for entry in overlap {
+        if entry.shared == 0 || group.contains(&entry.column) {
+            continue;
+        }
+        let Some(strong) = entity_name(&entry.column) else {
+            continue;
+        };
+        // Repeats inside development block the column already.
+        let blocked = report.issues.iter().any(|issue| {
+            issue.kind == Issue::RepeatedEntityWithoutGroup
+                && issue.severity == Severity::Blocker
+                && issue.columns == [entry.column.as_str()]
+        });
+        if blocked {
+            continue;
+        }
+        // The thresholds of `is_entity`: a type code repeats too, but has few levels.
+        let many =
+            entry.distinct >= MIN_ENTITIES as u64 && (strong || entry.distinct * 100 >= entry.rows);
+        let part = share(entry.shared, entry.distinct).get();
+        if group.is_empty() && many {
+            added.add(
+                Issue::RepeatedEntityWithoutGroup, Severity::Blocker, &[&entry.column],
+                entry.shared, Some(part),
+                "Values of the column have rows before and after the Vault split, so the Vault would score entities that the model has seen. Pass it with --group, beside --time if the order matters, or drop it if it is not an entity",
+            );
+        } else {
+            added.add(
+                Issue::RepeatedEntityWithoutGroup, Severity::Warning, &[&entry.column],
+                entry.shared, Some(part),
+                "Values of the column have rows in development and in the Vault. Pass it with --group if its rows are related",
+            );
+        }
+    }
+    report.issues.extend(added.0);
+    sort_issues(&mut report.issues);
+}
+
+fn sort_issues(issues: &mut [AuditIssue]) {
+    issues.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then((a.kind as u8).cmp(&(b.kind as u8)))
+            .then(a.columns.cmp(&b.columns))
+    });
 }
 
 const PLANNED: [&str; 7] = [
@@ -1120,8 +1232,12 @@ pub(crate) fn run(
     }
 
     let dataset_hash = frame.hash();
-    // Entities win over time: FR-063 allows no shared entity at all.
-    let by_time = groups.is_none() && time_values.is_some();
+    // Entities win over time: FR-063 allows no shared entity at all. A forecast with groups is
+    // the exception inside development: its groups are series, and each series needs its own
+    // history before Validation, or the seasonal baseline is a constant (`11b`, P2-M7). The Vault
+    // is still split by entity by the data plane.
+    let series = task == TaskKind::Forecasting && groups.is_some() && time_values.is_some();
+    let by_time = (groups.is_none() || series) && time_values.is_some();
     let split = split(SplitInput {
         seed: settings.seed,
         scope,
@@ -1131,7 +1247,20 @@ pub(crate) fn run(
         groups: groups.as_deref(),
         times: time_values.as_deref().filter(|_| by_time),
         classes: codes.as_deref(),
+        series,
     })?;
+    if split.straddling > 0 {
+        let kind = if copies > 0 {
+            Issue::ExactDuplicates
+        } else {
+            Issue::NearDuplicates
+        };
+        report.add(
+            kind, Severity::Warning, &[], split.straddling,
+            Some(share(split.straddling, good as u64).get()),
+            "Copies of these rows lie on both sides of a boundary of the split in time. They are left out, because either side would hold rows from the period of the other",
+        );
+    }
     // Another entity column may still cross the parts.
     if groups.is_some() {
         for (name, codes) in &undeclared {
@@ -1145,12 +1274,7 @@ pub(crate) fn run(
         }
     }
     let Report(mut issues) = report;
-    issues.sort_by(|a, b| {
-        b.severity
-            .cmp(&a.severity)
-            .then((a.kind as u8).cmp(&(b.kind as u8)))
-            .then(a.columns.cmp(&b.columns))
-    });
+    sort_issues(&mut issues);
     let features = candidates
         .iter()
         .map(|c| c.name.clone())

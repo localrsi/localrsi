@@ -9,7 +9,7 @@ use localrsi_types::{
     inference::EgressClass,
     num::{FiniteF64, PValue, UnitF64},
     redact::Redacted,
-    sandbox::SandboxLimits,
+    sandbox::{SandboxLimits, TransformSpec},
     specialize::*,
     store::*,
     swarm::*,
@@ -24,6 +24,18 @@ fn hash(n: u8) -> ContentHash {
 
 fn text(raw: &str) -> Redacted<String> {
     Redacted::text(&localrsi_redact::ByteRedactor, raw)
+}
+
+/// Code between a query and its test.
+pub fn transform(source: &str) -> TransformSpec {
+    TransformSpec {
+        schema_version: 1,
+        source: text(source),
+        code_hash: hash(7),
+        engine: "monty=0".to_owned(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+    }
 }
 
 /// A finalist that measures `sql` on the vault.

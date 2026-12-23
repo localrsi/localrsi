@@ -17,6 +17,10 @@ use crate::{
 pub(super) struct Frame<'a>(&'a QueryResult);
 
 impl<'a> Frame<'a> {
+    pub(super) const fn of(result: &'a QueryResult) -> Self {
+        Self(result)
+    }
+
     pub(super) fn get(evidence: &'a EvidenceSet, key: &str) -> Result<Self, VerifyError> {
         evidence
             .get(key)
@@ -77,30 +81,52 @@ impl<'a> Frame<'a> {
         Ok(values)
     }
 
-    /// An aggregate over no rows is null, which counts as 0 here.
-    pub(super) fn numbers(&self, column: &str) -> Result<Vec<f64>, VerifyError> {
+    /// A `count` or `sum` that the verifier's own query computes: over no rows it is null, which
+    /// is a total of 0. Use [`Self::numbers`] for anything else (P2-H4).
+    pub(super) fn sums(&self, column: &str) -> Result<Vec<f64>, VerifyError> {
         let values = self.optional_numbers(column)?;
         Ok(values.into_iter().map(|v| v.unwrap_or(0.0)).collect())
     }
 
-    /// First row of a one-row result.
-    pub(super) fn number(&self, column: &str) -> Result<f64, VerifyError> {
-        Ok(self.numbers(column)?.first().copied().unwrap_or(0.0))
+    /// First row of a one-row [`Self::sums`] result, 0 for no rows.
+    pub(super) fn sum(&self, column: &str) -> Result<f64, VerifyError> {
+        Ok(self.sums(column)?.first().copied().unwrap_or(0.0))
     }
 
-    pub(super) fn text(&self, column: &str) -> Result<Vec<String>, VerifyError> {
+    /// Values that are never null. A null is an error, never 0: a missing loss would otherwise
+    /// count as a perfect one (P2-H4).
+    pub(super) fn numbers(&self, column: &str) -> Result<Vec<f64>, VerifyError> {
+        self.optional_numbers(column)?
+            .into_iter()
+            .map(|v| v.ok_or_else(|| invalid(format!("evidence column `{column}` has a null"))))
+            .collect()
+    }
+
+    /// Labels, `None` where they are null. No text stands for a null, because any text can be a
+    /// label (P2-H4).
+    pub(super) fn labels(&self, column: &str) -> Result<Vec<Option<String>>, VerifyError> {
         let mut values = Vec::new();
         for array in self.arrays(column)? {
             for i in 0..array.len() {
                 values.push(if array.is_null(i) {
-                    "!".to_owned()
+                    None
                 } else {
-                    text(array, i)
-                        .ok_or_else(|| invalid(format!("evidence column `{column}` is not text")))?
+                    let value = text(array, i).ok_or_else(|| {
+                        invalid(format!("evidence column `{column}` is not text"))
+                    })?;
+                    Some(value)
                 });
             }
         }
         Ok(values)
+    }
+
+    /// Levels that the planner wrote, which spell a null of the data as `!` next to `=text`.
+    pub(super) fn text(&self, column: &str) -> Result<Vec<String>, VerifyError> {
+        self.labels(column)?
+            .into_iter()
+            .map(|v| v.ok_or_else(|| invalid(format!("evidence column `{column}` has a null"))))
+            .collect()
     }
 }
 
@@ -200,6 +226,10 @@ pub(super) fn contrast(a: Cell, b: Cell) -> Option<Welch> {
 /// Levels of the one or two exposure columns of a row.
 pub(super) type Levels = (String, String);
 
+/// The level of a row whose child rows have more levels than a set can hold. It tells no rows
+/// apart exactly, so a column that has it gives no condition and no stratum (P5-C2a-fix3 #4).
+pub(super) const TOO_MANY_LEVELS: &str = "&-1";
+
 /// A condition on one exposure column. Levels are written by the planner: `=text` for a category,
 /// `#10` to `#19` for a decile, `!` for null. Of the child rows of a row, `&5` says that the levels
 /// 0 and 2 are among them, and `#00` that there are none.
@@ -227,6 +257,9 @@ impl Condition {
     /// Two categories give one condition, so that the contrast is the first minus the second.
     fn candidates<'a>(levels: impl Iterator<Item = &'a String>) -> Vec<Self> {
         let mut levels: Vec<&String> = levels.filter(|level| *level != "!").collect();
+        if levels.iter().any(|level| *level == TOO_MANY_LEVELS) {
+            return vec![Self::Any];
+        }
         levels.sort_unstable();
         levels.dedup();
         if levels.len() < 2 {
@@ -293,6 +326,20 @@ impl Exposure {
         (exposed, rest)
     }
 
+    /// The claim's own contrast, where the levels are its groups ([`super::plan`], FB-2): the
+    /// first of exactly two against the other. `None` for any other number of groups, or for
+    /// levels that are not groups of the claim (P5-C2a-fix3 #4).
+    pub(super) fn of_claim(cells: &BTreeMap<Levels, Cell>) -> Option<Self> {
+        let mut groups = cells.keys();
+        let (Some(first), Some(second), None) = (groups.next(), groups.next(), groups.next())
+        else {
+            return None;
+        };
+        let group = |level: &Levels| level.0.starts_with('=') && level.1.is_empty();
+        (group(first) && group(second) && first.0 != second.0)
+            .then(|| Self(Condition::Is(first.0.clone()), Condition::Any))
+    }
+
     /// The condition with the largest `|t|` against all other rows.
     pub(super) fn strongest(cells: &BTreeMap<Levels, Cell>) -> Option<(Self, Welch)> {
         Self::candidates(cells.keys())
@@ -318,9 +365,9 @@ impl Exposure {
 pub(super) fn cells(frame: &Frame<'_>) -> Result<Vec<(Levels, Cell)>, VerifyError> {
     let levels = frame.text("x1")?.into_iter().zip(frame.text("x2")?);
     let (n, sum, squares) = (
-        frame.numbers("n")?,
-        frame.numbers("sum_y")?,
-        frame.numbers("sum_y2")?,
+        frame.sums("n")?,
+        frame.sums("sum_y")?,
+        frame.sums("sum_y2")?,
     );
     Ok(levels
         .zip(n.into_iter().zip(sum).zip(squares))

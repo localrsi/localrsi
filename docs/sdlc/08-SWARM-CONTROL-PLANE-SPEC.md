@@ -685,7 +685,7 @@ Each table is home on at least one island, which is the FR-042 condition. An isl
 | Archetype | Looks for | Actions | Usual tests |
 | :--- | :--- | :--- | :--- |
 | `HypothesisScout` | Differences between groups, trends | Query, claim, answer | Welch, two-proportion, chi-square, OLS slope |
-| `FeatureEngineer` | Derived columns that carry signal | Also transform | Paired skill, Spearman, Pearson |
+| `FeatureEngineer` | Derived columns that carry signal | Also transform, to look at data. A claim takes none (`05` section 6.0) | Paired skill, Spearman, Pearson |
 | `AnomalyHunter` | Breaks and unusual segments in time | Query, claim, answer | Mann-Whitney, permutation |
 | `CausalProber` | Associations that survive controls | Query, claim, answer | Welch or OLS within strata |
 | `Skeptic` | Reasons a claim is wrong | Query, propose check, verdict | None. It proposes a `CheckSpec` |

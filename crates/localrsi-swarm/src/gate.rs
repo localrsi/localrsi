@@ -163,7 +163,16 @@ impl Gate {
         Ok(self.stores.vault_ledger.charge(&claim).await?)
     }
 
-    async fn evaluate(&self, frozen: &FrozenFinalists) -> Result<Vec<VaultEvidence>, SwarmError> {
+    async fn evaluate(
+        &self,
+        frozen: &FrozenFinalists,
+        charge: VaultCharge,
+    ) -> Result<Vec<VaultEvidence>, SwarmError> {
+        // P2-M4: the resamples of this look are fixed before the Vault opens. A finalist that
+        // would need too many is refused here, and none of its queries runs.
+        let tests = self
+            .verifier
+            .vault_tests(frozen, charge.m_prior, charge.uses_prior)?;
         let ticket = self
             .ticket
             .lock()
@@ -172,7 +181,7 @@ impl Gate {
         let ticket = ticket.ok_or_else(|| illegal("the vault ticket was used", "open"))?;
         let (runs, ledger) = (&*self.stores.runs, &*self.stores.vault_ledger);
         let vault = ticket.open(frozen.run_id, runs, ledger).await?;
-        let evidence = vault.evaluate(frozen).await?;
+        let evidence = vault.evaluate(frozen, &tests).await?;
         if evidence.len() != frozen.finalists.len() {
             let key = "one result per finalist".to_owned();
             return Err(VerifyError::MissingEvidence { key }.into());
@@ -252,8 +261,8 @@ impl VaultGate for Gate {
                     charge = Some(self.charge(frozen, hash).await?);
                     progress.charged = true;
                 }
-                (GateStep::Open, _) => {
-                    evidence = Some(self.evaluate(frozen).await?);
+                (GateStep::Open, Some(charge)) => {
+                    evidence = Some(self.evaluate(frozen, charge).await?);
                     progress.evaluated = true;
                 }
                 (GateStep::Certify, Some(charge)) => {

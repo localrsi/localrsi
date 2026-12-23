@@ -346,6 +346,7 @@ impl SealedVault for FakeVault {
     async fn evaluate(
         self: Box<Self>,
         _: &FrozenFinalists,
+        _: &[Option<StatTest>],
     ) -> Result<Vec<VaultEvidence>, DataError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(Vec::new())
@@ -403,7 +404,7 @@ fn a_charged_freeze_opens_the_vault_for_one_read() {
     assert_eq!(counters.seen(), (0, 0), "a ticket holds no resource");
     let vault = now(ticket.open(RUN, &disk, &disk)).unwrap();
     assert_eq!(counters.seen(), (1, 0));
-    now(vault.evaluate(&frozen())).unwrap();
+    now(vault.evaluate(&frozen(), &[Some(StatTest::WelchT)])).unwrap();
     assert_eq!(counters.seen(), (1, 1));
     // `ticket` and `vault` are gone. A second use does not compile; see the crate documentation.
 }
@@ -480,7 +481,11 @@ fn an_open_vault_answers_only_the_frozen_question() {
     let mut other = frozen();
     other.finalists.push(finalist());
     let vault = open(report()).unwrap();
-    assert!(reason(now(vault.evaluate(&other))).contains("not frozen"));
+    let two = [Some(StatTest::WelchT); 2];
+    assert!(reason(now(vault.evaluate(&other, &two))).contains("not frozen"));
+    // The tests are chosen before it opens, one per finalist (P2-M4).
+    let vault = open(report()).unwrap();
+    assert!(reason(now(vault.evaluate(&frozen(), &two))).contains("one test per finalist"));
 
     let comparison = FrozenComparison {
         run_id: RUN,

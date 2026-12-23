@@ -19,10 +19,10 @@ use localrsi_types::{
     error::{Classify, DataError, ErrorClass},
     id::ContentHash,
     num::FiniteF64,
-    sandbox::{SandboxExecutor, SandboxLimits},
     schema,
     verify::{
-        EvidenceSet, Finalist, FrozenComparison, FrozenFinalists, Moments, SampleShape, TestSample,
+        EvidenceSet, Finalist, FrozenComparison, FrozenFinalists, Moments, SampleShape, StatTest,
+        TestSample,
     },
 };
 
@@ -39,7 +39,6 @@ pub(crate) struct OpenVault {
     pub(crate) report: VaultSplitReport,
     pub(crate) policy: Arc<SealPolicy>,
     pub(crate) backend: Backend,
-    pub(crate) sandbox: Arc<dyn SandboxExecutor>,
 }
 
 /// Another attempt could succeed, so nothing may be concluded from the failure.
@@ -68,20 +67,7 @@ impl OpenVault {
     ) -> Result<(Option<TestSample>, QueryReceipt), DataError> {
         let measurement = &finalist.claim.measurement;
         let result = self.ask(measurement.sql.get()).await?;
-        let mut batch = concat_batches(&result.schema, &result.batches)?;
-        if let Some(transform) = &measurement.transform {
-            // Vault rows go to the worker for frozen code, and come back only to the verifier.
-            let limits = SandboxLimits::default();
-            match self.sandbox.execute(transform, &limits, batch).await {
-                Ok(output) => batch = output.batch,
-                Err(error) if error.class() == ErrorClass::Transient => {
-                    return Err(crate::reason::execute(
-                        localrsi_types::error::QueryFailure::SourceUnavailable,
-                    ));
-                }
-                Err(_) => return Ok((None, result.receipt)),
-            }
-        }
+        let batch = concat_batches(&result.schema, &result.batches)?;
         Ok((sample(measurement.shape, &batch), result.receipt))
     }
 
@@ -116,9 +102,25 @@ impl SealedVault for OpenVault {
     async fn evaluate(
         self: Box<Self>,
         frozen: &FrozenFinalists,
+        tests: &[Option<StatTest>],
     ) -> Result<Vec<VaultEvidence>, DataError> {
         let mut evidence = Vec::with_capacity(frozen.finalists.len());
-        for finalist in &frozen.finalists {
+        for (at, finalist) in frozen.finalists.iter().enumerate() {
+            // P2-M4: refused before the Vault opened, so nothing about it is read. `11e`, 1.7:
+            // code between the query and the test could write the groups from the outcomes, so
+            // a claim with any has no sample, whatever its registration says.
+            let refused = tests.get(at).copied().flatten().is_none()
+                || finalist.claim.measurement.transform.is_some();
+            if refused {
+                evidence.push(VaultEvidence {
+                    hypothesis_id: finalist.registration.hypothesis_id,
+                    claim_hash: finalist.registration.claim_hash,
+                    sample: None,
+                    checks: EvidenceSet::new(),
+                    receipt: self.failed(finalist)?,
+                });
+                continue;
+            }
             let (sample, receipt) = match self.measure(finalist).await {
                 Ok(measured) => measured,
                 Err(error) if is_transient(&error) => return Err(error),
@@ -260,23 +262,38 @@ fn sample(shape: SampleShape, batch: &RecordBatch) -> Option<TestSample> {
             })
         }
         SampleShape::PairedLosses => {
-            rows.named(&["block", "model_loss", "baseline_loss"])?;
+            // P2-H4: outcomes and predictions; the verifier computes both losses. The labels go to
+            // it as they are, and it reads their order in time from them.
+            rows.named(&["block", "outcome", "prediction"])?;
             let blocks = rows.text(0)?;
-            let (model, baseline) = (rows.floats(1)?, rows.floats(2)?);
-            let mut numbers = BTreeMap::<String, u32>::new();
-            let (mut block, mut left, mut right) = (Vec::new(), Vec::new(), Vec::new());
+            let (outcome, prediction) = (rows.floats(1)?, rows.floats(2)?);
+            let mut complete = Vec::with_capacity(rows.count);
             for row in 0..rows.count {
-                if let (Some(name), Some(a), Some(b)) = (&blocks[row], model[row], baseline[row]) {
-                    let next = u32::try_from(numbers.len()).ok()?;
-                    block.push(*numbers.entry(name.clone()).or_insert(next));
-                    left.push(a);
-                    right.push(b);
+                if let (Some(name), Some(y), Some(p)) =
+                    (&blocks[row], outcome[row], prediction[row])
+                {
+                    complete.push((name.clone(), y, p));
                 }
+            }
+            // A missing prediction is not a perfect one: above 5% the rows left say nothing.
+            if (rows.count - complete.len()) * 100 > rows.count * 5 {
+                return None;
+            }
+            complete.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(a.1.get().total_cmp(&b.1.get()))
+                    .then(a.2.get().total_cmp(&b.2.get()))
+            });
+            let (mut block, mut outcomes, mut predictions) = (Vec::new(), Vec::new(), Vec::new());
+            for (name, y, p) in complete {
+                block.push(name);
+                outcomes.push(y);
+                predictions.push(p);
             }
             (!block.is_empty()).then_some(TestSample::PairedLosses {
                 block,
-                model: left,
-                baseline: right,
+                outcome: outcomes,
+                prediction: predictions,
             })
         }
     }
