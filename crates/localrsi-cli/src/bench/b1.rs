@@ -38,7 +38,7 @@ use super::{
 use crate::{
     app::{App, write_atomic},
     cli::{B1Args as SuiteArgs, DiscoverArgs, Exit, ProfileArg},
-    discover::{self, Launch, Mode, SourceRecord},
+    discover::{self, Launch, Mode, Source, SourceRecord},
     exit::refuse,
     model::{self, BackendChoice},
 };
@@ -511,7 +511,6 @@ async fn run_unit(
         )
     };
     let config = discover::swarm_config(&unit_app, &unit, model_key.clone())?;
-    let (run_id, _) = discover::run_id_of(&config)?;
     let launch = Launch {
         schema_version: discover::LAUNCH_SCHEMA,
         name: db.scenario.clone(),
@@ -527,7 +526,11 @@ async fn run_unit(
         backend: BackendChoice::new(&unit.backend, Some(&model_key)),
         routes: Vec::new(),
     };
-    let receipt = discover::execute(&unit_app, run_id, config, launch, mode, None, HARNESS).await?;
+    let opened = discover::open_source(&unit_app, &launch, None).await?;
+    let run_id = discover::run_id_of(&config, &opened)?;
+    let source = Source::Opened(Box::new(opened));
+    let receipt =
+        discover::execute(&unit_app, run_id, config, launch, mode, source, HARNESS).await?;
     let stores = localrsi_swarm::open_sqlite(&unit_app.project, run_id, app.clock.clone()).await?;
     let hypotheses = stores.runs.hypotheses(run_id, None).await?;
     let vault_p = stores

@@ -22,8 +22,8 @@ use localrsi_types::{
     schema,
     store::NewRun,
     swarm::{
-        AgentLimits, BudgetSpec, ControlPolicy, RunConfig, RunPhase, RunReceipt, RunStatus,
-        SplitPreference, SwarmConfig, SwarmEvent, SwarmEventKind,
+        AgentLimits, BudgetSpec, ControlPolicy, RunConfig, RunPhase, RunReceipt, SplitPreference,
+        SwarmConfig, SwarmEvent, SwarmEventKind,
     },
     time::{Clock, UnixMillis},
     verify::{Correction, Verifier},
@@ -36,6 +36,7 @@ use crate::{
     cli::{DiscoverArgs, Exit, FdrMethodArg, IsolationArg, SplitArg, TemplateArg},
     exit::refuse,
     model::{self, BackendChoice, Recorded},
+    opening::{self, Opened, Slot},
 };
 
 const LAUNCH: &str = "launch.json";
@@ -218,17 +219,28 @@ pub fn swarm_config(app: &App, args: &DiscoverArgs, model: String) -> anyhow::Re
     })
 }
 
-pub fn run_id_of(config: &SwarmConfig) -> anyhow::Result<(RunId, ContentHash)> {
+fn config_hash(config: &SwarmConfig) -> anyhow::Result<ContentHash> {
     let run = RunConfig::Discover {
         config: Box::new(config.clone()),
     };
-    let config_hash = ContentHash::of_json("localrsi.config.v1", &run)?;
-    let run_id = RunId::derive(&[
-        &config_hash.0,
-        &config.seed.to_le_bytes(),
-        &0u32.to_le_bytes(),
-    ]);
-    Ok((run_id, config_hash))
+    Ok(ContentHash::of_json("localrsi.config.v1", &run)?)
+}
+
+/// The ID of a new discovery. `--resume` and `--replay` carry the ID and never derive it.
+pub fn run_id_of(config: &SwarmConfig, source: &Opened) -> anyhow::Result<RunId> {
+    let hash = config_hash(config)?;
+    Ok(opening::run_id(hash, config.seed, 0, source.identity()))
+}
+
+/// Opens the source of a run that has no name yet.
+pub async fn open_source(
+    app: &App,
+    launch: &Launch,
+    dsn: Option<String>,
+) -> anyhow::Result<Opened> {
+    let slot = Slot::take(app)?;
+    let config = source_config(launch, dsn, slot.dir())?;
+    slot.open(app, config, fabric::SplitPins::default()).await
 }
 
 fn is_postgres(source: &str) -> bool {
@@ -261,7 +273,6 @@ async fn fresh(app: &App, args: DiscoverArgs) -> anyhow::Result<Exit> {
         .or_else(|| plan.swarm_model.clone())
         .unwrap_or_else(|| "unnamed".to_owned());
     let config = swarm_config(app, &args, model_key.clone())?;
-    let (run_id, _) = run_id_of(&config)?;
     let record = if is_postgres(&source) {
         SourceRecord::Postgres
     } else {
@@ -290,6 +301,8 @@ async fn fresh(app: &App, args: DiscoverArgs) -> anyhow::Result<Exit> {
         );
     }
     let dsn = is_postgres(&source).then_some(source);
+    let opened = open_source(app, &launch, dsn).await?;
+    let run_id = run_id_of(&config, &opened)?;
     let receipt = execute(
         app,
         run_id,
@@ -299,7 +312,7 @@ async fn fresh(app: &App, args: DiscoverArgs) -> anyhow::Result<Exit> {
             hardware: Box::new(hardware),
             plan: Box::new(plan),
         },
-        dsn,
+        Source::Opened(Box::new(opened)),
         None,
     )
     .await?;
@@ -333,7 +346,7 @@ async fn resume(app: &App, run: &str) -> anyhow::Result<Exit> {
             hardware: Box::new(hardware),
             plan: Box::new(plan),
         },
-        dsn,
+        Source::Launch(dsn),
         None,
     )
     .await?;
@@ -562,6 +575,15 @@ fn isolation_name(isolation: VaultIsolation) -> &'static str {
     }
 }
 
+/// Where [`execute`] gets the source.
+pub enum Source {
+    /// A new run: opened already, because the data names the run.
+    Opened(Box<Opened>),
+    /// A run that has a name: opened from its launch record, with the connection string of a
+    /// server.
+    Launch(Option<String>),
+}
+
 /// Connect to Report. Every phase that the store already recorded is skipped, so a resumed run
 /// continues where it stopped (CP-11).
 ///
@@ -575,7 +597,7 @@ pub async fn execute(
     config: SwarmConfig,
     mut launch: Launch,
     mode: Mode,
-    dsn: Option<String>,
+    source: Source,
     baseline: Option<u64>,
 ) -> anyhow::Result<RunReceipt> {
     let project = app.project.clone();
@@ -587,14 +609,11 @@ pub async fn execute(
     let exe = executable()?;
     let workers = NonZeroUsize::new(SCOUT_WORKERS).unwrap_or(NonZeroUsize::MIN);
     let scouts: Arc<dyn SandboxExecutor> = Arc::new(
-        WorkerSandbox::new(exe.clone(), workers)
+        WorkerSandbox::new(exe, workers)
             .with_redactor(redactor.clone())
             .with_surroundings(config.seed, UnixMillis(0)),
     );
-    // SBX-13: the Vault Gate has a sandbox of its own, one worker per job, no message text.
-    let gate_sandbox: Arc<dyn SandboxExecutor> = Arc::new(WorkerSandbox::for_gate(exe));
 
-    let (_, config_hash) = run_id_of(&config)?;
     let stores = localrsi_swarm::open_sqlite(&project, run_id, clock.clone()).await?;
     let record = stores
         .runs
@@ -603,30 +622,31 @@ pub async fn execute(
             config: RunConfig::Discover {
                 config: Box::new(config.clone()),
             },
-            config_hash,
+            config_hash: config_hash(&config)?,
             code_version: env!("CARGO_PKG_VERSION").to_owned(),
         })
         .await?;
-    if record.status == RunStatus::Completed && run_dir.join("receipt.json").exists() {
+    let opened_before = match &source {
+        Source::Opened(opened) => opened.rss_before,
+        Source::Launch(_) => localrsi_probe::sample_host().rss_bytes,
+    };
+    let rss_before_open = baseline.or(opened_before);
+    let (open, slot) = match source {
+        Source::Opened(opened) => opened.enter(&run_dir, stores.memo.clone()),
+        Source::Launch(dsn) => {
+            let config = source_config(&launch, dsn, &run_dir)?;
+            let deps = opening::deps(app, Some(stores.memo.clone()))?;
+            (fabric::open(config, deps).await?, None)
+        }
+    };
+    let dataset = open.catalog().dataset_fingerprint;
+    if let Some(receipt) = opening::finished(&run_dir, &record, dataset)? {
         app.note(format!(
             "run {run_id} is complete; its receipt is unchanged"
         ));
-        return read_receipt(&run_dir);
+        return Ok(receipt);
     }
     let lease = stores.runs.acquire_lease(run_id, "cli", 15_000).await?;
-
-    let rss_before_open = baseline.or_else(|| localrsi_probe::sample_host().rss_bytes);
-    let open = fabric::open(
-        source_config(&launch, dsn, &run_dir)?,
-        fabric::FabricDeps {
-            redactor: redactor.clone(),
-            sandbox: gate_sandbox,
-            clock: clock.clone(),
-            memo: Some(stores.memo.clone()),
-            memo_memory_bytes: 64 << 20,
-        },
-    )
-    .await?;
     if record.phase == RunPhase::Connect {
         stores
             .runs
@@ -634,9 +654,10 @@ pub async fn execute(
             .await?;
     }
     let split = split_for(&open, &run_dir, &config, &record)?;
-    let dataset = open.catalog().dataset_fingerprint;
     let catalog = open.catalog().clone();
     let sealed = open.seal(split.clone(), false).await?;
+    // The copies of the raw source are gone with it.
+    drop(slot);
     let report = sealed.report.clone();
     stores
         .inherit_lineages(report.lineage, &sealed.former_lineages)
@@ -1021,7 +1042,7 @@ pub async fn replay_run(
             routes,
             nonce_key: Some(nonce_key),
         },
-        dsn,
+        Source::Launch(dsn),
         baseline,
     )
     .await?;

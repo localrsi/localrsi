@@ -12,6 +12,7 @@ mod cluster;
 mod discover;
 mod exit;
 mod model;
+mod opening;
 mod probe;
 mod program;
 mod scaffold;

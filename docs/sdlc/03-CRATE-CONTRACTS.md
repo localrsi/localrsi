@@ -7075,6 +7075,14 @@ pub struct OpenSource {
 impl OpenSource {
     #[must_use]
     pub fn catalog(&self) -> &SchemaCatalog;
+    /// Which data this is, for the ID of a run (`01`, section 2.4): the dataset fingerprint, the
+    /// reviewed ontology, `snapshot`, and for a server its address and database. It has no path,
+    /// user, password or connection string.
+    #[must_use]
+    pub fn identity(&self) -> ContentHash;
+    /// Gives the source to a run that was named after it was opened.
+    #[must_use]
+    pub fn into_run(self, run_dir: &Path, memo: Arc<dyn MemoStore>) -> Self;
     pub fn propose_split(
         &self,
         seed: u64,

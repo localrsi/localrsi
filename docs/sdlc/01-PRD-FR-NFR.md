@@ -251,6 +251,8 @@ localrsi discover --replay <run_id>                 # no model calls
 | `--template db-discovery\|classical-ml\|pretrain-research\|lora-research\|rl-env` | `db-discovery` | Research template (`09`). `lora-research` and `rl-env` are v0.2 contracts and are refused |
 | `--target <column>` | none | Label column of `--template classical-ml` |
 
+**Which run it is.** The source is opened before the run has a name, because the run ID is derived from the configuration, the seed and the data: the dataset fingerprint, the contents of the `--ontology` file, `--snapshot`, and for a server its address and database. No path, user, password or connection string is part of it. The same command on the same data finds the same run and prints its stored receipt. Another source, or new content under the same path, is a new run. `--resume` and `--replay` name the run and never derive the ID again. A stored receipt is printed only while the source is still the data it was made from; otherwise the command exits with 3. `specialize` follows the same rule.
+
 **Trust boundary on live Postgres.** With `--snapshot`, and always for files, agents query a copy that does not contain the Vault: isolation `physical`. Without it, one database holds both sides, and the separation is the query rewriter with its optimization fence and sanitized errors: isolation `rewriter`. Both are supported. A level between them, `database_role`, is reserved for a later version, so in v0.1 `--min-isolation database-role` is met only by `physical`. When a live Postgres run starts without `--snapshot`, the CLI prints this difference and recommends the flag. The level is printed in every report and recorded in every certificate.
 
 **Phases, in fixed order**

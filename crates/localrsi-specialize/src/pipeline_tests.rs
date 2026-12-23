@@ -603,6 +603,7 @@ impl World {
                     vault_rows: self.gate.vault.rows as u64,
                     quarantined_rows: 0,
                 },
+                dataset_fingerprint: hash("the whole source"),
                 vault_overlap: self.overlap.clone(),
                 project_dir: self.home.path().to_owned(),
                 run_dir: self.home.path().join("runs/r"),
@@ -737,7 +738,9 @@ async fn fr062_a_leak_blocks_with_exit_4_before_any_model() {
 async fn fr062_audit_only_ends_after_the_audit() {
     let mut world = World::new(&table(1_000, false));
     world.settings.audit_only = true;
-    world.run().await.unwrap();
+    let receipt = world.run().await.unwrap();
+    // `11`, H-1: the receipt names the source, not the development rows of it.
+    assert_eq!(receipt.dataset_fingerprint, hash("the whole source"));
     assert_eq!((world.looks(), lock(&world.zoo_calls).len()), (0, 0));
     assert!(!world.home.path().join("artifacts").exists());
 }

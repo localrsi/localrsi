@@ -314,6 +314,7 @@ Phase 3B on R-MAC: **37.16 MB** against NFR-035 (35 MB target, 40 MB limit), and
   memo.db                          disposable
   adapters/<hash>/                 LoRA safetensors
   cluster/                         CA and node certificates
+  opening/<n>/                     copies of a source until its run has an ID; one process each
   replays/<run_id>/                scratch project of the last `--replay` of a run
   runs/<run_id>/                   0700
     state.db                       everything needed to resume this run

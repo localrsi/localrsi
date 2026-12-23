@@ -140,6 +140,16 @@ async fn chat(State(turns): State<Arc<AtomicU64>>, Json(body): Json<Value>) -> R
     ([(header::CONTENT_TYPE, "text/event-stream")], out).into_response()
 }
 
+/// The same numbers on every machine: `draw(n)` is below `n`.
+fn draws(mut state: u64) -> impl FnMut(u64) -> u64 {
+    move |n| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    }
+}
+
 /// App orders are refunded more often than web orders. `salt` changes the rows, not the columns.
 fn write_data(dir: &Path, salt: u64) {
     std::fs::create_dir_all(dir).unwrap();
@@ -148,13 +158,7 @@ fn write_data(dir: &Path, salt: u64) {
         customers.push_str(&format!("{c},{}\n", ["north", "south", "east"][c % 3]));
     }
     std::fs::write(dir.join("customers.csv"), customers).unwrap();
-    let mut state = salt;
-    let mut draw = move |n: u64| {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (state >> 33) % n
-    };
+    let mut draw = draws(salt);
     let mut orders = String::from("order_id,customer_id,event_ts,channel,amount,refunded\n");
     for o in 1..=3000u64 {
         let app = draw(10) < 3;
@@ -251,4 +255,114 @@ fn m1_a_discovery_leaves_no_open_directory_or_file() {
         assert_eq!(mode, wanted, "{} is {mode:o}", path.display());
     }
     assert_eq!(mode(&outer), 0o755);
+}
+
+/// H-1: the data is part of the run ID. Another source, or new content under the same path, is
+/// another run with its own receipt, and a stored receipt is never returned for other data.
+#[test]
+fn h1_the_run_id_binds_the_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let (project, a, b) = (
+        dir.path().join("p"),
+        dir.path().join("a"),
+        dir.path().join("b"),
+    );
+    write_data(&a, 1);
+    write_data(&b, 2);
+    let (first, of_a) = discovered(&project, &a, &mock);
+    let (second, of_b) = discovered(&project, &b, &mock);
+    assert_ne!(first, second, "two datasets under the same flags");
+    assert_ne!(of_a["dataset_fingerprint"], of_b["dataset_fingerprint"]);
+
+    // Nothing changed: the same run, and no model is asked.
+    let turns = mock.turns();
+    assert_eq!(discovered(&project, &b, &mock), (second.clone(), of_b));
+    assert_eq!(mock.turns(), turns);
+
+    // New rows under the old path.
+    write_data(&a, 3);
+    let (third, now) = discovered(&project, &a, &mock);
+    assert_ne!(third, first);
+    assert_ne!(now["dataset_fingerprint"], of_a["dataset_fingerprint"]);
+
+    // `--resume` and `--replay` carry the ID. A receipt for data that is gone is refused.
+    let named = |flag: &str, run_dir: &Path| {
+        run(localrsi(&project)
+            .args(["discover", flag])
+            .arg(run_dir.file_name().unwrap()))
+    };
+    let kept = named("--resume", &second);
+    assert_eq!(code(&kept), 0, "{}", said(&kept));
+    let replayed = named("--replay", &second);
+    assert_eq!(code(&replayed), 0, "{}", said(&replayed));
+    let stale = named("--resume", &first);
+    assert_eq!(code(&stale), 3, "{}", said(&stale));
+    assert!(
+        said(&stale).contains("no longer the data"),
+        "{}",
+        said(&stale)
+    );
+}
+
+/// H-1 for `specialize`: the same file name with other rows is another run.
+#[test]
+fn h1_specialize_binds_the_rows_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    let data = dir.path().join("train.csv");
+    let audit = |salt: u64| {
+        let mut draw = draws(salt);
+        // `dose` is fine enough that no two rows are the same but for the patient.
+        let mut csv = String::from("patient,dose,label\n");
+        for i in 0..600 {
+            let dose = (draw(1000), draw(100_000));
+            csv.push_str(&format!(
+                "{},{}.{:05},{}\n",
+                i % 200,
+                dose.0,
+                dose.1,
+                draw(2)
+            ));
+        }
+        std::fs::write(&data, csv).unwrap();
+        let output = run(localrsi(&project)
+            .arg("specialize")
+            .arg(&data)
+            .args("--target label --group patient --audit-only".split(' ')));
+        assert_eq!(code(&output), 0, "{}", said(&output));
+        let runs = std::fs::read_dir(project.join("runs")).unwrap();
+        runs.flatten().count()
+    };
+    assert_eq!(audit(13), 1);
+    assert_eq!(audit(17), 2, "new rows under the same path are a new run");
+    assert_eq!(audit(17), 2, "the same rows are the same run");
+}
+
+/// H-2: M and the looks follow the data. A renamed directory with a renamed file starts at the
+/// second look, and the same data under the same flags is the same run.
+#[test]
+fn h2_a_renamed_directory_keeps_m_and_the_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let project = dir.path().join("p");
+    let (old, new) = (dir.path().join("orders"), dir.path().join("fresh-start"));
+    write_data(&old, 1);
+    let (first, receipt) = discovered(&project, &old, &mock);
+    assert_eq!(receipt["certification"]["look"], 1);
+    let m = receipt["m_run"].as_u64().unwrap();
+    assert!(m >= 1);
+
+    std::fs::rename(&old, &new).unwrap();
+    assert_eq!(discovered(&project, &new, &mock).0, first);
+
+    std::fs::rename(new.join("customers.csv"), new.join("people.csv")).unwrap();
+    let mut again = discover(&project, &new, &mock);
+    let output = run(again.args(["--seed", "2"]));
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    assert!(
+        said(&output).contains(&format!("(prior M on this Vault: {m}, look 2)")),
+        "{}",
+        said(&output)
+    );
 }
