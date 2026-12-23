@@ -1,13 +1,6 @@
 //! [`DataSource`]: guard, memo, coalescing, limits, receipts (FR-022 to FR-025).
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc, PoisonError, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Instant,
-};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 
 use arrow_array::RecordBatch;
 use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
@@ -33,6 +26,7 @@ use tokio::sync::Semaphore;
 use crate::{
     backend::Backend,
     engine::{Fetched, row_bytes},
+    meter::{Held, Meter},
     private::PrivateDir,
     reason::{execute, lost_task},
 };
@@ -44,29 +38,25 @@ const TRUNCATED: &str = "localrsi.truncated";
 
 /// What all sources of one run share.
 pub(crate) struct Plane {
-    memo: RwLock<Arc<MemoCache>>,
+    memo: MemoCache,
     memo_bytes: u64,
     durable: Option<Arc<dyn MemoStore>>,
     flights: Arc<Coalescer<QueryResult, DataError>>,
     running: Semaphore,
-    /// Reserved by running queries.
-    pub(crate) memory: Arc<AtomicU64>,
+    /// Running queries and the caches of the engines.
+    pub(crate) memory: Arc<Meter>,
 }
 
 impl Plane {
     pub(crate) fn new(memo_bytes: u64, durable: Option<Arc<dyn MemoStore>>) -> Self {
         Self {
-            memo: RwLock::new(Arc::new(MemoCache::new(memo_bytes))),
+            memo: MemoCache::new(memo_bytes),
             memo_bytes,
             durable,
             flights: Arc::default(),
             running: Semaphore::new(RUNNING),
             memory: Arc::default(),
         }
-    }
-
-    fn memo(&self) -> Arc<MemoCache> {
-        Arc::clone(&self.memo.read().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -75,18 +65,33 @@ impl Plane {
 pub struct DataPlane(pub(crate) Arc<Plane>);
 
 impl DataPlane {
-    /// Bytes of the memo cache plus what running queries have reserved.
+    /// Bytes of the memo cache, of the caches of the engines, and of what running queries have
+    /// reserved or hold as results.
     #[must_use]
     pub fn resident_bytes(&self) -> u64 {
-        self.0.memo().bytes() + self.0.memory.load(Ordering::Relaxed)
+        self.cached_bytes() + self.0.memory.queries()
     }
 
-    /// Lowers or restores the memo budget, in percent of the configured one. The cache starts
-    /// empty: an entry costs one query to get back, and memory is short right now.
+    /// The highest [`Self::resident_bytes`] since the last call, as far as queries made it. A
+    /// query between two samples of the governor leaves pages behind that only this explains.
+    #[must_use]
+    pub fn take_peak_bytes(&self) -> u64 {
+        self.cached_bytes() + self.0.memory.take_peak()
+    }
+
+    fn cached_bytes(&self) -> u64 {
+        self.0.memo.bytes() + self.0.memory.cache_bytes()
+    }
+
+    /// Lowers or restores the memo budget, in percent of the configured one. Entries leave in
+    /// least-recently-used order until the rest fits, so a smaller budget keeps what is in use
+    /// (`11b`, P2-M2). At 0 the caches of the engines are emptied too.
     pub fn limit_memo(&self, percent: u8) {
         let budget = self.0.memo_bytes / 100 * u64::from(percent.min(100));
-        let mut memo = self.0.memo.write().unwrap_or_else(PoisonError::into_inner);
-        *memo = Arc::new(MemoCache::new(budget));
+        self.0.memo.set_budget(budget);
+        if percent == 0 {
+            self.0.memory.clear_caches();
+        }
     }
 }
 
@@ -156,7 +161,7 @@ impl DataSource for Guarded {
         let limits = request.limits;
         let Some(key) = self.shareable_key(&sealed) else {
             let _running = self.plane.running.acquire().await;
-            return run(&self.backend, &sealed, &limits).await;
+            return run(&self.backend, &sealed, &limits, &self.plane.memory).await;
         };
         // Callers with other limits could need another answer, so they do not share a flight.
         let key = ContentHash::of_parts(
@@ -167,8 +172,7 @@ impl DataSource for Guarded {
                 &limits.timeout_ms.to_le_bytes(),
             ],
         );
-        let memo = self.plane.memo();
-        let found = || memo.get(&sealed).map(Arc::new);
+        let found = || self.plane.memo.get(&sealed).map(Arc::new);
         let result = match self.plane.flights.join(key, found) {
             Join::Found(result) => QueryResult::clone(&result),
             Join::Joined(joined) => {
@@ -179,7 +183,7 @@ impl DataSource for Guarded {
                     // In a task of its own: the query survives if the first caller leaves.
                     tokio::spawn(leader.run(async move {
                         let result = lead(&backend, &plane, &sealed, &limits).await?;
-                        plane.memo().insert(&sealed, &result);
+                        plane.memo.insert(&sealed, &result);
                         Ok(result)
                     }));
                 }
@@ -257,7 +261,7 @@ async fn lead(
             Err(_) => tracing::warn!("the durable memo cannot be read"),
         }
     }
-    let result = run(backend, sealed, limits).await?;
+    let result = run(backend, sealed, limits, &plane.memory).await?;
     if let Some((store, key)) = durable {
         let stored = result.clone();
         let encoded = tokio::task::spawn_blocking(move || {
@@ -303,7 +307,12 @@ fn revive(sealed: &SealedSql, bytes: &[u8]) -> Option<QueryResult> {
         [batch] => batch.clone(),
         _ => return None,
     };
-    let mut result = receipt(sealed, Fetched { batch, truncated }, 0).ok()?;
+    let fetched = Fetched {
+        batch,
+        truncated,
+        held: None,
+    };
+    let mut result = receipt(sealed, fetched, 0).ok()?;
     result.receipt.cache = CacheOutcome::Durable;
     Some(result)
 }
@@ -313,10 +322,17 @@ pub(crate) async fn run(
     backend: &Backend,
     sealed: &SealedSql,
     limits: &QueryLimits,
+    memory: &Arc<Meter>,
 ) -> Result<QueryResult, DataError> {
     let started = Instant::now();
     let row_limit = sealed.receipt().row_limit;
-    let fetched = backend.fetch(sealed.as_sql(), row_limit, limits).await?;
+    let mut fetched = backend.fetch(sealed.as_sql(), row_limit, limits).await?;
+    // Rows of a server are counted from here on, those of DataFusion since they were made.
+    if fetched.held.is_none() {
+        let mut held = Held::new(Arc::clone(memory));
+        held.grow(row_bytes(&fetched.batch));
+        fetched.held = Some(held);
+    }
     let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let sealed = sealed.clone();
     tokio::task::spawn_blocking(move || receipt(&sealed, fetched, elapsed))
@@ -329,7 +345,12 @@ fn receipt(
     fetched: Fetched,
     elapsed_us: u64,
 ) -> Result<QueryResult, DataError> {
-    let batch = fetched.batch;
+    // `_held` counts the rows until this returns them. From then on the memo counts what it keeps.
+    let Fetched {
+        batch,
+        truncated,
+        held: _held,
+    } = fetched;
     let schema = batch.schema();
     let encoded = encode(&schema, std::slice::from_ref(&batch), HashMap::new())?;
     let rewrite = sealed.receipt();
@@ -342,7 +363,7 @@ fn receipt(
             result_hash: ContentHash(*blake3::hash(&encoded).as_bytes()),
             rows: batch.num_rows() as u64,
             bytes: row_bytes(&batch),
-            truncated: fetched.truncated,
+            truncated,
             elapsed_us,
             cache: CacheOutcome::Miss,
         },

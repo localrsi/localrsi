@@ -329,7 +329,12 @@ async fn read(
     let drained = rows.next().await.is_none();
     drop(rows);
     let batch = decoder.finish()?;
-    Ok((Fetched { batch, truncated }, drained))
+    let fetched = Fetched {
+        batch,
+        truncated,
+        held: None,
+    };
+    Ok((fetched, drained))
 }
 
 /// Whether the server answered with an error. The session is then usable after a rollback.

@@ -28,6 +28,7 @@ use crate::{
     dsn::Dsn,
     files::{DuckDb, RawFiles, TableIntake},
     isolate::{self, EntityOverlap, Isolation, Sides},
+    meter::Meter,
     names,
     net::{Resolve, SystemResolver},
     ontology::{self, Contained, Overrides},
@@ -532,7 +533,8 @@ impl OpenSource {
         let vault = GateTicket::new(report.clone(), move |_permit| async move {
             // The first moment at which anything can read a vault row.
             let vault = OpenVault {
-                backend: place.vault(memory).await?,
+                backend: place.vault(Arc::clone(&memory)).await?,
+                memory,
                 report: closed,
                 policy,
             };
@@ -822,7 +824,7 @@ impl Place {
         }
     }
 
-    async fn vault(self, memory: Arc<std::sync::atomic::AtomicU64>) -> Result<Backend, DataError> {
+    async fn vault(self, memory: Arc<Meter>) -> Result<Backend, DataError> {
         match self {
             Self::Files(partitions) => {
                 let engine = partitions.engine(Partition::SealedVault, memory).await?;

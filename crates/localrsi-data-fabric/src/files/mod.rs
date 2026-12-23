@@ -6,7 +6,7 @@ use std::{
     io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicU64},
+    sync::Arc,
 };
 
 use arrow_schema::{DataType, Field};
@@ -307,7 +307,7 @@ impl RawFiles {
         }
 
         // The planner is not an agent query, so it has its own meter.
-        let engine = Engine::new(Arc::new(AtomicU64::new(0)), Statistics::Ignored);
+        let engine = Engine::new(Arc::default(), Statistics::Ignored)?;
         let (mut tables, mut intake) = (Vec::new(), Vec::new());
         for item in &prepared {
             engine

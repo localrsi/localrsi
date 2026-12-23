@@ -24,6 +24,7 @@ mod files;
 mod isolate;
 #[doc(hidden)]
 pub mod link_check;
+mod meter;
 mod names;
 pub mod net;
 mod ontology;
