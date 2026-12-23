@@ -170,3 +170,19 @@ Before implementation begins on any v0.2.0 or v0.2.5 workstream:
 2. Update `01-PRD-FR-NFR.md`, `02-ARCHITECTURE.md`, `03-CRATE-CONTRACTS.md`, `07-SPEC-REVIEW.md`, and `scripts/check_workspace_invariants.py` consistently before merging code.
 3. Assign stable requirement IDs, owning workstreams, dependencies, and executable acceptance tests to every deliverable.
 4. **Never edit published migrations** — always append strictly ordered, forward-versioned migrations with legacy replay readers intact.
+
+---
+
+## 8. Fleet Oversight Addendum — Anti-Claudish Wire Law, `RuleProvenance` & Commander Digest
+
+*(Added jointly as binding architectural invariants across `v0.2.5+` and `v0.3.0`, directly addressing emergent inter-agent jargon, ghost bureaucracy, and audit-legibility failures observed in large multi-agent fleets.)*
+
+1. **Mandatory `RuleProvenance` on Every Refusal, Prune, Quarantine, or Veto:**
+   - Every blocking or filtering action across Discovery, Skeptic audits, `SkillLedger`, Gate, and `watch` MUST attach a typed `RuleProvenance { rule_id, rule_version, spec_ref, policy_digest }` pointing to a **human-reviewed, versioned rule** in the compiled release or signed project policy.
+   - Advisory rules proposed by agents (`status = advisory`) cannot construct a blocking `RuleProvenance` token at the type level — making "ghost bureaucracy" (an agent inventing a rule and enforcing it against humans or other agents) unrepresentable.
+2. **Deterministic Oversight Auditor (`localrsi audit-run <run-id>`):**
+   - Zero-LLM structural audit over the single-writer event journal and `RuleProvenance` log, producing a concise **Oversight Digest** (JSON + section in `report.html`): rule-trigger breakdown by `RuleProvenance`, circular retry/delegation loops, abnormal rejection or abstention spikes, rule-evasion clustering (e.g., repeated invalid lineage/AST probes), verbosity/token inflation, and spend anomalies.
+   - Runs offline in milliseconds on any frozen run bundle without reading raw agent chatter or invoking an LLM.
+3. **Commander MCP Surface (`localrsi serve --mcp`):**
+   - Exposes a bounded, typed **Commander MCP server** so a human operator (or their primary coding/research agent) can launch a campaign from a signed `ResearchTemplate` spec, inspect the **Oversight Digest** (certified claims, statistical receipts, `RuleProvenance` summary, anomaly flags, spend), and issue audited `ControlCommand`s — never exposing unbounded raw inter-agent chatter or Vault rows over MCP.
+

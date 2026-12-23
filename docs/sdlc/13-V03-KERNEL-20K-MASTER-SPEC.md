@@ -176,3 +176,19 @@ Before implementation begins on any v0.3.0 workstream:
 2. Update `01-PRD-FR-NFR.md`, `02-ARCHITECTURE.md`, `03-CRATE-CONTRACTS.md`, `07-SPEC-REVIEW.md`, and `scripts/check_workspace_invariants.py` consistently before merging code.
 3. Assign stable requirement IDs, owning workstreams, dependencies, and executable acceptance tests to every deliverable.
 4. **Never edit published migrations** — always append strictly ordered, forward-versioned migrations with legacy replay readers intact.
+
+---
+
+## 6. Fleet Legibility Addendum — `HumanDisplayOnly` Anti-Claudish Law & Oversight Kernel Invariants
+
+*(Applies uniformly to both `SearchPolicy` and `FleetPolicy` across `localrsi-kernel` at 1k–20k agent scale.)*
+
+1. **Type-Level `HumanDisplayOnly` Wire Invariant ("Anti-Claudish Law"):**
+   - Inter-agent messages and blackboard/handoff artifacts (`BlackboardCard`, `AuditorBrief`, `FleetHandoff`, `VerdictFacts`) MUST contain ONLY closed-schema enums, canonical AST/plan hashes, typed IDs, and bounded numeric receipts.
+   - Any free-text narrative emitted by an agent for operator convenience MUST be wrapped in a sealed `HumanDisplayOnly(String)` newtype that implements display/serialization ONLY for TUI, dossier (`report.html`), and human logs — **never** `IntoPrompt` or `IntoAgentContext`. No free-text output from Agent A may ever enter Agent B's prompt, structurally eliminating emergent private dialects ("Claudish") and inter-agent persuasion drift at the wire-protocol level.
+2. **Typed `RuleProvenance` Enforcement Inside `localrsi-kernel`:**
+   - Every kernel rejection, pruning decision, circuit break, quarantine, or `FleetPolicy` escalation MUST carry a non-empty `RuleProvenance` bound to a human-reviewed compiled rule ID or signed policy digest. Ad-hoc agent-generated strings can NEVER construct a blocking rejection or escalate a policy gate.
+3. **Zero-LLM 20k-Agent Traffic & Behavioral Anomaly Monitor (`localrsi audit-run`):**
+   - Maintain bounded O(1)-memory streaming counters in the single-writer reducer + offline journal analyzer (`audit-run`) to surface fleet-level pathologies across 20,000 trajectories without human reading of raw transcripts: retry storms, circular handoffs, coordinated abstention/collusion, specification-probing bursts, and per-`RuleProvenance` veto distributions.
+   - Require `0` unattributed blocks (100% `RuleProvenance` coverage) and `0` `HumanDisplayOnly` leaks into downstream agent prompts in the v0.3.0 DST & CI gate suite.
+
