@@ -6,7 +6,6 @@
 use std::sync::LazyLock;
 
 use aho_corasick::packed;
-use memchr::memmem;
 
 use crate::bytes::visit;
 
@@ -31,11 +30,30 @@ pub enum Anchor {
     AwsId(&'static [u8]),
     Jwt(&'static [u8]),
     Url,
+    /// The member name `value`, whose secret is named by another member.
+    Value,
 }
 
-/// All have at least 4 bytes (RED-11), and none is a prefix of another. The first
-/// [`COMMON`] occur in ordinary text; the rest hardly ever do.
-const PACKED: &[(&[u8], Anchor)] = &[
+impl Anchor {
+    /// Whether this starts a word of the lexicon.
+    fn names_a_secret(self) -> bool {
+        matches!(
+            self,
+            Self::Pass
+                | Self::Pwd
+                | Self::Secret
+                | Self::Token
+                | Self::Api
+                | Self::KeyOf(_)
+                | Self::Credential
+        )
+    }
+}
+
+type Literal = (&'static [u8], Anchor);
+
+/// Anchors that occur in ordinary text.
+const COMMON: &[Literal] = &[
     (b"-----begin", Anchor::Pem),
     (b"authorization", Anchor::Authorization),
     (b"cookie", Anchor::Cookie),
@@ -54,6 +72,10 @@ const PACKED: &[(&[u8], Anchor)] = &[
     (b"signing", Anchor::KeyOf(7)),
     (b"subscription", Anchor::KeyOf(12)),
     (b"credential", Anchor::Credential),
+];
+
+/// Anchors that hardly ever occur there.
+const RARE: &[Literal] = &[
     (b"ghp_", Anchor::Vendor(b"ghp_", 20)),
     (b"gho_", Anchor::Vendor(b"gho_", 20)),
     (b"ghs_", Anchor::Vendor(b"ghs_", 20)),
@@ -72,10 +94,21 @@ const PACKED: &[(&[u8], Anchor)] = &[
     (b"ewog", Anchor::Jwt(b"ewog")),
     (b"ewoj", Anchor::Jwt(b"ewoJ")),
     (b"ew0k", Anchor::Jwt(b"ew0K")),
+    (b"encryption", Anchor::KeyOf(10)),
+    // `account` alone is too common in business data to stop at.
+    (b"accountk", Anchor::KeyOf(7)),
+    (b"account_k", Anchor::KeyOf(7)),
+    (b"account-k", Anchor::KeyOf(7)),
+    (b"account.k", Anchor::KeyOf(7)),
+    // Only as a quoted member name, so prose about values costs nothing.
+    (b"value\"", Anchor::Value),
+    (b"value'", Anchor::Value),
+    (b"value\\", Anchor::Value),
 ];
 
-/// 3-byte anchors, one `memmem` searcher each (RED-12).
-const SHORT: [(&[u8], Anchor); 5] = [
+/// The 3-byte anchors. A short literal has many false candidates, so they share no searcher with
+/// the longer ones (RED-12).
+const SHORT: &[Literal] = &[
     (b"://", Anchor::Url),
     (b"eyj", Anchor::Jwt(b"eyJ")),
     (b"pwd", Anchor::Pwd),
@@ -83,12 +116,23 @@ const SHORT: [(&[u8], Anchor); 5] = [
     (b"hf_", Anchor::Vendor(b"hf_", 20)),
 ];
 
-/// Teddy sorts its literals into 8 buckets, and with all of these in one searcher most bytes are
-/// false candidates. On an M3 Pro one searcher ran at 2.2 GB/s, these two together at 4.3 GB/s.
-const COMMON: usize = 18;
-const GROUPS: [std::ops::Range<usize>; 2] = [0..COMMON, COMMON..PACKED.len()];
+/// One searcher each. Teddy sorts its literals into 8 buckets, and with all of these in one
+/// searcher most bytes are false candidates. No literal is a prefix of another one.
+const GROUPS: [&[Literal]; 3] = [COMMON, RARE, SHORT];
 
-const LANES: usize = SHORT.len() + GROUPS.len();
+/// The anchor of a lexicon word at the start of `text`.
+pub fn lexicon_word(text: &[u8]) -> Option<Anchor> {
+    // Most bytes of a name start no word.
+    let first = text.first()?.to_ascii_lowercase();
+    GROUPS.iter().copied().flatten().find_map(|(word, anchor)| {
+        let found = word[0] == first
+            && anchor.names_a_secret()
+            && text
+                .get(..word.len())
+                .is_some_and(|text| text.eq_ignore_ascii_case(word));
+        found.then_some(*anchor)
+    })
+}
 
 /// Longest anchor minus one: the bytes that must be visible behind a candidate position.
 pub const OVERLAP: usize = 12;
@@ -97,39 +141,30 @@ const BLOCK: usize = 32 * 1024;
 const NONE: usize = usize::MAX;
 
 struct Group {
-    patterns: &'static [(&'static [u8], Anchor)],
+    patterns: &'static [Literal],
     /// `None` on a CPU without the vector instructions Teddy needs.
     searcher: Option<packed::Searcher>,
     /// Bytes that can be skipped after a match without missing an overlapping anchor.
     skip: Vec<usize>,
 }
 
-struct Searchers {
-    groups: [Group; GROUPS.len()],
-    short: [memmem::Finder<'static>; SHORT.len()],
-}
-
-static SEARCHERS: LazyLock<Searchers> = LazyLock::new(|| Searchers {
-    groups: GROUPS.map(|range| {
-        let patterns = &PACKED[range];
-        Group {
-            patterns,
-            searcher: packed::Config::new()
-                .heuristic_pattern_limits(false)
-                .builder()
-                .extend(patterns.iter().map(|(text, _)| text))
-                .build(),
-            skip: patterns
-                .iter()
-                .map(|(text, _)| safe_skip(text, patterns))
-                .collect(),
-        }
-    }),
-    short: SHORT.map(|(text, _)| memmem::Finder::new(text)),
+static SEARCHERS: LazyLock<[Group; GROUPS.len()]> = LazyLock::new(|| {
+    GROUPS.map(|patterns| Group {
+        patterns,
+        searcher: packed::Config::new()
+            .heuristic_pattern_limits(false)
+            .builder()
+            .extend(patterns.iter().map(|(text, _)| text))
+            .build(),
+        skip: patterns
+            .iter()
+            .map(|(text, _)| safe_skip(text, patterns))
+            .collect(),
+    })
 });
 
 /// The smallest shift at which another of `patterns` could start inside `text`.
-fn safe_skip(text: &[u8], patterns: &[(&[u8], Anchor)]) -> usize {
+fn safe_skip(text: &[u8], patterns: &[Literal]) -> usize {
     (1..text.len())
         .find(|shift| {
             let rest = &text[*shift..];
@@ -139,6 +174,30 @@ fn safe_skip(text: &[u8], patterns: &[(&[u8], Anchor)]) -> usize {
             })
         })
         .unwrap_or(text.len())
+}
+
+/// Copies `source` to `to`, which has the same length, with ASCII letters lowercased.
+///
+/// Eight bytes at a time in one integer, not a byte loop left to the vectorizer: the release
+/// binary is linked with `opt-level = "z"` and fat LTO, and that link step does not vectorize
+/// loops, whatever level this crate has.
+fn lowercase(source: &[u8], to: &mut [u8]) {
+    const LOW: u64 = u64::from_ne_bytes([0x7f; 8]);
+    const HIGH: u64 = !LOW;
+    const FROM_A: u64 = u64::from_ne_bytes([0x80 - b'A'; 8]);
+    const AFTER_Z: u64 = u64::from_ne_bytes([0x80 - b'Z' - 1; 8]);
+    let (words, rest) = source.as_chunks::<8>();
+    let (to_words, to_rest) = to.as_chunks_mut::<8>();
+    for (to, from) in to_words.iter_mut().zip(words) {
+        let word = u64::from_ne_bytes(*from);
+        let low = word & LOW;
+        // The high bit of each byte in `A..=Z`. No sum carries into the next byte.
+        let upper = (low + FROM_A) & !(low + AFTER_Z) & !word & HIGH;
+        *to = (word | upper >> 2).to_ne_bytes();
+    }
+    for (to, from) in to_rest.iter_mut().zip(rest) {
+        *to = from.to_ascii_lowercase();
+    }
 }
 
 impl Group {
@@ -165,16 +224,16 @@ impl Group {
 
 /// Reports anchors in ascending order over one window.
 pub struct Cursor<'s> {
-    searchers: &'static Searchers,
+    groups: &'static [Group; GROUPS.len()],
     /// Scratch. Only the first `len` bytes belong to the loaded block.
     lower: &'s mut Vec<u8>,
     len: usize,
     /// The loaded block covers candidate positions `start..end`.
     start: usize,
     end: usize,
-    /// Next match per lane, or [`NONE`] when the block has no more.
-    next: [usize; LANES],
-    /// Pattern of the pending match, and where the search resumes, per group.
+    /// Per group: the next match, or [`NONE`] when the block has no more, its pattern, and where
+    /// the search resumes after it.
+    next: [usize; GROUPS.len()],
     pattern: [usize; GROUPS.len()],
     resume: [usize; GROUPS.len()],
 }
@@ -182,12 +241,12 @@ pub struct Cursor<'s> {
 impl<'s> Cursor<'s> {
     pub fn new(lower: &'s mut Vec<u8>) -> Self {
         Self {
-            searchers: &SEARCHERS,
+            groups: &SEARCHERS,
             lower,
             len: 0,
             start: 0,
             end: 0,
-            next: [NONE; LANES],
+            next: [NONE; GROUPS.len()],
             pattern: [0; GROUPS.len()],
             resume: [0; GROUPS.len()],
         }
@@ -197,18 +256,19 @@ impl<'s> Cursor<'s> {
     pub fn next(&mut self, buf: &[u8], mut from: usize, limit: usize) -> Option<(usize, Anchor)> {
         loop {
             if from < self.end {
-                for lane in 0..LANES {
-                    if self.next[lane] < from {
-                        self.search(lane, from);
+                let mut first = (0, NONE);
+                for group in 0..GROUPS.len() {
+                    if self.next[group] < from {
+                        self.search(group, from);
+                    }
+                    if self.next[group] < first.1 {
+                        first = (group, self.next[group]);
                     }
                 }
-                let (lane, at) = self.first();
+                let (group, at) = first;
                 if at != NONE {
-                    let Some(group) = lane.checked_sub(SHORT.len()) else {
-                        return Some((at, SHORT[lane].1));
-                    };
                     let pattern = self.pattern[group];
-                    let found = &self.searchers.groups[group];
+                    let found = &self.groups[group];
                     self.resume[group] = at + found.skip[pattern];
                     return Some((at, found.patterns[pattern].1));
                 }
@@ -221,54 +281,35 @@ impl<'s> Cursor<'s> {
         }
     }
 
-    fn first(&self) -> (usize, usize) {
-        let mut best = (0, self.next[0]);
-        for lane in 1..LANES {
-            if self.next[lane] < best.1 {
-                best = (lane, self.next[lane]);
-            }
-        }
-        best
-    }
-
     fn load(&mut self, buf: &[u8], from: usize, limit: usize) {
         self.start = from;
         self.end = limit.min(from + BLOCK);
         let source = &buf[from..buf.len().min(self.end + OVERLAP)];
-        if self.lower.len() < source.len() {
-            self.lower.resize(source.len(), 0);
-        }
         self.len = source.len();
-        visit(source.len());
-        for (to, b) in self.lower.iter_mut().zip(source) {
-            *to = b | (u8::from(b.wrapping_sub(b'A') < 26) << 5);
+        if self.lower.len() < self.len {
+            self.lower.resize(self.len, 0);
         }
+        visit(self.len);
+        lowercase(source, &mut self.lower[..self.len]);
         self.resume = [from; GROUPS.len()];
-        for lane in 0..LANES {
-            self.search(lane, from);
+        for group in 0..GROUPS.len() {
+            self.search(group, from);
         }
     }
 
-    fn search(&mut self, lane: usize, from: usize) {
-        let group = lane.checked_sub(SHORT.len());
-        let from = group.map_or(from, |group| from.max(self.resume[group]));
+    fn search(&mut self, group: usize, from: usize) {
+        let from = from.max(self.resume[group]);
         let haystack = self
             .lower
             .get(from - self.start..self.len)
             .unwrap_or_default();
-        let found = match group {
-            None => self.searchers.short[lane].find(haystack),
-            Some(group) => {
-                let found = self.searchers.groups[group].find(haystack);
-                found.map(|(at, pattern)| {
-                    self.pattern[group] = pattern;
-                    at
-                })
+        let found = self.groups[group].find(haystack);
+        visit(found.map_or(haystack.len(), |(at, _)| at + 1));
+        self.next[group] = match found {
+            Some((at, pattern)) if from + at < self.end => {
+                self.pattern[group] = pattern;
+                from + at
             }
-        };
-        visit(found.map_or(haystack.len(), |at| at + 1));
-        self.next[lane] = match found {
-            Some(at) if from + at < self.end => from + at,
             _ => NONE,
         };
     }
@@ -279,16 +320,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn red_11_packed_anchors_have_four_bytes_and_no_shared_prefix() {
-        for (i, (text, _)) in PACKED.iter().enumerate() {
-            assert!((4..=OVERLAP + 1).contains(&text.len()));
-            assert_eq!(text.to_ascii_lowercase(), *text);
-            for (other, _) in &PACKED[i + 1..] {
+    fn red_11_anchors_fit_their_searcher_and_share_no_prefix() {
+        for (group, patterns) in GROUPS.iter().enumerate() {
+            let least = if group == 2 { 3 } else { 4 };
+            for (text, _) in *patterns {
+                assert!((least..=OVERLAP + 1).contains(&text.len()));
+                assert_eq!(text.to_ascii_lowercase(), *text);
+            }
+            assert!(
+                SEARCHERS[group].searcher.is_some(),
+                "no SIMD searcher on this CPU"
+            );
+        }
+        let all: Vec<_> = GROUPS.iter().copied().flatten().collect();
+        for (i, (text, _)) in all.iter().enumerate() {
+            for (other, _) in &all[i + 1..] {
                 assert!(!text.starts_with(other) && !other.starts_with(text));
             }
         }
-        for group in &SEARCHERS.groups {
-            assert!(group.searcher.is_some(), "no SIMD searcher on this CPU");
+    }
+
+    #[test]
+    fn red_10_lowercase_changes_ascii_capitals_only() {
+        let every: Vec<u8> = (0..=255).chain(0..=255).collect();
+        for start in 0..9 {
+            let mut lower = vec![0; every.len() - start];
+            lowercase(&every[start..], &mut lower);
+            assert_eq!(lower, every[start..].to_ascii_lowercase());
         }
     }
 
@@ -296,7 +354,7 @@ mod tests {
     #[test]
     fn red_10_every_occurrence_is_found_across_blocks() {
         let mut text = Vec::new();
-        let all = PACKED.iter().chain(&SHORT);
+        let all = GROUPS.iter().copied().flatten();
         for (a, _) in all.clone() {
             for (b, _) in all.clone() {
                 for cut in 0..a.len().min(b.len()) {
@@ -332,8 +390,8 @@ mod tests {
 
     #[test]
     fn scalar_search_agrees_with_the_packed_one() {
-        let text = b"x secretoken api-----begin cookieyai akiaccess".as_slice();
-        for group in &SEARCHERS.groups {
+        let text = b"x secretoken api-----begin cookieyai akiaccess sk-://".as_slice();
+        for group in SEARCHERS.iter() {
             for i in 0..text.len() {
                 assert_eq!(group.find_scalar(&text[i..]), group.find(&text[i..]));
             }

@@ -712,8 +712,8 @@ A crate that adds a `criterion` benchmark also adds `[[bench]]` with `harness = 
 | `monty-alloc` | `cli` | Without it, the memory limit is silently ignored (SBX-03). Confirmed in Phase 3B (`07` section 7.4, Q-2) | The parent's RSS watch alone: 512 MB passed a limit of 128 MiB |
 | `statrs` | `verifier` | `statrs::distribution` and `statrs::function` only. Where they lose precision in the tails, `05` gives the formula. **The module `statrs::stats_tests` is banned** (`fishers_exact` and `mannwhitneyu` return wrong values, `05` E-1 and E-2); CI fails if the path appears in any crate | `libm` only: more code to verify |
 | `highs` | `verifier` | Safe binding to HiGHS for the MILP | `highs-sys`: would need our own `unsafe` |
-| `aho-corasick` | `redact` | Only `packed::Searcher` (Teddy) for the 30 anchors of 4 or more bytes, measured at 5.69 GB/s (`04` RED-11). It matches literals in one forward pass and is not a regular expression engine. `Cargo.lock` resolves it to 1.1.5 | `regex`: forbidden. A table-driven DFA over every byte: 0.51 GB/s |
-| `memchr` | `redact` | `memmem` for the 3-byte anchors (`04` RED-12) | Adding them to the Teddy set: drops it to 1.31 GB/s |
+| `aho-corasick` | `redact` | Only `packed::Searcher` (Teddy): two for the anchors of 4 or more bytes (`04` RED-11) and one for the five of 3 bytes (RED-12). Together 2.3 GB/s on `transcript` in the release profile. It matches literals in one forward pass and is not a regular expression engine. `Cargo.lock` resolves it to 1.1.5 | `regex`: forbidden. A table-driven DFA over every byte: 0.51 GB/s |
+| `memchr` | `redact` | Finds the end of quoted values and lines while a secret is dropped (`04` section 6.5) | A loop over bytes |
 | `objc2-metal` | `probe`, macOS | Reads `recommendedMaxWorkingSetSize` in safe Rust | `metal`: superseded by `objc2-metal`. Our own FFI |
 | `rustix` | `sandbox`, `probe`, `cli` | `setrlimit`, `statfs` and descriptor-relative file access without `unsafe` | `libc` |
 | `sysinfo` | `probe`, `data-fabric`, `sandbox` | RAM, cores, worker memory. The sandbox parent polls worker RSS (SBX-03) | Parsing `sysctl` and `/proc` |

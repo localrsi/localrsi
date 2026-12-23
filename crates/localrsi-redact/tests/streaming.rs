@@ -88,13 +88,19 @@ fn red_03_long_secrets_need_no_buffer() {
     assert_eq!(report.bytes_scanned, 5_000_016);
 }
 
-/// Every pair of cases on one line and on two, so no recognizer breaks the next one.
-#[test]
-fn red_04_neighbours_do_not_interfere() {
-    let cases: Vec<(String, String)> = vectors()
-        .into_iter()
+fn cases() -> Vec<(String, String)> {
+    let vectors = vectors().into_iter();
+    vectors
         .map(|(_, input, output)| (input, output))
         .chain(extra())
+        .collect()
+}
+
+/// Every pair of cases, one per line, so no recognizer breaks the next one.
+#[test]
+fn red_04_neighbours_do_not_interfere() {
+    let cases: Vec<(String, String)> = cases()
+        .into_iter()
         // These legitimately run to the end of the line or input.
         .filter(|(input, _)| {
             let lower = input.to_lowercase();
@@ -168,6 +174,35 @@ fn fragment() -> impl Strategy<Value = String> {
         "ABCDEFGHIJKLMNOPQRST",
         "<",
         ">",
+        // The shapes of P2-M13 to P2-M16.
+        ")",
+        "|",
+        "                 ",
+        "--password ",
+        "<password>",
+        "</password>",
+        "<",
+        "password: |\n  ",
+        "password: >-\\n  ",
+        "\n  ",
+        "\\n  ",
+        "\"name\":\"DB_PASS\"",
+        "\"value\":\"",
+        "\"value\":1",
+        "\\\"value\\\":\\\"",
+        "'name': 'Cookie'",
+        "'value': '",
+        "\"type\":\"env\"",
+        "[\"cookie\",",
+        "(\"x-api-key\", \"",
+        "\"api_keys\": [\"",
+        "QUJDREVGR0hJSktMTU5PUA",
+        "\n> ",
+        "\\n\" +\n\"",
+        "s",
+        "_PROD",
+        "Base",
+        "1",
     ]
     .map(str::to_owned)
     .to_vec();
@@ -190,6 +225,29 @@ proptest! {
         let (output, report) = stream(chunks);
         prop_assert_eq!(String::from_utf8(output).unwrap(), expected.0);
         prop_assert_eq!(report, expected.1);
+    }
+
+    /// On whole documents. Garbage is another matter: a secret without an end can swallow the very
+    /// bytes that made something else no secret.
+    #[test]
+    fn red_04_documents_are_idempotent(
+        parts in prop::collection::vec((0usize..1000, 0usize..3), 1..8),
+    ) {
+        let mut cases = cases();
+        cases.retain(|(input, output)| {
+            // Negative cases that spell the word, and keys without an end.
+            !output.contains("SECRET") && input.contains("BEGIN") == input.contains("END ")
+        });
+        let mut text = String::new();
+        for (case, join) in parts {
+            text.push_str(&cases[case % cases.len()].0);
+            text.push_str(["\n", "\n\n", "\n> "][join]);
+        }
+        let once = whole(&text).0;
+        prop_assert!(!once.contains("SECRET"), "{}", once);
+        let (twice, second) = whole(&once);
+        prop_assert_eq!(&twice, &once);
+        prop_assert!(second.is_clean(), "{:?}: {:?}", once, second);
     }
 
     /// RED-06 and freedom from panics, on bytes that need not be UTF-8.

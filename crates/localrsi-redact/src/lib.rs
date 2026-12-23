@@ -8,6 +8,9 @@
 //! | :--- | :--- |
 //! | `anchors` | Stage 1 |
 //! | `recognize` | Stage 2: what is a secret, and where it starts |
+//! | `name` | Which names are secret |
+//! | `value` | From a secret name to its value |
+//! | `pair` | A name and a value in two members of a JSON object |
 //! | `discard` | Where a secret ends |
 //! | `engine`, `stream` | One scanner for whole buffers and chunks |
 //! | `json` | Token-level JSON rewrite |
@@ -26,9 +29,12 @@ mod bytes;
 mod discard;
 mod engine;
 mod json;
+mod name;
 pub mod net;
+mod pair;
 mod recognize;
 mod stream;
+mod value;
 
 // Lets unit tests share the corpora of the integration tests.
 #[cfg(test)]
@@ -37,7 +43,7 @@ mod common;
 #[cfg(test)]
 extern crate self as localrsi_redact;
 
-use engine::{Engine, Hits};
+use engine::{Engine, Hits, Sink, TextSink};
 
 /// Stateless; one instance is shared by the whole process. Implements [`Redactor`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -45,20 +51,18 @@ pub struct ByteRedactor;
 
 /// Borrows when nothing was replaced.
 fn redact_text<'a>(input: &'a str, hits: &mut Hits) -> Cow<'a, str> {
-    let bytes = input.as_bytes();
     let mut engine = Engine::default();
-    let mut out = Vec::new();
-    let pass = engine.run(bytes, 0, true, &mut out);
+    let mut sink = TextSink {
+        input,
+        out: String::new(),
+    };
+    let pass = engine.run(input.as_bytes(), 0, true, &mut sink);
     if engine.hits.is_empty() {
         return Cow::Borrowed(input);
     }
     hits.merge(engine.hits);
-    out.extend_from_slice(&bytes[pass.flushed..pass.consumed]);
-    // Cuts are next to ASCII bytes (RED-06), so this never takes the lossy path.
-    Cow::Owned(
-        String::from_utf8(out)
-            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()),
-    )
+    sink.copy(input.as_bytes(), pass.flushed..pass.consumed);
+    Cow::Owned(sink.out)
 }
 
 impl Redactor for ByteRedactor {
