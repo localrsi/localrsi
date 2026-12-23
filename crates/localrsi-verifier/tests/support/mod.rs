@@ -15,6 +15,8 @@ use rand_chacha::ChaCha8Rng;
 
 pub const DAY: i64 = 86_400_000;
 pub const EVENTS: &str = "events";
+/// A child table: any number of rows per event.
+pub const CONTACTS: &str = "contacts";
 /// Days of history. The last 7 are the window of a window claim.
 pub const DAYS: i64 = 70;
 pub const WINDOW: (i64, i64) = (63, 70);
@@ -73,6 +75,27 @@ pub struct Data {
     pub losses: Option<Vec<(String, f64, f64)>>,
     /// `(column, ontology note)`.
     pub notes: Vec<(String, String)>,
+    /// Rows of [`CONTACTS`], and the set of channels of each event.
+    pub contacts: Vec<Contact>,
+    channels: Vec<Option<u64>>,
+    /// What the claim's own query compares. Without it the query cannot be repeated.
+    pub arm: Option<Arm>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contact {
+    pub event: i64,
+    pub ts: i64,
+    pub channel: &'static str,
+}
+
+/// The first group of a claim. All other rows are the second.
+#[derive(Debug, Clone, Copy)]
+pub enum Arm {
+    Is(&'static str, &'static str),
+    /// At least one contact over this channel.
+    Contact(&'static str),
+    Inside,
 }
 
 impl Data {
@@ -105,12 +128,38 @@ impl Data {
     }
 
     fn text(&self, name: &str, row: usize) -> Option<String> {
+        if self.is_child(name) {
+            return self.channels[row].map(|set| set.to_string());
+        }
         match self.column(name) {
             Values::Real(v) => v[row].map(|v| v.to_string()),
             Values::Int(v) => v[row].map(|v| v.to_string()),
             Values::Text(v) => v[row].clone(),
             Values::Time(v) => Some(v[row].to_string()),
         }
+    }
+
+    fn is_child(&self, name: &str) -> bool {
+        name == "channel"
+    }
+
+    /// Adds a child table with contacts in the order of their events.
+    ///
+    /// The set of channels of an event is folded here like the planner does it: bit `r` for the
+    /// level of rank `r`.
+    pub fn with_contacts(mut self, contacts: Vec<Contact>) -> Self {
+        assert!(contacts.is_sorted_by_key(|c| c.event));
+        let known: std::collections::BTreeSet<&str> = contacts.iter().map(|c| c.channel).collect();
+        let bit = |channel| 1u64 << known.iter().position(|k| *k == channel).unwrap();
+        let mut sets: BTreeMap<i64, u64> = BTreeMap::new();
+        for contact in &contacts {
+            *sets.entry(contact.event).or_default() |= bit(contact.channel);
+        }
+        self.channels = (0..self.rows())
+            .map(|row| sets.get(&(self.number("event_id", row)? as i64)).copied())
+            .collect();
+        self.contacts = contacts;
+        self
     }
 
     fn distinct(&self, name: &str) -> u64 {
@@ -121,7 +170,9 @@ impl Data {
     }
 
     fn ordered(&self, name: &str) -> bool {
-        !matches!(self.column(name), Values::Text(_)) && self.distinct(name) > 20
+        !self.is_child(name)
+            && !matches!(self.column(name), Values::Text(_))
+            && self.distinct(name) > 20
     }
 
     pub fn schema(&self) -> VisibleSchema {
@@ -169,6 +220,15 @@ impl Data {
             ];
             tables.push(table("pageviews", columns, &[]));
         }
+        if !self.contacts.is_empty() {
+            let columns = vec![
+                column("contact_id", LogicalType::Int, None),
+                column("event_id", LogicalType::Int, None),
+                column("contacted_at", LogicalType::Timestamp { utc: true }, None),
+                column("channel", LogicalType::Text, Some(3)),
+            ];
+            tables.push(table(CONTACTS, columns, &["contact_id"]));
+        }
         VisibleSchema {
             dialect: SqlDialect::DataFusion,
             tables,
@@ -207,6 +267,23 @@ impl Data {
             });
             graph.relations.push(OntologyRelation {
                 from: table_ref("pageviews"),
+                from_columns: vec!["event_id".to_owned()],
+                to: table_ref(EVENTS),
+                to_columns: vec!["event_id".to_owned()],
+                cardinality: Cardinality::ManyToOne,
+                inference: inference(Vec::new()),
+            });
+        }
+        if !self.contacts.is_empty() {
+            graph.entities.push(OntologyEntity {
+                name: "contact".to_owned(),
+                table: table_ref(CONTACTS),
+                key: vec!["contact_id".to_owned()],
+                event_time: Some("contacted_at".to_owned()),
+                inference: inference(Vec::new()),
+            });
+            graph.relations.push(OntologyRelation {
+                from: table_ref(CONTACTS),
                 from_columns: vec!["event_id".to_owned()],
                 to: table_ref(EVENTS),
                 to_columns: vec!["event_id".to_owned()],
@@ -354,6 +431,10 @@ impl Engine<'_> {
 
     /// The planner's text level of `name` for each of `rows`.
     fn levels(&self, name: &str, rows: &[usize], bins: f64) -> Vec<String> {
+        if self.data.is_child(name) {
+            let set = |i: &usize| self.data.channels[*i].unwrap_or(0);
+            return rows.iter().map(|i| format!("&{}", set(i))).collect();
+        }
         if !self.data.ordered(name) {
             return rows
                 .iter()
@@ -409,7 +490,7 @@ impl Engine<'_> {
             features
                 .iter()
                 .take(2)
-                .all(|f| self.data.text(f, *i).is_some())
+                .all(|f| self.data.is_child(f) || self.data.text(f, *i).is_some())
         });
         let first = self.levels(&features[0], &rows, 10.0);
         let second = features
@@ -446,7 +527,9 @@ impl Engine<'_> {
         for (position, i) in rows.iter().enumerate() {
             let bucket = self.ts(*i).div_euclid(step);
             let key = (first[position].clone(), second[position].clone(), bucket);
-            let missing = features.iter().any(|f| self.data.text(f, *i).is_none());
+            let missing = features
+                .iter()
+                .any(|f| !self.data.is_child(f) && self.data.text(f, *i).is_none());
             let y = self.y(*i);
             let value = y.unwrap_or(0.0);
             let sums = [
@@ -721,8 +804,9 @@ impl Engine<'_> {
     fn sibling(&self, unit: &str) -> QueryResult {
         let step = step(unit);
         let mut groups: BTreeMap<i64, Sums> = BTreeMap::new();
-        for ts in self.data.sibling.as_ref().unwrap() {
-            if self.in_range(*ts, step) {
+        let contacts = self.data.contacts.iter().map(|c| c.ts);
+        for ts in self.data.sibling.iter().flatten().copied().chain(contacts) {
+            if self.in_range(ts, step) {
                 add(
                     &mut groups,
                     ts.div_euclid(step),
@@ -756,6 +840,114 @@ impl Engine<'_> {
         ])
     }
 
+    /// The claim's own query over the rows that `repair` keeps.
+    fn repeated(&self, repair: &str) -> Option<QueryResult> {
+        let arm = self.data.arm?;
+        let mut rows: Vec<usize> = (0..self.data.rows())
+            .filter(|i| self.y(*i).is_some())
+            .collect();
+        match repair {
+            "distinct" => {
+                let mut seen = std::collections::BTreeSet::new();
+                rows.retain(|i| seen.insert(self.data.text("event_id", *i)));
+            }
+            "loaded" => {
+                let days = self.data.manifest.iter().flatten();
+                let short: Vec<i64> = days
+                    .filter(|(_, expected, loaded)| loaded < expected)
+                    .map(|(day, _, _)| *day)
+                    .collect();
+                let incident = |day: i64| {
+                    let around = |a: &i64, b: &i64| *a <= day && day <= *b && b - a <= 4;
+                    short.iter().any(|a| short.iter().any(|b| around(a, b)))
+                };
+                rows.retain(|i| !incident(self.ts(*i).div_euclid(DAY)));
+            }
+            "scaled" => {
+                let sizes = self.sizes();
+                rows.retain(|i| sizes[*i].is_none_or(|s| s.abs() <= 1.5));
+            }
+            _ => {}
+        }
+        let first = |i: usize| match arm {
+            Arm::Is(name, value) => self.data.text(name, i).as_deref() == Some(value),
+            Arm::Inside => {
+                let day = self.ts(i).div_euclid(DAY);
+                (WINDOW.0..WINDOW.1).contains(&day)
+            }
+            Arm::Contact(channel) => {
+                let id = self.data.number("event_id", i).unwrap() as i64;
+                let from = self.data.contacts.partition_point(|c| c.event < id);
+                let mut own = self.data.contacts[from..]
+                    .iter()
+                    .take_while(|c| c.event == id);
+                let late = |c: &Contact| repair == "known" && c.ts > self.ts(i);
+                own.any(|c| c.channel == channel && !late(c))
+            }
+        };
+        let mut groups: BTreeMap<&str, Sums> = BTreeMap::new();
+        for i in rows {
+            let y = self.y(i).unwrap();
+            let name = if first(i) { "a" } else { "b" };
+            add(&mut groups, name, [1.0, y, y * y, 0.0, 0.0, 0.0]);
+        }
+        let mean = |s: &Sums| s[1] / s[0];
+        let variance = |s: &Sums| (s[2] - s[1] * mean(s)) / (s[0] - 1.0);
+        Some(result(vec![
+            ("grp", text(groups.keys().map(|k| (*k).to_owned()))),
+            ("n", whole(groups.values().map(|s| s[0]))),
+            ("mean", real(groups.values().map(mean))),
+            ("variance", real(groups.values().map(variance))),
+        ]))
+    }
+
+    /// Powers of ten between a value and the median one.
+    fn sizes(&self) -> Vec<Option<f64>> {
+        let size = |i| Some(self.y(i).filter(|y| *y != 0.0)?.abs().log10());
+        let sizes: Vec<Option<f64>> = (0..self.data.rows()).map(size).collect();
+        let mut sorted: Vec<f64> = sizes.iter().flatten().copied().collect();
+        sorted.sort_by(f64::total_cmp);
+        let median = sorted[(sorted.len() - 1) / 2];
+        sizes.into_iter().map(|s| Some(s? - median)).collect()
+    }
+
+    fn scale(&self) -> QueryResult {
+        let mut groups: BTreeMap<i64, [Sums; 3]> = BTreeMap::new();
+        for (i, size) in self.sizes().into_iter().enumerate() {
+            let Some(s) = size else { continue };
+            let side = [s.abs() <= 1.5, s < -1.5, s > 1.5];
+            let side = side.iter().position(|on| *on).unwrap();
+            let sums = &mut groups.entry(self.ts(i).div_euclid(DAY)).or_default()[side];
+            sums.iter_mut()
+                .zip([1.0, s, s * s])
+                .for_each(|(total, v)| *total += v);
+        }
+        let mut columns = vec![("bucket".to_owned(), whole(groups.keys().map(|k| *k as f64)))];
+        for (side, name) in ["usual", "low", "high"].iter().enumerate() {
+            for (k, sum) in ["n", "s", "s2"].iter().enumerate() {
+                let values = real(groups.values().map(|g| g[side][k]));
+                columns.push((format!("{sum}_{name}"), values));
+            }
+        }
+        let columns = columns.iter().map(|(n, c)| (n.as_str(), c.clone()));
+        result(columns.collect())
+    }
+
+    fn children(&self) -> QueryResult {
+        let times: BTreeMap<i64, i64> = (0..self.data.rows())
+            .map(|i| (self.data.number("event_id", i).unwrap() as i64, self.ts(i)))
+            .collect();
+        let known = self.data.contacts.iter().filter_map(|c| {
+            let event = times.get(&c.event)?;
+            Some(c.ts > *event)
+        });
+        let late: Vec<bool> = known.collect();
+        result(vec![
+            ("n", whole([late.len() as f64])),
+            ("late", whole([late.iter().filter(|l| **l).count() as f64])),
+        ])
+    }
+
     fn losses(&self) -> QueryResult {
         let losses = self.data.losses.as_ref().unwrap();
         result(vec![
@@ -780,7 +972,7 @@ pub fn evidence(plan: &EvidencePlan, claim: &Claim, data: &Data) -> EvidenceSet 
     let engine = Engine { data, claim };
     plan.queries
         .iter()
-        .map(|query| {
+        .filter_map(|query| {
             let key = query.key.as_str();
             let (head, name) = key.split_once(':').unwrap_or((key, ""));
             let parts: Vec<&str> = head.split('.').collect();
@@ -789,6 +981,8 @@ pub fn evidence(plan: &EvidencePlan, claim: &Claim, data: &Data) -> EvidenceSet 
                 ["fb1", "series", unit] => engine.series(unit, &query.sql.to_string()),
                 ["fb1", "sibling", unit] => engine.sibling(unit),
                 ["fb1", "manifest", unit] => engine.manifest(unit),
+                ["fb1" | "fb3", "claim", repair, ..] => engine.repeated(repair)?,
+                ["fb1", "scale", _] => engine.scale(),
                 ["fb2", "base"] => engine.base(),
                 ["fb2", "z", _] => engine.grouped(&[&own(name)]),
                 ["fb2", "pair", _, _] => {
@@ -797,12 +991,13 @@ pub fn evidence(plan: &EvidencePlan, claim: &Claim, data: &Data) -> EvidenceSet 
                 }
                 ["fb3", "linear", _] => engine.linear(),
                 ["fb3", "overlap"] => engine.overlap(),
+                ["fb3", "children", _] => engine.children(),
                 ["fb3", check, _] => engine.leakage(check, name),
                 ["fb4", "losses"] => engine.losses(),
                 ["fb5", "entities"] => engine.entities(),
                 other => panic!("no such query {other:?}"),
             };
-            (query.key.clone(), result)
+            Some((query.key.clone(), result))
         })
         .collect()
 }

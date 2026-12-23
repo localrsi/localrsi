@@ -1,4 +1,5 @@
-//! FB-1: outages, null spikes, duplicate loads, and rates that moved with their denominator.
+//! FB-1: outages, null spikes, duplicate loads, unit breaks, outcomes that are still to come, and
+//! rates that moved with their denominator.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -8,6 +9,7 @@ use super::{
     Finding,
     evidence::{Cell, Exposure, Frame, Levels, cells, contrast},
     is_volume,
+    repeat::{Answer, repeat},
 };
 use crate::math::ln_normal_sf;
 
@@ -429,12 +431,155 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
     if let Some(finding) = denominator(&history) {
         return Ok(describe(finding));
     }
-    if flagged.is_empty() {
-        return Ok(describe(Finding::pass(
-            "No partition has an unusual row count, null rate or duplicate rate.",
-        )));
+    let finding = if flagged.is_empty() {
+        Finding::pass("No partition has an unusual row count, null rate or duplicate rate.")
+    } else {
+        without_flagged(&history, &flags, &flagged)
+    };
+    repaired(evidence, &flags, &flagged, finding).map(describe)
+}
+
+/// The claim's own query, without the rows of each defect that has a repair.
+///
+/// `finding` compares partitions by the lineage, so it misses a claim whose condition the lineage
+/// cannot express, and a defect that a partition count does not show.
+fn repaired(
+    evidence: &EvidenceSet,
+    flags: &Flags,
+    flagged: &BTreeSet<i64>,
+    finding: Finding,
+) -> Result<Finding, VerifyError> {
+    if matches!(finding.verdict, Verdict::Reject { .. }) {
+        return Ok(finding);
     }
-    Ok(describe(without_flagged(&history, &flags, &flagged)))
+    let mut stands = BTreeSet::new();
+    for (name, check, explanation) in [
+        (
+            "nulls",
+            CheckId::NullSpike,
+            "The effect goes away without the days on which unknown outcomes were stored as a value.",
+        ),
+        (
+            "distinct",
+            CheckId::DuplicateSurge,
+            "The effect goes away when rows that were loaded twice count once.",
+        ),
+        (
+            "loaded",
+            CheckId::RowCountCliff,
+            "The effect goes away without the days that were loaded in part.",
+        ),
+        (
+            "mature",
+            CheckId::MissingPartition,
+            "The effect goes away without the newest rows, whose outcomes are still to come.",
+        ),
+    ] {
+        let answer = repeat(evidence, "fb1", name, name == "mature")?;
+        if let Answer::Fails(change) = answer {
+            return Ok(Finding::reject(check, explanation).changed(Some(change)));
+        }
+        if answer.stands() {
+            stands.insert(name);
+        }
+    }
+    let mut finding = finding;
+    if let Some(unit) = UnitBreak::find(evidence)? {
+        let answer = repeat(evidence, "fb1", "scaled", false)?;
+        if let Answer::Fails(change) = answer {
+            finding = Finding::reject(
+                CheckId::RowCountCliff,
+                "The effect goes away without a block of values that are in another unit.",
+            )
+            .changed(Some(change));
+        }
+        finding = unit.describe(finding);
+    }
+    // The partitions are suspicious and the lineage could not answer. The claim itself did, if
+    // every one of them has a defect with a repair.
+    let answered = flagged.iter().all(|b| {
+        (flags.short.contains(b) && stands.contains("loaded"))
+            || (flags.duplicates.contains(b)
+                && stands.contains("distinct")
+                && ![&flags.gap, &flags.nulls, &flags.cliff]
+                    .iter()
+                    .any(|other| other.contains(b)))
+    });
+    if matches!(finding.verdict, Verdict::Unresolved { .. }) && answered {
+        let metrics = finding.metrics;
+        finding = Finding::pass(
+            "Some partitions have a load defect, and the claim holds without their rows.",
+        );
+        finding.metrics = metrics;
+    }
+    Ok(finding)
+}
+
+/// A block of rows whose values are in another unit, like cents among dollars.
+///
+/// A value that is 100 or 1,000 times larger or smaller than usual can be real. A group of them is
+/// a unit if it lies around exactly that factor, and if it came in a block of days: a heavy tail
+/// or a shop with another currency is spread over the whole range like everything else.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct UnitBreak {
+    /// Powers of ten: 2 for cents among dollars.
+    factor: f64,
+    rows: f64,
+}
+
+impl UnitBreak {
+    const MIN_ROWS: f64 = 10.0;
+
+    fn find(evidence: &EvidenceSet) -> Result<Option<Self>, VerifyError> {
+        let Ok(frame) = Frame::get(evidence, "fb1.scale.day") else {
+            return Ok(None);
+        };
+        let column = |sum: &str, side: &str| frame.numbers(&format!("{sum}_{side}"));
+        let usual = column("n", "usual")?;
+        let sides = [column("n", "low")?, column("n", "high")?];
+        let all: Vec<f64> = (0..usual.len())
+            .map(|i| usual[i] + sides[0][i] + sides[1][i])
+            .collect();
+        let total: f64 = all.iter().sum();
+        // Two rows of one day, if days were drawn like those of all rows.
+        let pair: f64 = all.iter().map(|n| (n / total).powi(2)).sum();
+        let spread = |name: &str| -> Result<(f64, f64), VerifyError> {
+            let (n, s, q): (f64, f64, f64) = (
+                column("n", name)?.iter().sum(),
+                column("s", name)?.iter().sum(),
+                column("s2", name)?.iter().sum(),
+            );
+            Ok((s / n, (q / n - (s / n).powi(2)).max(0.0).sqrt()))
+        };
+        for (side, name) in sides.iter().zip(["low", "high"]) {
+            let rows: f64 = side.iter().sum();
+            if rows < Self::MIN_ROWS {
+                continue;
+            }
+            let ((mean, deviation), (_, usually)) = (spread(name)?, spread("usual")?);
+            let factor = mean.abs().round();
+            let unit = (2.0..=3.0).contains(&factor)
+                && (mean.abs() - factor).abs() <= 0.15
+                && deviation <= 1.5 * usually + 0.05;
+            let pairs: f64 = side.iter().map(|n| n * (n - 1.0)).sum();
+            let expected = rows * (rows - 1.0) * pair;
+            let error = (2.0 * expected * (1.0 - pair)).sqrt();
+            let block = pairs > 1.5 * expected && pairs - expected > 6.0 * error;
+            if unit && block {
+                return Ok(Some(Self {
+                    factor: factor.copysign(mean),
+                    rows,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    fn describe(self, finding: Finding) -> Finding {
+        finding
+            .with("unit_break_rows", self.rows)
+            .with("unit_factor", 10f64.powf(self.factor))
+    }
 }
 
 /// Step 7: a rate or a mean must survive the removal of the suspicious partitions.

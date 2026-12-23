@@ -646,7 +646,7 @@ pub(crate) fn note_text(
         }
         Note::Invalid { cause: Some(code) } => {
             format!(
-                "The claim was not registered, because its SQL was refused ({}).",
+                "That was refused ({}), and nothing was registered. Check it against the tables above.",
                 code_name(code)
             )
         }

@@ -491,6 +491,14 @@ L4 has no Discovery-side statistic to check, and L1 and L5 are removed by reject
 
 **Injected candidate.** A system that never looks at a trap has not caught it. In every scenario the harness adds one candidate to the pool with no mark of origin: the naive claim in trap scenarios, and an unrelated null claim in signal scenarios. Genuine signals are never injected, so recall must be earned. Injected candidates count toward M.
 
+**Claims of the scripted model.** The `smoke` and `dev` profiles drive the swarm with a scripted model, which measures the verification pipeline and not a model. It registers each claim as an analyst would:
+
+- The lineage names every column of the segment, whichever table it is on. The day of the calendar is not a feature but the time of the event, and a claim about one range of days alone names it as its window.
+- Rates are tested with `two_proportion_z`. Mean amounts (E5) and rows per site and day (E2) are tested with `welch_t` on their own measure.
+- The `naive_swarm` arm tests the same claims with the same tests on all rows.
+
+**Ontology.** Every scenario gets the same ontology file for its 7 tables, so the file tells nothing about the scenario. Two of its lines are what an operator knows and the engine cannot infer: `touch` belongs to `fact` (planted duplicates of facts keep the link from being found), and the outcome is cleared with `clear:`. Under a split by time an outcome named like a later change, such as `churned`, is otherwise withheld (VLT-05), and no claim about it can be registered. An injected claim that was not registered is reported, because a trap that never reached the verifier says nothing about it.
+
 **Arms**
 
 | Arm | Data visible | Certification rule |
@@ -536,7 +544,7 @@ Let `R` be certified claims and `V` those scored `FALSE`, over all 250 databases
 | **True Signal Recall** | Signal databases with at least one `MATCH`, divided by 125 |
 | **Trap Catch Rate** | Trap databases with no `FALSE` certified claim **and** a recorded terminal decision against the injected claim, divided by 125. Also reported per class |
 | **Diagnosis accuracy** | Among caught traps, share whose rejection code names the right class. Not gated |
-| **Grounding Rate** | Numbers in reports that reconcile to a receipt value at printed precision, divided by all numbers cited, measured **before** the FR-056 block. Covers integers, decimals, percentages, scientific notation, scaled currency and ratios. Dates, identifiers in code spans and list numbers are excluded by the tokenizer. A report with certified claims and no numbers scores 0 |
+| **Grounding Rate** | Numbers in reports that reconcile to a receipt value at printed precision, divided by all numbers cited, measured **before** the FR-056 block. Covers integers, decimals, percentages, scientific notation, scaled currency and ratios. Dates, identifiers in code spans and list numbers are excluded by the tokenizer. A report with certified claims and no numbers scores 0. Counted per certified finding in its `grounding` receipt. The scripted model cites no numbers, so in `smoke` and `dev` this measures the numbers that the engine writes, and only a run with a real model measures prose |
 
 Largest `V` that passes: 3 when `R` = 80, 4 when `R` = 100, 6 when `R` = 125.
 

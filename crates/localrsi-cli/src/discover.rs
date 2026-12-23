@@ -12,7 +12,7 @@ use localrsi_data_fabric as fabric;
 use localrsi_sandbox::WorkerSandbox;
 use localrsi_swarm::Route;
 use localrsi_types::{
-    data::VaultIsolation,
+    data::{SchemaCatalog, VaultIsolation, VisibleSchema},
     hardware::{HardwareProfile, HostPort, HostSample, TierPlan},
     id::{ContentHash, RunId},
     inference::{EgressClass, ModelDescriptor},
@@ -505,6 +505,7 @@ pub async fn execute(
     }
     let split = open.propose_split(config.seed, config.split)?;
     let dataset = open.catalog().dataset_fingerprint;
+    let catalog = open.catalog().clone();
     let sealed = open.seal(split, false).await?;
     let report = sealed.report.clone();
     // Strongest level first in the ordering.
@@ -549,6 +550,14 @@ pub async fn execute(
         report.discovery_rows,
         report.vault_rows
     ));
+    let withheld = withheld(&catalog, sealed.discovery.schema());
+    if !withheld.is_empty() {
+        app.note(format!(
+            "withheld from agents: {}. No claim can name them. To study one of them, release it \
+             with `clear:` in the ontology file",
+            withheld.join(", ")
+        ));
+    }
 
     let mut nonce_key = [0u8; 32];
     let (routes, fleet) = match mode {
@@ -922,6 +931,24 @@ pub async fn tui(app: &App, run: Option<String>) -> anyhow::Result<Exit> {
     };
     localrsi_tui::run_with(run_id, stores.runs.clone(), None, fleet).await?;
     Ok(Exit::Success)
+}
+
+/// Columns of visible tables that agents do not see: personal data, what the ontology file
+/// withholds, and under a split by time whatever changes after its row was made (VLT-05). For the
+/// operator only. An agent cannot tell them from columns that do not exist (SQL-35).
+fn withheld(catalog: &SchemaCatalog, visible: &VisibleSchema) -> Vec<String> {
+    let mut names = Vec::new();
+    for table in &catalog.tables {
+        let Some(seen) = visible.tables.iter().find(|t| t.table == table.table) else {
+            continue;
+        };
+        for column in &table.columns {
+            if !seen.columns.iter().any(|c| c.name == column.name) {
+                names.push(format!("{}.{}", table.table, column.name));
+            }
+        }
+    }
+    names
 }
 
 pub fn newest_run(runs: &Path) -> anyhow::Result<RunId> {

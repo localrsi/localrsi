@@ -9,7 +9,7 @@ use localrsi_types::verify::*;
 use localrsi_verifier::StandardVerifier;
 use support::{
     Data, Dice, evidence, registration,
-    worlds::{self, HONEST, TRAPS, World, events},
+    worlds::{self, HONEST, JOINED_HONEST, JOINED_TRAPS, TRAPS, World, events},
 };
 
 fn falsify(claim: &Claim, data: &Data) -> FalsificationReport {
@@ -68,9 +68,19 @@ fn sweep<T: Sync, R: Send>(
 /// At least 97% of planted traps are caught, by the check that is meant for them.
 #[test]
 fn fb_trap_catch_rate() {
-    let reports = sweep(&TRAPS, 10, |(_, _, world), seed| run(*world, seed));
+    assert_caught(&TRAPS);
+}
+
+/// The same when the exposure is in a child table, and for values in another unit.
+#[test]
+fn fb_joined_trap_catch_rate() {
+    assert_caught(&JOINED_TRAPS);
+}
+
+fn assert_caught(traps: &[(&str, &[CheckId], World)]) {
+    let reports = sweep(traps, 10, |(_, _, world), seed| run(*world, seed));
     let (mut caught, mut named, mut tried) = (0, 0, 0);
-    for ((name, checks, _), reports) in TRAPS.iter().zip(&reports) {
+    for ((name, checks, _), reports) in traps.iter().zip(&reports) {
         let hits = reports
             .iter()
             .filter(|r| rejections(r).iter().any(|c| checks.contains(c)))
@@ -103,9 +113,18 @@ fn fb_trap_catch_rate() {
 /// Catching traps is easy for a battery that rejects everything.
 #[test]
 fn fb_honest_findings_pass() {
-    let reports = sweep(&HONEST, 10, |(_, world), seed| run(*world, seed));
+    assert_kept(&HONEST);
+}
+
+#[test]
+fn fb_joined_honest_findings_pass() {
+    assert_kept(&JOINED_HONEST);
+}
+
+fn assert_kept(honest: &[(&str, World)]) {
+    let reports = sweep(honest, 10, |(_, world), seed| run(*world, seed));
     let (mut passed, mut tried) = (0, 0);
-    for ((name, _), reports) in HONEST.iter().zip(&reports) {
+    for ((name, _), reports) in honest.iter().zip(&reports) {
         let survived = reports.iter().filter(|r| r.survived).count();
         println!("{name}: {survived} of {}", reports.len());
         if let Some(wrong) = reports.iter().find(|r| !r.survived) {

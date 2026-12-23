@@ -197,7 +197,8 @@ pub(crate) enum TurnResult {
     Answer,
     Invalid {
         security: bool,
-        /// The guard refused the SQL of a claim.
+        /// The guard refused the SQL of a claim, or the action names something that the agent
+        /// cannot see. `None` if the text was no valid action.
         cause: Option<SqlRejection>,
     },
     Error {

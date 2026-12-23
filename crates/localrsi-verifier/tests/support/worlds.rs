@@ -2,7 +2,7 @@
 
 use localrsi_types::verify::{CheckId, Claim, StatTest};
 
-use super::{DAY, DAYS, Data, Dice, Values, WINDOW, claim};
+use super::{Arm, Contact, DAY, DAYS, Data, Dice, Values, WINDOW, claim};
 
 #[derive(Debug, Clone)]
 pub struct Event {
@@ -154,6 +154,286 @@ pub const HONEST: [(&str, World); 8] = [
     ("effect with imbalance", honest_imbalance),
     ("confirmed driver", honest_confirmed_driver),
 ];
+
+/// Traps whose exposure is in a child table, and unit breaks.
+pub const JOINED_TRAPS: [(&str, &[CheckId], World); 7] = [
+    (
+        "contacted regions",
+        &[CheckId::Confounded, CheckId::SignReversal],
+        contacted_regions,
+    ),
+    (
+        "reversal among contacted",
+        &[CheckId::SignReversal],
+        contacted_reversal,
+    ),
+    (
+        "contacted whales",
+        &[CheckId::OutlierDriven],
+        contacted_whales,
+    ),
+    (
+        "few contacted entities",
+        &[CheckId::Underpowered],
+        few_contacted,
+    ),
+    (
+        "contacted because of it",
+        &[CheckId::AvailabilityTime],
+        contacted_late,
+    ),
+    ("cents", &[CheckId::RowCountCliff], cents),
+    (
+        "cents in the window",
+        &[CheckId::RowCountCliff],
+        cents_in_window,
+    ),
+];
+
+pub const JOINED_HONEST: [(&str, World); 6] = [
+    ("contact effect", honest_contact),
+    ("contact effect with many contacts", honest_many_contacts),
+    ("contact effect with late contacts", honest_late_contacts),
+    ("effect beside cents", honest_beside_cents),
+    ("heavy tail", honest_heavy_tail),
+    ("shop in another currency", honest_currency),
+];
+
+// ---------------------------------------------------------------- child tables and units
+
+/// Contacts before the event. `channel` names those of one event, any number of them.
+fn contacts(
+    events: &[Event],
+    dice: &mut Dice,
+    mut channels: impl FnMut(&Event, &mut Dice) -> Vec<&'static str>,
+) -> Vec<Contact> {
+    let mut made = Vec::new();
+    for e in events {
+        for channel in channels(e, dice) {
+            made.push(Contact {
+                event: e.id,
+                ts: e.ts - 1 - dice.below(5 * DAY),
+                channel,
+            });
+        }
+    }
+    made
+}
+
+fn joined(measure: &str, events: &[Event], contacts: Vec<Contact>) -> (Claim, Data) {
+    let mut made = data(events).with_contacts(contacts);
+    made.arm = Some(Arm::Contact("email"));
+    (claim(measure, &["channel"], None), made)
+}
+
+/// Email does nothing. The region decides who gets one and who converts.
+fn contacted_regions(dice: &mut Dice) -> (Claim, Data) {
+    let mut events = events(dice);
+    for e in &mut events {
+        let hard = matches!(e.region, "north" | "south");
+        e.converted = i64::from(dice.chance(if hard { 0.15 } else { 0.5 }));
+    }
+    let contacts = contacts(&events, dice, |e, dice| {
+        let hard = matches!(e.region, "north" | "south");
+        let mail = dice.chance(if hard { 0.75 } else { 0.25 });
+        [(mail, "email"), (mail, "email"), (dice.chance(0.4), "ads")]
+            .into_iter()
+            .filter_map(|(on, channel)| on.then_some(channel))
+            .collect()
+    });
+    joined("converted", &events, contacts)
+}
+
+/// Email helps in both kinds of region, and looks harmful overall.
+fn contacted_reversal(dice: &mut Dice) -> (Claim, Data) {
+    let mut events = events(dice);
+    let mut mailed = std::collections::BTreeSet::new();
+    for e in &mut events {
+        let hard = matches!(e.region, "north" | "south");
+        let on = dice.chance(if hard { 0.8 } else { 0.2 });
+        let rate = if hard { 0.2 } else { 0.6 } + if on { 0.1 } else { 0.0 };
+        e.converted = i64::from(dice.chance(rate));
+        if on {
+            mailed.insert(e.id);
+        }
+    }
+    let contacts = contacts(&events, dice, |e, _| {
+        if mailed.contains(&e.id) {
+            vec!["email"]
+        } else {
+            vec!["ads"]
+        }
+    });
+    joined("converted", &events, contacts)
+}
+
+/// Two users with enormous orders, who both get emails.
+fn contacted_whales(dice: &mut Dice) -> (Claim, Data) {
+    let mut events = events(dice);
+    for e in &mut events {
+        if e.user % 2 == 0 && e.user < 30 {
+            e.amount = Some(1_500.0 + 100.0 * dice.normal());
+        }
+    }
+    let contacts = contacts(&events, dice, |e, dice| {
+        let mail = e.user % 2 == 0;
+        let ads = dice.chance(0.3);
+        [(mail, "email"), (mail, "email"), (ads, "ads")]
+            .into_iter()
+            .filter_map(|(on, channel)| on.then_some(channel))
+            .collect()
+    });
+    joined("amount", &events, contacts)
+}
+
+/// Every email went to one of 12 users.
+fn few_contacted(dice: &mut Dice) -> (Claim, Data) {
+    let mut events = events(dice);
+    for e in &mut events {
+        let on = dice.chance(0.2);
+        e.user = if on { dice.below(12) } else { 100 + e.user };
+        e.converted = i64::from(dice.chance(if on { 0.5 } else { 0.3 }));
+    }
+    let contacts = contacts(&events, dice, |e, _| {
+        if e.user < 12 { vec!["email"] } else { vec![] }
+    });
+    joined("converted", &events, contacts)
+}
+
+/// An email thanks for the order. A few others came before it, and did nothing.
+fn contacted_late(dice: &mut Dice) -> (Claim, Data) {
+    let events = events(dice);
+    let mut contacts = contacts(&events, dice, |_, dice| {
+        if dice.chance(0.3) {
+            vec!["email"]
+        } else {
+            vec![]
+        }
+    });
+    for e in &events {
+        if e.converted == 1 && dice.chance(0.5) {
+            contacts.push(Contact {
+                event: e.id,
+                ts: e.ts + DAY,
+                channel: "email",
+            });
+        }
+    }
+    contacts.sort_by_key(|c| c.event);
+    joined("converted", &events, contacts)
+}
+
+/// Amounts of some days are in cents. Mobile had more rows on those days.
+fn cents(dice: &mut Dice) -> (Claim, Data) {
+    let mut events = events(dice);
+    for e in &mut events {
+        if (40..46).contains(&e.day) {
+            e.device = if dice.chance(0.9) {
+                "mobile"
+            } else {
+                "desktop"
+            };
+            e.amount = e.amount.map(|a| a * 100.0);
+        }
+    }
+    let mut made = data(&events);
+    made.arm = Some(Arm::Is("device", "mobile"));
+    (claim("amount", &["device"], None), made)
+}
+
+/// From the first day of the window on, a tenth of the amounts is in cents.
+fn cents_in_window(dice: &mut Dice) -> (Claim, Data) {
+    let mut events = events(dice);
+    for e in &mut events {
+        if e.in_window() && dice.chance(0.1) {
+            e.amount = e.amount.map(|a| a * 100.0);
+        }
+    }
+    let mut made = data(&events);
+    made.arm = Some(Arm::Inside);
+    (claim("amount", &[], Some(WINDOW)), made)
+}
+
+fn honest_contact(dice: &mut Dice) -> (Claim, Data) {
+    contact_effect(dice, 1, 0.0)
+}
+
+/// Whoever converts had up to five contacts. Joined row by row, they would count five times.
+fn honest_many_contacts(dice: &mut Dice) -> (Claim, Data) {
+    contact_effect(dice, 5, 0.0)
+}
+
+/// Some emails came later than the event. The effect does not need them.
+fn honest_late_contacts(dice: &mut Dice) -> (Claim, Data) {
+    contact_effect(dice, 1, 0.05)
+}
+
+fn contact_effect(dice: &mut Dice, most: i64, late: f64) -> (Claim, Data) {
+    let mut events = events(dice);
+    let mut mailed = std::collections::BTreeSet::new();
+    for e in &mut events {
+        let on = dice.chance(0.4);
+        e.converted = i64::from(dice.chance(if on { 0.45 } else { 0.3 }));
+        if on {
+            mailed.insert(e.id);
+        }
+    }
+    let mut contacts = contacts(&events, dice, |e, dice| {
+        let mails = if mailed.contains(&e.id) {
+            1 + dice.below(most)
+        } else {
+            0
+        };
+        let mut channels = vec!["email"; mails as usize];
+        channels.extend(dice.chance(0.4).then_some("ads"));
+        channels
+    });
+    for contact in &mut contacts {
+        if dice.chance(late) {
+            contact.ts += 6 * DAY;
+        }
+    }
+    joined("converted", &events, contacts)
+}
+
+/// Mobile orders are larger on every day. A few days are in cents, for both devices alike.
+fn honest_beside_cents(dice: &mut Dice) -> (Claim, Data) {
+    let mut events = events(dice);
+    device_effect(&mut events);
+    for e in &mut events {
+        if e.day == 40 && dice.chance(0.25) {
+            e.amount = e.amount.map(|a| a / 100.0);
+        }
+    }
+    let mut made = data(&events);
+    made.arm = Some(Arm::Is("device", "mobile"));
+    (claim("amount", &["device"], None), made)
+}
+
+/// Amounts over five powers of ten, and larger ones on mobile.
+fn honest_heavy_tail(dice: &mut Dice) -> (Claim, Data) {
+    let mut events = events(dice);
+    for e in &mut events {
+        let shift = if e.device == "mobile" { 0.9 } else { 0.0 };
+        e.amount = Some((3.0 + shift + 1.6 * dice.normal()).exp());
+    }
+    let mut made = data(&events);
+    made.arm = Some(Arm::Is("device", "mobile"));
+    (claim("amount", &["device"], None), made)
+}
+
+/// The west reports in a currency worth a hundredth, on every day.
+fn honest_currency(dice: &mut Dice) -> (Claim, Data) {
+    let mut events = events(dice);
+    for e in &mut events {
+        let west = e.region == "west" && dice.chance(0.3);
+        e.amount = e.amount.map(|a| if west { a / 100.0 } else { a });
+    }
+    device_effect(&mut events);
+    let mut made = data(&events);
+    made.arm = Some(Arm::Is("device", "mobile"));
+    (claim("amount", &["device"], None), made)
+}
 
 // ---------------------------------------------------------------- FB-1
 

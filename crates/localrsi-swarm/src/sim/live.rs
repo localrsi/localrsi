@@ -918,6 +918,12 @@ async fn fr_040_a_run_goes_from_profile_to_report() {
         summary.certified,
         "grounded statements are quoted"
     );
+    let grounding = stores.grounding(run).await.unwrap();
+    assert_eq!(
+        (grounding.cited, grounding.grounded),
+        (summary.certified, summary.certified),
+        "one receipt per certified finding"
+    );
     assert!(
         report.contains("## Finalists that the Vault rejected")
             && report.contains("refuted: outlier driven")
@@ -1078,7 +1084,11 @@ async fn fr_049_report_from_templates() {
     let site = Site::new(16);
     site.verifier.doubtful.store(true, Ordering::Relaxed);
     let Started {
-        deps, gate, run, ..
+        stores,
+        deps,
+        gate,
+        run,
+        ..
     } = site.start().await;
     let receipt = drive(site.config.clone(), deps, gate, CancellationToken::new())
         .await
@@ -1093,6 +1103,9 @@ async fn fr_049_report_from_templates() {
             .count(),
         certified
     );
+    // The rate counts what the block took out, or it would always be 1.
+    let grounding = stores.grounding(run).await.unwrap();
+    assert_eq!((grounding.cited, grounding.grounded), (certified as u64, 0));
     // Everything that the model says in words.
     for said in [
         "group a is higher",

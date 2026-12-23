@@ -10,6 +10,9 @@
 //! "inside the window" if there are none. Which condition the claim used is not recorded, so the
 //! battery takes the one with the strongest effect, which is the one an analyst would report.
 //!
+//! Suspicious rows are the exception: the claim's own query runs over a table without them, which
+//! takes no parsing ([`repeat`]).
+//!
 //! # Ontology notes
 //!
 //! `OntologyMeasure::inference.evidence` may carry `determined_after_exposure`, which keeps a
@@ -22,6 +25,7 @@ mod evidence;
 mod fragility;
 mod leakage;
 mod plan;
+mod repeat;
 mod simpson;
 
 use std::collections::BTreeMap;
@@ -69,6 +73,16 @@ impl Finding {
             verdict: Verdict::Reject { check },
             ..Self::pass(explanation)
         }
+    }
+
+    /// The effect of a claim before and after a repair.
+    fn changed(self, change: Option<repeat::Change>) -> Self {
+        let Some(change) = change else {
+            return self;
+        };
+        self.with("claim_effect", change.before)
+            .with("claim_effect_repaired", change.after.unwrap_or(f64::NAN))
+            .with("rows_kept", change.least_kept())
     }
 
     fn unresolved(explanation: &'static str) -> Self {
@@ -124,6 +138,12 @@ fn prefix(falsifier: FalsifierKind) -> &'static str {
     }
 }
 
+/// Queries around the claim's own text. Its shape is known, but not whether an engine takes it as
+/// a subquery, so without them the rest of the battery decides, on both sides of the split.
+fn is_optional(key: &str) -> bool {
+    key.starts_with("fb1.claim.")
+}
+
 fn result(falsifier: FalsifierKind, finding: Finding, evidence: &EvidenceSet) -> FalsifierResult {
     let query_receipts: Vec<ContentHash> = evidence
         .iter()
@@ -177,7 +197,7 @@ pub(crate) fn on_vault(
                 .queries
                 .iter()
                 .filter(|query| query.falsifier == falsifier)
-                .all(|query| evidence.contains_key(&query.key));
+                .all(|query| is_optional(&query.key) || evidence.contains_key(&query.key));
             let finding = if complete {
                 // Neither of the two draws random numbers, so no hypothesis enters.
                 match check(falsifier, HypothesisId([0; 16]), claim, evidence) {
