@@ -3,6 +3,8 @@
 use localrsi_types::{error::ProbeError, hardware::*, schema};
 use serde_json::Value;
 
+use crate::cgroup;
+
 const GIB: u64 = 1 << 30;
 
 /// The `sysctl` names behind the macOS part of a profile.
@@ -35,10 +37,12 @@ pub struct RawFacts {
     pub profiler: Option<String>,
     /// Metal's `recommendedMaxWorkingSetSize`.
     pub metal_working_set: Option<u64>,
-    /// `df -Pk` of the working directory.
-    pub df: Option<String>,
+    /// Of the file system of the working directory.
+    pub free_disk_bytes: Option<u64>,
     /// `/proc/meminfo`.
     pub meminfo: Option<String>,
+    /// The limit files of the control groups this process is in.
+    pub memory_limits: Vec<String>,
     /// `/sys/devices/cpu_atom/cpus`: the efficiency cores of a hybrid x86 CPU.
     pub efficiency_cpus: Option<String>,
     /// `nvidia-smi` with [`NVIDIA_QUERY`].
@@ -64,6 +68,9 @@ fn unavailable(fact: &str, reason: &str) -> ProbeError {
 
 impl RawFacts {
     /// Fails only without RAM or disk figures, which every machine has.
+    ///
+    /// `ram_bytes` is what this process may use: in a container with a memory limit, the limit
+    /// and not the RAM of the host, which would make every plan too large (P2-L18).
     pub fn profile(self) -> Result<HardwareProfile, ProbeError> {
         let ram_bytes = self
             .sysctl("hw.memsize")
@@ -72,11 +79,11 @@ impl RawFacts {
             .or(self.ram_bytes)
             .filter(|bytes| *bytes > 0)
             .ok_or_else(|| unavailable("ram", "the system reports no memory size"))?;
+        let limit = cgroup::smallest_limit(self.memory_limits.iter().map(String::as_str));
+        let ram_bytes = limit.map_or(ram_bytes, |limit| limit.min(ram_bytes));
         let free_disk_bytes = self
-            .df
-            .as_deref()
-            .and_then(free_disk)
-            .ok_or_else(|| unavailable("free disk", "`df` gave no usable answer"))?;
+            .free_disk_bytes
+            .ok_or_else(|| unavailable("free disk", "the file system gave no answer"))?;
         let (performance_cores, efficiency_cores) = self.cores();
         let (accelerator, gpu_ceiling) = self.gpu(ram_bytes);
         let os_version = self
@@ -245,21 +252,6 @@ fn total_memory(meminfo: &str) -> Option<u64> {
     let line = meminfo.lines().find(|line| line.starts_with("MemTotal:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     kib.checked_mul(1024)
-}
-
-/// The `Available` column of `df -Pk`. The file system name may contain spaces, so count from
-/// the percentage.
-pub(crate) fn free_disk(df: &str) -> Option<u64> {
-    let columns: Vec<&str> = df.lines().nth(1)?.split_whitespace().collect();
-    let used = columns
-        .iter()
-        .position(|column| column.strip_suffix('%').is_some_and(is_number))?;
-    let kib: u64 = columns.get(used.checked_sub(1)?)?.parse().ok()?;
-    kib.checked_mul(1024)
-}
-
-fn is_number(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Length of a CPU list such as `16-23,30`.

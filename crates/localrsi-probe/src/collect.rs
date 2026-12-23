@@ -6,8 +6,9 @@ use sysinfo::System;
 use tokio::{process::Command, task::spawn_blocking, time::timeout};
 
 use crate::{
-    backends,
+    backends, cgroup, disk,
     facts::{NVIDIA_QUERY, RawFacts, SYSCTL_NAMES},
+    program::{NVIDIA_SMI, Paths, installed},
 };
 
 /// `system_profiler` takes 0.3 s on an idle Mac and several times that on a busy one.
@@ -40,6 +41,24 @@ async fn on_macos<A: AsRef<OsStr>>(
     }
 }
 
+/// The first of `paths` that exists.
+async fn run_first(paths: Paths, args: [&str; 2]) -> Option<String> {
+    run(installed(paths)?, args).await
+}
+
+/// What the memory limits of this process say, outermost last. Empty outside of Linux.
+async fn memory_limits() -> Vec<String> {
+    let (membership, mounts) =
+        tokio::join!(read("/proc/self/cgroup"), read("/proc/self/mountinfo"));
+    let files =
+        cgroup::memory_limit_files(&membership.unwrap_or_default(), &mounts.unwrap_or_default());
+    let mut limits = vec![];
+    for file in files {
+        limits.extend(tokio::fs::read_to_string(file).await.ok());
+    }
+    limits
+}
+
 async fn read(path: &str) -> Option<String> {
     tokio::fs::read_to_string(path).await.ok()
 }
@@ -70,22 +89,23 @@ fn from_sysinfo() -> (Option<String>, Option<u64>, Option<u32>) {
 
 pub async fn collect() -> RawFacts {
     let profiler_sections = ["-json", "SPThunderboltDataType", "SPDisplaysDataType"];
-    let (sysctl, profiler, ibv_devices, rdma_ctl, df, nvidia_smi) = tokio::join!(
+    let (sysctl, profiler, ibv_devices, rdma_ctl, free_disk_bytes, nvidia_smi) = tokio::join!(
         on_macos("/usr/sbin/sysctl", SYSCTL_NAMES),
         on_macos("/usr/sbin/system_profiler", profiler_sections),
         on_macos("/usr/bin/ibv_devices", [""; 0]),
         on_macos("/usr/bin/rdma_ctl", ["status"]),
-        run("df", ["-Pk", "."]),
+        disk::free_bytes_within(COMMAND_TIMEOUT),
         async {
             if cfg!(target_os = "macos") {
                 None
             } else {
-                run("nvidia-smi", NVIDIA_QUERY).await
+                run_first(NVIDIA_SMI, NVIDIA_QUERY).await
             }
         },
     );
-    let (meminfo, efficiency_cpus, backends, metal, fallback) = tokio::join!(
+    let (meminfo, memory_limits, efficiency_cpus, backends, metal, fallback) = tokio::join!(
         read("/proc/meminfo"),
+        memory_limits(),
         read("/sys/devices/cpu_atom/cpus"),
         backends::detect(),
         spawn_blocking(metal_working_set),
@@ -101,8 +121,9 @@ pub async fn collect() -> RawFacts {
         sysctl,
         profiler,
         metal_working_set: metal.ok().flatten(),
-        df,
+        free_disk_bytes,
         meminfo,
+        memory_limits,
         efficiency_cpus,
         nvidia_smi,
         ibv_devices,

@@ -3,6 +3,7 @@
 mod feeds;
 mod frames;
 mod keys;
+mod reads;
 mod screens;
 mod support;
 
@@ -18,9 +19,10 @@ use tokio::sync::watch;
 
 use crate::{
     app::{App, Machine},
-    feed::{self, Batch},
+    feed::Batch,
+    meter::Meter,
     model::StoreView,
-    view,
+    reader, view,
 };
 
 /// Polls `store` once through the production reader.
@@ -31,12 +33,13 @@ async fn read(store: support::State, read_only: bool) -> Arc<StoreView> {
         fake
     });
     let (out, mut view) = watch::channel(Arc::default());
-    let task = tokio::spawn(feed::poll_store(
+    let task = tokio::spawn(reader::poll_store(
         support::run_id(),
         store.clone(),
         Some(store),
         read_only,
         out,
+        Arc::new(Meter::default()),
     ));
     view.changed().await.unwrap();
     task.abort();

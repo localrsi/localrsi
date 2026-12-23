@@ -396,6 +396,11 @@ serde_json = { workspace = true }
 sysinfo = { workspace = true }
 tokio = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# `statfs` and `statvfs` without a child process and without `unsafe` (P2-M1). The workspace's
+# version, already in the lock file.
+rustix = { workspace = true, features = ["fs"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-metal = { workspace = true }
 
@@ -710,7 +715,7 @@ A crate that adds a `criterion` benchmark also adds `[[bench]]` with `harness = 
 | `aho-corasick` | `redact` | Only `packed::Searcher` (Teddy) for the 30 anchors of 4 or more bytes, measured at 5.69 GB/s (`04` RED-11). It matches literals in one forward pass and is not a regular expression engine. `Cargo.lock` resolves it to 1.1.5 | `regex`: forbidden. A table-driven DFA over every byte: 0.51 GB/s |
 | `memchr` | `redact` | `memmem` for the 3-byte anchors (`04` RED-12) | Adding them to the Teddy set: drops it to 1.31 GB/s |
 | `objc2-metal` | `probe`, macOS | Reads `recommendedMaxWorkingSetSize` in safe Rust | `metal`: superseded by `objc2-metal`. Our own FFI |
-| `rustix` | `sandbox` | `setrlimit` without `unsafe` | `libc` |
+| `rustix` | `sandbox`, `probe`, `cli` | `setrlimit`, `statfs` and descriptor-relative file access without `unsafe` | `libc` |
 | `sysinfo` | `probe`, `data-fabric`, `sandbox` | RAM, cores, worker memory. The sandbox parent polls worker RSS (SBX-03) | Parsing `sysctl` and `/proc` |
 | `reqwest` | `inference` | Streaming HTTP. `rustls-no-provider` leaves the crypto choice to `cli` | `hyper` directly |
 | `rustls` | `cli` | Installs `ring` as the one process-wide provider at start | |
@@ -6315,21 +6320,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     cluster::{ClusterNode, RolloutBatch},
-    error::{ErrorReport, StoreError},
+    error::{ErrorReport, LocalRsiError, StoreError},
     id::{BatchId, ContentHash, HypothesisId, NodeId, ProgramId, RunId, StepId, TrainingJobId},
     inference::{LoraAdapterRef, TokenUsage},
-    num::MicroUsd,
+    num::{FiniteF64, MicroUsd, PValue},
     program::{
         CalibrationSummary, CompiledProgram, PredictionDraft, PredictionOutcome, PredictionRecord,
         ProgramHealth,
     },
+    redact::Redacted,
     specialize::TrainingCheckpoint,
     swarm::{
         AgentSnapshot, ArchiveCell, HypothesisCandidate, HypothesisStatus, RunConfig, RunPhase,
         RunStatus, StepKind, SwarmEvent, SwarmEventKind,
     },
     time::UnixMillis,
-    verify::{Certification, Claim, FrozenFinalists, Registration, VaultCertificate},
+    verify::{Certification, Claim, FrozenFinalists, Registration, StatTest, VaultCertificate},
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6447,6 +6453,50 @@ pub struct StoredReceipt {
     pub subject: Option<HypothesisId>,
     pub schema_version: u32,
     pub body_json: String,
+}
+
+/// What a falsifier found on Discovery rows, without its statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FalsifierMark {
+    Pass,
+    Reject,
+    /// The data could not answer.
+    Unresolved,
+    /// The battery has no meaning for the claim, so nothing was checked.
+    NotApplicable,
+}
+
+/// A claim that passed its Discovery test, as an observer shows it. It leaves out the SQL, the
+/// lineage and the receipts, so a table of thousands stays small.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FindingRow {
+    pub hypothesis_id: HypothesisId,
+    /// Display code, e.g. `F-0007`. `None` before the freeze.
+    pub finding: Option<String>,
+    pub island: u32,
+    pub status: HypothesisStatus,
+    /// May end after 480 characters.
+    pub statement: Redacted<String>,
+    pub test: StatTest,
+    pub p: Option<PValue>,
+    pub effect: Option<FiniteF64>,
+    pub n: u64,
+    /// In the order of `FalsifierKind::ALL`. `None`: the store has no result.
+    pub checks: [Option<FalsifierMark>; 5],
+}
+
+impl FindingRow {
+    /// Statuses of a finding, closest to a certificate first. A claim that has one of them never
+    /// gets another status than these again.
+    pub const STATUSES: [HypothesisStatus; 6] = [
+        HypothesisStatus::Certified,
+        HypothesisStatus::Finalist,
+        HypothesisStatus::VaultRejected,
+        HypothesisStatus::Survived,
+        HypothesisStatus::Candidate,
+        HypothesisStatus::Refuted,
+    ];
 }
 
 #[async_trait]
@@ -6568,6 +6618,38 @@ pub trait RunStore: Send + Sync {
         after: u64,
         limit: u32,
     ) -> Result<Vec<SwarmEvent>, StoreError>;
+
+    /// For observers: at most `limit` findings, in the order of [`FindingRow::STATUSES`], then by
+    /// p-value and ID. With `changed_after`, only those that an event with a higher `seq` changed.
+    async fn findings(
+        &self,
+        _run_id: RunId,
+        _changed_after: Option<u64>,
+        _limit: u32,
+    ) -> Result<Vec<FindingRow>, StoreError> {
+        Err(LocalRsiError::NotImplemented {
+            feature: "RunStore::findings",
+        }
+        .into())
+    }
+    /// Findings per status, without a limit. A status without findings may be missing.
+    async fn finding_counts(
+        &self,
+        _run_id: RunId,
+    ) -> Result<Vec<(HypothesisStatus, u64)>, StoreError> {
+        Err(LocalRsiError::NotImplemented {
+            feature: "RunStore::finding_counts",
+        }
+        .into())
+    }
+    /// The last closed epoch, 0 before the first close. A discovery run changes its archive only
+    /// when an epoch closes.
+    async fn closed_epoch(&self, _run_id: RunId) -> Result<u32, StoreError> {
+        Err(LocalRsiError::NotImplemented {
+            feature: "RunStore::closed_epoch",
+        }
+        .into())
+    }
 }
 
 /// One freeze to be charged against a vault.
@@ -7000,7 +7082,8 @@ pub struct TablePlanner;
 #[must_use]
 pub fn catalog() -> Vec<ModelDescriptor>;
 
-/// For `HostPort::sample`. Blocking, below 5 ms. Values it cannot read are `None`.
+/// For `HostPort::sample`. Blocking, below 5 ms. Values it cannot read are `None`. Disk,
+/// temperature and battery come from one background thread that gives up after 2 s.
 pub fn sample_host() -> HostSample;
 ```
 
@@ -7568,6 +7651,10 @@ pub async fn run(
     runs: Arc<dyn RunStore>,
     live: Option<LiveView>,
 ) -> std::io::Result<()>;
+
+/// Heap bytes that the observatory of this process holds now, and 0 while none runs. They are no
+/// part of the swarm, so the owner of the governor takes them off what it governs.
+pub fn resident_bytes() -> u64;
 ```
 
 ### 5.12 `localrsi-cli`

@@ -4648,6 +4648,7 @@ dependencies = [
  "localrsi-types",
  "objc2-metal",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
  "sysinfo 0.40.5",

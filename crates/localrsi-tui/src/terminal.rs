@@ -52,7 +52,9 @@ pub struct Tty;
 
 impl Screen for Tty {
     fn enter(&mut self) -> io::Result<()> {
-        // The release profile aborts on panic, so no destructor runs. The hook does.
+        // The release profile aborts on panic, so no destructor runs. The hook does. It prints
+        // nothing itself: the message is the business of the hook that was there before, which
+        // redacts it (LOG-07).
         HOOK.call_once(|| {
             let previous = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
@@ -154,6 +156,36 @@ mod tests {
         let show = text.find("\u{1b}[?25h").unwrap();
         assert!(leave < show);
         assert!(text.contains("\u{1b}[?2026l"));
+    }
+
+    /// The hook of [`Tty`] gives the terminal back first and then calls the one before it, which
+    /// prints the message (P2-L19). In a child process, because a hook is global.
+    #[test]
+    fn p2_l19_the_hook_restores_the_terminal_and_then_calls_the_one_before() {
+        const CHILD: &str = "LOCALRSI_TEST_TERMINAL_HOOK";
+        if std::env::var_os(CHILD).is_some() {
+            std::panic::set_hook(Box::new(|_| {
+                let _ = io::stdout().write_all(b"<the hook of main>");
+            }));
+            // Fails without a terminal, after the hook is in place.
+            let _ = Tty.enter();
+            panic!("inside a frame");
+        }
+        let name = "terminal::tests::\
+                    p2_l19_the_hook_restores_the_terminal_and_then_calls_the_one_before";
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!child.status.success());
+        let text = String::from_utf8_lossy(&child.stdout);
+        let restored = text.find("\u{1b}[?1049l").unwrap();
+        let printed = text.find("<the hook of main>").unwrap();
+        assert!(restored < printed, "{text:?}");
+        let all = [child.stdout.as_slice(), &child.stderr].concat();
+        assert!(!String::from_utf8_lossy(&all).contains("inside a frame"));
     }
 
     #[test]

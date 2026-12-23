@@ -22,9 +22,15 @@ mod template;
 mod train;
 mod weights;
 
-use std::{io, process::ExitCode};
+use std::{
+    backtrace::{Backtrace, BacktraceStatus},
+    io::{self, Write},
+    panic::PanicHookInfo,
+    process::ExitCode,
+};
 
 use clap::Parser;
+use localrsi_types::redact::Redactor;
 use tokio_util::sync::CancellationToken;
 
 use app::App;
@@ -35,6 +41,7 @@ use cli::{Cli, Command, Exit};
 static ALLOCATOR: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
 
 fn main() -> ExitCode {
+    install_panic_hook();
     // Both start before `clap`, and the worker before the runtime and the TLS provider (SBX-12).
     let mut arguments = std::env::args_os().skip(1);
     match arguments.next().as_deref().and_then(|first| first.to_str()) {
@@ -49,15 +56,73 @@ fn main() -> ExitCode {
         Ok(exit) => exit,
         Err(error) => {
             let text = format!("error: {error:#}");
-            eprintln!(
-                "{}",
-                localrsi_types::redact::Redactor::redact_str(&localrsi_redact::ByteRedactor, &text)
-                    .0
-            );
+            eprintln!("{}", localrsi_redact::ByteRedactor.redact_str(&text).0);
             exit::exit_of(&error)
         }
     };
     exit.into()
+}
+
+/// LOG-07: whatever panics, also inside a library, its message is redacted before it is printed.
+/// The release profile aborts on panic, so nothing after this hook could do it. The observatory
+/// adds a hook that restores the terminal first and then calls this one.
+fn install_panic_hook() {
+    // The tables of the redactor are built on first use. Inside the hook is too late for that.
+    let _ = localrsi_redact::ByteRedactor.redact_str("password=x");
+    std::panic::set_hook(Box::new(|info: &PanicHookInfo<'_>| {
+        let thread = std::thread::current();
+        let location = info.location().map(ToString::to_string);
+        // Only with `RUST_BACKTRACE`, like the hook of the standard library.
+        let backtrace = Backtrace::capture();
+        let backtrace =
+            (backtrace.status() == BacktraceStatus::Captured).then(|| backtrace.to_string());
+        let text = panic_text(
+            thread.name(),
+            location.as_deref(),
+            info.payload_as_str(),
+            backtrace.as_deref(),
+        );
+        // Not `eprintln!`, which panics when stderr is closed.
+        let _ = io::stderr().lock().write_all(text.as_bytes());
+    }));
+}
+
+/// The location is a string from the compiler and stays as it is. All else goes through the
+/// redactor in full before it is cut, because half a secret may not look like one.
+fn panic_text(
+    thread: Option<&str>,
+    location: Option<&str>,
+    message: Option<&str>,
+    backtrace: Option<&str>,
+) -> String {
+    let clean = |text: &str, max: usize| {
+        let mut text: String = localrsi_redact::ByteRedactor
+            .redact_str(text)
+            .0
+            .chars()
+            .map(|c| match c {
+                '\n' | '\t' => c,
+                c if c.is_control() => char::REPLACEMENT_CHARACTER,
+                c => c,
+            })
+            .collect();
+        if text.len() > max {
+            text.truncate(text.floor_char_boundary(max));
+            text.push_str(" [cut]");
+        }
+        text
+    };
+    let mut text = format!(
+        "thread '{}' panicked at {}:\n{}\n",
+        clean(thread.unwrap_or("<unnamed>"), 64),
+        location.unwrap_or("an unknown place"),
+        clean(message.unwrap_or("(the message is not text)"), 4 << 10),
+    );
+    if let Some(backtrace) = backtrace {
+        text.push_str("stack backtrace:\n");
+        text.push_str(&clean(backtrace, 64 << 10));
+    }
+    text
 }
 
 fn sandbox_worker() -> ExitCode {
@@ -179,6 +244,70 @@ mod tests {
 
     fn parse(line: &str) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("localrsi").chain(line.split_whitespace()))
+    }
+
+    const PASSWORD: &str = "hunter2-correct-horse";
+
+    fn hostile_message() -> String {
+        format!(
+            "cannot open postgres://app:{PASSWORD}@db.example/sales\u{1b}[2J, password={PASSWORD}"
+        )
+    }
+
+    #[test]
+    fn p2_l19_panic_text_is_redacted_and_keeps_the_location() {
+        let message = hostile_message();
+        let at = "crates/x/src/lib.rs:7:9";
+        let text = panic_text(Some("worker"), Some(at), Some(&message), Some(&message));
+        assert!(text.starts_with(&format!("thread 'worker' panicked at {at}:\ncannot open")));
+        assert!(text.contains("stack backtrace:\n"));
+        assert_eq!(text.matches("[REDACTED").count(), 4, "{text}");
+        assert!(!text.contains(PASSWORD) && !text.contains('\u{1b}'));
+
+        // A long message is cut after it has been redacted, so no part of a secret stays.
+        for fill in 4_000..4_200 {
+            let message = format!("{} password={PASSWORD}", "é".repeat(fill / 2));
+            let text = panic_text(None, None, Some(&message), None);
+            assert!(text.len() < 4_300 && !text.contains("hunter"), "{text}");
+        }
+        assert_eq!(
+            panic_text(None, None, None, None),
+            "thread '<unnamed>' panicked at an unknown place:\n(the message is not text)\n"
+        );
+    }
+
+    /// The hook itself, in a child process, because it is global to a process.
+    #[test]
+    fn p2_l19_a_secret_in_a_panic_does_not_reach_stderr() {
+        const CHILD: &str = "LOCALRSI_TEST_PANIC_HOOK";
+        if std::env::var_os(CHILD).is_some() {
+            install_panic_hook();
+            panic!("{}", hostile_message());
+        }
+        let child = |backtrace: &str| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("tests::p2_l19_a_secret_in_a_panic_does_not_reach_stderr")
+                .env(CHILD, "1")
+                .env("RUST_BACKTRACE", backtrace)
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            let all = [output.stdout, output.stderr.clone()].concat();
+            assert!(!String::from_utf8_lossy(&all).contains(PASSWORD));
+            String::from_utf8(output.stderr).unwrap()
+        };
+        let text = child("0");
+        assert!(
+            text.contains("panicked at crates/localrsi-cli/src/main.rs:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("cannot open") && text.contains("[REDACTED"),
+            "{text}"
+        );
+        assert!(!text.contains("stack backtrace"));
+        assert!(child("1").contains("stack backtrace:\n"));
     }
 
     #[test]

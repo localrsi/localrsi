@@ -12,8 +12,7 @@ use crate::{
 };
 
 const GIB: u64 = 1 << 30;
-const DF: &str = "Filesystem   1024-blocks      Used Available Capacity  Mounted on\n\
-                  /dev/disk 3s5   971350180 811318920 135196776    86%    /System/Volumes/Data\n";
+const FREE_DISK: u64 = 135_196_776 * 1024;
 
 fn gib(value: f64) -> u64 {
     (value * GIB as f64) as u64
@@ -112,7 +111,7 @@ impl Mac {
             sysctl: Some(sysctl),
             profiler: Some(profiler),
             metal_working_set: self.metal,
-            df: Some(DF.into()),
+            free_disk_bytes: Some(FREE_DISK),
             ibv_devices: self.rdma.map(|_| format!("{table}{device}")),
             rdma_ctl: self.rdma.map(|state| format!("{state}\n")),
             ..RawFacts::default()
@@ -133,9 +132,29 @@ fn linux(nvidia_smi: Option<&str>) -> RawFacts {
         meminfo: Some("MemTotal:       65536000 kB\nMemFree: 1 kB\n".into()),
         efficiency_cpus: Some("16-23\n".into()),
         nvidia_smi: nvidia_smi.map(str::to_owned),
-        df: Some(DF.into()),
+        free_disk_bytes: Some(FREE_DISK),
         ..RawFacts::default()
     }
+}
+
+/// A container with 8 GiB on a host with 62.5 GiB gets the plan of a small machine.
+#[test]
+fn p2_l18_the_plan_uses_the_memory_limit_of_the_container() {
+    let limited = |limits: &[&str]| {
+        let facts = RawFacts {
+            memory_limits: limits.iter().map(|text| (*text).to_owned()).collect(),
+            ..linux(None)
+        };
+        facts.profile().unwrap()
+    };
+    let host = 65_536_000 * 1024;
+    let small = limited(&["max\n", "8589934592\n", "17179869184\n"]);
+    assert_eq!(small.ram_bytes, 8 * GIB);
+    assert!(plan(&small).inference_budget_bytes < plan(&limited(&[])).inference_budget_bytes);
+    assert_eq!(limited(&["max\n"]).ram_bytes, host);
+    assert_eq!(limited(&["9223372036854771712\n"]).ram_bytes, host);
+    // A limit above the RAM does not add any.
+    assert_eq!(limited(&["1099511627776\n"]).ram_bytes, host);
 }
 
 /// A card with 0.94 of its memory free, the PRD §3.1 assumption.
@@ -174,7 +193,7 @@ fn fr_001_m3_pro_facts() {
         (6, 6)
     );
     assert_eq!(profile.ram_bytes, 18 * GIB);
-    assert_eq!(profile.free_disk_bytes, 135_196_776 * 1024);
+    assert_eq!(profile.free_disk_bytes, FREE_DISK);
     assert_eq!(
         profile.accelerator,
         Accelerator::AppleGpu {
@@ -265,7 +284,7 @@ fn fr_001_missing_sources_are_facts_not_errors() {
     let bare = RawFacts::default().profile().unwrap_err();
     assert!(bare.to_string().contains("ram"));
     let mut facts = M3_PRO.facts();
-    facts.df = None;
+    facts.free_disk_bytes = None;
     assert!(facts.profile().unwrap_err().to_string().contains("disk"));
 }
 
@@ -697,8 +716,8 @@ proptest! {
             let facts = RawFacts {
                 sysctl: Some(text.clone()),
                 profiler: Some(text.clone()),
-                df: Some(text.clone()),
                 meminfo: Some(text.clone()),
+                memory_limits: vec![text.clone()],
                 efficiency_cpus: Some(text.clone()),
                 nvidia_smi: Some(text.clone()),
                 ibv_devices: Some(text.clone()),

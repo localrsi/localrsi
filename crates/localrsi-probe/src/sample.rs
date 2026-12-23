@@ -1,54 +1,56 @@
 //! Host values for the governor.
 
-use std::{
-    process::{Command, Stdio},
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use localrsi_types::hardware::{HostSample, ThermalState};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
-/// Values that need a child process, which can take longer than a sample may.
-#[derive(Debug, Clone, Copy, Default)]
+use crate::{
+    disk,
+    program::{NOTIFYUTIL, PMSET, Program},
+    sampler::{Reading, Sampler},
+};
+
+/// Values that need a child process or a file server, which can take longer than a sample may.
+#[derive(Debug, Clone, Copy)]
 struct SlowValues {
-    free_disk_bytes: Option<u64>,
-    thermal: Option<ThermalState>,
-    on_battery: Option<bool>,
-    battery_percent: Option<u8>,
+    free_disk_bytes: Reading<u64>,
+    thermal: Reading<ThermalState>,
+    battery: Reading<Battery>,
 }
 
-struct Cache {
-    values: SlowValues,
-    started: Option<Instant>,
+impl SlowValues {
+    const NONE: Self = Self {
+        free_disk_bytes: Reading::NONE,
+        thermal: Reading::NONE,
+        battery: Reading::NONE,
+    };
 }
 
-/// Age at which the next sample starts a refresh.
+/// Age at which the next sample asks for a refresh.
 const REFRESH: Duration = Duration::from_secs(5);
+/// For the programs of one refresh. What has not ended by then is killed.
+const LIMIT: Duration = Duration::from_secs(2);
+/// A value outlives one refresh that failed, but the governor must not act on an old one.
+const MAX_AGE: Duration = Duration::from_secs(15);
 
-static CACHE: Mutex<Cache> = Mutex::new(Cache {
-    values: SlowValues {
-        free_disk_bytes: None,
-        thermal: None,
-        on_battery: None,
-        battery_percent: None,
-    },
-    started: None,
-});
+static SLOW: Sampler<SlowValues> = Sampler::new(SlowValues::NONE, REFRESH);
 
 /// For [`HostPort::sample`](localrsi_types::hardware::HostPort::sample). Blocking, below 5 ms.
 /// Values it cannot read are `None`.
 ///
 /// Memory is read now. Disk, temperature and battery come from the last background refresh, so
-/// they are `None` in the first sample of a process and at most a few seconds old after that.
+/// they are `None` in the first sample of a process, and again when the system has not answered
+/// for 15 seconds. All refreshes run on one thread, one after the other.
 #[must_use]
 pub fn sample_host() -> HostSample {
-    let slow = slow_values();
+    let slow = SLOW.latest(slow_values).unwrap_or(SlowValues::NONE);
+    let (on_battery, battery_percent) = slow.battery.get(MAX_AGE).unwrap_or_default();
     let mut sample = HostSample {
-        free_disk_bytes: slow.free_disk_bytes,
-        thermal: slow.thermal,
-        on_battery: slow.on_battery,
-        battery_percent: slow.battery_percent,
+        free_disk_bytes: slow.free_disk_bytes.get(MAX_AGE),
+        thermal: slow.thermal.get(MAX_AGE),
+        on_battery,
+        battery_percent,
         ..HostSample::default()
     };
     if let Ok(mut system) = System::new() {
@@ -98,58 +100,30 @@ pub fn process_tree_rss_bytes(pid: u32) -> Option<u64> {
     Some(total)
 }
 
-/// The cached values. Starts a refresh when they are old, without waiting for it.
-fn slow_values() -> SlowValues {
-    let Ok(mut cache) = CACHE.lock() else {
-        return SlowValues::default();
-    };
-    if cache.started.is_none_or(|start| start.elapsed() > REFRESH) {
-        cache.started = Some(Instant::now());
-        // Without a thread the values just stay as they are.
-        let _ = std::thread::Builder::new()
-            .name("host-sample".to_owned())
-            .spawn(|| {
-                let values = read_slow_values();
-                if let Ok(mut cache) = CACHE.lock() {
-                    cache.values = values;
-                }
-            });
-    }
-    cache.values
-}
-
-fn run(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program)
-        .args(args)
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    String::from_utf8(output.stdout).ok()
-}
-
-fn read_slow_values() -> SlowValues {
-    let free_disk_bytes = run("df", &["-Pk", "."]).and_then(|text| crate::facts::free_disk(&text));
-    let (thermal, battery) = if cfg!(target_os = "macos") {
-        let level = run(
-            "/usr/bin/notifyutil",
-            &["-g", "com.apple.system.thermalpressurelevel"],
-        );
-        let power = run("/usr/bin/pmset", &["-g", "batt"]);
-        (
-            level.and_then(|text| thermal_pressure(&text)),
-            power.map(|text| macos_battery(&text)),
-        )
-    } else {
-        (None, Some(linux_battery(&read_power_supplies())))
-    };
-    let (on_battery, battery_percent) = battery.unwrap_or_default();
-    SlowValues {
-        free_disk_bytes,
-        thermal,
-        on_battery,
-        battery_percent,
+/// Reads what the programs say within [`LIMIT`], then asks the file system. That comes last,
+/// because nothing can end the wait for a server that has gone. It costs this one thread, and the
+/// values end with their age.
+fn slow_values() -> impl FnMut() -> SlowValues {
+    let mut thermal = Program::new(NOTIFYUTIL, &["-g", "com.apple.system.thermalpressurelevel"]);
+    let mut power = Program::new(PMSET, &["-g", "batt"]);
+    let mut values = SlowValues::NONE;
+    move || {
+        let deadline = Instant::now() + LIMIT;
+        if cfg!(target_os = "macos") {
+            let level = thermal.output(deadline);
+            values
+                .thermal
+                .update(level.and_then(|text| thermal_pressure(&text)));
+            let power = power.output(deadline);
+            values
+                .battery
+                .update(power.map(|text| macos_battery(&text)));
+        } else {
+            let supplies = read_power_supplies();
+            values.battery.update(Some(linux_battery(&supplies)));
+        }
+        values.free_disk_bytes.update(disk::free_bytes());
+        values
     }
 }
 
@@ -217,6 +191,8 @@ fn linux_battery(supplies: &[PowerSupply]) -> Battery {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     #[test]
@@ -246,7 +222,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let sample = sample_host();
-        assert!(sample.free_disk_bytes.unwrap() > 0 && sample.on_battery.is_some());
+        assert!(sample.on_battery.is_some());
+        // More than nothing, less than the largest file system one computer has.
+        let free = sample.free_disk_bytes.unwrap();
+        assert!((1 << 20..1 << 60).contains(&free), "{free}");
         assert_eq!(sample.thermal.is_some(), cfg!(target_os = "macos"));
     }
 

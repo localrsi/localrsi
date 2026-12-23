@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use std::{
+    collections::HashMap,
     future::{Future, ready},
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -579,7 +580,71 @@ pub struct State {
     pub checkpoint: Option<TrainingCheckpoint>,
     pub nodes: Vec<ClusterNode>,
     pub fail: bool,
-    pub event_reads: u32,
+    /// Epochs closed so far.
+    pub epoch: u32,
+    /// Event that last changed a finding. 0 if it is not here.
+    pub changed: HashMap<HypothesisId, u64>,
+    /// What the falsifiers found. No result if it is not here.
+    pub checks: HashMap<HypothesisId, [Option<FalsifierMark>; 5]>,
+    pub reads: Reads,
+}
+
+/// How often each query ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reads {
+    pub run: u32,
+    /// Findings without `changed_after`.
+    pub whole: u32,
+    /// Findings with `changed_after`.
+    pub changes: u32,
+    /// Rows that both have returned.
+    pub rows: usize,
+    pub counts: u32,
+    pub archive: u32,
+    pub certificates: u32,
+}
+
+fn findings(state: &mut State, after: Option<u64>, limit: u32) -> Vec<FindingRow> {
+    let place = |status| FindingRow::STATUSES.iter().position(|one| *one == status);
+    let mut rows: Vec<FindingRow> = state
+        .hypotheses
+        .iter()
+        .filter(|h| place(h.status).is_some())
+        .filter(|h| {
+            let changed = state.changed.get(&h.hypothesis_id).copied().unwrap_or(0);
+            after.is_none_or(|after| changed > after)
+        })
+        .map(|h| FindingRow {
+            hypothesis_id: h.hypothesis_id,
+            finding: h.finding.clone(),
+            island: h.island,
+            status: h.status,
+            statement: h.claim.statement.clone(),
+            test: h.claim.test,
+            p: h.discovery.as_ref().map(|t| t.p),
+            effect: h.discovery.as_ref().and_then(|t| t.effect).map(|e| e.value),
+            n: h.discovery.as_ref().map_or(0, |t| t.n),
+            checks: state
+                .checks
+                .get(&h.hypothesis_id)
+                .copied()
+                .unwrap_or_default(),
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        let p = |r: &FindingRow| r.p.map_or(f64::INFINITY, PValue::log10_p);
+        place(a.status)
+            .cmp(&place(b.status))
+            .then(p(a).total_cmp(&p(b)))
+            .then(a.hypothesis_id.cmp(&b.hypothesis_id))
+    });
+    rows.truncate(limit as usize);
+    match after {
+        None => state.reads.whole += 1,
+        Some(_) => state.reads.changes += 1,
+    }
+    state.reads.rows += rows.len();
+    rows
 }
 
 /// Reads answer from [`State`]. Writes are refused, so a view that wrote would be found.
@@ -631,7 +696,10 @@ macro_rules! answers {
 impl RunStore for FakeStore {
     answers! {
         run(run_id: RunId) -> RunRecord = |me| me
-            .read(|s| s.record.clone())
+            .read(|s| {
+                s.reads.run += 1;
+                s.record.clone()
+            })
             .and_then(|r| r.ok_or(StoreError::NotFound { entity: "run".to_owned() }));
         agents(run_id: RunId) -> Vec<AgentSnapshot> = |me| me.read(|s| s.agents.clone());
         hypotheses(run_id: RunId, status: Option<HypothesisStatus>) -> Vec<HypothesisCandidate>
@@ -641,14 +709,27 @@ impl RunStore for FakeStore {
                 .filter(|h| status.is_none_or(|wanted| wanted == h.status))
                 .cloned()
                 .collect());
-        archive(run_id: RunId) -> Vec<ArchiveCell> = |me| me.read(|s| s.archive.clone());
+        findings(run_id: RunId, changed_after: Option<u64>, limit: u32) -> Vec<FindingRow>
+            = |me| me.read(|s| findings(s, changed_after, limit));
+        finding_counts(run_id: RunId) -> Vec<(HypothesisStatus, u64)> = |me| me.read(|s| {
+            s.reads.counts += 1;
+            let of = |status| s.hypotheses.iter().filter(|h| h.status == status).count();
+            FindingRow::STATUSES.map(|status| (status, of(status) as u64)).to_vec()
+        });
+        closed_epoch(run_id: RunId) -> u32 = |me| me.read(|s| s.epoch);
+        archive(run_id: RunId) -> Vec<ArchiveCell> = |me| me.read(|s| {
+            s.reads.archive += 1;
+            s.archive.clone()
+        });
         frozen(run_id: RunId) -> Option<FrozenFinalists> = |me| me.read(|s| s.frozen.clone());
         certificates(run_id: RunId) -> Vec<VaultCertificate>
-            = |me| me.read(|s| s.certificates.clone());
+            = |me| me.read(|s| {
+                s.reads.certificates += 1;
+                s.certificates.clone()
+            });
         latest_checkpoint(run_id: RunId) -> Option<TrainingCheckpoint>
             = |me| me.read(|s| s.checkpoint.clone());
         events(run_id: RunId, after: u64, limit: u32) -> Vec<SwarmEvent> = |me| me.read(|s| {
-            s.event_reads += 1;
             let start = s.events.partition_point(|e| e.seq <= after);
             s.events.iter().skip(start).take(limit as usize).cloned().collect()
         });

@@ -76,6 +76,8 @@ fn help() -> Lines {
         key("Findings", "s sort"),
         key("Events", "space hold, c class, / text filter"),
         note("ESLBF: ETL, Simpson, Leakage, Baseline, Fragility"),
-        Line::from(dim("✓ no objection  ✗ rejected  ? unresolved  · none")),
+        Line::from(dim(
+            "✓ no objection ✗ rejected ? unresolved – not applicable · none",
+        )),
     ]
 }

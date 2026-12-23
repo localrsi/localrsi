@@ -10,21 +10,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     cluster::{ClusterNode, RolloutBatch},
-    error::{ErrorReport, StoreError},
+    error::{ErrorReport, LocalRsiError, StoreError},
     id::{BatchId, ContentHash, HypothesisId, NodeId, ProgramId, RunId, StepId, TrainingJobId},
     inference::{LoraAdapterRef, TokenUsage},
-    num::MicroUsd,
+    num::{FiniteF64, MicroUsd, PValue},
     program::{
         CalibrationSummary, CompiledProgram, PredictionDraft, PredictionOutcome, PredictionRecord,
         ProgramHealth,
     },
+    redact::Redacted,
     specialize::TrainingCheckpoint,
     swarm::{
         AgentSnapshot, ArchiveCell, HypothesisCandidate, HypothesisStatus, RunConfig, RunPhase,
         RunStatus, StepKind, SwarmEvent, SwarmEventKind,
     },
     time::UnixMillis,
-    verify::{Certification, Claim, FrozenFinalists, Registration, VaultCertificate},
+    verify::{Certification, Claim, FrozenFinalists, Registration, StatTest, VaultCertificate},
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +143,50 @@ pub struct StoredReceipt {
     pub subject: Option<HypothesisId>,
     pub schema_version: u32,
     pub body_json: String,
+}
+
+/// What a falsifier found on Discovery rows, without its statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FalsifierMark {
+    Pass,
+    Reject,
+    /// The data could not answer.
+    Unresolved,
+    /// The battery has no meaning for the claim, so nothing was checked.
+    NotApplicable,
+}
+
+/// A claim that passed its Discovery test, as an observer shows it. It leaves out the SQL, the
+/// lineage and the receipts, so a table of thousands stays small.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FindingRow {
+    pub hypothesis_id: HypothesisId,
+    /// Display code, e.g. `F-0007`. `None` before the freeze.
+    pub finding: Option<String>,
+    pub island: u32,
+    pub status: HypothesisStatus,
+    /// May end after 480 characters.
+    pub statement: Redacted<String>,
+    pub test: StatTest,
+    pub p: Option<PValue>,
+    pub effect: Option<FiniteF64>,
+    pub n: u64,
+    /// In the order of `FalsifierKind::ALL`. `None`: the store has no result.
+    pub checks: [Option<FalsifierMark>; 5],
+}
+
+impl FindingRow {
+    /// Statuses of a finding, closest to a certificate first. A claim that has one of them never
+    /// gets another status than these again.
+    pub const STATUSES: [HypothesisStatus; 6] = [
+        HypothesisStatus::Certified,
+        HypothesisStatus::Finalist,
+        HypothesisStatus::VaultRejected,
+        HypothesisStatus::Survived,
+        HypothesisStatus::Candidate,
+        HypothesisStatus::Refuted,
+    ];
 }
 
 #[async_trait]
@@ -263,6 +308,38 @@ pub trait RunStore: Send + Sync {
         after: u64,
         limit: u32,
     ) -> Result<Vec<SwarmEvent>, StoreError>;
+
+    /// For observers: at most `limit` findings, in the order of [`FindingRow::STATUSES`], then by
+    /// p-value and ID. With `changed_after`, only those that an event with a higher `seq` changed.
+    async fn findings(
+        &self,
+        _run_id: RunId,
+        _changed_after: Option<u64>,
+        _limit: u32,
+    ) -> Result<Vec<FindingRow>, StoreError> {
+        Err(LocalRsiError::NotImplemented {
+            feature: "RunStore::findings",
+        }
+        .into())
+    }
+    /// Findings per status, without a limit. A status without findings may be missing.
+    async fn finding_counts(
+        &self,
+        _run_id: RunId,
+    ) -> Result<Vec<(HypothesisStatus, u64)>, StoreError> {
+        Err(LocalRsiError::NotImplemented {
+            feature: "RunStore::finding_counts",
+        }
+        .into())
+    }
+    /// The last closed epoch, 0 before the first close. A discovery run changes its archive only
+    /// when an epoch closes.
+    async fn closed_epoch(&self, _run_id: RunId) -> Result<u32, StoreError> {
+        Err(LocalRsiError::NotImplemented {
+            feature: "RunStore::closed_epoch",
+        }
+        .into())
+    }
 }
 
 /// One freeze to be charged against a vault.

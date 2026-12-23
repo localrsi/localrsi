@@ -14,6 +14,11 @@ serde_json = { workspace = true }
 sysinfo = { workspace = true }
 tokio = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# `statfs` and `statvfs` without a child process and without `unsafe` (P2-M1). The workspace's
+# version, already in the lock file.
+rustix = { workspace = true, features = ["fs"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-metal = { workspace = true }
 

@@ -27,7 +27,7 @@ use localrsi_types::{
     program::{PredictionSpec, ProgramInput},
     sandbox::{SandboxLimits, TransformSpec},
     schema,
-    store::NewRun,
+    store::{FalsifierMark, FindingRow, NewRun},
     swarm::*,
     time::{Clock, UnixMillis},
     verify::*,
@@ -1150,6 +1150,7 @@ async fn fr_040_a_run_goes_from_profile_to_report() {
             .all(|line| line["output"].is_string() || line["error"].is_object())
     );
 
+    observers_read_what_was_written(&stores, run).await;
     a_finding_becomes_a_program(&stores, run, &receipt).await;
 
     // A second start returns the same receipt and runs nothing.
@@ -1171,6 +1172,59 @@ async fn fr_040_a_run_goes_from_profile_to_report() {
             site.model.calls.load(Ordering::Relaxed)
         ),
         (1, calls)
+    );
+}
+
+/// P2-H7 and P2-M17: the short rows of a viewer say what the documents say, and every change of a
+/// finding has an event that brings it back.
+async fn observers_read_what_was_written(stores: &Stores, run: RunId) {
+    let last = stores.runs.run(run).await.unwrap().last_seq;
+    let read = async |after| stores.runs.findings(run, after, 10_000).await.unwrap();
+    let rows = read(None).await;
+    assert_eq!(read(Some(0)).await, rows);
+    assert_eq!(read(Some(last)).await, []);
+    let mut counts = stores.runs.finding_counts(run).await.unwrap();
+    let mut skipped = 0;
+    for status in FindingRow::STATUSES {
+        let whole = stores.runs.hypotheses(run, Some(status)).await.unwrap();
+        let counted = counts.iter().position(|(one, _)| *one == status);
+        let counted = counted.map_or(0, |at| counts.swap_remove(at).1);
+        assert_eq!(counted, whole.len() as u64, "{status:?}");
+        for one in whole {
+            let row = rows.iter().find(|r| r.hypothesis_id == one.hypothesis_id);
+            let row = row.unwrap();
+            let test = one.discovery.as_ref().unwrap();
+            assert_eq!(
+                (row.status, row.island, &row.finding, &row.statement),
+                (status, one.island, &one.finding, &one.claim.statement)
+            );
+            assert_eq!(
+                (row.test, row.p, row.n, row.effect),
+                (
+                    one.claim.test,
+                    Some(test.p),
+                    test.n,
+                    test.effect.map(|effect| effect.value)
+                )
+            );
+            let (_, _, report) = stores.control.evidence(one.hypothesis_id).await.unwrap();
+            for (mark, result) in row.checks.iter().zip(&report.results) {
+                let first = match (&result.verdict, result.applicable) {
+                    (Verdict::Reject { .. }, _) => FalsifierMark::Reject,
+                    (Verdict::Unresolved { .. }, _) => FalsifierMark::Unresolved,
+                    (Verdict::Pass, true) => FalsifierMark::Pass,
+                    (Verdict::Pass, false) => FalsifierMark::NotApplicable,
+                };
+                skipped += usize::from(first == FalsifierMark::NotApplicable);
+                assert!([Some(first), Some(FalsifierMark::Reject)].contains(mark));
+            }
+        }
+    }
+    assert!(counts.is_empty() && !rows.is_empty() && skipped > 0);
+    let epochs = stores.control.epochs(run).await.unwrap();
+    assert_eq!(
+        stores.runs.closed_epoch(run).await.unwrap(),
+        epochs.last().unwrap().0
     );
 }
 

@@ -5,6 +5,9 @@
 //! swarm, so they must not push it into Emergency. Memory that the swarm took must show, also
 //! when it lies in such pages and the resident set does not move. [`Account`] does both with one
 //! more value: the bytes that are allocated right now.
+//!
+//! The observatory on the terminal is no part of the swarm either. It counts its own bytes
+//! (P2-H7), and they are treated like those of the fabric.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -94,7 +97,8 @@ impl Account {
     }
 }
 
-/// Process and system values come from `localrsi-probe`, data-plane bytes from the fabric.
+/// Process and system values come from `localrsi-probe`, data-plane bytes from the fabric and the
+/// observatory.
 pub struct HostMonitor {
     data_plane: DataPlane,
     account: Mutex<Option<Account>>,
@@ -119,10 +123,9 @@ impl HostPort for HostMonitor {
     fn sample(&self) -> HostSample {
         let sample = localrsi_probe::sample_host();
         let now = Footprint::of(sample.rss_bytes);
-        let (held, peak) = (
-            self.data_plane.resident_bytes(),
-            self.data_plane.take_peak_bytes(),
-        );
+        let observatory = localrsi_tui::resident_bytes();
+        let held = observatory + self.data_plane.resident_bytes();
+        let peak = observatory + self.data_plane.take_peak_bytes();
         let mut account = self.account.lock().unwrap_or_else(PoisonError::into_inner);
         let data_plane_bytes = match (account.as_mut(), now) {
             (Some(account), Some(now)) => account.settle(now, held, peak),

@@ -3,10 +3,12 @@
 //! | Module | Content |
 //! | :--- | :--- |
 //! | [`facts`] | Raw platform output to [`HardwareProfile`]. Pure, so every machine is a fixture |
+//! | `cgroup` | Memory limits of a Linux container. Pure |
 //! | `collect`, `backends` | The commands, files and loopback ports that are read |
+//! | `program` | System programs by absolute path, with a time limit |
 //! | `planner`, `catalog` | PRD section 3: slots, tiers and models. Pure |
 //! | `cluster` | Mode A or B for a set of machines |
-//! | `sample` | Periodic host values for the governor |
+//! | `sample`, `sampler` | Periodic host values for the governor, from one thread |
 #![forbid(unsafe_code)]
 #![cfg_attr(
     not(test),
@@ -18,11 +20,15 @@ use localrsi_types::{error::ProbeError, hardware::*};
 
 mod backends;
 mod catalog;
+mod cgroup;
 mod cluster;
 mod collect;
-pub mod facts;
+pub mod disk;
+mod facts;
 mod planner;
+mod program;
 mod sample;
+mod sampler;
 #[cfg(test)]
 mod tests;
 
