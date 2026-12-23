@@ -38,8 +38,9 @@ use super::{
 use crate::{
     app::{App, write_atomic},
     cli::{B1Args as SuiteArgs, DiscoverArgs, Exit, ProfileArg},
-    discover::{self, Launch, Mode, SourceRecord},
+    discover::{self, Launch, Memory, Mode, SourceRecord},
     exit::refuse,
+    host::Footprint,
     model::{self, BackendChoice},
 };
 
@@ -79,7 +80,7 @@ fn plan(profile: ProfileArg, seed: u64) -> Plan {
         // traps stay unresolved Candidates, never reach the Vault and count as missed
         // (`a_noise_claim_on_smoke_tables_is_undecided_and_never_certified`). The full tables of
         // the gate resolve them, but a full-size unit here outgrows the swarm's 48 MB governor.
-        ProfileArg::Dev => Plan {
+        ProfileArg::Dev | ProfileArg::Nightly => Plan {
             units: trapbench::SCENARIOS.to_vec(),
             seeds: vec![seed],
             scale: Scale::Smoke,
@@ -245,7 +246,7 @@ const AMOUNT: usize = 7;
 
 /// The claim as an analyst would register it, with a lineage that names every column of its
 /// segment, whatever table it is in.
-fn claim_action(tag: &str, db: &Database, claim: &Claim) -> String {
+pub(super) fn claim_action(tag: &str, db: &Database, claim: &Claim) -> String {
     // The first column of the calendar is the day of the event, which the lineage has a field for.
     let calendar = db.tables.get(5);
     let day = |condition: &&trapbench::Condition| {
@@ -417,7 +418,10 @@ struct Ran {
 /// process also holds the generated databases, earlier units and the pages its allocator kept,
 /// so only what a run grows after opening is governed (`08` section 7.3). B4 measures the swarm's
 /// own footprint.
-const HARNESS: Option<u64> = Some(0);
+const HARNESS: Memory = Memory {
+    own: Some(Footprint::NOTHING),
+    memo_bytes: discover::MEMO_BYTES,
+};
 
 async fn run_unit(
     app: &App,

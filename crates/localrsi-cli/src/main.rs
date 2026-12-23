@@ -11,6 +11,7 @@ mod cli;
 mod cluster;
 mod discover;
 mod exit;
+mod host;
 mod model;
 mod probe;
 mod program;
@@ -39,6 +40,7 @@ fn main() -> ExitCode {
     match arguments.next().as_deref().and_then(|first| first.to_str()) {
         Some("__sandbox-worker") => return sandbox_worker(),
         Some("__scaffold-gate") => return scaffold::main(arguments),
+        Some("__swarm-soak") => return bench::soak::main(arguments),
         _ => {}
     }
     // `--version`, `--help` and usage errors end the process here (ARC-26).

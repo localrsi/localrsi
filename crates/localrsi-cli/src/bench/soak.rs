@@ -1,0 +1,903 @@
+//! SYS-7 and SYS-8 of `bench systems`: the scheduler overhead and the memory slope of the real
+//! swarm (`06` section 5.2, NFR-003 and NFR-011; `11b`, P2-H6).
+//!
+//! The load is one `discover` run in a process of its own, `localrsi __swarm-soak`, on the path of
+//! the command line: the coordinator with 1,000 agents, its SQLite stores, the Vault split, a
+//! small DataFusion source, `monty` workers and the memory governor. Only the model is a fake.
+//! It waits as long as a model would and gives answers from the whole range of actions.
+//!
+//! The parent reads the resident set every 5 s and writes the samples into the receipt. The slope
+//! is computed from them, by this file, also when a receipt is verified.
+
+use std::{
+    collections::VecDeque,
+    ffi::OsString,
+    path::Path,
+    pin::Pin,
+    process::{ExitCode, Stdio},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, anyhow};
+use async_trait::async_trait;
+use clap::Parser;
+use futures_util::{StreamExt, stream};
+use localrsi_swarm::Route;
+use localrsi_types::{
+    error::InferenceError,
+    id::ContentHash,
+    inference::{
+        BackendKind, ChatRole, CompletionChunk, CompletionRequest, CompletionStream, FinishReason,
+        InferenceBackend, LoraAdapterRef, ModelDescriptor, TokenUsage,
+    },
+    redact::{Redacted, Redactor},
+    verify::FalsifierKind,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
+
+use super::{
+    Trial,
+    b1::{claim_action, ontology},
+    trapbench::{self, Claim, Condition, Database, Direction, Measure, Op},
+};
+use crate::{
+    app::{App, write_atomic},
+    cli::{Cli, Command, Exit, ProfileArg},
+    discover::{self, Launch, Memory, Mode, SourceRecord},
+    exit::exit_of,
+    model::{self, BackendChoice},
+};
+
+const SAMPLE_SECONDS: u64 = 5;
+/// `08` section 2.5: 128 lanes with turns of 6 s, which is more than one Mac can serve.
+const LANES: u32 = 128;
+const TURNS_PER_SECOND: f64 = 21.0;
+/// Turns that all agents together have before their contexts are full, with a margin.
+const TURNS: f64 = 90_000.0;
+/// The caches have to be full before the slope is measured. The memo of a run holds 64 MiB, which
+/// takes hours to fill at this rate, so it is smaller here. What it does at its limit is the same.
+const MEMO_BYTES: u64 = 4 << 20;
+/// `06`: 8 hours, with the slope after the first one.
+const RELEASE_WARMUP: u64 = 3_600;
+const RELEASE_WINDOW: u64 = 7 * 3_600;
+/// NFR-003.
+pub(super) const MAX_MB_PER_HOUR: f64 = 1.0;
+/// NFR-011.
+pub(super) const MAX_OVERHEAD_MS: f64 = 5.0;
+
+/// What a process of [`main`] does.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Load {
+    agents: u32,
+    seed: u64,
+    /// The first part of the warm-up, with short turns: it fills tables and caches.
+    burst_seconds: u64,
+    warmup_seconds: u64,
+    window_seconds: u64,
+}
+
+impl Load {
+    pub(super) const fn of(profile: ProfileArg, seed: u64) -> Self {
+        let (burst_seconds, warmup_seconds, window_seconds) = match profile {
+            ProfileArg::Smoke => (5, 10, 20),
+            ProfileArg::Dev => (20, 30, 60),
+            ProfileArg::Nightly => (60, 900, 1_800),
+            ProfileArg::Gate => (60, RELEASE_WARMUP, RELEASE_WINDOW),
+        };
+        Self {
+            agents: 1_000,
+            seed,
+            burst_seconds,
+            warmup_seconds,
+            window_seconds,
+        }
+    }
+
+    pub(super) const fn seconds(self) -> u64 {
+        self.warmup_seconds + self.window_seconds
+    }
+
+    /// Mean length of a model call at `since` the start, in milliseconds.
+    fn call_ms(self, since: Duration) -> f64 {
+        if since.as_secs() < self.burst_seconds {
+            return 200.0;
+        }
+        // An overnight run has the same agents as a short one, so its turns are longer.
+        let rate = TURNS_PER_SECOND.min(TURNS / self.seconds().max(1) as f64);
+        f64::from(LANES) * 1e3 / rate
+    }
+}
+
+// ---------------------------------------------------------------- the process
+
+/// `localrsi __swarm-soak <dir> <load as JSON>`. Runs until its standard input ends.
+pub fn main(arguments: impl Iterator<Item = OsString>) -> ExitCode {
+    let arguments: Vec<String> = arguments
+        .filter_map(|word| word.into_string().ok())
+        .collect();
+    crate::logging();
+    match serve(&arguments) {
+        Ok(report) => {
+            println!("{report}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("soak: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn serve(arguments: &[String]) -> anyhow::Result<Value> {
+    let [dir, load] = arguments else {
+        return Err(anyhow!("usage: __swarm-soak <dir> <load>"));
+    };
+    let load: Load = serde_json::from_str(load)?;
+    crate::install_crypto_provider()?;
+    crate::runtime()?.block_on(Box::pin(swarm(Path::new(dir), load)))
+}
+
+async fn swarm(dir: &Path, load: Load) -> anyhow::Result<Value> {
+    let cancel = CancellationToken::new();
+    // The end of the input is the end of the load, also when the parent died.
+    let stop = cancel.clone();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+        stop.cancel();
+    });
+    let db = trapbench::generate(load.seed, "S1-1", trapbench::Scale::Smoke)
+        .map_err(|error| anyhow!(error))?;
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data)?;
+    db.write_csv(&data)?;
+    let ontology_file = dir.join("ontology.yaml");
+    write_atomic(&ontology_file, ontology(&db).as_bytes())?;
+
+    let (project, seed, agents) = (dir.join("project"), load.seed, load.agents);
+    let line = [
+        "localrsi".to_owned(),
+        "--json".to_owned(),
+        "--project".to_owned(),
+        project.to_string_lossy().into_owned(),
+        "--seed".to_owned(),
+        seed.to_string(),
+        "discover".to_owned(),
+        data.to_string_lossy().into_owned(),
+        "--trajectories".to_owned(),
+        agents.to_string(),
+        "--split".to_owned(),
+        "temporal".to_owned(),
+        "--accept-split".to_owned(),
+        "--ontology".to_owned(),
+        ontology_file.to_string_lossy().into_owned(),
+        // The parent ends the run. This is far behind the end of the window.
+        "--max-hours".to_owned(),
+        "24".to_owned(),
+    ];
+    let cli = Cli::try_parse_from(line)?;
+    let app = App::new(cli.global, cancel.clone());
+    let Command::Discover(args) = cli.command else {
+        return Err(anyhow!("not a discovery"));
+    };
+    let name = "soak-fake".to_owned();
+    let mut config = discover::swarm_config(&app, &args, name.clone())?;
+    // All agents stay until their contexts are full: 1,000 agents is the load that is specified.
+    config.control.pruning = false;
+    config.agent.max_steps = 1_000;
+    config.agent.max_tool_calls = 2_000;
+    let (run_id, _) = discover::run_id_of(&config)?;
+    let launch = Launch {
+        schema_version: discover::LAUNCH_SCHEMA,
+        name: db.scenario.clone(),
+        source: SourceRecord::Files {
+            paths: vec![std::path::absolute(&data)?],
+        },
+        snapshot: false,
+        accept_split: true,
+        accept_writable_role: false,
+        allow_private_net: false,
+        ca_cert: None,
+        ontology: Some(std::path::absolute(&ontology_file)?),
+        backend: BackendChoice::new(&args.backend, Some(&name)),
+        routes: Vec::new(),
+    };
+    let model = Arc::new(Paced::new(name, load, &db, app.redactor.clone()));
+    drop(db);
+    let route = Route {
+        backend: model.clone(),
+        adapter: None,
+        max_lanes: LANES,
+        cost_milli: 1_000,
+        falsify: true,
+    };
+    let mode = Mode::Given {
+        routes: vec![route],
+        nonce_key: None,
+    };
+    let memory = Memory {
+        memo_bytes: MEMO_BYTES,
+        ..Memory::default()
+    };
+    let ended = Box::pin(discover::execute(
+        &app, run_id, config, launch, mode, None, memory,
+    ))
+    .await;
+    match ended {
+        // Paused, because the window is over.
+        Err(error) if cancel.is_cancelled() && exit_of(&error) == Exit::Failure => {
+            Ok(model.gaps().report())
+        }
+        Err(error) => Err(error),
+        Ok(_) => Err(anyhow!("the run ended before its window")),
+    }
+}
+
+// ---------------------------------------------------------------- the model
+
+/// Time from the end of a model call to the start of the next one.
+///
+/// There are always more agents ready than lanes, so a lane that becomes free is filled at once,
+/// and what lies between is the scheduler alone: reading the answer, the reducer, two commits, the
+/// grant, the prompt and the dispatch. No model runs on that lane then, and the queries of tools
+/// run beside it. That is the overhead of a step in the sense of NFR-011.
+struct Gaps {
+    load: Load,
+    started: Instant,
+    /// Lanes without a call, the oldest first.
+    free: VecDeque<Instant>,
+    /// Counts by [`Self::bucket`]. A fixed size, because this process is the one that is weighed.
+    counts: Box<[u32; Self::BUCKETS]>,
+    calls: u64,
+}
+
+impl Gaps {
+    /// Each bucket is 1% wider than the one before. The last one starts at about 80 s.
+    const BUCKETS: usize = 1_830;
+    const GROWTH: f64 = 1.01;
+
+    fn new(load: Load) -> Self {
+        Self {
+            load,
+            started: Instant::now(),
+            free: VecDeque::with_capacity(LANES as usize),
+            counts: Box::new([0; Self::BUCKETS]),
+            calls: 0,
+        }
+    }
+
+    fn bucket(gap: Duration) -> usize {
+        let micros = (gap.as_nanos() as f64 / 1e3).max(1.0);
+        ((micros.ln() / Self::GROWTH.ln()).ceil() as usize).min(Self::BUCKETS - 1)
+    }
+
+    /// Upper edge of a bucket.
+    fn edge_ms(bucket: usize) -> f64 {
+        Self::GROWTH.powi(bucket as i32) / 1e3
+    }
+
+    fn begin(&mut self, now: Instant) {
+        self.calls += 1;
+        // The first call on a lane follows no other.
+        let Some(freed) = self.free.pop_front() else {
+            return;
+        };
+        if freed.duration_since(self.started).as_secs() >= self.load.warmup_seconds {
+            self.counts[Self::bucket(now.duration_since(freed))] += 1;
+        }
+    }
+
+    fn end(&mut self, now: Instant) {
+        if self.free.len() < LANES as usize {
+            self.free.push_back(now);
+        }
+    }
+
+    fn report(&self) -> Value {
+        let buckets: Vec<(f64, u32)> = self
+            .counts
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .map(|(bucket, count)| (Self::edge_ms(bucket), *count))
+            .collect();
+        json!({"calls": self.calls, "buckets": buckets})
+    }
+}
+
+/// A fake model that takes its time. Its answers cover every action, valid and not.
+struct Paced {
+    descriptor: ModelDescriptor,
+    load: Load,
+    redactor: Arc<dyn Redactor>,
+    /// Table, category columns and amount of the queries.
+    fact: String,
+    groups: Vec<String>,
+    amount: String,
+    claims: Vec<String>,
+    asked: AtomicU64,
+    gaps: Arc<Mutex<Gaps>>,
+}
+
+impl Paced {
+    fn new(name: String, load: Load, db: &Database, redactor: Arc<dyn Redactor>) -> Self {
+        let mut descriptor = model::generic(&name);
+        descriptor.backend = BackendKind::Fake;
+        let fact = db.outcome_table.clone();
+        // Every skin has the same columns under other names (`06` section 2.2).
+        let columns = db
+            .table(&fact)
+            .map(|table| table.columns.clone())
+            .unwrap_or_default();
+        let column = |at: usize| columns.get(at).cloned().unwrap_or_default();
+        let mut claims = Vec::new();
+        for value in 1..=150 {
+            for (at, measure) in [
+                (2, Measure::Rate),
+                (3, Measure::Rate),
+                (2, Measure::MeanAmount),
+                (3, Measure::MeanAmount),
+            ] {
+                let claim = Claim {
+                    scenario_id: db.scenario.clone(),
+                    measure,
+                    predicate: vec![Condition {
+                        table: fact.clone(),
+                        column: column(at),
+                        op: Op::Lt,
+                        value: json!(value),
+                        lag_days: 0,
+                    }],
+                    direction: Direction::Up,
+                    effect: 0.1,
+                    adjusted_for: Vec::new(),
+                };
+                claims.push(claim_action("SOAK", db, &claim));
+            }
+        }
+        Self {
+            descriptor,
+            load,
+            redactor,
+            groups: [2, 3, 5, 6].map(column).to_vec(),
+            amount: column(7),
+            fact,
+            claims,
+            asked: AtomicU64::new(0),
+            gaps: Arc::new(Mutex::new(Gaps::new(load))),
+        }
+    }
+
+    fn gaps(&self) -> std::sync::MutexGuard<'_, Gaps> {
+        self.gaps.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn query(&self, group: u64, constant: u64) -> String {
+        let (fact, amount) = (&self.fact, &self.amount);
+        let group = &self.groups[group as usize % self.groups.len()];
+        format!(
+            "SELECT {group}, count(*) AS n, avg({amount}) AS mean FROM {fact} \
+             WHERE {amount} <> {constant} GROUP BY {group} ORDER BY n DESC, {group} LIMIT 12"
+        )
+    }
+
+    /// Of 100 turns, 60 ask for one of 400 results, 15 for a new one, 15 make a claim, 5 run a
+    /// transform and 5 are not an action.
+    fn act(&self, system: &str, turn: usize, dice: u64) -> String {
+        if system.contains("You examine one claim") {
+            return match FalsifierKind::ALL.get(turn) {
+                Some(kind) => json!({"action": "check", "check": {"falsifier": kind}}),
+                None => json!({"action": "answer", "summary": "every built-in check has run"}),
+            }
+            .to_string();
+        }
+        let (kind, pick) = (dice % 100, dice / 100);
+        let transform = system.contains("You may also transform");
+        match kind {
+            0..60 => json!({"action": "query", "sql": self.query(pick, pick / 4 % 100)}),
+            60..75 => json!({"action": "query", "sql": self.query(pick, 1_000_000 + pick % (1 << 40))}),
+            75..90 => {
+                return self.claims[pick as usize % self.claims.len().max(1)].clone();
+            }
+            90..95 if transform => {
+                let (fact, amount) = (&self.fact, &self.amount);
+                let site = &self.groups[0];
+                let factor = pick % 5_000;
+                json!({"action": "transform",
+                    "sql": format!(
+                        "SELECT avg({amount}) AS x FROM {fact} GROUP BY {site} ORDER BY {site} LIMIT 40"
+                    ),
+                    "transform": {
+                        "source": format!(
+                            "def transform(columns):\n    return {{\"y\": [v * {factor} for v in columns[\"x\"]]}}"
+                        ),
+                        "inputs": [{"name": "x", "type": "float"}],
+                        "outputs": [{"name": "y", "type": "float"}],
+                    },
+                })
+            }
+            _ => return "I would rather look at the weather.".to_owned(),
+        }
+        .to_string()
+    }
+}
+
+/// `SplitMix64`.
+fn mix(seed: u64, n: u64) -> u64 {
+    let mut z = seed ^ n.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[async_trait]
+impl InferenceBackend for Paced {
+    fn descriptor(&self) -> &ModelDescriptor {
+        &self.descriptor
+    }
+
+    fn slots(&self) -> u32 {
+        LANES
+    }
+
+    async fn health(&self) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionStream, InferenceError> {
+        let now = Instant::now();
+        let since = {
+            let mut gaps = self.gaps();
+            gaps.begin(now);
+            now.duration_since(gaps.started)
+        };
+        let n = self.asked.fetch_add(1, Ordering::Relaxed);
+        let system = request
+            .messages
+            .first()
+            .map_or("", |message| message.content.get().as_str());
+        let said =
+            |message: &&localrsi_types::inference::ChatMessage| message.role == ChatRole::Assistant;
+        let turn = request.messages.iter().filter(said).count();
+        let text = self.act(system, turn, mix(self.load.seed, 2 * n));
+        let prompt: usize = request.messages.iter().map(|m| m.content.get().len()).sum();
+        // A server has read the prompt long before its answer is there.
+        drop(request);
+        // Between half and one and a half times the mean, so that the calls do not end in step.
+        let share = mix(self.load.seed, 2 * n + 1) as f64 / u64::MAX as f64;
+        let call = Duration::from_secs_f64(self.load.call_ms(since) * (0.5 + share) / 1e3);
+        let finished = CompletionChunk::Finished {
+            reason: FinishReason::Stop,
+            usage: TokenUsage {
+                prompt_tokens: (prompt / 4) as u32,
+                cached_prompt_tokens: 0,
+                completion_tokens: (text.len() / 4).max(1) as u32,
+            },
+        };
+        let delta = Redacted::text(&*self.redactor, &text);
+        let gaps = Arc::clone(&self.gaps);
+        let answer: Pin<Box<_>> = Box::pin(async move {
+            tokio::time::sleep(call).await;
+            Ok(CompletionChunk::Text { delta })
+        });
+        let end = async move {
+            let mut gaps = gaps.lock().unwrap_or_else(PoisonError::into_inner);
+            gaps.end(Instant::now());
+            Ok(finished)
+        };
+        Ok(Box::pin(stream::once(answer).chain(stream::once(end))))
+    }
+
+    async fn load_adapter(&self, _adapter: &LoraAdapterRef) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    async fn unload_adapter(&self, _adapter: ContentHash) -> Result<(), InferenceError> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- the measurement
+
+/// Runs the load in a process of its own and weighs it.
+pub(super) async fn measure(exe: &Path, scratch: &Path, load: Load) -> anyhow::Result<Vec<Trial>> {
+    let dir = scratch.join("swarm");
+    std::fs::create_dir_all(&dir)?;
+    let log = dir.join("stderr.log");
+    let mut child = tokio::process::Command::new(exe)
+        .arg("__swarm-soak")
+        .arg(&dir)
+        .arg(serde_json::to_string(&load)?)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&log)?)
+        .kill_on_drop(true)
+        .spawn()?;
+    let started = Instant::now();
+    let pid = child.id().context("the soak has ended at once")?;
+    let mut samples: Vec<(f64, u64)> = Vec::new();
+    let mut every = tokio::time::interval(Duration::from_secs(SAMPLE_SECONDS));
+    let early = loop {
+        every.tick().await;
+        if let Some(status) = child.try_wait()? {
+            break Some(status);
+        }
+        let now = started.elapsed().as_secs_f64();
+        let rss = tokio::task::spawn_blocking(move || super::rss_of(pid)).await?;
+        samples.extend(rss.map(|rss| (now, rss)));
+        if now >= load.seconds() as f64 {
+            break None;
+        }
+    };
+    drop(child.stdin.take());
+    let output = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await;
+    let trace = output
+        .ok()
+        .and_then(Result::ok)
+        .filter(|output| early.is_none() && output.status.success())
+        .and_then(|output| serde_json::from_slice::<Value>(&output.stdout).ok());
+    if trace.is_none() {
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        let last: Vec<&str> = text.lines().rev().take(5).collect();
+        tracing::warn!(?early, ?last, "the soak did not run to its end");
+    }
+    let status = if trace.is_some() { "ok" } else { "failed" };
+    let buckets = trace.as_ref().map(|trace| trace["buckets"].clone());
+    let calls = trace.as_ref().map(|trace| trace["calls"].clone());
+    let overhead = Overhead::read(buckets.as_ref());
+    let fit = Fit::of(&samples, load.warmup_seconds as f64);
+    let trial = |unit: &str, values: Value| Trial {
+        status,
+        ..Trial::ok("localrsi", unit, load.seed, values)
+    };
+    Ok(vec![
+        trial(
+            "sys7/overhead",
+            json!({
+                "agents": load.agents,
+                "lanes": LANES,
+                "steps": overhead.map(|o| o.steps),
+                "p50_ms": overhead.map(|o| o.p50_ms),
+                "p99_ms": overhead.map(|o| o.p99_ms),
+                "gap_buckets_ms": buckets,
+            }),
+        ),
+        trial(
+            "sys8/soak",
+            json!({
+                "agents": load.agents,
+                "lanes": LANES,
+                "model_calls": calls,
+                "memo_bytes": MEMO_BYTES,
+                "warmup_seconds": load.warmup_seconds,
+                "window_seconds": load.window_seconds,
+                "sample_seconds": SAMPLE_SECONDS,
+                "mb_per_hour": fit.map(|fit| fit.mb_per_hour),
+                "mb_per_hour_low": fit.map(|fit| fit.low),
+                "mb_per_hour_high": fit.map(|fit| fit.high),
+                "samples": samples,
+            }),
+        ),
+    ])
+}
+
+/// The overhead of a step, from the gaps of a trace.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Overhead {
+    pub(super) steps: u64,
+    pub(super) p50_ms: f64,
+    pub(super) p99_ms: f64,
+}
+
+impl Overhead {
+    pub(super) fn read(buckets: Option<&Value>) -> Option<Self> {
+        let read = |bucket: &Value| Some((bucket.get(0)?.as_f64()?, bucket.get(1)?.as_u64()?));
+        let buckets: Vec<(f64, u64)> = buckets?
+            .as_array()?
+            .iter()
+            .map(read)
+            .collect::<Option<_>>()?;
+        if !buckets.is_sorted_by(|a, b| a.0 < b.0) {
+            return None;
+        }
+        let steps: u64 = buckets.iter().map(|(_, count)| count).sum();
+        // Nearest rank, on the upper edge of its bucket.
+        let rank = |q: f64| {
+            let rank = ((q * steps as f64).ceil() as u64).max(1);
+            let mut seen = 0;
+            let mut upto = buckets.iter().skip_while(|(_, count)| {
+                seen += count;
+                seen < rank
+            });
+            upto.next().map(|(edge, _)| *edge)
+        };
+        // Below that, the 99th percentile is the maximum.
+        (steps >= 100).then_some(())?;
+        Some(Self {
+            steps,
+            p50_ms: rank(0.50)?,
+            p99_ms: rank(0.99)?,
+        })
+    }
+}
+
+/// Least-squares line through the resident set after the warm-up, with the 95% confidence interval
+/// of its slope.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Fit {
+    pub(super) mb_per_hour: f64,
+    pub(super) low: f64,
+    pub(super) high: f64,
+    pub(super) hours: f64,
+}
+
+impl Fit {
+    /// `samples` are seconds and bytes.
+    ///
+    /// Successive samples are not independent: memory that was taken stays taken. The usual
+    /// standard error would be far too small, so this one is Newey and West's, with Bartlett
+    /// weights over `1.3 sqrt(n)` lags. An estimate over so many lags varies itself, and the wider
+    /// quantile of Kiefer and Vogelsang (2005) allows for that. The resident set moves in pages,
+    /// which is an error of its own.
+    pub(super) fn of(samples: &[(f64, u64)], warmup_seconds: f64) -> Option<Self> {
+        const PAGE_MB: f64 = 16_384.0 / 1e6;
+        let points: Vec<(f64, f64)> = samples
+            .iter()
+            .filter(|(at, _)| *at >= warmup_seconds)
+            .map(|(at, rss)| (at / 3_600.0, *rss as f64 / 1e6))
+            .collect();
+        let n = points.len() as f64;
+        if n < 4.0 {
+            return None;
+        }
+        let mean = |of: fn(&(f64, f64)) -> f64| points.iter().map(of).sum::<f64>() / n;
+        let (x, y) = (mean(|p| p.0), mean(|p| p.1));
+        let sxx: f64 = points.iter().map(|p| (p.0 - x).powi(2)).sum();
+        let sxy: f64 = points.iter().map(|p| (p.0 - x) * (p.1 - y)).sum();
+        if sxx <= 0.0 {
+            return None;
+        }
+        let slope = sxy / sxx;
+        let scores: Vec<f64> = points
+            .iter()
+            .map(|p| (p.0 - x) * (p.1 - y - slope * (p.0 - x)))
+            .collect();
+        let lags = (1.3 * n.sqrt()).ceil() as usize;
+        let mut variance: f64 = scores.iter().map(|s| s * s).sum();
+        for lag in 1..=lags {
+            let weight = 1.0 - lag as f64 / (lags as f64 + 1.0);
+            let products = scores.iter().zip(&scores[lag.min(scores.len())..]);
+            variance += 2.0 * weight * products.map(|(a, b)| a * b).sum::<f64>();
+        }
+        let freedom = n - 2.0;
+        let variance = variance.max(0.0) * n / freedom + sxx * PAGE_MB.powi(2) / 12.0;
+        let share = lags as f64 / n;
+        let wider = share * (2.9694 + share * (0.4160 - share * 0.5324));
+        let error = (student_975(freedom) + wider) * variance.sqrt() / sxx;
+        let (first, last) = (points.first()?.0, points.last()?.0);
+        Some(Self {
+            mb_per_hour: slope,
+            low: slope - error,
+            high: slope + error,
+            hours: last - first,
+        })
+    }
+
+    pub(super) fn read(values: &Map<String, Value>) -> Option<Self> {
+        let read = |sample: &Value| Some((sample.get(0)?.as_f64()?, sample.get(1)?.as_u64()?));
+        let samples = values.get("samples")?.as_array()?;
+        let samples: Vec<(f64, u64)> = samples.iter().map(read).collect::<Option<_>>()?;
+        Self::of(&samples, super::number(values, "warmup_seconds")?)
+    }
+
+    /// `None` if the window is too short to tell. One page of 16 KiB in a minute is 1 MB per hour,
+    /// so a short run can only show a gross leak: more in its window than NFR-003 allows in an
+    /// hour, beyond doubt.
+    pub(super) fn verdict(&self) -> Option<bool> {
+        if self.high < MAX_MB_PER_HOUR {
+            Some(true)
+        } else if self.low >= MAX_MB_PER_HOUR && self.low * self.hours >= MAX_MB_PER_HOUR {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+/// 97.5% quantile of Student's t, by the expansion of Cornish and Fisher. Within 1% from 3 degrees
+/// of freedom.
+fn student_975(freedom: f64) -> f64 {
+    let z = 1.959_963_984_540_054_f64;
+    let terms = [
+        (z.powi(3) + z) / 4.0,
+        (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / 96.0,
+        (3.0 * z.powi(7) + 19.0 * z.powi(5) + 17.0 * z.powi(3) - 15.0 * z) / 384.0,
+    ];
+    let mut power = 1.0;
+    terms.iter().fold(z, |sum, term| {
+        power *= freedom;
+        sum + term / power
+    })
+}
+
+/// Why the trials cannot carry the release gate G-B4-10, if they cannot.
+pub(super) fn too_short_for_a_release(raw: &[Value]) -> Option<String> {
+    let soak = super::values(raw, "sys8/soak").next();
+    let covered = soak.and_then(|(_, values)| {
+        let warmup = super::number(values, "warmup_seconds")?;
+        Some((warmup, Fit::read(values)?.hours * 3_600.0))
+    });
+    let (warmup, window) = covered.unwrap_or_default();
+    // A sample may come late.
+    let slack = 2.0 * SAMPLE_SECONDS as f64;
+    let enough = warmup >= RELEASE_WARMUP as f64 && window + slack >= RELEASE_WINDOW as f64;
+    (!enough).then(|| "SYS-8 needs 8 hours, the first of them as warm-up".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOAD: Load = Load::of(ProfileArg::Dev, 1);
+
+    /// A sample every 5 s: `base` MB, `rate` MB per hour, and what `noise` adds in MB.
+    fn samples(seconds: u64, rate: f64, noise: impl Fn(u64) -> f64) -> Vec<(f64, u64)> {
+        (0..=seconds / 5)
+            .map(|n| {
+                let at = (n * 5) as f64;
+                let mb = 40.0 + rate * at / 3_600.0 + noise(n);
+                (at, (mb * 1e6) as u64)
+            })
+            .collect()
+    }
+
+    fn wobble(n: u64) -> f64 {
+        mix(3, n) as f64 / u64::MAX as f64 - 0.5
+    }
+
+    #[test]
+    fn sys8_the_slope_is_the_one_after_the_warm_up() {
+        let mut grown = samples(3_600, 0.0, wobble);
+        for (at, rss) in &mut grown {
+            // 20 MB in the first quarter of an hour, and nothing after it.
+            *rss += (20e6 * (*at).min(900.0) / 900.0) as u64;
+        }
+        assert!(Fit::of(&grown, 0.0).unwrap().low > MAX_MB_PER_HOUR);
+        let fit = Fit::of(&grown, 900.0).unwrap();
+        assert!(fit.mb_per_hour.abs() < 0.5 && (fit.hours - 0.75).abs() < 0.01);
+        assert!(fit.low < 0.0 && 0.0 < fit.high && fit.high < 1.0, "{fit:?}");
+        assert_eq!(fit.verdict(), Some(true));
+    }
+
+    #[test]
+    fn sys8_a_leak_fails_and_a_short_window_does_not_pretend() {
+        // The nightly window: 3 MB per hour, under noise of 1 MB.
+        let leak = Fit::of(&samples(1_800, 3.0, wobble), 0.0).unwrap();
+        assert!((leak.mb_per_hour - 3.0).abs() < 1.0, "{leak:?}");
+        assert_eq!(leak.verdict(), Some(false));
+        // The same in a minute is lost in the noise, and that is no pass.
+        let short = Fit::of(&samples(60, 3.0, wobble), 0.0).unwrap();
+        assert_eq!(short.verdict(), None, "{short:?}");
+        // A gross leak shows in a minute too: 2 MB of it.
+        let gross = Fit::of(&samples(60, 120.0, |n| wobble(n) / 10.0), 0.0).unwrap();
+        assert_eq!(gross.verdict(), Some(false), "{gross:?}");
+        // The interval never gets narrower than the pages of the resident set.
+        let flat = Fit::of(&samples(60, 0.0, |_| 0.0), 0.0).unwrap();
+        assert!(flat.high > 0.2 && flat.verdict() == Some(true), "{flat:?}");
+        assert_eq!(Fit::of(&samples(10, 0.0, |_| 0.0), 0.0), None);
+    }
+
+    /// Memory that was taken stays taken, so neighbours are alike. With the usual standard error
+    /// most of these walks, which have no trend, would be called a leak.
+    #[test]
+    fn sys8_the_interval_allows_for_samples_that_depend_on_each_other() {
+        let mut alarms = 0;
+        for walk in 0..200u64 {
+            let mut level = 0.0;
+            let points: Vec<(f64, u64)> = (0..360u64)
+                .map(|n| {
+                    let step = mix(walk, n) as f64 / u64::MAX as f64 - 0.5;
+                    level = 0.7 * level + step;
+                    ((n * 5) as f64, ((40.0 + level) * 1e6) as u64)
+                })
+                .collect();
+            let fit = Fit::of(&points, 0.0).unwrap();
+            alarms += u32::from(fit.low > 0.0 || fit.high < 0.0);
+        }
+        // In 3,000 walks of this length it is 8.5%, and 5.8% at the length of a release.
+        assert!((1..30).contains(&alarms), "{alarms} of 200");
+    }
+
+    #[test]
+    fn student_quantiles_match_the_table() {
+        for (freedom, expected) in [(4.0, 2.776), (11.0, 2.201), (30.0, 2.042), (1e6, 1.960)] {
+            let found = student_975(freedom);
+            assert!(
+                (found - expected).abs() < 0.01 * expected,
+                "{freedom}: {found}"
+            );
+        }
+    }
+
+    #[test]
+    fn sys7_gaps_run_from_an_end_to_the_next_start() {
+        let load = Load {
+            warmup_seconds: 0,
+            ..LOAD
+        };
+        let mut gaps = Gaps::new(load);
+        let ms = |n: u64| gaps_start() + Duration::from_millis(n);
+        // Two lanes are filled for the first time, which is no gap.
+        gaps.started = ms(0);
+        gaps.begin(ms(0));
+        gaps.begin(ms(0));
+        for n in 1..=100 {
+            gaps.end(ms(100 * n));
+            let gap = if n == 50 { 40 } else { 2 };
+            gaps.begin(ms(100 * n + gap));
+        }
+        let report = gaps.report();
+        assert_eq!(report["calls"], json!(102));
+        let overhead = Overhead::read(Some(&report["buckets"])).unwrap();
+        assert_eq!(overhead.steps, 100);
+        assert!((2.0..2.03).contains(&overhead.p50_ms), "{overhead:?}");
+        assert!((2.0..2.03).contains(&overhead.p99_ms), "{overhead:?}");
+        gaps.end(ms(20_000));
+        gaps.begin(ms(20_041));
+        let report = gaps.report();
+        let overhead = Overhead::read(Some(&report["buckets"])).unwrap();
+        assert!((40.0..42.0).contains(&overhead.p99_ms), "{overhead:?}");
+        // What happens in the warm-up does not count.
+        let mut warm = Gaps::new(LOAD);
+        warm.started = ms(0);
+        warm.end(ms(1));
+        warm.begin(ms(2));
+        assert_eq!(warm.report()["buckets"], json!([]));
+        assert_eq!(Overhead::read(Some(&json!([[1.0, 5]]))), None, "too few");
+        assert_eq!(Overhead::read(Some(&json!([[2.0, 500], [1.0, 5]]))), None);
+    }
+
+    fn gaps_start() -> Instant {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *START.get_or_init(Instant::now)
+    }
+
+    #[test]
+    fn a_release_needs_the_whole_soak() {
+        let raw = |warmup: u64, seconds: u64| {
+            let samples = samples(seconds, 0.0, |_| 0.0);
+            vec![json!({"unit": "sys8/soak", "status": "ok",
+                "values": {"warmup_seconds": warmup, "samples": samples}})]
+        };
+        assert_eq!(too_short_for_a_release(&raw(3_600, 8 * 3_600)), None);
+        assert!(too_short_for_a_release(&raw(3_600, 600)).is_some());
+        assert!(too_short_for_a_release(&raw(900, 2_700)).is_some());
+        assert!(too_short_for_a_release(&raw(0, 8 * 3_600)).is_some());
+        assert!(too_short_for_a_release(&[]).is_some());
+        let gate = Load::of(ProfileArg::Gate, 1);
+        assert_eq!(gate.seconds(), 8 * 3_600);
+        assert_eq!(Load::of(ProfileArg::Nightly, 1).window_seconds, 30 * 60);
+    }
+
+    /// An overnight soak has as many agents as a short one, and they must last until its end.
+    #[test]
+    fn the_agents_last_as_long_as_the_soak() {
+        for profile in [ProfileArg::Dev, ProfileArg::Nightly, ProfileArg::Gate] {
+            let load = Load::of(profile, 1);
+            let turns: f64 = (0..load.seconds())
+                .map(|at| f64::from(LANES) * 1e3 / load.call_ms(Duration::from_secs(at)))
+                .sum();
+            assert!(turns < 1.5 * TURNS, "{turns}");
+            let last = load.call_ms(Duration::from_secs(load.seconds()));
+            assert!((6_000.0..60_000.0).contains(&last), "{last}");
+        }
+    }
+}

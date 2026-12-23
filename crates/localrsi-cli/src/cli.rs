@@ -374,6 +374,8 @@ pub enum JacclCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ProfileArg {
     Gate,
+    /// Like `dev`, with a soak of 45 minutes, the first 15 of them as warm-up.
+    Nightly,
     Dev,
     Smoke,
 }

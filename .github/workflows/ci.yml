@@ -9,10 +9,11 @@
 #   python-workers          ruff and pytest for every sidecar in `workers/`
 #   release-binary-size     NFR-035 and ARC-27: stripped release binary at most 40 MB (target 35),
 #                           and no path of the build machine inside it
-#   nightly-soak            `bench systems --profile dev` (model-free part of B4), receipts kept
+#   nightly-soak            `bench systems --profile nightly` (model-free part of B4) with the
+#                           30-minute soak of the real swarm (SYS-7, SYS-8, NFR-003), receipts kept
 #
-# Not covered here: the 30-minute nightly and 8-hour release soaks of NFR-003 (`01` line 782).
-# `bench systems` has no SYS-7/SYS-8 yet (P2-H6) and its dev soak lasts 10 seconds.
+# Not covered here: the 8-hour soak of a release (NFR-003), `bench systems --profile gate`. A hosted
+# runner ends after 6 hours, and `bench check` refuses a release receipt without that soak.
 
 name: ci
 
@@ -389,15 +390,16 @@ jobs:
           save-if: false
       - name: cargo build --release -p localrsi-cli
         run: cargo build --release --locked -p localrsi-cli
-      # SYS-1 to SYS-6. Exit 0 when every gate evaluated here passed, 7 when one failed. The
-      # receipt goes to `<project>/bench/receipts/b4/`. The project lives outside the checkout,
+      # SYS-1 to SYS-8. The soak has 15 minutes of warm-up and a window of 30. Exit 0 when every
+      # gate evaluated here passed, 7 when one failed, 8 when the soak could not tell. The receipt
+      # goes to `<project>/bench/receipts/b4/`. The project lives outside the checkout,
       # so the receipt's `git_dirty` stays false; it runs from the root, where `Cargo.lock` is
       # hashed into the receipt.
-      - name: localrsi bench systems --profile dev
+      - name: localrsi bench systems --profile nightly
         run: |
           project="$RUNNER_TEMP/localrsi"
           mkdir -p "$project"
-          ./target/release/localrsi --seed 0 --project "$project" bench systems --profile dev \
+          ./target/release/localrsi --seed 0 --project "$project" bench systems --profile nightly \
             2>&1 | tee "$project/bench-systems.log"
       - name: Keep the receipts
         if: always()

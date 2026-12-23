@@ -13,7 +13,7 @@ use localrsi_sandbox::WorkerSandbox;
 use localrsi_swarm::Route;
 use localrsi_types::{
     data::{SchemaCatalog, VaultIsolation, VaultSplitSpec, VisibleSchema},
-    hardware::{HardwareProfile, HostPort, HostSample, TierPlan},
+    hardware::{HardwareProfile, TierPlan},
     id::{ContentHash, RunId},
     inference::{EgressClass, ModelDescriptor},
     num::UnitF64,
@@ -35,6 +35,7 @@ use crate::{
     app::{App, executable, write_atomic},
     cli::{DiscoverArgs, Exit, FdrMethodArg, IsolationArg, SplitArg, TemplateArg},
     exit::refuse,
+    host::{Footprint, HostMonitor},
     model::{self, BackendChoice, Recorded},
 };
 
@@ -44,42 +45,26 @@ pub const LAUNCH_SCHEMA: u32 = 1;
 /// replayed. The string is never written to disk.
 pub const DSN_VARIABLE: &str = "LOCALRSI_DSN";
 const SCOUT_WORKERS: usize = 4;
+/// SQL results of a run that are kept in memory.
+pub const MEMO_BYTES: u64 = 64 << 20;
 
-/// Process and system values come from `localrsi-probe`, data-plane bytes from the fabric.
-///
-/// `opened` is what opening and sealing the source added to the resident set beyond what the
-/// fabric reports: the DataFusion context, the partition files it read and the allocator's pages
-/// from sealing. It is data plane (`08` section 7.3, CQ-4), so the governor sees only what the
-/// swarm itself grows.
-struct HostMonitor {
-    data_plane: fabric::DataPlane,
-    opened: u64,
+/// How the memory of a run is counted and bounded.
+#[derive(Debug, Clone, Copy)]
+pub struct Memory {
+    /// The swarm itself before the source opens; everything else that is resident then counts as
+    /// data plane (`08` section 7.3). `None` measures it at that moment. A harness that runs many
+    /// swarms in one process passes [`Footprint::NOTHING`], so that what it holds itself is not
+    /// governed as swarm memory.
+    pub own: Option<Footprint>,
+    pub memo_bytes: u64,
 }
 
-impl HostMonitor {
-    fn new(data_plane: fabric::DataPlane, rss_before_open: Option<u64>) -> Self {
-        let after = localrsi_probe::sample_host().rss_bytes;
-        let opened = match (rss_before_open, after) {
-            (Some(before), Some(after)) => after
-                .saturating_sub(before)
-                .saturating_sub(data_plane.resident_bytes()),
-            _ => 0,
-        };
-        tracing::debug!(opened, "data plane footprint of the opened source");
-        Self { data_plane, opened }
-    }
-}
-
-impl HostPort for HostMonitor {
-    fn sample(&self) -> HostSample {
-        HostSample {
-            data_plane_bytes: self.data_plane.resident_bytes().saturating_add(self.opened),
-            ..localrsi_probe::sample_host()
+impl Default for Memory {
+    fn default() -> Self {
+        Self {
+            own: None,
+            memo_bytes: MEMO_BYTES,
         }
-    }
-
-    fn limit_memo(&self, percent: u8) {
-        self.data_plane.limit_memo(percent);
     }
 }
 
@@ -300,7 +285,7 @@ async fn fresh(app: &App, args: DiscoverArgs) -> anyhow::Result<Exit> {
             plan: Box::new(plan),
         },
         dsn,
-        None,
+        Memory::default(),
     )
     .await?;
     finish(app, &receipt)
@@ -334,7 +319,7 @@ async fn resume(app: &App, run: &str) -> anyhow::Result<Exit> {
             plan: Box::new(plan),
         },
         dsn,
-        None,
+        Memory::default(),
     )
     .await?;
     finish(app, &receipt)
@@ -564,11 +549,6 @@ fn isolation_name(isolation: VaultIsolation) -> &'static str {
 
 /// Connect to Report. Every phase that the store already recorded is skipped, so a resumed run
 /// continues where it stopped (CP-11).
-///
-/// `baseline` is the part of the resident set that is the swarm's own before the source opens;
-/// everything else resident then counts as data plane (`08` section 7.3). The command line passes
-/// `None`, which samples it then. A harness that runs many swarms in one process passes
-/// `Some(0)`, so that what it holds itself is not governed as swarm memory.
 pub async fn execute(
     app: &App,
     run_id: RunId,
@@ -576,7 +556,7 @@ pub async fn execute(
     mut launch: Launch,
     mode: Mode,
     dsn: Option<String>,
-    baseline: Option<u64>,
+    memory: Memory,
 ) -> anyhow::Result<RunReceipt> {
     let project = app.project.clone();
     let run_dir = project.join("runs").join(run_id.to_string());
@@ -615,7 +595,7 @@ pub async fn execute(
     }
     let lease = stores.runs.acquire_lease(run_id, "cli", 15_000).await?;
 
-    let rss_before_open = baseline.or_else(|| localrsi_probe::sample_host().rss_bytes);
+    let before_open = memory.own.or_else(Footprint::now);
     let open = fabric::open(
         source_config(&launch, dsn, &run_dir)?,
         fabric::FabricDeps {
@@ -623,7 +603,7 @@ pub async fn execute(
             sandbox: gate_sandbox,
             clock: clock.clone(),
             memo: Some(stores.memo.clone()),
-            memo_memory_bytes: 64 << 20,
+            memo_memory_bytes: memory.memo_bytes,
         },
     )
     .await?;
@@ -751,7 +731,8 @@ pub async fn execute(
             fleet,
         ))
     });
-    let result = localrsi_swarm::discover(
+    // Boxed, like every caller of `execute`: the state machine of a run is large.
+    let result = Box::pin(localrsi_swarm::discover(
         config,
         localrsi_swarm::SwarmDeps {
             stores,
@@ -762,7 +743,7 @@ pub async fn execute(
             verifier,
             redactor,
             clock,
-            host: Arc::new(HostMonitor::new(sealed.data_plane, rss_before_open)),
+            host: Arc::new(HostMonitor::new(sealed.data_plane, before_open)),
             nonce_key,
             events,
             snapshots,
@@ -770,7 +751,7 @@ pub async fn execute(
         },
         gate,
         app.cancel.clone(),
-    )
+    ))
     .await;
     progress.abort();
     if let Some(view) = view {
@@ -918,7 +899,7 @@ async fn replay(app: &App, run: &str) -> anyhow::Result<Exit> {
     let run_id: RunId = run
         .parse()
         .map_err(|_| refuse(Exit::Usage, "not a run ID"))?;
-    let report = replay_run(app, run_id, None).await?;
+    let report = replay_run(app, run_id, Memory::default()).await?;
     app.emit(&report)?;
     if report.identical {
         app.say(format!(
@@ -936,13 +917,8 @@ async fn replay(app: &App, run: &str) -> anyhow::Result<Exit> {
     }
 }
 
-/// Replays `run_id` and writes `replay.json` next to its receipt. Prints nothing. `baseline` as
-/// in [`execute`].
-pub async fn replay_run(
-    app: &App,
-    run_id: RunId,
-    baseline: Option<u64>,
-) -> anyhow::Result<ReplayReport> {
+/// Replays `run_id` and writes `replay.json` next to its receipt. Prints nothing.
+pub async fn replay_run(app: &App, run_id: RunId, memory: Memory) -> anyhow::Result<ReplayReport> {
     let run_dir = app.run_dir(run_id);
     let original = read_receipt(&run_dir)?;
     let launch = Launch::read(&run_dir)?;
@@ -959,16 +935,7 @@ pub async fn replay_run(
         std::fs::remove_dir_all(&scratch)?;
     }
     std::fs::create_dir_all(&scratch)?;
-    for name in [
-        "vault-ledger.db",
-        "vault-ledger.db-wal",
-        "vault-ledger.db-shm",
-    ] {
-        let from = app.project.join(name);
-        if from.exists() {
-            std::fs::copy(&from, scratch.join(name))?;
-        }
-    }
+    localrsi_swarm::copy_vault_ledger(&app.project, &scratch).await?;
     let nonce_key = recorded_nonce(&transcripts)?;
     let recorded = localrsi_inference::replay(&transcripts)?;
     let descriptor: ModelDescriptor = original
@@ -1019,7 +986,7 @@ pub async fn replay_run(
             nonce_key: Some(nonce_key),
         },
         dsn,
-        baseline,
+        memory,
     )
     .await?;
     let report = ReplayReport {
