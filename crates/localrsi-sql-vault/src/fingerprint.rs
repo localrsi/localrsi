@@ -26,6 +26,7 @@ use sqlparser::{
 use crate::{
     policy::{Compiled, Origin},
     reject,
+    roles::RoleFacts,
     scope::relation_id,
 };
 
@@ -58,6 +59,8 @@ pub(crate) struct Facts {
     pub(crate) subqueries: u32,
     /// The author wrote an outermost `LIMIT`.
     pub(crate) has_limit: bool,
+    /// What each base column does (P2-C1).
+    pub(crate) roles: RoleFacts,
 }
 
 /// FNV-1a with a final mix. Stable across platforms and releases; not for untrusted keys.
@@ -184,6 +187,7 @@ impl Facts {
         memo_key: ContentHash,
     ) -> Result<QueryFingerprint, SqlGuardError> {
         let canonical = canonical_sql(policy, &self, sealed)?;
+        let roles = self.roles.roles(policy);
         Ok(QueryFingerprint {
             schema_version: schema::QUERY_FINGERPRINT,
             sealed_hash,
@@ -194,6 +198,7 @@ impl Facts {
             complexity: self.complexity(),
             predicate_shape: hash_sorted(self.atoms),
             grouping: hash_sorted(self.grouping),
+            roles,
         })
     }
 }

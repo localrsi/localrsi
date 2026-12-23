@@ -39,8 +39,31 @@ use localrsi_types::{
     verify::*,
 };
 
+pub(crate) use baseline::forecast_losses;
 pub use baseline::{NaiveForecast, best_naive_forecast};
-pub(crate) use plan::plan;
+pub(crate) use plan::{INDEPENDENCE_KEY, independence, plan};
+
+/// ST-21 on the result of [`independence`]: more than 1.2 rows per entity are not independent
+/// rows (P2-H3). A result without its two counts, or with nulls, is an error.
+pub(crate) fn check_independence(
+    counts: &localrsi_types::data::QueryResult,
+) -> Result<(), VerifyError> {
+    let frame = evidence::Frame::of(counts);
+    let one = |column: &str| -> Result<u64, VerifyError> {
+        match frame.optional_numbers(column)?.as_slice() {
+            [Some(value)] if *value >= 0.0 && value.fract() == 0.0 => Ok(*value as u64),
+            _ => Err(crate::math::invalid(format!(
+                "the independence count `{column}` is not one whole number"
+            ))),
+        }
+    };
+    let (rows, entities) = (one("n")?, one("entities")?);
+    if rows == 0 {
+        // No rows, no repetition. The test itself finds the sample too small.
+        return Ok(());
+    }
+    crate::stats::check_independence(rows, entities)
+}
 
 /// What one falsifier concluded.
 #[derive(Debug)]
@@ -102,6 +125,8 @@ impl Finding {
         self
     }
 }
+
+const NOTHING_APPLIED: &str = "No falsifier applies to this claim, so nothing was checked.";
 
 /// The claim counts rows and has no outcome column.
 fn is_volume(claim: &Claim) -> bool {
@@ -166,13 +191,22 @@ pub(crate) fn falsify(
     claim: &Claim,
     evidence: &EvidenceSet,
 ) -> Result<FalsificationReport, VerifyError> {
-    let results = FalsifierKind::ALL
+    let mut results = FalsifierKind::ALL
         .into_iter()
         .map(|falsifier| {
             let finding = check(falsifier, registration.hypothesis_id, claim, evidence)?;
             Ok(result(falsifier, finding, evidence))
         })
         .collect::<Result<Vec<_>, VerifyError>>()?;
+    // A claim that no falsifier could examine has not survived anything (P2-C1).
+    if results.iter().all(|line| !line.applicable) {
+        for line in &mut results {
+            line.verdict = Verdict::Unresolved {
+                reason: NOTHING_APPLIED.to_owned(),
+            };
+            line.explanation = Redacted::literal(NOTHING_APPLIED);
+        }
+    }
     Ok(FalsificationReport {
         schema_version: schema::FALSIFICATION_REPORT,
         hypothesis_id: registration.hypothesis_id,

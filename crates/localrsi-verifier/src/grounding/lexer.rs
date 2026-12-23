@@ -89,7 +89,7 @@ const CURRENCY_WORDS: [(&str, &str); 6] = [
     ("rupee", "INR"),
 ];
 
-const WORDS: [&str; 20] = [
+const WORDS: [&str; 19] = [
     "one",
     "two",
     "three",
@@ -109,7 +109,30 @@ const WORDS: [&str; 20] = [
     "seventeen",
     "eighteen",
     "nineteen",
-    "twenty",
+];
+
+/// `twenty` to `ninety`, alone or joined to a unit by a hyphen: `thirty-five` (P2-M6).
+const TENS: [&str; 8] = [
+    "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+];
+
+/// After `a`: `a dozen`, `a hundred`, `a million`. Mantissa and power of ten.
+const ALONE: [(&str, i128, i32); 5] = [
+    ("dozen", 12, 0),
+    ("hundred", 1, 2),
+    ("thousand", 1, 3),
+    ("million", 1, 6),
+    ("billion", 1, 9),
+];
+
+/// A number without a value. Never grounded, so a sentence with one is never printed as such.
+const VAGUE: [&str; 6] = [
+    "dozens",
+    "hundreds",
+    "thousands",
+    "millions",
+    "billions",
+    "trillions",
 ];
 
 /// Thousandths, and the direction the word itself implies.
@@ -264,6 +287,16 @@ fn ends_with_word(text: &str, word: &str) -> bool {
         })
 }
 
+/// `name`, `schema.table` or `t.column_2`: what a code span may hold and stay exempt (GR-09).
+fn is_identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text.split('.').all(|part| {
+            let mut chars = part.chars();
+            chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+                && chars.all(|c| c.is_alphanumeric() || c == '_')
+        })
+}
+
 fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\u{a0}' | '\u{202f}')
 }
@@ -309,7 +342,13 @@ impl<'a> Lexer<'a> {
         let mut index = 0;
         while index < runs.len() {
             if let Some(end) = closing[index] {
-                exempt.push((runs[index].0, runs[end].0 + runs[end].1));
+                // P2-M6: only a column or table name is exempt, never `50%` in backticks.
+                let inside = text
+                    .get(runs[index].0 + runs[index].1..runs[end].0)
+                    .unwrap_or_default();
+                if is_identifier(inside.trim_matches(' ')) {
+                    exempt.push((runs[index].0, runs[end].0 + runs[end].1));
+                }
                 index = end + 1;
             } else {
                 index += 1;
@@ -858,12 +897,20 @@ impl<'a> Lexer<'a> {
                 return Some(number);
             }
         }
-        let value = WORDS.iter().position(|w| word.eq_ignore_ascii_case(w))?;
+        if VAGUE.iter().any(|w| word.eq_ignore_ascii_case(w)) {
+            return Some(self.simple((i, end), Form::Unparsed, NumberUnit::Plain, clauses));
+        }
+        let (value, last) = self.written(i, end, before)?;
         // "two-sided test", "no one", "this one", "one another".
         let compound = ["-sided", "-tailed", "-stage", "-sample", "-way"]
             .iter()
-            .any(|tail| starts_with_word(self.after(end), tail));
-        let pronoun = value == 0
+            .any(|tail| starts_with_word(self.after(last), tail));
+        let pronoun = value
+            == (Value {
+                mantissa: 1,
+                exponent: 0,
+            })
+            && last == end
             && (["no", "any", "this", "that", "each", "every", "which"]
                 .iter()
                 .any(|word| ends_with_word(before, word))
@@ -871,19 +918,101 @@ impl<'a> Lexer<'a> {
         if compound || pronoun {
             return None;
         }
-        let suffix = self.suffix(end);
+        let suffix = self.suffix(last);
         let form = if suffix.ambiguous {
             Form::Unparsed
         } else {
             Form::Value(Value {
-                mantissa: value as i128 + 1,
-                exponent: suffix.scale,
+                exponent: value.exponent + suffix.scale,
+                ..value
             })
         };
         let mut number = self.simple((i, suffix.end), form, suffix.unit, clauses);
         number.scale = suffix.scale;
-        number.count = suffix.end == end;
+        number.count = suffix.end == last && value.exponent == 0;
         Some(number)
+    }
+
+    /// End of the word that starts at `i`.
+    fn word_end(&self, i: usize) -> usize {
+        self.after(i)
+            .find(|c: char| !(c.is_alphabetic() || c == '_'))
+            .map_or(self.text.len(), |length| i + length)
+    }
+
+    /// `1` to `99` at `i`: `seven`, `forty`, `thirty-five`.
+    fn below_hundred(&self, i: usize) -> Option<(i128, usize)> {
+        let end = self.word_end(i);
+        let word = self.text.get(i..end)?;
+        let position = |list: &[&str], word: &str| {
+            list.iter()
+                .position(|w| word.eq_ignore_ascii_case(w))
+                .map(|p| p as i128)
+        };
+        if let Some(unit) = position(&WORDS, word) {
+            return Some((unit + 1, end));
+        }
+        let tens = 20 + 10 * position(&TENS, word)?;
+        if self.after(end).starts_with('-') {
+            let unit_end = self.word_end(end + 1);
+            let unit = self.text.get(end + 1..unit_end).unwrap_or_default();
+            if let Some(unit) = position(&WORDS[..9], unit) {
+                return Some((tens + unit + 1, unit_end));
+            }
+        }
+        Some((tens, end))
+    }
+
+    /// A number written in words at `i`, whose first word ends at `end`, and where it ends:
+    /// `forty`, `thirty-five`, `two dozen`, `five hundred and twenty`, `a hundred` (P2-M6). A
+    /// round hundred keeps the precision it was written with, like `five thousand`.
+    fn written(&self, i: usize, end: usize, before: &str) -> Option<(Value, usize)> {
+        let word = &self.text[i..end];
+        let Some((first, mut last)) = self.below_hundred(i) else {
+            if !ends_with_word(before, "a") {
+                return None;
+            }
+            let (_, mantissa, exponent) = ALONE.iter().find(|w| word.eq_ignore_ascii_case(w.0))?;
+            return Some((
+                Value {
+                    mantissa: *mantissa,
+                    exponent: *exponent,
+                },
+                end,
+            ));
+        };
+        let mut value = Value {
+            mantissa: first,
+            exponent: 0,
+        };
+        if self.after(last).starts_with(' ') {
+            let next = last + 1;
+            let next_end = self.word_end(next);
+            let following = self.text.get(next..next_end).unwrap_or_default();
+            if following.eq_ignore_ascii_case("dozen") {
+                value.mantissa = first * 12;
+                last = next_end;
+            } else if following.eq_ignore_ascii_case("hundred") && first < 100 {
+                value.exponent = 2;
+                last = next_end;
+                let rest = self.after(last);
+                let gap = if rest.starts_with(" and ") {
+                    " and ".len()
+                } else {
+                    usize::from(rest.starts_with(' '))
+                };
+                if gap > 0
+                    && let Some((low, low_end)) = self.below_hundred(last + gap)
+                {
+                    value = Value {
+                        mantissa: first * 100 + low,
+                        exponent: 0,
+                    };
+                    last = low_end;
+                }
+            }
+        }
+        Some((value, last))
     }
 
     fn scan(&self) -> Vec<Number> {

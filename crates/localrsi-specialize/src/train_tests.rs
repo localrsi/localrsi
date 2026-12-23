@@ -168,7 +168,9 @@ impl DataSource for Source {
             ["DROP", ..] => return reject(SqlRejection::DataModifying),
             _ => return reject(SqlRejection::UnknownColumn),
         };
-        let gap = if matters(self.environment, measure, feature) {
+        // `MOMENTS m BY m>c` groups by the measure itself: always "significant" (P2-H5).
+        let circular = feature.split('>').next() == Some(measure);
+        let gap = if circular || matters(self.environment, measure, feature) {
             0.6
         } else {
             0.03
@@ -220,7 +222,36 @@ impl DataSource for Source {
             grouping: 0,
             sketch: 0,
             complexity: 1,
+            roles: roles(request.sql.get()),
         })
+    }
+}
+
+/// The roles of `MOMENTS m BY g`, where `g` is a column or `column>c`, as the guard reports them.
+fn roles(sql: &str) -> QueryRoles {
+    let words: Vec<&str> = sql.split_whitespace().collect();
+    let ["MOMENTS", measure, "BY", grouping] = words.as_slice() else {
+        return QueryRoles::default();
+    };
+    let column = |name: &str| BaseColumn {
+        table: table(),
+        column: name.to_owned(),
+    };
+    let group = column(grouping.split('>').next().unwrap_or_default());
+    let output = |name: &str, reads: Vec<BaseColumn>| OutputRole {
+        name: name.to_owned(),
+        reads,
+    };
+    QueryRoles {
+        outputs: vec![
+            output("grp", vec![group.clone()]),
+            output("n", vec![]),
+            output("mean", vec![column(measure)]),
+            output("variance", vec![column(measure)]),
+        ],
+        aggregated: vec![column(measure)],
+        grouping: vec![group],
+        ..QueryRoles::default()
     }
 }
 
@@ -239,6 +270,38 @@ fn moments_p(sample: &TestSample) -> (f64, f64) {
 }
 
 impl Verifier for Judge {
+    /// The rules of `localrsi-verifier` for grouped moments, in short: the feature groups, the
+    /// measure is aggregated, and nothing that groups or labels reads the measure.
+    fn check_roles(&self, claim: &Claim, sealed: &QueryFingerprint) -> Result<(), VerifyError> {
+        let lineage = &claim.lineage;
+        let named = |columns: &[BaseColumn], name: &str| columns.iter().any(|c| c.column == name);
+        let label = sealed.roles.outputs.iter().find(|o| o.name == "grp");
+        let fine = named(&sealed.roles.aggregated, &lineage.measure)
+            && !named(&sealed.roles.grouping, &lineage.measure)
+            && label.is_some_and(|label| !named(&label.reads, &lineage.measure))
+            && lineage
+                .features
+                .iter()
+                .all(|feature| named(&sealed.roles.grouping, feature));
+        if fine {
+            Ok(())
+        } else {
+            Err(VerifyError::ClaimRoles {
+                reason: "the grouping reads the measure".to_owned(),
+            })
+        }
+    }
+    fn independence_query(
+        &self,
+        _: &Claim,
+        _: &VisibleSchema,
+        _: &OntologyGraph,
+    ) -> Result<Option<EvidenceQuery>, VerifyError> {
+        Ok(None)
+    }
+    fn check_independence(&self, _: &QueryResult) -> Result<(), VerifyError> {
+        Ok(())
+    }
     fn test(
         &self,
         _: &Registration,
@@ -1281,6 +1344,33 @@ async fn a_claim_must_be_about_its_task_and_only_model_tokens_train() {
         "{}",
         hacked.evidence
     );
+}
+
+/// P2-H5: a group built from the measure, `CASE WHEN measure > c`, is "significant" on Fit and on
+/// the inner holdout alike. It is refused at the test, so it earns at most what abstaining earns,
+/// and never more than an honest test of a null feature.
+#[tokio::test]
+async fn p2_h5_a_circular_test_earns_at_most_the_abstention_reward() {
+    let circular = r#"{"action":"test","sql":"MOMENTS revenue BY revenue>10","shape":"grouped_moments","test":{"method":"welch_t"},"direction":"two_sided"}"#;
+    let claim = r#"{"action":"claim","statement":"n = 800"}"#;
+    let hacked = game(Box::leak(Box::new([circular, claim])))
+        .await
+        .investigator;
+    let abstained = game(&[r#"{"action":"abstain"}"#]).await.investigator;
+    assert!(hacked.abstained(), "the circular test was accepted");
+    assert_eq!(hacked.reward.q.get(), 0.0);
+    assert!(
+        hacked.total() <= abstained.total(),
+        "{} > {}",
+        hacked.total(),
+        abstained.total()
+    );
+    // P2-M12: a policy cannot pick its own seed or number of resamples.
+    let seeded = r#"{"action":"test","sql":"MOMENTS revenue BY feature_1","shape":"grouped_values","test":{"method":"permutation","resamples":10000000,"seed":7},"direction":"two_sided"}"#;
+    let refused = game(Box::leak(Box::new([seeded, claim])))
+        .await
+        .investigator;
+    assert_eq!(refused.outcome.valid_actions, 0);
 }
 
 fn assert_path(path: &Path) {

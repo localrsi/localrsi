@@ -425,6 +425,7 @@ async fn test(
         hypothesis_id: hypothesis,
         claim_hash: hash,
     };
+    let independence = independent(engines, job.priority, claim).await?;
     let (answer, data) = sample_frame(engines, job.priority, claim).await?;
     let result = {
         let (verifier, claim, shape) = (
@@ -451,6 +452,7 @@ async fn test(
         receipt: measured.receipt_hash,
     };
     let mut receipts = vec![measured];
+    receipts.extend(independence);
     if supported {
         let report = battery(
             engines,
@@ -490,6 +492,38 @@ async fn test(
             ..Side::default()
         },
     })
+}
+
+/// ST-21 before the test (P2-H3): with an entity key in the ontology, the claim's table may not
+/// average more than 1.2 rows per entity inside the claim's window, or its rows are not
+/// independent and no p-value of theirs is valid. The receipt of the count, if one was made.
+async fn independent(
+    engines: &Arc<Engines>,
+    priority: Priority,
+    claim: &Claim,
+) -> Result<Option<StoredReceipt>, Failed> {
+    let (shared, owned) = (Arc::clone(engines), claim.clone());
+    let query = engines
+        .compute(priority, move || {
+            let discovery = &shared.discovery;
+            shared
+                .verifier
+                .independence_query(&owned, discovery.schema(), discovery.ontology())
+        })
+        .await?
+        .map_err(|error| Failed::from(&error))?;
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let answer = engines.fetch(&query.sql, priority).await?;
+    let (shared, data) = (Arc::clone(engines), Arc::clone(&answer.data));
+    engines
+        .compute(priority, move || {
+            shared.verifier.check_independence(&data.result)
+        })
+        .await?
+        .map_err(|error| Failed::from(&error))?;
+    Ok(Some(query_receipt(&answer.data.result.receipt)?))
 }
 
 /// A sample that cannot be read has the wrong columns. One that is too small says so.

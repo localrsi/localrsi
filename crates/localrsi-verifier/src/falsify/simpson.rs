@@ -195,9 +195,9 @@ fn weighting(
         .map(|(levels, _)| levels)
         .collect();
     let (n, sums, squares) = (
-        frame.numbers("entities")?,
-        frame.numbers("sum_rate")?,
-        frame.numbers("sum_rate2")?,
+        frame.sums("entities")?,
+        frame.sums("sum_rate")?,
+        frame.sums("sum_rate2")?,
     );
     let entities: Vec<Cell> = n
         .into_iter()
@@ -320,6 +320,26 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
             };
             return Ok(describe(check, &candidate, &s, overall));
         }
+    }
+    // "Within every stratum" says nothing if there were strata and none could be read (P2-L5).
+    if !candidates.is_empty() && informative == 0 && pairs == 0 {
+        // Two strata of `MIN_ARM` rows on each side need twice that many in the smaller arm. Below
+        // it no stratum can ever be compared: a matter of size, which FB-5 judges, and the text
+        // says so instead of claiming the effect holds within strata. Above it, strata that could
+        // have been compared were not, so confounding is not excluded.
+        let smaller = a.n.min(b.n);
+        let finding = if smaller < 2.0 * MIN_ARM {
+            Finding::not_applicable(
+                "The smaller arm has too few rows to be compared within two strata.",
+            )
+        } else {
+            Finding::unresolved("No candidate stratum had enough data to compare within it.")
+        };
+        return Ok(finding
+            .with("effect", overall)
+            .with("smaller_arm_rows", smaller)
+            .with("candidates", candidates.len() as f64)
+            .with("candidates_truncated", truncated as f64));
     }
     Ok(
         Finding::pass("The effect keeps its sign and size within every candidate stratum.")

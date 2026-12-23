@@ -1691,6 +1691,10 @@ pub enum VerifyError {
     /// Rows repeat entities; aggregate per entity first (ST-21).
     #[error("rows are not independent: {rows_per_entity:.2} rows per entity")]
     PseudoReplication { rows_per_entity: f64 },
+    /// The claim's declared lineage disagrees with what its SQL measures, or the SQL gives a
+    /// column a role that would make the test circular or adaptive (P2-C1, P2-H2, P2-H5).
+    #[error("the claim does not match its SQL: {reason}")]
+    ClaimRoles { reason: String },
     #[error("evidence `{key}` required by the plan is missing")]
     MissingEvidence { key: String },
     #[error("evidence for {hypothesis} does not match its plan hash")]
@@ -2536,6 +2540,63 @@ pub struct QueryFingerprint {
     pub sketch: u64,
     /// `(tables - 1) + predicate atoms + grouping columns + 2 * subqueries`.
     pub complexity: u16,
+    /// What each base column does in the query, read from the sealed AST (`05` section 6,
+    /// P2-C1). Older documents have none.
+    #[serde(default)]
+    pub roles: QueryRoles,
+}
+
+/// A column of a base table, as the guard resolved it. A name, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BaseColumn {
+    pub table: TableRef,
+    pub column: String,
+}
+
+/// One output column of the outermost query and every base column its value depends on, through
+/// any CTE, derived table or branch of a set operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputRole {
+    pub name: String,
+    /// Sorted, distinct.
+    pub reads: Vec<BaseColumn>,
+}
+
+/// A construct that can choose groups or rows from the data it runs on, so that the same text
+/// would pick a different winner on another partition (`05` section 5.2, P2-H2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Selection {
+    /// `LIMIT` or `OFFSET` written by the author, at any depth.
+    Limit,
+    /// `ORDER BY` inside a CTE or subquery, or over anything but output names at the top.
+    OrderBy,
+    /// `row_number`, `rank`, `dense_rank`, `ntile`, `percent_rank` or `cume_dist`.
+    RankingWindow,
+}
+
+/// Column roles of one query, collected while the guard seals it. Every list holds base columns,
+/// sorted and distinct, and counts reads at any depth.
+///
+/// A predicate read excludes `IS [NOT] NULL` on a bare column, which removes rows without
+/// looking at their values. A derived column carries the reads of the expression that defines
+/// it, so a group label built in a CTE still reads what it was built from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QueryRoles {
+    /// In output order.
+    pub outputs: Vec<OutputRole>,
+    /// Read inside the arguments of an aggregate function.
+    pub aggregated: Vec<BaseColumn>,
+    /// Read by `GROUP BY`, `DISTINCT ON` or a window's `PARTITION BY`.
+    pub grouping: Vec<BaseColumn>,
+    /// Read by `WHERE`, `HAVING`, `ON`, `USING` or `FILTER`.
+    pub predicates: Vec<BaseColumn>,
+    /// Read by a scalar, `IN`, `EXISTS` or quantified subquery, including whatever decides the
+    /// rows of the relations it reads.
+    pub subqueries: Vec<BaseColumn>,
+    /// Read by `ORDER BY` anywhere, or by a window's `ORDER BY`.
+    pub ordering: Vec<BaseColumn>,
+    pub selection: Vec<Selection>,
 }
 
 /// Untrusted SQL plus its limits.
@@ -2858,7 +2919,8 @@ pub enum StatTest {
         resamples: u32,
         seed: u64,
     },
-    /// Paired bootstrap of `baseline_loss - model_loss`, for predictive claims (FB-4).
+    /// Paired bootstrap of `baseline_loss - model_loss`, for predictive claims (FB-4). Both
+    /// losses are computed by the verifier: the claim gives outcomes and predictions only.
     PairedSkill {
         resamples: u32,
         seed: u64,
@@ -2881,8 +2943,9 @@ pub enum SampleShape {
     Pairs,
     /// `y DOUBLE, x1 DOUBLE, ..., xk DOUBLE`, `1 <= k <= 32`. OLS slope of `x1`.
     Design,
-    /// `block TEXT, model_loss DOUBLE, baseline_loss DOUBLE`. Paired skill; blocks are
-    /// resampled whole.
+    /// `block TEXT, outcome DOUBLE, prediction DOUBLE`. Paired skill; blocks are resampled
+    /// whole, and their labels sort in time order. The verifier scores the prediction against the
+    /// best naive forecast fitted on earlier blocks only (`05` section 6.4, P2-H4).
     PairedLosses,
 }
 
@@ -2935,11 +2998,12 @@ pub enum TestSample {
         y: Vec<FiniteF64>,
         regressors: Vec<Vec<FiniteF64>>,
     },
-    /// `block[i]` numbers the resampling unit of row `i`.
+    /// `block[i]` numbers the resampling unit of row `i`, in the byte order of the labels, so
+    /// that a smaller number is an earlier block.
     PairedLosses {
         block: Vec<u32>,
-        model: Vec<FiniteF64>,
-        baseline: Vec<FiniteF64>,
+        outcome: Vec<FiniteF64>,
+        prediction: Vec<FiniteF64>,
     },
 }
 
@@ -3527,6 +3591,26 @@ pub struct CertificationInput<'a> {
 /// Deterministic verification. All methods are CPU-bound: call through `spawn_blocking`.
 /// None of them can reach data, a model or a vault handle.
 pub trait Verifier: Send + Sync {
+    /// Refuses a claim whose lineage disagrees with the roles its sealed SQL gives each column,
+    /// or whose SQL is circular or selects on the rows it runs on (P2-C1, P2-H2, P2-H5). `sealed`
+    /// is the fingerprint of the claim's own SQL. Called at registration, before any test, by
+    /// every caller that registers claims.
+    fn check_roles(&self, claim: &Claim, sealed: &QueryFingerprint) -> Result<(), VerifyError>;
+
+    /// ST-21 (`05` section 2.9): the query whose result [`Verifier::check_independence`] reads,
+    /// counting the claim's rows and their distinct entities. `None` when the ontology gives the
+    /// claim's table no entity key, so there is nothing to count.
+    fn independence_query(
+        &self,
+        claim: &Claim,
+        schema: &VisibleSchema,
+        ontology: &OntologyGraph,
+    ) -> Result<Option<EvidenceQuery>, VerifyError>;
+
+    /// Refuses rows that repeat their entities. Call it before [`Verifier::test`], on the same
+    /// partition, with the result of [`Verifier::independence_query`].
+    fn check_independence(&self, counts: &QueryResult) -> Result<(), VerifyError>;
+
     /// The only way to obtain a p-value.
     fn test(
         &self,

@@ -1,6 +1,6 @@
 //! FB-4: a prediction must beat the best simple rule on rows it was not fitted on.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use localrsi_types::{error::VerifyError, id::HypothesisId, num::FiniteF64, verify::*};
 
@@ -12,6 +12,64 @@ use crate::{
 
 const MIN_SKILL: f64 = 0.02;
 const RESAMPLES: u32 = 2_000;
+/// Earlier blocks that a naive forecast needs: `best_naive_forecast` holds out a fifth of them.
+const MIN_HISTORY: usize = 5;
+/// Rows of the losses query that may lack an outcome or a prediction (P2-H4). Above this the
+/// comparison says nothing about the rows that were left out.
+pub(crate) const MAX_MISSING_SHARE: f64 = 0.05;
+
+/// Losses of a prediction and of the best naive forecast, both computed here (`05` section 6.4,
+/// P2-H4). The claim supplies the outcome and its own prediction, never a baseline.
+///
+/// Blocks are numbered in time order. The baseline of block `k` is the best simple rule fitted on
+/// the mean outcomes of blocks `0..k`, chosen on the last fifth of them, so it never sees the rows
+/// it is compared on (rolling origin). Rows of the first [`MIN_HISTORY`] blocks have no baseline
+/// and are left out. Losses are absolute errors.
+pub(crate) fn forecast_losses(
+    block: &[u32],
+    outcome: &[f64],
+    prediction: &[f64],
+) -> Result<Losses, VerifyError> {
+    if block.len() != outcome.len() || block.len() != prediction.len() {
+        return Err(invalid(
+            "block, outcome and prediction have different lengths",
+        ));
+    }
+    let mut totals: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
+    for (b, y) in block.iter().zip(outcome) {
+        let entry = totals.entry(*b).or_default();
+        entry.0 += y;
+        entry.1 += 1.0;
+    }
+    let means: Vec<(u32, f64)> = totals.iter().map(|(b, (s, n))| (*b, s / n)).collect();
+    let mut baseline_of: BTreeMap<u32, f64> = BTreeMap::new();
+    for (at, (b, _)) in means.iter().enumerate().skip(MIN_HISTORY) {
+        let history = means[..at]
+            .iter()
+            .map(|(_, mean)| crate::math::finite(*mean))
+            .collect::<Result<Vec<FiniteF64>, _>>()?;
+        let (_, predicted) = best_naive_forecast(&history, 1, 1)?;
+        if let Some(value) = predicted.first() {
+            baseline_of.insert(*b, value.get());
+        }
+    }
+    let (mut kept, mut model, mut baseline) = (Vec::new(), Vec::new(), Vec::new());
+    for ((b, y), p) in block.iter().zip(outcome).zip(prediction) {
+        if let Some(base) = baseline_of.get(b) {
+            kept.push(*b);
+            model.push(crate::math::finite((y - p).abs())?.get());
+            baseline.push(crate::math::finite((y - base).abs())?.get());
+        }
+    }
+    if baseline_of.len() < 2 {
+        return Err(VerifyError::InsufficientData {
+            test: "paired skill".to_owned(),
+            needed: (MIN_HISTORY + 2) as u64,
+            found: means.len() as u64,
+        });
+    }
+    Losses::new(&kept, &model, &baseline)
+}
 
 pub(super) fn check(
     hypothesis: HypothesisId,
@@ -25,28 +83,47 @@ pub(super) fn check(
     if frame.truncated() {
         return Ok(Finding::unresolved("The losses were cut at the row limit."));
     }
-    if !["block", "model_loss", "baseline_loss"]
+    if !["block", "outcome", "prediction"]
         .iter()
         .all(|column| frame.has(column))
     {
         return Ok(Finding::unresolved(
-            "The measurement gives no paired losses before its transform.",
+            "The measurement gives no outcomes and predictions before its transform.",
         ));
     }
-    let mut numbers: BTreeMap<String, u32> = BTreeMap::new();
-    let blocks: Vec<u32> = frame
-        .text("block")?
-        .into_iter()
-        .map(|name| {
-            let next = numbers.len() as u32;
-            *numbers.entry(name).or_insert(next)
-        })
-        .collect();
-    let losses = Losses::new(
-        &blocks,
-        &frame.numbers("model_loss")?,
-        &frame.numbers("baseline_loss")?,
-    )?;
+    let labels = frame.text("block")?;
+    let outcomes = frame.optional_numbers("outcome")?;
+    let predictions = frame.optional_numbers("prediction")?;
+    // A missing loss is not a perfect one: rows without both values are dropped in pairs, and
+    // counted.
+    let rows = labels.len();
+    let mut complete: Vec<(String, f64, f64)> = Vec::with_capacity(rows);
+    for ((label, y), p) in labels.into_iter().zip(outcomes).zip(predictions) {
+        if let (false, Some(y), Some(p)) = (label == "!", y, p) {
+            complete.push((label, y, p));
+        }
+    }
+    let missing = rows - complete.len();
+    if rows == 0 || missing as f64 > MAX_MISSING_SHARE * rows as f64 {
+        return Ok(
+            Finding::unresolved("Too many rows have no outcome or no prediction.")
+                .with("rows_missing", missing as f64),
+        );
+    }
+    let names: BTreeSet<&str> = complete.iter().map(|row| row.0.as_str()).collect();
+    let numbers: BTreeMap<&str, u32> = names.into_iter().zip(0..).collect();
+    let blocks: Vec<u32> = complete.iter().map(|row| numbers[row.0.as_str()]).collect();
+    let outcome: Vec<f64> = complete.iter().map(|row| row.1).collect();
+    let prediction: Vec<f64> = complete.iter().map(|row| row.2).collect();
+    let losses = match forecast_losses(&blocks, &outcome, &prediction) {
+        Ok(losses) => losses,
+        Err(VerifyError::InsufficientData { .. }) => {
+            return Ok(Finding::unresolved(
+                "Too few blocks to fit a naive forecast on earlier ones.",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     if losses.baseline_total() == 0.0 {
         return Ok(Finding::reject(
             CheckId::TrivialTask,
@@ -72,7 +149,10 @@ pub(super) fn check(
             "The prediction does not beat the best simple rule out of sample.",
         )
     };
-    Ok(finding.with("skill", value).with("skill_ci95_low", low))
+    Ok(finding
+        .with("skill", value)
+        .with("skill_ci95_low", low)
+        .with("rows_missing", missing as f64))
 }
 
 /// The simple rules of FB-4 for numeric targets. A classifier's prior is the mean of 0 and 1, and

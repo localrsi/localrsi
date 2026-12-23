@@ -6,7 +6,7 @@
 )]
 
 use localrsi_types::{
-    data::{OntologyGraph, VisibleSchema},
+    data::{OntologyGraph, QueryFingerprint, QueryResult, VisibleSchema},
     error::VerifyError,
     id::HypothesisId,
     num::{FiniteF64, UnitF64},
@@ -24,6 +24,7 @@ mod math;
 mod milp;
 mod multiplicity;
 mod reward;
+mod roles;
 mod stats;
 #[cfg(test)]
 mod testing;
@@ -34,6 +35,7 @@ pub use attribution::{
 pub use falsify::{NaiveForecast, best_naive_forecast, vault_checks};
 pub use multiplicity::{Candidate, Look, adjust, discovery_screen, select_finalists};
 pub use reward::{HoldoutError, holdout_source};
+pub use roles::ROW_COUNT;
 pub use stats::{check_independence, gini, required_resamples, wilson_interval};
 
 /// Implements [`Verifier`] and [`Analytics`]. Stateless.
@@ -82,6 +84,23 @@ fn registered(registration: &Registration, claim: &Claim) -> Result<(), VerifyEr
 }
 
 impl Verifier for StandardVerifier {
+    fn check_roles(&self, claim: &Claim, sealed: &QueryFingerprint) -> Result<(), VerifyError> {
+        roles::check(claim, sealed)
+    }
+
+    fn independence_query(
+        &self,
+        claim: &Claim,
+        schema: &VisibleSchema,
+        ontology: &OntologyGraph,
+    ) -> Result<Option<EvidenceQuery>, VerifyError> {
+        Ok(falsify::independence(claim, schema, ontology))
+    }
+
+    fn check_independence(&self, counts: &QueryResult) -> Result<(), VerifyError> {
+        falsify::check_independence(counts)
+    }
+
     fn test(
         &self,
         registration: &Registration,

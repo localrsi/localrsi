@@ -57,29 +57,42 @@ impl Answer {
 type Groups = Vec<(String, Cell)>;
 
 /// `(group, n, successes)` or `(group, n, mean, variance)` of every group.
+///
+/// These are the claim's own columns. A group with a null is left out, never read as 0 (P2-H4);
+/// only the variance of a single row may be null, as `var_samp` returns it.
 fn groups(frame: &Frame<'_>) -> Result<Groups, VerifyError> {
-    let (names, n) = (frame.text("grp")?, frame.numbers("n")?);
-    let cells: Vec<Cell> = if frame.has("successes") {
-        let pairs = n.into_iter().zip(frame.numbers("successes")?);
+    let (names, n) = (frame.text("grp")?, frame.optional_numbers("n")?);
+    let cells: Vec<Option<Cell>> = if frame.has("successes") {
+        let pairs = n.into_iter().zip(frame.optional_numbers("successes")?);
         pairs
-            .map(|(n, sum)| Cell {
-                n,
-                sum,
-                squares: sum,
+            .map(|(n, sum)| {
+                let sum = sum?;
+                Some(Cell {
+                    n: n?,
+                    sum,
+                    squares: sum,
+                })
             })
             .collect()
     } else {
-        let moments = frame.numbers("mean")?.into_iter();
+        let moments = frame.optional_numbers("mean")?.into_iter();
         n.into_iter()
-            .zip(moments.zip(frame.numbers("variance")?))
-            .map(|(n, (mean, variance))| Cell {
-                n,
-                sum: n * mean,
-                squares: variance * (n - 1.0).max(0.0) + n * mean * mean,
+            .zip(moments.zip(frame.optional_numbers("variance")?))
+            .map(|(n, (mean, variance))| {
+                let (n, mean) = (n?, mean?);
+                let variance = if n > 1.0 { variance? } else { 0.0 };
+                Some(Cell {
+                    n,
+                    sum: n * mean,
+                    squares: variance * (n - 1.0).max(0.0) + n * mean * mean,
+                })
             })
             .collect()
     };
-    let mut groups: Groups = names.into_iter().zip(cells).collect();
+    let cells = names.into_iter().zip(cells);
+    let mut groups: Groups = cells
+        .filter_map(|(name, cell)| Some((name, cell?)))
+        .collect();
     groups.retain(|(_, cell)| cell.n > 0.0);
     groups.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(groups)

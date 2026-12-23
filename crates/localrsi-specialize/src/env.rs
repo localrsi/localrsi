@@ -17,7 +17,7 @@ use localrsi_types::{
         LogicalType, OntologyGraph, QueryLimits, QueryResult, SqlRequest, TableRef, VisibleSchema,
         VisibleTable,
     },
-    error::{DataError, SqlRejection, SwarmError, VerifyError},
+    error::{Classify, DataError, ErrorClass, SqlRejection, SwarmError, VerifyError},
     id::{BatchId, ContentHash, HypothesisId, StepId, TrainingJobId},
     inference::{ChatMessage, ChatRole, SamplingParams},
     num::{FiniteF64, PValue},
@@ -207,7 +207,8 @@ const ACTIONS: &str = r#"Answer with one JSON object and nothing else:
 {"action":"claim","statement":"..."} claims the last tested hypothesis
 {"action":"abstain"}
 Shapes and their columns: grouped_moments (grp, n, mean, variance), grouped_counts (grp, n, successes), contingency (row_label, col_label, n), grouped_values (grp, value), pairs (x, y).
-Tests: welch_t, two_proportion_z, chi_square, fisher_exact, mann_whitney_u, spearman, pearson. Directions: less, greater, two_sided."#;
+Tests: welch_t, two_proportion_z, chi_square, fisher_exact, mann_whitney_u, permutation, spearman, pearson. Directions: less, greater, two_sided.
+The task's feature defines the groups or x; its measure is only aggregated or y. No group, filter or label may read the measure, and the SQL may not keep rows by rank (LIMIT, row_number)."#;
 
 const SKEPTIC_ACTIONS: &str = r#"Answer with one JSON object and nothing else:
 {"action":"accept"}
@@ -223,6 +224,50 @@ pub(crate) fn json_object(text: &str) -> Option<&str> {
     text.get(start..start + stream.byte_offset())
 }
 
+/// The tests a policy may name (P2-M12). It never chooses a seed or a number of resamples: the
+/// run does, as in the swarm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Method {
+    WelchT,
+    TwoProportionZ,
+    ChiSquare,
+    FisherExact,
+    MannWhitneyU,
+    Permutation,
+    Spearman,
+    Pearson,
+}
+
+/// `{"method": "welch_t"}`, and nothing else.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestChoice {
+    method: Method,
+}
+
+/// Resamples of a permutation test, the swarm's default (ST-18).
+const RESAMPLES: u32 = 10_000;
+
+impl Method {
+    /// `seed` belongs to the run and the task, never to the policy.
+    fn test(self, seed: u64) -> StatTest {
+        match self {
+            Self::WelchT => StatTest::WelchT,
+            Self::TwoProportionZ => StatTest::TwoProportionZ,
+            Self::ChiSquare => StatTest::ChiSquare,
+            Self::FisherExact => StatTest::FisherExact,
+            Self::MannWhitneyU => StatTest::MannWhitneyU,
+            Self::Permutation => StatTest::Permutation {
+                resamples: RESAMPLES,
+                seed,
+            },
+            Self::Spearman => StatTest::Spearman,
+            Self::Pearson => StatTest::Pearson,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
@@ -232,7 +277,7 @@ enum Action {
     Test {
         sql: String,
         shape: SampleShape,
-        test: StatTest,
+        test: TestChoice,
         direction: Direction,
     },
     Claim {
@@ -429,15 +474,6 @@ fn render(result: &QueryResult) -> String {
     out
 }
 
-/// Whether a canonical query reads `column`. The guard already parsed and sealed the query; this
-/// only ties a claim to the columns its task is about, so a true relation between other columns
-/// earns nothing.
-fn mentions(canonical_sql: &str, column: &str) -> bool {
-    canonical_sql
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .any(|word| word.eq_ignore_ascii_case(column))
-}
-
 // ---------------------------------------------------------------- episodes
 
 /// Which policy plays which seat. Versions are those of `RolloutPool::publish`; 0 is the base.
@@ -480,6 +516,8 @@ struct Tested {
     registration: Registration,
     result: TestResult,
     receipt: ContentHash,
+    /// Of the Fit rows, which share the split of their inner holdout.
+    split_hash: ContentHash,
 }
 
 struct Episode {
@@ -681,6 +719,19 @@ impl Arena<'_> {
         self.codec.decode(&tokens).await
     }
 
+    /// The seed of a resampling test: the run's and the task's, so the policy cannot shop for
+    /// one (P2-M12), and the same test of the same task is the same hypothesis.
+    fn test_seed(&self, game: &Game) -> u64 {
+        let id = StepId::derive(&[
+            b"localrsi.test_seed.v1",
+            &self.seed.to_le_bytes(),
+            game.task.key().as_bytes(),
+        ]);
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&id.0[..8]);
+        u64::from_le_bytes(bytes)
+    }
+
     fn step_id(&self, round: &Round<'_>, game: &Game, turn: usize) -> StepId {
         StepId::derive(&[
             &self.job.0,
@@ -779,6 +830,8 @@ impl Arena<'_> {
                 test,
                 direction,
             })) => {
+                let seed = self.test_seed(&episode.game);
+                let test = test.method.test(seed);
                 self.test(episode, sql, shape, test, direction, round)
                     .await?
             }
@@ -833,7 +886,6 @@ impl Arena<'_> {
         match result {
             Ok(result) => Ok(Ok(result)),
             Err(error) => {
-                use localrsi_types::error::{Classify, ErrorClass};
                 if error.class() == ErrorClass::Transient {
                     // The policy is not to blame for a database that is away.
                     return Err(error.into());
@@ -871,13 +923,7 @@ impl Arena<'_> {
             limits: QueryLimits::default(),
         };
         let print = fold.fit.fingerprint(&request).await?;
-        let about = |column: &str| mentions(print.canonical_sql.get(), column);
-        if !print.tables.contains(&task.table) || !about(&task.measure) || !about(&task.feature) {
-            return Ok(format!(
-                "A test must use `{}` and `{}` of `{}`.",
-                task.measure, task.feature, task.table
-            ));
-        }
+        let sealed = print.clone();
         let entity = fold
             .fit
             .ontology()
@@ -923,6 +969,25 @@ impl Arena<'_> {
                 },
             },
         };
+        // P2-H5: the roles of the task's columns in the sealed SQL, as for the swarm (P2-C1). A
+        // group built from the measure, or a feature that only appears in an idle predicate,
+        // tests nothing about the task.
+        let (verifier, checked) = (self.verifier.clone(), claim.clone());
+        match verify(move || verifier.check_roles(&checked, &sealed)).await {
+            Ok(()) => {}
+            Err(SwarmError::Verify(_)) => {
+                return Ok(format!(
+                    "A test of `{}` must group by `{}` and only aggregate `{}`. No group, filter \
+                     or label may read `{}`, and the SQL may not keep rows by rank.",
+                    task.table, task.feature, task.measure, task.measure
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+        // P2-H3: rows that repeat their entities have no valid p-value.
+        if let Some(problem) = self.independence(&claim, fold, false).await? {
+            return Ok(problem);
+        }
         let claim_hash = ContentHash::of_json("localrsi.claim.v1", &claim)
             .map_err(localrsi_types::error::StoreError::Corrupt)?;
         // The same words about another database are another hypothesis.
@@ -948,10 +1013,53 @@ impl Arena<'_> {
                     registration,
                     result: tested,
                     receipt: result.receipt.result_hash,
+                    split_hash: result.receipt.split_hash,
                 });
                 Ok(reply)
             }
             Err(SwarmError::Verify(error)) => Ok(format!("The test is not possible: {error}")),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// ST-21 (P2-H3) on the Fit rows of `fold`, or on its inner holdout. `None` if the rows are
+    /// independent or the ontology names no entity key; otherwise what the policy is told. A count
+    /// that cannot be made confirms nothing, so it refuses the test too.
+    async fn independence(
+        &self,
+        claim: &Claim,
+        fold: &TrainFold,
+        on_holdout: bool,
+    ) -> Result<Option<String>, SwarmError> {
+        const UNCOUNTED: &str = "The rows of this table could not be counted.";
+        let (verifier, owned) = (self.verifier.clone(), claim.clone());
+        let (schema, ontology) = (fold.fit.schema().clone(), fold.fit.ontology().clone());
+        let query = verify(move || verifier.independence_query(&owned, &schema, &ontology)).await?;
+        let Some(query) = query else {
+            return Ok(None);
+        };
+        let request = SqlRequest {
+            sql: query.sql,
+            limits: QueryLimits::default(),
+        };
+        let counted = if on_holdout {
+            fold.holdout.query(&request).await
+        } else {
+            fold.fit.query(&request).await
+        };
+        let counts = match counted {
+            Ok(counts) => counts,
+            Err(error) if error.class() == ErrorClass::Transient => return Err(error.into()),
+            Err(_) => return Ok(Some(UNCOUNTED.to_owned())),
+        };
+        let verifier = self.verifier.clone();
+        match verify(move || verifier.check_independence(&counts)).await {
+            Ok(()) => Ok(None),
+            Err(SwarmError::Verify(VerifyError::PseudoReplication { .. })) => Ok(Some(
+                "Rows repeat their entities: aggregate to one row per entity before you test."
+                    .to_owned(),
+            )),
+            Err(SwarmError::Verify(_)) => Ok(Some(UNCOUNTED.to_owned())),
             Err(error) => Err(error),
         }
     }
@@ -966,7 +1074,7 @@ impl Arena<'_> {
         let mut out: Vec<_> = episodes.iter().map(|_| None).collect();
         let (mut index, mut asks, mut versions) = (vec![], vec![], vec![]);
         for (i, e) in episodes.iter().enumerate() {
-            let (Some(version), Some(End::Claimed(statement)), Some(tested)) =
+            let (Some(version), Some(End::Claimed(_)), Some(tested)) =
                 (e.game.seats.skeptic, &e.end, &e.tested)
             else {
                 continue;
@@ -984,8 +1092,17 @@ impl Arena<'_> {
                 .flat_map(|t| &t.columns)
                 .map(|c| c.name.as_str())
                 .collect();
+            // P2-L8: the structured claim only. The Investigator's words would let self-play
+            // reward persuasion instead of evidence.
+            let lineage = &tested.claim.lineage;
             let user = format!(
-                "Claim: {statement}\nSQL: {}\nResult: n = {}, p = {:e}\nColumns of `{}`: {}",
+                "Claim: `{}` differs by `{}` in `{}` ({:?}, {:?})\nSQL: {}\nResult: n = {}, \
+                 p = {:e}\nColumns of `{}`: {}",
+                lineage.measure,
+                lineage.features.join("`, `"),
+                lineage.entity,
+                tested.claim.test,
+                tested.claim.direction,
                 tested.claim.measurement.sql,
                 tested.result.n,
                 tested.result.p.p(),
@@ -1152,9 +1269,11 @@ impl Arena<'_> {
                 Ok(result) => {
                     set.insert(query.key, result);
                 }
-                // The battery reads a missing answer as `Unresolved`.
-                Err(DataError::Timeout { .. } | DataError::ResultTooLarge { .. }) => {}
-                Err(error) => return Err(error.into()),
+                // A database that is away stops the step; it is not the policy's fault.
+                Err(error) if error.class() == ErrorClass::Transient => return Err(error.into()),
+                // The battery reads a missing answer as `Unresolved` (P2-M11): one query that
+                // fails for good ends this claim's chances, not the training run.
+                Err(_) => {}
             }
         }
         let (verifier, claim) = (self.verifier.clone(), tested.claim.clone());
@@ -1253,26 +1372,45 @@ impl Arena<'_> {
             sql: tested.claim.measurement.sql.clone(),
             limits: QueryLimits::default(),
         };
-        let result = fold.holdout.query(&request).await?;
+        // P2-M11: a permanent failure of the frozen query on the holdout confirms nothing, so the
+        // claim gets `p = 1` there. Only a database that is away stops the step.
+        let result = match fold.holdout.query(&request).await {
+            Ok(result) => Some(result),
+            Err(error) if error.class() == ErrorClass::Transient => return Err(error.into()),
+            Err(_) => None,
+        };
+        // P2-H3: repeated entities on the holdout give no valid p-value either.
+        let independent = match &result {
+            Some(_) => self
+                .independence(&tested.claim, fold, true)
+                .await?
+                .is_none(),
+            None => false,
+        };
+        let split_hash = result
+            .as_ref()
+            .map_or(tested.split_hash, |r| r.receipt.split_hash);
         let source = match self.planted.get(&task.environment) {
             Some(p) => HoldoutSource::Synthetic {
                 database_hash: p.database_hash,
             },
             None => HoldoutSource::InnerHoldout {
-                split_hash: result.receipt.split_hash,
+                split_hash,
                 fold: round.fold as u8,
             },
         };
-        let on_holdout = match sample(&result, tested.claim.measurement.shape) {
+        let rows = result
+            .as_ref()
+            .filter(|_| independent)
+            .and_then(|result| sample(result, tested.claim.measurement.shape));
+        let on_holdout = match rows {
             Some(rows) => {
                 let (verifier, claim) = (self.verifier.clone(), tested.claim.clone());
                 let registration = tested.registration;
                 match verify(move || verifier.test(&registration, &claim, &rows)).await {
                     Ok(result) => Some(result),
-                    // Too few rows confirm nothing.
-                    Err(SwarmError::Verify(
-                        VerifyError::InsufficientData { .. } | VerifyError::DegenerateVariance,
-                    )) => None,
+                    // Too few rows, or a test that cannot run on them, confirm nothing (P2-M11).
+                    Err(SwarmError::Verify(_)) => None,
                     Err(error) => return Err(error),
                 }
             }

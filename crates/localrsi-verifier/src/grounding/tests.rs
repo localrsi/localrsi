@@ -326,7 +326,7 @@ fn gr_clause_scoped_fractions() {
 fn gr_exempt_tokens() {
     let nothing: &[GroundedValue] = &[];
     for text in [
-        "see `x = 42` and ``a ` 7``",
+        "see `orders.amount_2023` and ``table_7``",
         "1. first\n2) second",
         "## 3.2 Results",
         "column x1 of table_2 in Q3 for F-0001",
@@ -344,6 +344,10 @@ fn gr_exempt_tokens() {
         ("by-45%", nothing, false),
         ("on 2024-03-05", nothing, false),
         ("an open ` tick 42", nothing, false),
+        // P2-M6: a code span hides a name, never a number.
+        ("see `x = 42`", nothing, false),
+        ("revenue fell `50%`", nothing, false),
+        ("``a ` 7``", nothing, false),
     ]);
     let day = [value(
         "cutoff",
@@ -519,4 +523,78 @@ fn gr_long_input() {
         let found = report(&text, &[]);
         assert_eq!(found.grounded, 0);
     }
+}
+
+/// P2-M6: number words past twenty, hyphenated compounds, hundreds and dozens are numbers, and a
+/// vague plural is a number that nothing grounds.
+#[test]
+fn gr_written_numbers() {
+    let nothing: &[GroundedValue] = &[];
+    let half = [plain("revenue_change", -0.5)];
+    let most = [plain("revenue_change", -0.35)];
+    let five = [plain("revenue_change", -0.05)];
+    check(&[
+        // The repro: no number for the lexer, so the sentence printed as grounded.
+        ("Revenue fell by fifty percent", nothing, false),
+        ("Revenue fell by fifty percent", &half, true),
+        ("Revenue fell by thirty-five percent", &most, true),
+        // Not "five percent".
+        ("Revenue fell by thirty-five percent", &five, false),
+        (
+            "two hundred and fifty users",
+            &[plain("n_users", 250.0)],
+            true,
+        ),
+        ("two hundred fifty users", &[plain("n_users", 250.0)], true),
+        (
+            "two hundred and fifty users",
+            &[plain("n_users", 200.0)],
+            false,
+        ),
+        ("five hundred rows", &[plain("n_rows", 500.0)], true),
+        ("five hundred rows", &[plain("n_rows", 700.0)], false),
+        ("a dozen regions", &[plain("n_regions", 12.0)], true),
+        ("two dozen regions", &[plain("n_regions", 24.0)], true),
+        ("a hundred stores", &[plain("n_stores", 100.0)], true),
+        ("Ninety-nine stores", &[plain("n_stores", 99.0)], true),
+        (
+            "forty thousand orders",
+            &[plain("n_orders", 40_000.0)],
+            true,
+        ),
+        ("thousands of rows", nothing, false),
+        ("thousands of rows", &[plain("n_rows", 3_000.0)], false),
+        ("dozens of regions", &[plain("n_regions", 36.0)], false),
+    ]);
+    let found = report("Revenue fell by thirty-five percent", &most);
+    assert_eq!(found.total, 1);
+    assert_eq!(found.citations[0].raw, "thirty-five percent");
+    // Words that only look like numbers stay words.
+    for text in [
+        "a two-sided test; no one knows",
+        "a hundredth",
+        "the fiftieth day",
+    ] {
+        assert_eq!(report(text, nothing).total, 0, "{text:?}");
+    }
+}
+
+/// P2-L4: in a bounded change the verb gives the sign and the bound the size.
+#[test]
+fn gr_bounded_changes() {
+    let fell = [plain("revenue_change", -0.07)];
+    let slipped = [plain("revenue_change", -0.03)];
+    let rose = [plain("revenue_change", 0.07)];
+    check(&[
+        ("Revenue fell more than 5%", &fell, true),
+        ("Revenue fell by at least 5%", &fell, true),
+        ("Revenue fell more than 5%", &slipped, false),
+        ("Revenue fell more than 5%", &rose, false),
+        ("Revenue fell less than 5%", &slipped, true),
+        ("Revenue fell less than 5%", &fell, false),
+        ("Revenue rose more than 5%", &rose, true),
+        ("Revenue rose more than 5%", &fell, false),
+        // Within a factor of ten of the bound (GR-08).
+        ("Revenue fell more than 0.5%", &fell, false),
+    ]);
 }

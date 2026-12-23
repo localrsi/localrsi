@@ -375,6 +375,7 @@ pub(crate) mod tests {
             grouping: 2,
             sketch: 3,
             complexity: 1,
+            roles: Default::default(),
         }
     }
 

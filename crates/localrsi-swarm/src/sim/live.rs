@@ -224,6 +224,7 @@ impl DataSource for FakeData {
             grouping: 7,
             sketch: Dice::of(1, 4, &sealed_hash.0).bits(),
             complexity: 2,
+            roles: QueryRoles::default(),
         })
     }
 }
@@ -426,6 +427,23 @@ fn tested(sample: &TestSample) -> TestResult {
 }
 
 impl Verifier for FakeVerifier {
+    fn check_roles(&self, _: &Claim, _: &QueryFingerprint) -> Result<(), VerifyError> {
+        Ok(())
+    }
+
+    fn independence_query(
+        &self,
+        _: &Claim,
+        _: &VisibleSchema,
+        _: &OntologyGraph,
+    ) -> Result<Option<EvidenceQuery>, VerifyError> {
+        Ok(None)
+    }
+
+    fn check_independence(&self, _: &QueryResult) -> Result<(), VerifyError> {
+        Ok(())
+    }
+
     fn test(
         &self,
         _: &Registration,

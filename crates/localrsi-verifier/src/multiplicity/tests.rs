@@ -673,3 +673,45 @@ fn mt_two_stage_sim() {
     assert!(power > 0.97, "{power}");
     assert!(power > full_m, "{power} {full_m}");
 }
+
+/// P2-M4: a resampling test runs with enough resamples to pass at rank 1 at the look charged before
+/// the Vault opened, and is refused, untested, when that would take more than 10^7.
+#[test]
+fn mt_resampling_tests_get_the_count_of_their_look() {
+    let values = |offset: f64| -> Vec<FiniteF64> {
+        (0..30)
+            .map(|i| FiniteF64::new(offset + f64::from(i) * 0.01).unwrap())
+            .collect()
+    };
+    let separated = TestSample::Values {
+        a: values(10.0),
+        b: values(0.0),
+    };
+    let mut case = Case::new(1000, vec![Some(separated)]);
+    let finalist = &mut case.frozen.finalists[0];
+    finalist.claim.test = StatTest::Permutation {
+        resamples: 999,
+        seed: 7,
+    };
+    let hash = claim_hash(&finalist.claim).unwrap();
+    finalist.registration.claim_hash = hash;
+    finalist.vault_checks.claim_hash = hash;
+    case.evidence[0].claim_hash = hash;
+    // Look 1: alpha / 2 over min(M, 64). 999 frozen resamples give p >= 1e-3, above 3.9e-4.
+    let first = case.certify(0, 0).unwrap();
+    let certificate = &first.certificates[0];
+    let vault = certificate.vault.as_ref().unwrap();
+    assert_eq!(
+        vault.test,
+        StatTest::Permutation {
+            resamples: 9_999,
+            seed: 7
+        }
+    );
+    assert_eq!(certificate.verdict, VaultVerdict::Certified);
+    // A later look over a vast M would need more than 10^7 resamples.
+    let refused = case.certify(1_000_000_000, 3).unwrap();
+    assert_eq!(verdicts(&refused), [VaultVerdict::InsufficientData]);
+    assert!(refused.certificates[0].vault.is_none());
+    assert_eq!(refused.certificates[0].p_used.p(), 1.0);
+}

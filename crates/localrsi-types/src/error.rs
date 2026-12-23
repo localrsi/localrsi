@@ -236,6 +236,10 @@ pub enum VerifyError {
     /// Rows repeat entities; aggregate per entity first (ST-21).
     #[error("rows are not independent: {rows_per_entity:.2} rows per entity")]
     PseudoReplication { rows_per_entity: f64 },
+    /// The claim's declared lineage disagrees with what its SQL measures, or the SQL gives a
+    /// column a role that would make the test circular or adaptive (P2-C1, P2-H2, P2-H5).
+    #[error("the claim does not match its SQL: {reason}")]
+    ClaimRoles { reason: String },
     #[error("evidence `{key}` required by the plan is missing")]
     MissingEvidence { key: String },
     #[error("evidence for {hypothesis} does not match its plan hash")]

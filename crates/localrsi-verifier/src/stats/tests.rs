@@ -29,7 +29,7 @@ fn counts(cells: [u64; 4]) -> TestSample {
 }
 
 fn two_sided(test: StatTest, sample: &TestSample) -> TestResult {
-    run(ID, test, Direction::TwoSided, sample).unwrap()
+    run_reference(ID, test, Direction::TwoSided, sample).unwrap()
 }
 
 fn p_of(test: StatTest, sample: &TestSample) -> f64 {
@@ -570,13 +570,25 @@ fn st_null_uniform() {
         (
             "skill",
             Box::new(|r, i| {
-                let losses = |r: &mut Random| {
-                    finite_all(&(0..60).map(|_| r.normal().abs()).collect::<Vec<f64>>())
-                };
+                // Each outcome is the verifier's own baseline plus noise, and the prediction misses
+                // it by an independent draw of the same noise, so both losses are exchangeable.
+                let (mut outcome, mut prediction) = (Vec::new(), Vec::new());
+                for k in 0..60 {
+                    let base = if k < 5 {
+                        0.0
+                    } else {
+                        let history = finite_all(&outcome);
+                        crate::falsify::best_naive_forecast(&history, 1, 1)
+                            .map_or(0.0, |(_, p)| p.first().map_or(0.0, |v| v.get()))
+                    };
+                    let y = base + r.normal();
+                    outcome.push(y);
+                    prediction.push(y - r.normal());
+                }
                 let sample = TestSample::PairedLosses {
                     block: (0..60).collect(),
-                    model: losses(r),
-                    baseline: losses(r),
+                    outcome: finite_all(&outcome),
+                    prediction: finite_all(&prediction),
                 };
                 (skill(i), sample)
             }),
@@ -622,4 +634,64 @@ fn st_repeated_entities_are_refused() {
         Err(VerifyError::PseudoReplication { rows_per_entity }) if rows_per_entity > 1.2
     ));
     assert!(check_independence(0, 0).is_err());
+}
+
+/// P2-M5: a correlation or slope claim needs ten rows, and a perfect fit is never evidence.
+#[test]
+fn st_regression_claims_need_rows_and_no_perfect_fit() {
+    let pairs = |x: &[f64], y: &[f64]| TestSample::Pairs {
+        x: finite_all(x),
+        y: finite_all(y),
+    };
+    let up: Vec<f64> = (0..9).map(f64::from).collect();
+    for test in [StatTest::Pearson, StatTest::Spearman] {
+        let few = run(ID, test, Direction::TwoSided, &pairs(&up, &up));
+        assert!(
+            matches!(
+                few,
+                Err(VerifyError::InsufficientData {
+                    needed: 10,
+                    found: 9,
+                    ..
+                })
+            ),
+            "{test:?}: {few:?}"
+        );
+    }
+    let line: Vec<f64> = (0..40).map(f64::from).collect();
+    let perfect = run(
+        ID,
+        StatTest::Pearson,
+        Direction::TwoSided,
+        &pairs(&line, &line),
+    )
+    .unwrap();
+    assert!(perfect.warnings.contains(&TestWarning::PerfectCorrelation));
+    assert_eq!(perfect.p.p(), 1.0);
+    // The raw test still reports the tiny p-value of the reference vector.
+    let raw = run_reference(
+        ID,
+        StatTest::Pearson,
+        Direction::TwoSided,
+        &pairs(&line, &line),
+    );
+    assert!(raw.unwrap().p.log10_p() < -300.0);
+    let noisy: Vec<f64> = line.iter().map(|v| v + (v * 7.0).sin()).collect();
+    let fine = run(
+        ID,
+        StatTest::Pearson,
+        Direction::TwoSided,
+        &pairs(&line, &noisy),
+    )
+    .unwrap();
+    assert!(fine.p.p() < 1e-10 && !fine.warnings.contains(&TestWarning::PerfectCorrelation));
+    let wobble: Vec<f64> = up.iter().map(|v| v + (v * 3.0).cos()).collect();
+    let design = TestSample::Design {
+        y: finite_all(&wobble),
+        regressors: vec![finite_all(&up)],
+    };
+    assert!(matches!(
+        run(ID, StatTest::OlsSlope, Direction::TwoSided, &design),
+        Err(VerifyError::InsufficientData { needed: 10, .. })
+    ));
 }

@@ -17,6 +17,10 @@ use crate::{
 pub(super) struct Frame<'a>(&'a QueryResult);
 
 impl<'a> Frame<'a> {
+    pub(super) const fn of(result: &'a QueryResult) -> Self {
+        Self(result)
+    }
+
     pub(super) fn get(evidence: &'a EvidenceSet, key: &str) -> Result<Self, VerifyError> {
         evidence
             .get(key)
@@ -77,15 +81,25 @@ impl<'a> Frame<'a> {
         Ok(values)
     }
 
-    /// An aggregate over no rows is null, which counts as 0 here.
-    pub(super) fn numbers(&self, column: &str) -> Result<Vec<f64>, VerifyError> {
+    /// A `count` or `sum` that the verifier's own query computes: over no rows it is null, which
+    /// is a total of 0. Use [`Self::numbers`] for anything else (P2-H4).
+    pub(super) fn sums(&self, column: &str) -> Result<Vec<f64>, VerifyError> {
         let values = self.optional_numbers(column)?;
         Ok(values.into_iter().map(|v| v.unwrap_or(0.0)).collect())
     }
 
-    /// First row of a one-row result.
-    pub(super) fn number(&self, column: &str) -> Result<f64, VerifyError> {
-        Ok(self.numbers(column)?.first().copied().unwrap_or(0.0))
+    /// First row of a one-row [`Self::sums`] result, 0 for no rows.
+    pub(super) fn sum(&self, column: &str) -> Result<f64, VerifyError> {
+        Ok(self.sums(column)?.first().copied().unwrap_or(0.0))
+    }
+
+    /// Values that are never null. A null is an error, never 0: a missing loss would otherwise
+    /// count as a perfect one (P2-H4).
+    pub(super) fn numbers(&self, column: &str) -> Result<Vec<f64>, VerifyError> {
+        self.optional_numbers(column)?
+            .into_iter()
+            .map(|v| v.ok_or_else(|| invalid(format!("evidence column `{column}` has a null"))))
+            .collect()
     }
 
     pub(super) fn text(&self, column: &str) -> Result<Vec<String>, VerifyError> {
@@ -318,9 +332,9 @@ impl Exposure {
 pub(super) fn cells(frame: &Frame<'_>) -> Result<Vec<(Levels, Cell)>, VerifyError> {
     let levels = frame.text("x1")?.into_iter().zip(frame.text("x2")?);
     let (n, sum, squares) = (
-        frame.numbers("n")?,
-        frame.numbers("sum_y")?,
-        frame.numbers("sum_y2")?,
+        frame.sums("n")?,
+        frame.sums("sum_y")?,
+        frame.sums("sum_y2")?,
     );
     Ok(levels
         .zip(n.into_iter().zip(sum).zip(squares))

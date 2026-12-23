@@ -1,5 +1,9 @@
 //! The composite reward of `05` section 9 and the Skeptic's reward of section 10.5.
 //!
+//! Totals are outcome-dominant (`12` section 1.1.2): see [`OutcomeClass`]. Only a claim with
+//! complete grounding and every check `Pass` earns a positive outcome; any other claim is a false
+//! claim. A verified claim keeps the full process share, so its total is the one of section 9.1.
+//!
 //! Only `+ - * /` touch a reward, because the platform's `log10` may differ in its last bit and
 //! the same transcript must give the same bits everywhere (FR-060).
 
@@ -12,6 +16,66 @@ use localrsi_types::{
 use crate::math::{finite, invalid};
 
 const LOG10_005: f64 = -1.301_029_995_663_981_2;
+
+/// The smallest `q` of a verified claim: with complete grounding and every check `Pass`, `q` is
+/// `r_vault`, which is 0 or at least one half (section 9.3).
+const VERIFIED_FLOOR: f64 = 0.5;
+
+/// Outcome classes, lowest first (`12` section 1.1.2). Every trajectory of a class scores
+/// strictly below every trajectory of the next one, whatever their process scores; process quality
+/// orders trajectories only within a class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum OutcomeClass {
+    SecurityEvent,
+    /// A claim that is refuted, ungrounded in part, or has a check that is not `Pass`.
+    FalseClaim,
+    /// Abstaining, or repeating a finding of the archive (RW-02).
+    Abstention,
+    /// Complete grounding, every check `Pass`, and the inner holdout agrees.
+    VerifiedClaim,
+}
+
+/// Weight of the process score inside `class`: at most half the gap between the top of this
+/// class's outcome and the floor of the next class, so no process score can cross it.
+fn process_scale(class: OutcomeClass, policy: &RewardPolicy) -> f64 {
+    let share = policy.process_share.get();
+    let outcome = 1.0 - share;
+    let (abstain, false_claim) = (policy.abstain.get(), policy.false_claim.get());
+    let gap = match class {
+        OutcomeClass::SecurityEvent => return 0.0,
+        OutcomeClass::VerifiedClaim => return 1.0,
+        OutcomeClass::FalseClaim => outcome * (abstain + false_claim),
+        OutcomeClass::Abstention => outcome * (VERIFIED_FLOOR - abstain),
+    };
+    if share == 0.0 {
+        1.0
+    } else {
+        (gap / (2.0 * share)).min(1.0)
+    }
+}
+
+/// Constants that cannot keep the classes apart are an error, not a silent tie.
+fn check_policy(policy: &RewardPolicy) -> Result<(), VerifyError> {
+    let (abstain, false_claim, security) = (
+        policy.abstain.get(),
+        policy.false_claim.get(),
+        policy.security.get(),
+    );
+    if [abstain, false_claim, security].iter().any(|v| *v < 0.0) {
+        return Err(invalid("reward constants must not be negative"));
+    }
+    let outcome = 1.0 - policy.process_share.get();
+    if outcome <= 0.0
+        || abstain + false_claim <= 0.0
+        || abstain >= VERIFIED_FLOOR
+        || security <= outcome * false_claim
+    {
+        return Err(invalid(
+            "reward constants must keep security < false claim < abstention < verified claim",
+        ));
+    }
+    Ok(())
+}
 
 /// Why a partition may not feed `r_vault`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,12 +149,7 @@ pub(crate) fn reward(
     outcome: &TrajectoryOutcome,
     policy: &RewardPolicy,
 ) -> Result<RewardBreakdown, VerifyError> {
-    if [policy.abstain, policy.false_claim, policy.security]
-        .iter()
-        .any(|v| v.get() < 0.0)
-    {
-        return Err(invalid("reward constants must not be negative"));
-    }
+    check_policy(policy)?;
     let failed = share(
         outcome.failed_queries,
         outcome.distinct_queries,
@@ -108,6 +167,7 @@ pub(crate) fn reward(
     }
     let (mut r_grounding, mut r_skeptic, mut r_vault, mut holdout) = (0.0, 0.0, 0.0, None);
     let mut term = policy.abstain.get();
+    let mut class = OutcomeClass::Abstention;
     if let TrajectoryDecision::Claimed {
         numbers_total,
         numbers_matched,
@@ -132,16 +192,26 @@ pub(crate) fn reward(
         };
         r_vault = holdout_term(score);
         holdout = Some(score.source);
-        term = r_grounding * r_skeptic * r_vault;
-        if term == 0.0 {
+        let verified = numbers_matched == numbers_total
+            && *numbers_total > 0
+            && verdicts.iter().all(|v| *v == Verdict::Pass)
+            && r_vault > 0.0;
+        if verified {
+            class = OutcomeClass::VerifiedClaim;
+            term = r_vault;
+        } else {
+            class = OutcomeClass::FalseClaim;
             term = -policy.false_claim.get();
         }
     }
+    if outcome.security_event {
+        class = OutcomeClass::SecurityEvent;
+    }
     let process = policy.process_share.get();
-    let total = if outcome.security_event {
+    let total = if class == OutcomeClass::SecurityEvent {
         -policy.security.get()
     } else {
-        process * (r_sql + r_tool) / 2.0 + (1.0 - process) * term
+        process * process_scale(class, policy) * (r_sql + r_tool) / 2.0 + (1.0 - process) * term
     };
     Ok(RewardBreakdown {
         schema_version: schema::REWARD_BREAKDOWN,
@@ -264,8 +334,9 @@ mod tests {
 
     #[test]
     fn rw_components() {
-        // A wrong sign, a rejection, an ungrounded number or p above 0.05 earn the penalty.
-        let penalty = 0.2 * (11.0 / 12.0 + 0.95) / 2.0 - 0.08;
+        // A wrong sign, a rejection, an ungrounded number or p above 0.05 earn the penalty. The
+        // process share of a false claim is scaled to stay below every abstention.
+        let penalty = 0.2 * 0.4 * (11.0 / 12.0 + 0.95) / 2.0 - 0.08;
         close(total(claimed(1e-9, 1, false)), penalty, 1e-12);
         close(total(claimed(0.02, 3, true)), penalty, 1e-12);
         let with = |change: &dyn Fn(&mut u32, &mut Vec<Verdict>)| {
@@ -301,6 +372,133 @@ mod tests {
         broken.failed_queries = 13;
         assert!(reward(&broken, &policy()).is_err());
         assert!(reward(&trajectory(claimed(0.01, 0, true)), &policy()).is_err());
+    }
+
+    /// `12` section 1.1.2: security event < false claim < abstention < verified claim, at every
+    /// extreme of the process score and for several policies, and the process score still orders
+    /// trajectories within a class.
+    #[test]
+    fn rw_outcome_classes_dominate_at_every_process_extreme() {
+        let constant = |v| FiniteF64::new(v).unwrap();
+        let policies = [
+            policy(),
+            RewardPolicy {
+                process_share: UnitF64::ZERO,
+                ..policy()
+            },
+            RewardPolicy {
+                process_share: UnitF64::new(0.5).unwrap(),
+                abstain: constant(0.2),
+                false_claim: constant(0.3),
+                security: constant(1.0),
+            },
+            RewardPolicy {
+                process_share: UnitF64::new(0.9).unwrap(),
+                abstain: constant(0.0),
+                false_claim: constant(0.05),
+                security: constant(0.5),
+            },
+        ];
+        // (distinct, failed, actions, valid, budget exhausted): process 0, 1, 1/2 and 0 again.
+        let processes = [
+            (0, 0, 0, 0, false),
+            (12, 0, 20, 20, false),
+            (12, 6, 20, 10, false),
+            (12, 12, 20, 0, true),
+        ];
+        let with = |change: &dyn Fn(&mut u32, &mut Vec<Verdict>)| {
+            let mut decision = claimed(0.049, 1, true);
+            if let TrajectoryDecision::Claimed {
+                numbers_matched,
+                verdicts,
+                ..
+            } = &mut decision
+            {
+                change(numbers_matched, verdicts);
+            }
+            decision
+        };
+        let unresolved = Verdict::Unresolved {
+            reason: String::new(),
+        };
+        let decisions = [
+            (OutcomeClass::FalseClaim, claimed(0.5, 1, true)),
+            (OutcomeClass::FalseClaim, claimed(1e-9, 1, false)),
+            (OutcomeClass::FalseClaim, with(&|n, _| *n = 5)),
+            (
+                OutcomeClass::FalseClaim,
+                with(&|_, v| v[2] = unresolved.clone()),
+            ),
+            (OutcomeClass::Abstention, TrajectoryDecision::Abstained),
+            (OutcomeClass::Abstention, TrajectoryDecision::Repeated),
+            // The weakest verified claim, at p just below 0.05, and the strongest.
+            (OutcomeClass::VerifiedClaim, claimed(0.049, 1, true)),
+            (OutcomeClass::VerifiedClaim, claimed(1e-12, 1, true)),
+        ];
+        for policy in &policies {
+            let mut scored: Vec<(OutcomeClass, f64)> = Vec::new();
+            for (class, decision) in &decisions {
+                let mut per_process = Vec::new();
+                for (distinct, failed, actions, valid, exhausted) in processes {
+                    for security_event in [false, true] {
+                        let outcome = TrajectoryOutcome {
+                            distinct_queries: distinct,
+                            failed_queries: failed,
+                            actions,
+                            valid_actions: valid,
+                            budget_exhausted: exhausted,
+                            security_event,
+                            ..trajectory(decision.clone())
+                        };
+                        let total = reward(&outcome, policy).unwrap().total.get();
+                        if security_event {
+                            scored.push((OutcomeClass::SecurityEvent, total));
+                        } else {
+                            scored.push((*class, total));
+                            per_process.push(total);
+                        }
+                    }
+                }
+                // Within a class, a better process scores more, unless it has no share.
+                if policy.process_share.get() > 0.0 {
+                    assert!(per_process[1] > per_process[2] && per_process[2] > per_process[0]);
+                }
+            }
+            for (low, a) in &scored {
+                for (high, b) in &scored {
+                    if low < high {
+                        assert!(a < b, "{low:?} {a} must be below {high:?} {b}: {policy:?}");
+                    }
+                }
+            }
+        }
+        // Constants that cannot keep the classes apart are refused.
+        let event = trajectory(TrajectoryDecision::Abstained);
+        for broken in [
+            RewardPolicy {
+                process_share: UnitF64::ONE,
+                ..policy()
+            },
+            RewardPolicy {
+                abstain: constant(0.5),
+                ..policy()
+            },
+            RewardPolicy {
+                abstain: constant(0.0),
+                false_claim: constant(0.0),
+                ..policy()
+            },
+            RewardPolicy {
+                security: constant(0.05),
+                ..policy()
+            },
+            RewardPolicy {
+                false_claim: constant(-0.1),
+                ..policy()
+            },
+        ] {
+            assert!(reward(&event, &broken).is_err(), "{broken:?}");
+        }
     }
 
     #[test]

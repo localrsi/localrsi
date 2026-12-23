@@ -109,6 +109,7 @@ pub mod flight;
 mod memo;
 mod parse;
 mod policy;
+mod roles;
 mod scope;
 mod seal;
 mod vault;

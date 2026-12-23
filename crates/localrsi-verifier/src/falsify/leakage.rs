@@ -51,7 +51,7 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
     ] {
         let prefix = format!("fb3.{check}.");
         for (name, frame) in Frame::all(evidence, &prefix) {
-            let (n, late) = (frame.number("n")?, frame.number("late")?);
+            let (n, late) = (frame.sum("n")?, frame.sum("late")?);
             if late > 0.0 {
                 return Ok(
                     Finding::reject(id, explanation).with(format!("late_share[{name}]"), late / n)
@@ -66,7 +66,7 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
         return Ok(finding);
     }
     if let Ok(frame) = Frame::get(evidence, "fb3.overlap") {
-        let shared = frame.number("shared")?;
+        let shared = frame.sum("shared")?;
         if shared > 0.0 {
             return Ok(Finding::reject(
                 CheckId::EntityOverlap,
@@ -76,7 +76,7 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
         }
     }
     for (name, frame) in Frame::all(evidence, "fb3.identity.") {
-        let (n, distinct) = (frame.number("n")?, frame.number("n_distinct")?);
+        let (n, distinct) = (frame.sum("n")?, frame.sum("n_distinct")?);
         if n >= 20.0 && distinct > 0.95 * n {
             return Ok(Finding::reject(
                 CheckId::Identity,
@@ -129,11 +129,11 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
     }
     for (name, frame) in Frame::all(evidence, "fb3.null.") {
         let all = Cell {
-            n: frame.number("n")?,
-            sum: frame.number("sum_y")?,
-            squares: frame.number("sum_y2")?,
+            n: frame.sum("n")?,
+            sum: frame.sum("sum_y")?,
+            squares: frame.sum("sum_y2")?,
         };
-        let (missing, positive) = (frame.number("n_null")?, frame.number("sum_y_null")?);
+        let (missing, positive) = (frame.sum("n_null")?, frame.sum("sum_y_null")?);
         if !all.is_binary() || missing == 0.0 || missing == all.n {
             continue;
         }
@@ -154,7 +154,7 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
     }
     // The weakest of the reasons comes last: it needs no trace of the outcome in the values.
     for (name, frame) in Frame::all(evidence, "fb3.snapshot.") {
-        let n = frame.number("n")?;
+        let n = frame.sum("n")?;
         if n > 0.0 {
             return Ok(Finding::reject(
                 CheckId::AvailabilityTime,
@@ -170,7 +170,7 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
 /// may have left them out by itself, so what counts is whether it needs them.
 fn late_children(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError> {
     for (name, frame) in Frame::all(evidence, "fb3.children.") {
-        let (n, late) = (frame.number("n")?, frame.number("late")?);
+        let (n, late) = (frame.sum("n")?, frame.sum("late")?);
         if late == 0.0 {
             continue;
         }
@@ -213,7 +213,7 @@ fn copies(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError> {
 /// about 1, and larger if groups differ in ways that the feature does not explain. It can only be
 /// smaller if the feature knows the scatter itself.
 fn lack_of_fit(frame: &Frame<'_>) -> Result<Option<f64>, VerifyError> {
-    let read = |name: &str| frame.number(name);
+    let read = |name: &str| frame.sum(name);
     let (groups, n) = (read("n_groups")?, read("n")?);
     if groups < 30.0 || n < 2.0 * groups {
         return Ok(None);
@@ -249,27 +249,29 @@ fn too_good(name: &str, power: f64) -> Finding {
 /// AUC of a numeric feature for a binary outcome, `|ρ|` for any other. Either direction counts.
 fn ranked_power(frame: &Frame<'_>) -> Result<f64, VerifyError> {
     let all = Cell {
-        n: frame.number("n")?,
-        sum: frame.number("sum_y")?,
-        squares: frame.number("sum_y2")?,
+        n: frame.sum("n")?,
+        sum: frame.sum("sum_y")?,
+        squares: frame.sum("sum_y2")?,
     };
     if !all.is_binary() {
-        return Ok(frame.number("rho")?.abs());
+        // A constant column has no correlation: `corr` is null, not 0, and says nothing.
+        let rho = frame.optional_numbers("rho")?.first().copied().flatten();
+        return Ok(rho.map_or(0.0, f64::abs));
     }
     let (pos, neg) = (all.sum, all.n - all.sum);
     if pos < 5.0 || neg < 5.0 {
         return Ok(0.0);
     }
-    let auc = (frame.number("rank_sum")? - pos * (pos + 1.0) / 2.0) / (pos * neg);
+    let auc = (frame.sum("rank_sum")? - pos * (pos + 1.0) / 2.0) / (pos * neg);
     Ok(auc.max(1.0 - auc))
 }
 
 fn levels(frame: &Frame<'_>) -> Result<Vec<Cell>, VerifyError> {
     Ok(frame
-        .numbers("n")?
+        .sums("n")?
         .into_iter()
-        .zip(frame.numbers("sum_y")?)
-        .zip(frame.numbers("sum_y2")?)
+        .zip(frame.sums("sum_y")?)
+        .zip(frame.sums("sum_y2")?)
         .map(|((n, sum), squares)| Cell { n, sum, squares })
         .filter(|cell| cell.n > 0.0)
         .collect())
@@ -331,18 +333,18 @@ fn linear(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError> {
         .parse()
         .map_err(|_| invalid("evidence key `fb3.linear` has no size"))?;
     let all = Cell {
-        n: frame.number("n")?,
-        sum: frame.number("sum_y")?,
-        squares: frame.number("sum_y2")?,
+        n: frame.sum("n")?,
+        sum: frame.sum("sum_y")?,
+        squares: frame.sum("sum_y2")?,
     };
     // A binary outcome is judged by its AUC.
     if all.is_binary() || all.n < 10.0 * (k as f64 + 1.0) {
         return Ok(None);
     }
     let correlation = |i: usize, j: usize| match i.cmp(&j) {
-        Ordering::Less => frame.number(&format!("c{i}_{j}")),
+        Ordering::Less => frame.sum(&format!("c{i}_{j}")),
         Ordering::Equal => Ok(1.0),
-        Ordering::Greater => frame.number(&format!("c{j}_{i}")),
+        Ordering::Greater => frame.sum(&format!("c{j}_{i}")),
     };
     let mut left = (0..=k)
         .map(|i| (0..=k).map(|j| correlation(i, j)).collect())

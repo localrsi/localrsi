@@ -209,6 +209,8 @@ pub(crate) fn plan(
     };
     planner.write(schema, proposals)?;
     let mut queries = planner.queries;
+    // Frozen with the FB-1 queries, so the Vault Gate counts the same thing on the Vault.
+    queries.extend(independence(claim, schema, ontology));
     queries.sort_by(|a, b| a.key.cmp(&b.key));
     queries.dedup_by(|a, b| a.key == b.key);
     Ok(EvidencePlan {
@@ -1639,6 +1641,57 @@ struct Rows<'a> {
 }
 
 /// One text value for a possibly composite key.
+/// Key of the rows and distinct entities of [`independence`].
+pub(crate) const INDEPENDENCE_KEY: &str = "fb1.independence";
+
+/// ST-21 (`05` section 2.9, P2-H3): rows of the claim's table inside its window, and the distinct
+/// entities among them, by the entity key of the ontology. Rows without a key are left out of
+/// both. `None` when the ontology gives the table no key that the schema shows.
+pub(crate) fn independence(
+    claim: &Claim,
+    schema: &VisibleSchema,
+    ontology: &OntologyGraph,
+) -> Option<EvidenceQuery> {
+    let lineage = &claim.lineage;
+    let table = schema.tables.iter().find(|t| t.table == lineage.entity)?;
+    let visible = |name: &String| table.columns.iter().any(|c| c.name == *name);
+    let keys = ontology
+        .entities
+        .iter()
+        .filter(|entity| entity.table == lineage.entity)
+        .map(|entity| &entity.key)
+        .find(|key| !key.is_empty() && key.iter().all(visible))?;
+    let entity = match keys.as_slice() {
+        [key] => format!("f.{}", quoted(key)),
+        _ => row_key(keys)?,
+    };
+    let mut filter: Vec<String> = keys
+        .iter()
+        .map(|key| format!("f.{} IS NOT NULL", quoted(key)))
+        .collect();
+    if let (Some((from, until)), Some(time)) = (lineage.window, &lineage.event_time)
+        && visible(time)
+    {
+        let t = format!("date_part('epoch', f.{})", quoted(time));
+        filter.push(format!(
+            "{t} >= {} AND {t} < {}",
+            decimal_seconds(from.0),
+            decimal_seconds(until.0)
+        ));
+    }
+    let sql = format!(
+        "SELECT CAST(count(*) AS bigint) AS n, CAST(count(DISTINCT {entity}) AS bigint) AS \
+         entities FROM {} AS f WHERE {}",
+        table_name(&table.table),
+        filter.join(" AND ")
+    );
+    Some(EvidenceQuery {
+        key: INDEPENDENCE_KEY.to_owned(),
+        falsifier: FalsifierKind::EtlOutage,
+        sql: Redacted::text(&Template, &sql),
+    })
+}
+
 fn row_key(keys: &[String]) -> Option<String> {
     let parts: Vec<String> = keys
         .iter()

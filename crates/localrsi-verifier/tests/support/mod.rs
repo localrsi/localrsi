@@ -71,7 +71,7 @@ pub struct Data {
     pub sibling: Option<Vec<i64>>,
     /// `(day, expected rows, loaded rows)`.
     pub manifest: Option<Vec<(i64, i64, i64)>>,
-    /// `(block, model loss, baseline loss)`, what the claim's own query returns.
+    /// `(block, outcome, prediction)`, what the claim's own query returns.
     pub losses: Option<Vec<(String, f64, f64)>>,
     /// `(column, ontology note)`.
     pub notes: Vec<(String, String)>,
@@ -317,7 +317,7 @@ pub fn claim(measure: &str, features: &[&str], window: Option<(i64, i64)>) -> Cl
             window: window.map(|(a, b)| (UnixMillis(a * DAY), UnixMillis(b * DAY))),
         },
         measurement: Measurement {
-            sql: Redacted::literal("SELECT block, model_loss, baseline_loss FROM losses"),
+            sql: Redacted::literal("SELECT block, outcome, prediction FROM losses"),
             transform: None,
             shape: SampleShape::GroupedMoments,
         },
@@ -952,8 +952,8 @@ impl Engine<'_> {
         let losses = self.data.losses.as_ref().unwrap();
         result(vec![
             ("block", text(losses.iter().map(|l| l.0.clone()))),
-            ("model_loss", real(losses.iter().map(|l| l.1))),
-            ("baseline_loss", real(losses.iter().map(|l| l.2))),
+            ("outcome", real(losses.iter().map(|l| l.1))),
+            ("prediction", real(losses.iter().map(|l| l.2))),
         ])
     }
 }

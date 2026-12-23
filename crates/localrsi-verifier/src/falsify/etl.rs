@@ -78,16 +78,20 @@ impl History {
             .next()
             .ok_or_else(missing)?;
         let unit = Unit::parse(name).ok_or_else(missing)?;
-        let buckets = frame.numbers("bucket")?;
+        // A row without a time has no bucket; it is not a row of 1970 (P2-H4).
+        let buckets = frame.optional_numbers("bucket")?;
         let (rows, keys, nulls) = (
-            frame.numbers("n_rows")?,
-            frame.numbers("n_keys")?,
-            frame.numbers("x_null")?,
+            frame.sums("n_rows")?,
+            frame.sums("n_keys")?,
+            frame.sums("x_null")?,
         );
         let mut levels: BTreeMap<Levels, Series> = BTreeMap::new();
         let mut total = Series::new();
         for (i, (level, outcome)) in cells(&frame)?.into_iter().enumerate() {
-            let bucket = buckets[i] as i64;
+            let Some(bucket) = buckets.get(i).copied().flatten() else {
+                continue;
+            };
+            let bucket = bucket as i64;
             let partition = Partition {
                 rows: rows[i],
                 keys: keys[i],
@@ -404,9 +408,11 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
     }
     // The load audit names partitions that are known to be incomplete.
     for (_, frame) in Frame::all(evidence, "fb1.manifest.") {
-        let (expected, loaded) = (frame.numbers("expected")?, frame.numbers("loaded")?);
-        for (i, bucket) in frame.numbers("bucket")?.into_iter().enumerate() {
-            if loaded[i] < 0.99 * expected[i] {
+        let (expected, loaded) = (frame.sums("expected")?, frame.sums("loaded")?);
+        for (i, bucket) in frame.optional_numbers("bucket")?.into_iter().enumerate() {
+            if let Some(bucket) = bucket
+                && loaded[i] < 0.99 * expected[i]
+            {
                 flags.short.insert(bucket as i64);
             }
         }
@@ -534,7 +540,7 @@ impl UnitBreak {
         let Ok(frame) = Frame::get(evidence, "fb1.scale.day") else {
             return Ok(None);
         };
-        let column = |sum: &str, side: &str| frame.numbers(&format!("{sum}_{side}"));
+        let column = |sum: &str, side: &str| frame.sums(&format!("{sum}_{side}"));
         let usual = column("n", "usual")?;
         let sides = [column("n", "low")?, column("n", "high")?];
         let all: Vec<f64> = (0..usual.len())
@@ -718,8 +724,11 @@ fn volume(
     let uniform = same as f64 >= 0.9 * ratios.len() as f64;
     let mut sibling = None;
     for (_, frame) in Frame::all(evidence, "fb1.sibling.") {
-        let buckets = frame.numbers("bucket")?.into_iter().map(|b| b as i64);
-        let counts: BTreeMap<i64, f64> = buckets.zip(frame.numbers("n_rows")?).collect();
+        let buckets = frame.optional_numbers("bucket")?.into_iter();
+        let counts: BTreeMap<i64, f64> = buckets
+            .zip(frame.sums("n_rows")?)
+            .filter_map(|(bucket, n)| Some((bucket? as i64, n)))
+            .collect();
         sibling = change(&|b| counts.get(&b).copied().unwrap_or(0.0));
     }
     let still = sibling.is_some_and(|ratio| (ratio - 1.0).abs() <= 0.1);

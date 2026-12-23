@@ -303,6 +303,28 @@ fn detectable(claim: &Claim, sample: &TestSample, level: f64) -> Option<f64> {
     size.is_finite().then_some(size)
 }
 
+/// ST-18 at the look that was charged before the Vault opened (P2-M4). A resampling test runs
+/// with at least `required_resamples(alpha_look, D_k)`, so its smallest p-value can pass at rank 1
+/// on any look. `None` if that takes more than [`stats::MAX_RESAMPLES`]: the finalist is refused
+/// with `p = 1` and its test never runs. Every other test is unchanged.
+fn vault_test(test: StatTest, look: &Look) -> Option<StatTest> {
+    let enough = |frozen: u32| {
+        let needed = stats::required_resamples(look.alpha, look.denominator).ok()?;
+        (needed <= stats::MAX_RESAMPLES).then_some(frozen.max(needed))
+    };
+    Some(match test {
+        StatTest::Permutation { resamples, seed } => StatTest::Permutation {
+            resamples: enough(resamples)?,
+            seed,
+        },
+        StatTest::PairedSkill { resamples, seed } => StatTest::PairedSkill {
+            resamples: enough(resamples)?,
+            seed,
+        },
+        other => other,
+    })
+}
+
 /// Stage 2. Falsifiers, sign and minimum effect set `p = 1` before the correction (MT-09).
 pub(crate) fn certify(input: &CertificationInput<'_>) -> Result<Certification, VerifyError> {
     check_freeze(input)?;
@@ -323,11 +345,24 @@ pub(crate) fn certify(input: &CertificationInput<'_>) -> Result<Certification, V
     let mut measured = Vec::with_capacity(frozen.finalists.len());
     for (finalist, evidence) in frozen.finalists.iter().zip(input.evidence) {
         let claim = &finalist.claim;
+        // ST-21 before the test, on the Vault's own rows (P2-H3). Rows that repeat their
+        // entities have no valid p-value, so the finalist gets `p = 1` like one with too little
+        // data. A frozen count that did not come back is caught by FB-1 below.
+        let independent = evidence
+            .checks
+            .get(falsify::INDEPENDENCE_KEY)
+            .is_none_or(|counts| falsify::check_independence(counts).is_ok());
         // A test that cannot run on these rows has too little data; it must not stop the others.
-        let result = evidence.sample.as_ref().and_then(|sample| {
-            let id = finalist.registration.hypothesis_id;
-            stats::run(id, claim.test, claim.direction, sample).ok()
-        });
+        // So does a resampling test that could not reach rank 1 at this look (P2-M4).
+        let test = vault_test(claim.test, &look);
+        let result = evidence
+            .sample
+            .as_ref()
+            .filter(|_| independent)
+            .and_then(|sample| {
+                let id = finalist.registration.hypothesis_id;
+                stats::run(id, test?, claim.direction, sample).ok()
+            });
         let checks = falsify::on_vault(claim, &finalist.vault_checks, &evidence.checks)?;
         let blocked = match &result {
             None => Some(VaultVerdict::InsufficientData),

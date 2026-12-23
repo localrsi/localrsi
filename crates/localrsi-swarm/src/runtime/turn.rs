@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use futures_util::StreamExt;
 use localrsi_types::{
-    data::QueryFingerprint,
+    data::{OntologyGraph, QueryFingerprint},
     error::{Classify, DataError, ErrorClass, InferenceError, SqlRejection},
     id::{AgentId, ContentHash, HypothesisId, RunId, StepId},
     inference::{
@@ -473,34 +473,93 @@ async fn decide(engines: &Arc<Engines>, job: &TurnJob, text: &str) -> (TurnResul
                 .unwrap_or(0) as u8;
             (TurnResult::Check { falsifier }, None)
         }
-        Ok(Action::Claim(claim)) => {
+        Ok(Action::Claim(mut claim)) => {
+            pin_lineage(engines.discovery.ontology(), &mut claim);
             let request = engines.request(&claim.measurement.sql);
-            match engines.discovery.fingerprint(&request).await {
-                Ok(fingerprint) => match facts(engines, &claim, &fingerprint) {
-                    Some(facts) => (TurnResult::Claim(facts), Some(*claim)),
-                    None => {
-                        let (entity, measure) = (&claim.lineage.entity, &claim.lineage.measure);
-                        tracing::info!(agent = %job.agent, %entity, %measure, "a claim was refused: the run does not search this table or measure");
-                        invalid(Some(SqlRejection::UnknownColumn), false)
-                    }
-                },
+            let fingerprint = match engines.discovery.fingerprint(&request).await {
+                Ok(fingerprint) => fingerprint,
                 Err(DataError::Guard(error)) => {
                     tracing::info!(agent = %job.agent, code = ?error.code, "the SQL of a claim was refused");
-                    invalid(Some(error.code), error.class() == ErrorClass::Security)
+                    return invalid(Some(error.code), error.class() == ErrorClass::Security);
                 }
                 Err(error) => {
                     // The source is at fault and not the model, so the same prompt may be tried again.
-                    (
+                    return (
                         TurnResult::Error {
                             class: error.class(),
                             fault: Fault::Request,
                             retry_after_ms: 0,
                         },
                         None,
-                    )
+                    );
+                }
+            };
+            if let Err(result) = roles(engines, &claim, &fingerprint).await {
+                tracing::info!(agent = %job.agent, "a claim was refused: its lineage does not match the roles of its SQL");
+                return (result, None);
+            }
+            match facts(engines, &claim, &fingerprint) {
+                Some(facts) => (TurnResult::Claim(facts), Some(*claim)),
+                None => {
+                    let (entity, measure) = (&claim.lineage.entity, &claim.lineage.measure);
+                    tracing::info!(agent = %job.agent, %entity, %measure, "a claim was refused: the run does not search this table or measure");
+                    invalid(Some(SqlRejection::UnknownColumn), false)
                 }
             }
         }
+    }
+}
+
+/// P2-C1: the event time comes from the ontology, never from the claim, so FB-1 applies whenever
+/// the table has one. A claim that names no entity key gets the ontology's.
+fn pin_lineage(ontology: &OntologyGraph, claim: &mut Claim) {
+    let lineage = &mut claim.lineage;
+    let mut entities = ontology
+        .entities
+        .iter()
+        .filter(|entity| entity.table == lineage.entity);
+    let Some(entity) = entities.next() else {
+        return;
+    };
+    if let Some(time) = std::iter::once(entity)
+        .chain(entities)
+        .find_map(|entity| entity.event_time.as_ref())
+    {
+        lineage.event_time = Some(time.clone());
+    }
+    if lineage.entity_key.is_empty() && !entity.key.is_empty() {
+        lineage.entity_key = entity.key.clone();
+    }
+}
+
+/// P2-C1, P2-H2: the lineage must agree with the roles that the sealed SQL gives each column, and
+/// the SQL may not select on the rows it runs on. Refused before the claim is registered.
+async fn roles(
+    engines: &Arc<Engines>,
+    claim: &Claim,
+    fingerprint: &QueryFingerprint,
+) -> Result<(), TurnResult> {
+    let (verifier, claim, fingerprint) = (
+        Arc::clone(&engines.verifier),
+        claim.clone(),
+        fingerprint.clone(),
+    );
+    let checked = engines
+        .compute(Priority::Usual, move || {
+            verifier.check_roles(&claim, &fingerprint)
+        })
+        .await;
+    match checked {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(TurnResult::Invalid {
+            security: false,
+            cause: None,
+        }),
+        Err(failed) => Err(TurnResult::Error {
+            class: failed.class,
+            fault: Fault::Request,
+            retry_after_ms: 0,
+        }),
     }
 }
 
@@ -530,18 +589,26 @@ pub(crate) fn claim_hash(claim: &Claim) -> Option<ContentHash> {
     ContentHash::of_json("localrsi.claim.v1", claim).ok()
 }
 
-/// `03`, `HypothesisId`: two claims with the same measurement, test and direction are one
-/// hypothesis, whatever their words say (MT-01).
+/// `03`, `HypothesisId`: two claims with the same measurement, test, direction and lineage are one
+/// hypothesis, whatever their words say (MT-01). The lineage is part of it (P2-C1): the falsifiers
+/// read it, so one SQL text under two lineages is two hypotheses, and both count in `M`.
 pub(crate) fn hypothesis_id(
     run: RunId,
     sealed: ContentHash,
     claim: &Claim,
 ) -> Option<HypothesisId> {
+    // Canonical: the order in which a claim lists its features or key columns does not matter.
+    let mut lineage = claim.lineage.clone();
+    lineage.features.sort_unstable();
+    lineage.features.dedup();
+    lineage.entity_key.sort_unstable();
+    lineage.entity_key.dedup();
     let parts = [
         ContentHash::of_json("localrsi.transform_spec.v1", &claim.measurement.transform).ok()?,
         ContentHash::of_json("localrsi.sample_shape.v1", &claim.measurement.shape).ok()?,
         ContentHash::of_json("localrsi.stat_test.v1", &claim.test).ok()?,
         ContentHash::of_json("localrsi.direction.v1", &claim.direction).ok()?,
+        ContentHash::of_json("localrsi.lineage.v1", &lineage).ok()?,
     ];
     Some(HypothesisId::derive(&[
         &run.0,
@@ -550,6 +617,7 @@ pub(crate) fn hypothesis_id(
         &parts[1].0,
         &parts[2].0,
         &parts[3].0,
+        &parts[4].0,
     ]))
 }
 

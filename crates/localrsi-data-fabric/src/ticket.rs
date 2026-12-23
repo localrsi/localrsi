@@ -260,23 +260,40 @@ fn sample(shape: SampleShape, batch: &RecordBatch) -> Option<TestSample> {
             })
         }
         SampleShape::PairedLosses => {
-            rows.named(&["block", "model_loss", "baseline_loss"])?;
+            // P2-H4: outcomes and predictions; the verifier computes both losses. Blocks are
+            // numbered in the byte order of their labels, which is time order, as on Discovery.
+            rows.named(&["block", "outcome", "prediction"])?;
             let blocks = rows.text(0)?;
-            let (model, baseline) = (rows.floats(1)?, rows.floats(2)?);
-            let mut numbers = BTreeMap::<String, u32>::new();
-            let (mut block, mut left, mut right) = (Vec::new(), Vec::new(), Vec::new());
+            let (outcome, prediction) = (rows.floats(1)?, rows.floats(2)?);
+            let mut complete = Vec::with_capacity(rows.count);
             for row in 0..rows.count {
-                if let (Some(name), Some(a), Some(b)) = (&blocks[row], model[row], baseline[row]) {
-                    let next = u32::try_from(numbers.len()).ok()?;
-                    block.push(*numbers.entry(name.clone()).or_insert(next));
-                    left.push(a);
-                    right.push(b);
+                if let (Some(name), Some(y), Some(p)) =
+                    (&blocks[row], outcome[row], prediction[row])
+                {
+                    complete.push((name.clone(), y, p));
                 }
+            }
+            // A missing prediction is not a perfect one: above 5% the rows left say nothing.
+            if (rows.count - complete.len()) * 100 > rows.count * 5 {
+                return None;
+            }
+            complete.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(a.1.get().total_cmp(&b.1.get()))
+                    .then(a.2.get().total_cmp(&b.2.get()))
+            });
+            let mut numbers = BTreeMap::<String, u32>::new();
+            let (mut block, mut outcomes, mut predictions) = (Vec::new(), Vec::new(), Vec::new());
+            for (name, y, p) in complete {
+                let next = u32::try_from(numbers.len()).ok()?;
+                block.push(*numbers.entry(name).or_insert(next));
+                outcomes.push(y);
+                predictions.push(p);
             }
             (!block.is_empty()).then_some(TestSample::PairedLosses {
                 block,
-                model: left,
-                baseline: right,
+                outcome: outcomes,
+                prediction: predictions,
             })
         }
     }

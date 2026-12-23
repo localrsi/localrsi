@@ -36,10 +36,22 @@ use crate::{
     allow::{self, FunctionKind, OperatorKind},
     ast,
     fingerprint::{Facts, TokenKind},
-    policy::{Column, Columns, Compiled, Origin, Side},
+    policy::{Column, Columns, Compiled, Origin, Reads, Side, reads},
     reject, reject_name,
+    roles::{self, Role},
     scope::{self, Chain, Relation, Resolved, Scope, quote},
 };
+use localrsi_types::data::Selection;
+
+/// Window functions that number or rank rows, and so can pick a winner (P2-H2).
+const RANKING: [&str; 6] = [
+    "row_number",
+    "rank",
+    "dense_rank",
+    "ntile",
+    "percent_rank",
+    "cume_dist",
+];
 
 /// SQL-05.
 const MAX_EXPR_DEPTH: u32 = 96;
@@ -56,6 +68,9 @@ struct CteEntry {
     id: usize,
     /// `None`: recursive, not yet defined, and without a declared column list.
     columns: Option<Columns>,
+    /// Every base column its body reads, in any role. A reference brings them along, because
+    /// they decide which rows it has.
+    rows: Reads,
 }
 
 /// The column an operand is about, for fingerprints.
@@ -85,6 +100,12 @@ pub(crate) struct Sealer<'p> {
     expr_depth: u32,
     query_depth: u32,
     in_predicate: bool,
+    /// Depths of the roles of `RoleFacts`. Reset inside a subquery, whose own clauses decide.
+    aggregate: u32,
+    grouping: u32,
+    ordering: u32,
+    /// The operand of `IS [NOT] NULL` is a bare column.
+    null_test: bool,
     pub(crate) facts: Facts,
 }
 
@@ -100,13 +121,32 @@ impl<'p> Sealer<'p> {
             expr_depth: 0,
             query_depth: 0,
             in_predicate: false,
+            aggregate: 0,
+            grouping: 0,
+            ordering: 0,
+            null_test: false,
             facts: Facts::default(),
         }
     }
 
+    const fn role(&self) -> Role {
+        Role {
+            aggregate: self.aggregate > 0,
+            grouping: self.grouping > 0,
+            predicate: self.in_predicate && !self.null_test,
+            ordering: self.ordering > 0,
+        }
+    }
+
+    fn read(&mut self, reads: &[Origin]) {
+        let role = self.role();
+        self.facts.roles.read(reads, role);
+    }
+
     /// Seals the outermost query and returns the row limit it is bound to (SQL-50).
     pub(crate) fn top(&mut self, query: &mut Query, max_rows: u32) -> Sealed<u32> {
-        self.query(query, None)?;
+        let columns = self.query(query, None)?;
+        self.facts.roles.outputs(&columns);
         let (written, offset) = match query.limit_clause.take() {
             Some(LimitClause::LimitOffset {
                 limit,
@@ -141,9 +181,26 @@ impl<'p> Sealer<'p> {
     fn subquery(&mut self, query: &mut Query, outer: Outer<'_>) -> Sealed<Columns> {
         self.facts.subqueries += 1;
         let in_predicate = std::mem::replace(&mut self.in_predicate, false);
+        let depths = (
+            std::mem::take(&mut self.aggregate),
+            std::mem::take(&mut self.grouping),
+            std::mem::take(&mut self.ordering),
+            std::mem::take(&mut self.null_test),
+        );
         let columns = self.query(query, outer)?;
+        (self.aggregate, self.grouping, self.ordering, self.null_test) = depths;
         self.in_predicate = in_predicate;
         Ok(columns)
+    }
+
+    /// A scalar, `IN`, `EXISTS` or quantified subquery. What it reads is recorded as a role of its
+    /// own: its value can depend on any row it reads (P2-H2).
+    fn expr_subquery(&mut self, query: &mut Query, outer: Outer<'_>) -> Sealed<()> {
+        self.facts.roles.open();
+        self.subquery(query, outer)?;
+        let reads = self.facts.roles.close();
+        self.facts.roles.subquery(&reads);
+        Ok(())
     }
 
     fn query(&mut self, query: &mut Query, outer: Outer<'_>) -> Sealed<Columns> {
@@ -187,10 +244,12 @@ impl<'p> Sealer<'p> {
             }
             columns
         };
-        if let Some(clause) = limit_clause
-            && check_limit(clause)?
-        {
-            *limit_clause = None;
+        if let Some(clause) = limit_clause {
+            if check_limit(clause)? {
+                *limit_clause = None;
+            } else {
+                self.facts.roles.select(Selection::Limit);
+            }
         }
         self.ctes.truncate(visible_ctes);
         self.query_depth -= 1;
@@ -236,11 +295,14 @@ impl<'p> Sealer<'p> {
             // A planner hint. Results are the same, and guards carry their own fence.
             *materialized = None;
             // Without `RECURSIVE` the body cannot see its own name, because it is pushed later.
+            self.facts.roles.open();
             let columns = self.subquery(query, outer)?;
+            let rows = self.facts.roles.close();
             let columns = self.rename_columns(columns, declared)?;
             let id = match entry {
                 Some(mut entry) => {
                     entry.columns = Some(columns);
+                    entry.rows = rows;
                     let id = entry.id;
                     self.ctes.push(entry);
                     id
@@ -248,6 +310,7 @@ impl<'p> Sealer<'p> {
                 None => {
                     let entry = &mut self.ctes[first + position];
                     entry.columns = Some(columns);
+                    entry.rows = rows;
                     entry.id
                 }
             };
@@ -276,6 +339,7 @@ impl<'p> Sealer<'p> {
                 Ok(Column {
                     name: scope::fold(&column.name)?.into(),
                     origin: None,
+                    reads: reads([]),
                 })
             })
             .collect::<Sealed<Vec<_>>>()?;
@@ -284,6 +348,7 @@ impl<'p> Sealer<'p> {
             name: folded,
             id: self.cte_count,
             columns: (!declared.is_empty()).then(|| declared.into()),
+            rows: reads([]),
         })
     }
 
@@ -316,9 +381,9 @@ impl<'p> Sealer<'p> {
                     return Err(reject(R::Depth));
                 }
                 let columns = self.set_expr(left, outer)?;
-                self.set_expr(right, outer)?;
+                let other = self.set_expr(right, outer)?;
                 self.expr_depth -= 1;
-                Ok(columns)
+                Ok(roles::merge(&columns, &other))
             }
             SetExpr::Values(values) => self.values(values, outer),
             SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => {
@@ -353,6 +418,7 @@ impl<'p> Sealer<'p> {
             .map(|n| Column {
                 name: format!("column{n}").into(),
                 origin: None,
+                reads: reads([]),
             })
             .collect())
     }
@@ -432,9 +498,11 @@ impl<'p> Sealer<'p> {
             Some(Distinct::Distinct) => self.facts.token(TokenKind::Clause, "distinct"),
             Some(Distinct::On(exprs)) => {
                 self.facts.token(TokenKind::Clause, "distinct on");
+                self.grouping += 1;
                 for expr in exprs {
                     self.expr(expr, inner)?;
                 }
+                self.grouping -= 1;
             }
             None => {}
         }
@@ -505,6 +573,7 @@ impl<'p> Sealer<'p> {
                                 merged_done.push(&column.name);
                             }
                             let relation = (!merged).then_some(relation);
+                            self.read(&column.reads);
                             items.push(self.expanded(relation, column)?);
                             names.insert(Arc::clone(&column.name));
                             columns.push(column.clone());
@@ -518,6 +587,7 @@ impl<'p> Sealer<'p> {
                     check_wildcard(&options)?;
                     let relation = wildcard_relation(&kind, chain)?;
                     for column in relation.columns.iter() {
+                        self.read(&column.reads);
                         items.push(self.expanded(Some(relation), column)?);
                         names.insert(Arc::clone(&column.name));
                         columns.push(column.clone());
@@ -527,7 +597,9 @@ impl<'p> Sealer<'p> {
                     continue;
                 }
             };
+            self.facts.roles.open();
             let lead = self.expr(&mut expr, Some(chain))?;
+            let item_reads = self.facts.roles.close();
             let plain = plain_name(&expr);
             let origin = match (plain, lead) {
                 (Some(_), Lead::Column(origin)) => origin,
@@ -562,7 +634,11 @@ impl<'p> Sealer<'p> {
             };
             items.push(item);
             names.insert(Arc::clone(&name));
-            columns.push(Column { name, origin });
+            columns.push(Column {
+                name,
+                origin,
+                reads: item_reads,
+            });
             spans.push(start..self.facts.token_count());
         }
         *projection = items;
@@ -616,12 +692,18 @@ impl<'p> Sealer<'p> {
             limit_value(expr).and_then(|position| usize::try_from(position).ok()?.checked_sub(1))
         };
         let start = self.facts.token_count();
+        self.grouping += 1;
+        if let Some(column) = output.and_then(|position| columns.get(position)) {
+            let reads = Arc::clone(&column.reads);
+            self.read(&reads);
+        }
         match (output, &mut *expr) {
             (Some(_), Expr::Identifier(ident)) => quote(ident)?,
             (_, expr) => {
                 self.expr(expr, chain)?;
             }
         }
+        self.grouping -= 1;
         let span = output
             .and_then(|position| spans.get(position).cloned())
             .unwrap_or(start..self.facts.token_count());
@@ -644,15 +726,28 @@ impl<'p> Sealer<'p> {
                 return Err(reject(R::QueryClause));
             }
         };
+        // Without a `LIMIT`, which claims may not have, the order of the outermost result is
+        // presentation. Anywhere else it can choose rows (P2-H2).
+        let nested = self.query_depth > 1;
+        if nested && !items.is_empty() {
+            self.facts.roles.select(Selection::OrderBy);
+        }
         for item in items {
             if let Expr::Identifier(ident) = &mut item.expr {
                 let name = scope::fold(ident)?;
-                if columns.iter().any(|column| *column.name == *name) {
+                if let Some(column) = columns.iter().find(|column| *column.name == *name) {
                     quote(ident)?;
                     order_options(item)?;
                     self.facts.token(TokenKind::Clause, "order by output");
+                    let reads = Arc::clone(&column.reads);
+                    self.ordering += 1;
+                    self.read(&reads);
+                    self.ordering -= 1;
                     continue;
                 }
+            }
+            if limit_value(&item.expr).is_none() {
+                self.facts.roles.select(Selection::OrderBy);
             }
             self.order_item(item, chain)?;
         }
@@ -662,7 +757,9 @@ impl<'p> Sealer<'p> {
     fn order_item(&mut self, item: &mut OrderByExpr, chain: Outer<'_>) -> Sealed<()> {
         order_options(item)?;
         self.facts.token(TokenKind::Clause, "order by");
+        self.ordering += 1;
         self.expr(&mut item.expr, chain)?;
+        self.ordering -= 1;
         Ok(())
     }
 
@@ -771,12 +868,19 @@ impl<'p> Sealer<'p> {
                 .find(|column| *column.name == *ident.value)
                 .cloned()
         };
-        let (Some(column), Some(_)) = (
+        let (Some(column), Some(other)) = (
             find(&scope.relations[left..right]),
             find(&scope.relations[right..]),
         ) else {
             return Err(unknown);
         };
+        self.facts.roles.read(
+            &reads(column.reads.iter().chain(other.reads.iter()).copied()),
+            Role {
+                predicate: true,
+                ..self.role()
+            },
+        );
         self.facts.column(self.policy, column.origin);
         self.facts.atom(self.policy, column.origin, "=");
         if !scope.merged.contains(&column.name) {
@@ -895,6 +999,8 @@ impl<'p> Sealer<'p> {
                 return Err(reject_name(R::RecursiveCteNeedsColumns, name));
             };
             let (cte, columns) = (cte_name(entry.id), Arc::clone(columns));
+            let rows = Arc::clone(&entry.rows);
+            self.facts.roles.touch(&rows);
             self.enter(&mut alias, columns, scope)?;
             return Ok(TableFactor::Table {
                 name: ast::object(&[&cte]),
@@ -1039,14 +1145,17 @@ impl<'p> Sealer<'p> {
         match expr {
             Expr::Identifier(ident) => {
                 let name = scope::fold(ident)?.into_owned();
-                let (relation, origin) = match scope::resolve_bare(chain, &name, ident)? {
-                    Resolved::Column(relation, column) => (Some(relation), column.origin),
-                    Resolved::Shared(origin) => (None, origin),
+                let (relation, origin, reads) = match scope::resolve_bare(chain, &name, ident)? {
+                    Resolved::Column(relation, column) => {
+                        (Some(relation), column.origin, Arc::clone(&column.reads))
+                    }
+                    Resolved::Shared(origin, reads) => (None, origin, reads),
                 };
                 *expr = match relation {
                     Some(relation) => ast::column(&relation.alias(), &name),
                     None => Expr::Identifier(ast::ident(name)),
                 };
+                self.read(&reads);
                 self.facts.column(self.policy, origin);
                 Ok(Lead::Column(origin))
             }
@@ -1059,11 +1168,13 @@ impl<'p> Sealer<'p> {
                     let (relation, column) = (scope::fold(relation)?, scope::fold(column)?);
                     let (relation, found) = scope::resolve_qualified(chain, &relation, &column)
                         .map_err(|code| reject_name(code, written()))?;
-                    let resolved = (relation.alias(), found.origin);
+                    let resolved = (relation.alias(), found.origin, Arc::clone(&found.reads));
                     let column = ast::ident(&*found.name);
                     *parts = vec![ast::ident(resolved.0), column];
-                    resolved.1
+                    (resolved.1, resolved.2)
                 };
+                let (origin, reads) = origin;
+                self.read(&reads);
                 self.facts.column(self.policy, origin);
                 Ok(Lead::Column(origin))
             }
@@ -1075,10 +1186,19 @@ impl<'p> Sealer<'p> {
             | Expr::IsFalse(inner)
             | Expr::IsNotFalse(inner)
             | Expr::IsUnknown(inner)
-            | Expr::IsNotUnknown(inner)
-            | Expr::IsNull(inner)
-            | Expr::IsNotNull(inner) => {
+            | Expr::IsNotUnknown(inner) => {
                 let lead = self.expr(inner, chain)?;
+                self.atom(lead, "is");
+                Ok(lead)
+            }
+            // A null test of a bare column removes rows without reading their values.
+            Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
+                let bare = matches!(**inner, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+                let before = self.null_test;
+                self.null_test |= bare;
+                let lead = self.expr(inner, chain);
+                self.null_test = before;
+                let lead = lead?;
                 self.atom(lead, "is");
                 Ok(lead)
             }
@@ -1103,7 +1223,7 @@ impl<'p> Sealer<'p> {
                 negated: _,
             } => {
                 let lead = self.expr(expr, chain)?;
-                self.subquery(subquery, chain)?;
+                self.expr_subquery(subquery, chain)?;
                 self.atom(lead, "in query");
                 Ok(lead)
             }
@@ -1307,12 +1427,12 @@ impl<'p> Sealer<'p> {
                 subquery,
                 negated: _,
             } => {
-                self.subquery(subquery, chain)?;
+                self.expr_subquery(subquery, chain)?;
                 self.atom(Lead::Other, "exists");
                 Ok(Lead::Other)
             }
             Expr::Subquery(subquery) => {
-                self.subquery(subquery, chain)?;
+                self.expr_subquery(subquery, chain)?;
                 Ok(Lead::Other)
             }
             Expr::Tuple(items) => self.exprs(items, chain),
@@ -1474,7 +1594,13 @@ impl<'p> Sealer<'p> {
             self.facts.token(TokenKind::Clause, "distinct");
         }
         self.facts.token(TokenKind::Function, &folded);
+        if over.is_some() && RANKING.contains(&folded.as_str()) {
+            self.facts.roles.select(Selection::RankingWindow);
+        }
 
+        // The arguments of an aggregate, and the order of an ordered-set aggregate, are what it
+        // measures.
+        self.aggregate += u32::from(aggregates);
         let mut lead = Lead::Other;
         for arg in args.iter_mut() {
             match arg {
@@ -1495,8 +1621,11 @@ impl<'p> Sealer<'p> {
             }
         }
         for item in within_group {
-            self.order_item(item, chain)?;
+            order_options(item)?;
+            self.facts.token(TokenKind::Clause, "order by");
+            self.expr(&mut item.expr, chain)?;
         }
+        self.aggregate -= u32::from(aggregates);
         if let Some(filter) = filter {
             self.predicate(filter, chain)?;
         }
@@ -1519,7 +1648,9 @@ impl<'p> Sealer<'p> {
         if let Some(name) = window_name {
             quote(name)?;
         }
+        self.grouping += 1;
         self.exprs(partition_by, chain)?;
+        self.grouping -= 1;
         for item in order_by {
             self.order_item(item, chain)?;
         }

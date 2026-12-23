@@ -26,6 +26,8 @@ const NAME_BYTES: usize = 63;
 /// Levels of a contingency table. More is a key, not a category.
 const MAX_LEVELS: usize = 1_000;
 const MAX_REGRESSORS: usize = 32;
+/// Rows of a forecast claim that may lack an outcome or a prediction, as in FB-4 (P2-H4).
+const MAX_MISSING_LOSS_PERCENT: u64 = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Cell {
@@ -383,7 +385,7 @@ impl Frame {
             SampleShape::Contingency => &["row_label", "col_label", "n"],
             SampleShape::GroupedValues => &["grp", "value"],
             SampleShape::Pairs => &["x", "y"],
-            SampleShape::PairedLosses => &["block", "model_loss", "baseline_loss"],
+            SampleShape::PairedLosses => &["block", "outcome", "prediction"],
             SampleShape::Design => &["y"],
         };
         let regressors = names.len().saturating_sub(1);
@@ -523,6 +525,12 @@ impl Frame {
                 }
             }
             SampleShape::PairedLosses => {
+                // P2-H4: a row without an outcome or a prediction is not a perfect one. A few are
+                // dropped and counted; more say nothing about the rows that are left.
+                if dropped * 100 > self.rows as u64 * MAX_MISSING_LOSS_PERCENT {
+                    return Err(insufficient(shape, self.rows, rows.len()));
+                }
+                // Blocks are numbered in the byte order of their labels, which is time order.
                 let mut blocks: BTreeMap<String, Vec<(FiniteF64, FiniteF64)>> = BTreeMap::new();
                 for row in &rows {
                     blocks
@@ -530,23 +538,23 @@ impl Frame {
                         .or_default()
                         .push((number(1, *row)?, number(2, *row)?));
                 }
-                let (mut block, mut model, mut baseline) = (vec![], vec![], vec![]);
-                for (index, mut losses) in blocks.into_values().enumerate() {
-                    losses.sort_by(|a, b| {
+                let (mut block, mut outcome, mut prediction) = (vec![], vec![], vec![]);
+                for (index, mut pairs) in blocks.into_values().enumerate() {
+                    pairs.sort_by(|a, b| {
                         a.0.get()
                             .total_cmp(&b.0.get())
                             .then(a.1.get().total_cmp(&b.1.get()))
                     });
-                    for (one, other) in losses {
+                    for (y, p) in pairs {
                         block.push(index as u32);
-                        model.push(one);
-                        baseline.push(other);
+                        outcome.push(y);
+                        prediction.push(p);
                     }
                 }
                 TestSample::PairedLosses {
                     block,
-                    model,
-                    baseline,
+                    outcome,
+                    prediction,
                 }
             }
         };

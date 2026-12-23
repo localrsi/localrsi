@@ -9,7 +9,10 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    data::{OntologyGraph, QueryResult, TableRef, VaultEvidence, VaultIsolation, VisibleSchema},
+    data::{
+        OntologyGraph, QueryFingerprint, QueryResult, TableRef, VaultEvidence, VaultIsolation,
+        VisibleSchema,
+    },
     error::{SwarmError, VerifyError},
     id::{ContentHash, HypothesisId, RunId},
     num::{ExactDecimal, FiniteF64, PValue, UnitF64},
@@ -36,7 +39,8 @@ pub enum StatTest {
         resamples: u32,
         seed: u64,
     },
-    /// Paired bootstrap of `baseline_loss - model_loss`, for predictive claims (FB-4).
+    /// Paired bootstrap of `baseline_loss - model_loss`, for predictive claims (FB-4). Both
+    /// losses are computed by the verifier: the claim gives outcomes and predictions only.
     PairedSkill {
         resamples: u32,
         seed: u64,
@@ -59,8 +63,9 @@ pub enum SampleShape {
     Pairs,
     /// `y DOUBLE, x1 DOUBLE, ..., xk DOUBLE`, `1 <= k <= 32`. OLS slope of `x1`.
     Design,
-    /// `block TEXT, model_loss DOUBLE, baseline_loss DOUBLE`. Paired skill; blocks are
-    /// resampled whole.
+    /// `block TEXT, outcome DOUBLE, prediction DOUBLE`. Paired skill; blocks are resampled
+    /// whole, and their labels sort in time order. The verifier scores the prediction against the
+    /// best naive forecast fitted on earlier blocks only (`05` section 6.4, P2-H4).
     PairedLosses,
 }
 
@@ -113,11 +118,12 @@ pub enum TestSample {
         y: Vec<FiniteF64>,
         regressors: Vec<Vec<FiniteF64>>,
     },
-    /// `block[i]` numbers the resampling unit of row `i`.
+    /// `block[i]` numbers the resampling unit of row `i`, in the byte order of the labels, so
+    /// that a smaller number is an earlier block.
     PairedLosses {
         block: Vec<u32>,
-        model: Vec<FiniteF64>,
-        baseline: Vec<FiniteF64>,
+        outcome: Vec<FiniteF64>,
+        prediction: Vec<FiniteF64>,
     },
 }
 
@@ -705,6 +711,26 @@ pub struct CertificationInput<'a> {
 /// Deterministic verification. All methods are CPU-bound: call through `spawn_blocking`.
 /// None of them can reach data, a model or a vault handle.
 pub trait Verifier: Send + Sync {
+    /// Refuses a claim whose lineage disagrees with the roles its sealed SQL gives each column,
+    /// or whose SQL is circular or selects on the rows it runs on (P2-C1, P2-H2, P2-H5). `sealed`
+    /// is the fingerprint of the claim's own SQL. Called at registration, before any test, by
+    /// every caller that registers claims.
+    fn check_roles(&self, claim: &Claim, sealed: &QueryFingerprint) -> Result<(), VerifyError>;
+
+    /// ST-21 (`05` section 2.9): the query whose result [`Verifier::check_independence`] reads,
+    /// counting the claim's rows and their distinct entities. `None` when the ontology gives the
+    /// claim's table no entity key, so there is nothing to count.
+    fn independence_query(
+        &self,
+        claim: &Claim,
+        schema: &VisibleSchema,
+        ontology: &OntologyGraph,
+    ) -> Result<Option<EvidenceQuery>, VerifyError>;
+
+    /// Refuses rows that repeat their entities. Call it before [`Verifier::test`], on the same
+    /// partition, with the result of [`Verifier::independence_query`].
+    fn check_independence(&self, counts: &QueryResult) -> Result<(), VerifyError>;
+
     /// The only way to obtain a p-value.
     fn test(
         &self,

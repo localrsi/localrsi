@@ -387,6 +387,63 @@ pub struct QueryFingerprint {
     pub sketch: u64,
     /// `(tables - 1) + predicate atoms + grouping columns + 2 * subqueries`.
     pub complexity: u16,
+    /// What each base column does in the query, read from the sealed AST (`05` section 6,
+    /// P2-C1). Older documents have none.
+    #[serde(default)]
+    pub roles: QueryRoles,
+}
+
+/// A column of a base table, as the guard resolved it. A name, never a value.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct BaseColumn {
+    pub table: TableRef,
+    pub column: String,
+}
+
+/// One output column of the outermost query and every base column its value depends on, through
+/// any CTE, derived table or branch of a set operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputRole {
+    pub name: String,
+    /// Sorted, distinct.
+    pub reads: Vec<BaseColumn>,
+}
+
+/// A construct that can choose groups or rows from the data it runs on, so that the same text
+/// would pick a different winner on another partition (`05` section 5.2, P2-H2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Selection {
+    /// `LIMIT` or `OFFSET` written by the author, at any depth.
+    Limit,
+    /// `ORDER BY` inside a CTE or subquery, or over anything but output names at the top.
+    OrderBy,
+    /// `row_number`, `rank`, `dense_rank`, `ntile`, `percent_rank` or `cume_dist`.
+    RankingWindow,
+}
+
+/// Column roles of one query, collected while the guard seals it. Every list holds base columns,
+/// sorted and distinct, and counts reads at any depth.
+///
+/// A predicate read excludes `IS [NOT] NULL` on a bare column, which removes rows without
+/// looking at their values. A derived column carries the reads of the expression that defines
+/// it, so a group label built in a CTE still reads what it was built from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QueryRoles {
+    /// In output order.
+    pub outputs: Vec<OutputRole>,
+    /// Read inside the arguments of an aggregate function.
+    pub aggregated: Vec<BaseColumn>,
+    /// Read by `GROUP BY`, `DISTINCT ON` or a window's `PARTITION BY`.
+    pub grouping: Vec<BaseColumn>,
+    /// Read by `WHERE`, `HAVING`, `ON`, `USING` or `FILTER`.
+    pub predicates: Vec<BaseColumn>,
+    /// Read by a scalar, `IN`, `EXISTS` or quantified subquery, including whatever decides the
+    /// rows of the relations it reads.
+    pub subqueries: Vec<BaseColumn>,
+    /// Read by `ORDER BY` anywhere, or by a window's `ORDER BY`.
+    pub ordering: Vec<BaseColumn>,
+    pub selection: Vec<Selection>,
 }
 
 /// Untrusted SQL plus its limits.

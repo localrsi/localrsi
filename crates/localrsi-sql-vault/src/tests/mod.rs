@@ -8,4 +8,5 @@ mod matrix;
 mod policy;
 mod postgres;
 mod properties;
+mod roles;
 mod rules;

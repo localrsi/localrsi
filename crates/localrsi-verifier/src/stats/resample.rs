@@ -10,9 +10,12 @@ use super::{
 };
 use crate::math::{Random, invalid, magnitude, mean_variance, sum};
 
+/// Above 10⁷ a test takes hours.
+pub(crate) const MAX_RESAMPLES: u32 = 10_000_000;
+
 fn check_resamples(resamples: u32) -> Result<(), VerifyError> {
-    // Below 99 the smallest p-value is above 0.01, and above 10⁷ a test takes hours.
-    if (99..=10_000_000).contains(&resamples) {
+    // Below 99 the smallest p-value is above 0.01.
+    if (99..=MAX_RESAMPLES).contains(&resamples) {
         Ok(())
     } else {
         Err(invalid("resamples must be between 99 and 10,000,000"))
