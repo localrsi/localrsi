@@ -215,6 +215,8 @@ hydrate(agent):                               runs in a prompt-builder permit (8
   5  send the body, drop both buffers, post TurnStarted        permit is released here
 ```
 
+`TurnStarted` comes when `InferenceBackend::complete` has returned, or 1 s after the request, whichever is first. Some servers hold their headers back until the first token, and by then a backend has dropped the body (ARC-20). It never waits for the first token: with a slow prefill, 8 permits would be 8 calls in flight, however many lanes there are. How long the output took is a field of `TurnEnded`, and the rest of the turn counts as prefill.
+
 | Rule | Requirement |
 | :--- | :--- |
 | CP-04 | Message text exists in memory only inside a prompt builder, a completion buffer, a commit batch, or compressed in the warm cache |
@@ -250,6 +252,7 @@ hydrate(agent):                               runs in a prompt-builder permit (8
 - **What this proves.** Every collection is allocated at its bound or refuses to grow, so the accounted total cannot exceed 39.82 MB.
 - **What it does not prove.** Two parts are not arithmetic: the baseline of the real binary with all libraries linked, and allocator fragmentation. They must fit in the remainder. Phase 3B measured the first on R-MAC: 18.27 MB with 0 agents, not 7.2 (`07`, section 7.4). The accounted total is then 50.9 MB at 128 lanes and 39.9 MB at 16, a little too high because the arena is counted twice. The measured peak under load was 30.03 MB. Only `SYS-1` settles NFR-001.
 - **Implicit hypotheses** (MT-04) can be far more numerous than claims. They are counted in SQLite and never held in memory.
+- **Counted queries are bounded.** The table that remembers which queries have entered `M` holds 32,768 of them. It answers `New`, `Duplicate` or `CapacityExceeded`, and the reducer asks it before an agent sees anything. An answer whose groups cannot be counted is not shown: the step ends with class `Budget` (`swarm.hypothesis_capacity`), and the agent stops as at any other limit. So `M` never misses a hypothesis that somebody has seen.
 
 ### 2.4 Agent state machine
 
@@ -376,7 +379,7 @@ An event is **gating** when an effect waits for it: grants, registrations, outco
 | CP-11 | **Log before effect.** No request, query, transform, test, snapshot or broadcast leaves the coordinator until the batch with its event is durable. The state in memory may be up to two batches ahead of the disk, and nobody outside can see that part |
 | CP-12 | With an idle writer, a gating event is committed at once. Under load, events that arrive during a commit form the next batch, so batching needs no delay |
 | CP-13 | A failed commit is fatal for the process. It stops, exits with 1, and the next start recovers from disk. The state in memory is never rolled back |
-| CP-14 | The writer sets `wal_autocheckpoint = 0`. Otherwise an unlucky commit pays for the checkpoint and its `fsync`, about 5 ms in `02` A-2. A separate connection runs a `PASSIVE` checkpoint after each epoch close, and `TRUNCATE` when the WAL exceeds 64 MiB and the writer is idle |
+| CP-14 | The writer sets `wal_autocheckpoint = 0`. Otherwise an unlucky commit pays for the checkpoint and its `fsync`, about 5 ms in `02` A-2. A separate connection runs a `PASSIVE` checkpoint after each epoch close, and `TRUNCATE` when the WAL exceeds 64 MiB and the writer is idle. It reads the answer `(busy, log, checkpointed)`: after 3 epoch closes in a row that a reader has blocked, it logs a warning with the size of the WAL and closes the idle readers |
 | CP-15 | Phase changes, freezes, certifications, epoch closes and grants with a price above zero are barrier commits (ARC-31) |
 | CP-16 | The coordinator never awaits a channel send. It submits only against a credit it already holds (section 7.2) |
 
@@ -1389,18 +1392,24 @@ The store writer needs none of them. A cycle would need a request against this o
 ### 7.3 Memory governor
 
 ```text
-governed = max( ledger,  rss - data_plane - viewer )
+governed = max( ledger,  rss - data_plane )
 ledger      sum of the bounded structures of section 2.3 at their current size, updated by their owners
-data_plane  memo cache + DataFusion pools + Arrow results + in-process model, reported by their owners
-viewer      rows, events and screen of a TUI in this process, `localrsi_tui::resident_bytes()`, 0 without one
+data_plane  held + min( given_back,  idle ) + opened
+held        memo cache + DataFusion caches and pools + Arrow results + in-process model
+            + rows, events and screen of a TUI in this process, reported by their owners
+given_back  the most that was ever held, less what is held now
+idle        rss - live allocations, less the same value before the source was opened
+opened      live allocations that opening and sealing the source left behind
 ```
 
 The first term catches growth early. The second catches what nobody accounted for. `rss` and `data_plane` come from `HostPort`, once per second, and four times per second from level Soft on. A sample that fails keeps the last level.
 
+`given_back` is there because an allocator keeps pages. When the memo is emptied at Soft, `held` falls by up to 64 MiB and the resident set does not. Without the term the governed value would rise by as much, past Emergency, because of a measure that was meant to help. The credit never exceeds the idle pages that the process really has: once the swarm allocates in them, or the system takes them back, it is gone. Live allocations come from the counting allocator of the binary. In an unoptimized build they also stand for `rss`, because code and stack are several times larger there and the marks are for release builds. `SYS-1` and `SYS-8` measure the resident set of the release build.
+
 | Level | Enter at | Leave below | Actions, in this order |
 | :--- | :--- | :--- | :--- |
 | Normal | | | |
-| **Soft** | 35 MB | 32 MB | 1. Empty the warm transcript cache. 2. Prompt builders 8 → 4. 3. Memory memo to half its budget. 4. `PRAGMA shrink_memory` on all connections |
+| **Soft** | 35 MB | 32 MB | 1. Empty the warm transcript cache. 2. Prompt builders 8 → 4. 3. Memory memo to half its budget. 4. `PRAGMA shrink_memory` on every connection of every pool, one after the other |
 | **Hard** | 45 MB | 42 MB | Also: 5. No admission and no allotment. 6. At most 16 lanes are granted. 7. Prompt builders → 2. 8. Memory memo to 0 |
 | **Emergency** | 48 MB | 45 MB | Also: 9. Close the epoch as a barrier commit. 10. Hold every island except the two with the largest share. 11. No grants until all turns in flight have ended. 12. WAL checkpoint |
 
@@ -1518,10 +1527,10 @@ Closed ──5 failures in a row, or 10 of the last 20 turns──► Open(until
 | Remote 401, 403, 400 | Status | Permanent. The route is removed. If it was the last one, the run pauses |
 
 ```text
-delay(try) = max( Retry-After,  uniform(0, min(60 s, 1 s * 2^try)) )       generator (seed, "backoff", agent, step, try)
+delay(try) = Retry-After + uniform(0, min(60 s, 1 s * 2^try))              generator (seed, "backoff", agent, step, try)
 ```
 
-Full jitter spreads agents that failed together. After 8 tries of one step that fail while the breaker is closed, the step fails for good. Time with an open breaker does not count as a try.
+Full jitter spreads agents that failed together. It comes on top of the server's wait: a maximum of the two would bring back at the same moment everyone whose jitter was the smaller one. After 8 tries of one step that fail while the breaker is closed, the step fails for good. Time with an open breaker does not count as a try.
 
 | Rule | Requirement |
 | :--- | :--- |
@@ -1714,13 +1723,13 @@ pub enum CommandAck {
     Scheduled { lsn: u64, epoch: u32 },
     Refused { reason: CommandRefusal },
 }
-pub enum CommandRefusal { WrongPhase, UnknownIsland, OutOfRange, LastIsland, Frozen, Busy }
+pub enum CommandRefusal { WrongPhase, UnknownIsland, OutOfRange, LastIsland, Frozen, Busy, Conflict }
 ```
 
 | Rule | Requirement |
 | :--- | :--- |
 | CP-160 | Every command is recorded twice in one transaction, accepted or refused: in `control_log` for replay, and in `run_events` as `operator_command` for people. The second has the actor, the command, the answer and the epoch |
-| CP-161 | `command_id` makes a repeated command harmless. The last 64 IDs are remembered |
+| CP-161 | `command_id` makes a repeated command harmless, however old it is. `control_commands` in `state.db` holds `(run, actor, command_id, digest of the command, answer)`, written in the transaction of the command. The same command gets the stored answer. Another command under the same ID is refused as `Conflict`. The reducer keeps the newest 64 answers, which only saves the lookup |
 | CP-162 | After the freeze only `Pause`, `Resume`, `DrainGracefully` and `DumpDiagnostics` are accepted. Others return `Frozen`. What was certified cannot be steered |
 | CP-163 | Steering commands appear in `transcripts.jsonl`, so a replay repeats them. The report states that a run was steered and how often |
 | CP-164 | Commands come from the TUI of the owning process and from signals: the first `SIGINT` or `SIGTERM` is `DrainGracefully`, the second within 10 s cancels at once. `serve` stays read-only (FR-094) |
@@ -2056,7 +2065,8 @@ pub enum CommandActor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandEnvelope {
     pub schema_version: u32,
-    /// Chosen by the sender. A repeated ID returns the first answer.
+    /// Chosen by the sender. A repeated ID returns the first answer, however old it is. With
+    /// another command it is refused.
     pub command_id: u64,
     pub actor: CommandActor,
     pub command: ControlCommand,
@@ -2071,6 +2081,8 @@ pub enum CommandRefusal {
     LastIsland,
     Frozen,
     Busy,
+    /// The ID was used before, for another command.
+    Conflict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2828,7 +2840,7 @@ message Cancel {
 ```text
 crates/localrsi-swarm/
 ├── migrations/
-│   ├── state/          0001_init.sql, 0002_control_plane.sql
+│   ├── state/          0001_init.sql, 0002_control_plane.sql, 0003_control_commands.sql
 │   ├── vault_ledger/   0001_init.sql, 0002_manifest.sql
 │   ├── memo/, project/, postgres/                                      as in 03
 ├── src/

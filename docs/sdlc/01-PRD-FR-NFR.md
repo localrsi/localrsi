@@ -453,7 +453,7 @@ Rollout workers generate text. SQL tool calls are executed by the coordinator, s
 
 | Flag | Applies to | Meaning |
 | :--- | :--- | :--- |
-| `--profile gate\|dev\|smoke` | `b1` to `b5`, `all`, `systems` | Default `dev`. Only `gate` receipts count for a release |
+| `--profile gate\|nightly\|dev\|smoke` | `b1` to `b5`, `all`, `systems` | Default `dev`. `nightly` is `dev` with the 30-minute soak of NFR-003. Only `gate` receipts count for a release |
 | `--resume` | `b1` to `b5`, `all` | Continue an interrupted attempt |
 | `--estimate` | `b1` to `b5`, `all` | Print token, time, disk and dollar ceilings, then exit |
 | `--dataset <key>`, `--model <key>` | `b2` | One dataset; one model |

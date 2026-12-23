@@ -943,7 +943,7 @@ The result is still one binary with no container and no Python.
 
 ### 7.4 Outcomes
 
-`Ok | SyntaxError | RuntimeError(type) | CpuLimit | WallLimit | MemoryLimit | OutputLimit | RecursionLimit | HostCallDenied | NonDeterministic | WorkerCrashed`. Exception messages can contain cell values, so they pass through redaction and the 256-character limit. The parent replaces a dead worker and records the program hash. A program that crashes twice is blocked for the run.
+`Ok | SyntaxError | RuntimeError(type) | CpuLimit | WallLimit | MemoryLimit | OutputLimit | RecursionLimit | HostCallDenied | NonDeterministic | WorkerCrashed`. Exception messages can contain cell values, so they pass through redaction and the 256-character limit. The parent replaces a dead worker and records the program hash. A program that crashes twice is blocked for the run. The parent remembers at most 4,096 programs that are not blocked and forgets the least recently used first, those with one crash last. A blocked program is never forgotten.
 
 **Test corpus:** infinite loop, deep recursion, deeply nested literals, `[0] * 10**12`, string doubling, large integer powers, huge `print`, `open`, `__import__('os')`, `eval` chains, attribute walks through `__class__` and `__subclasses__`, `sleep`, clock reads, and a set that forces a worker stack overflow. The host must survive all of them.
 

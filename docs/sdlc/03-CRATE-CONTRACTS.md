@@ -5791,7 +5791,8 @@ pub enum CommandActor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandEnvelope {
     pub schema_version: u32,
-    /// Chosen by the sender. A repeated ID returns the first answer.
+    /// Chosen by the sender. A repeated ID returns the first answer, however old it is. With
+    /// another command it is refused.
     pub command_id: u64,
     pub actor: CommandActor,
     pub command: ControlCommand,
@@ -5806,6 +5807,8 @@ pub enum CommandRefusal {
     LastIsland,
     Frozen,
     Busy,
+    /// The ID was used before, for another command.
+    Conflict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -6923,6 +6926,8 @@ pub struct MemoCache {
 impl MemoCache {
     #[must_use]
     pub fn new(max_bytes: u64) -> Self;
+    /// Another budget. The least recently used entries leave until the rest fits (P2-M2).
+    pub fn set_budget(&self, max_bytes: u64);
     #[must_use]
     pub fn get(&self, sealed: &SealedSql) -> Option<QueryResult>;
     /// Ignores `SealedVault` and `InnerHoldout` results, and any result above a quarter of the budget.
@@ -7022,6 +7027,10 @@ impl WorkerSandbox {
     #[must_use]
     pub fn new(executable: PathBuf, workers: NonZeroUsize) -> Self;
 }
+
+/// Bytes in live allocations of this process. `None` without `monty_alloc` as global allocator.
+#[must_use]
+pub fn live_heap_bytes() -> Option<u64>;
 
 /// Body of the hidden `__sandbox-worker` subcommand. The caller has armed the allocator limit.
 #[must_use]
@@ -7207,8 +7216,16 @@ pub struct DataPlane {
 }
 
 impl DataPlane {
+    /// Bytes of the memo cache, of the caches of the engines (at most 8 MiB of Parquet metadata, 2 MiB
+    /// of statistics and 1 MiB of file lists for each), and of what running queries have reserved
+    /// or hold as results.
     #[must_use]
     pub fn resident_bytes(&self) -> u64;
+    /// The highest `resident_bytes` since the last call, as far as queries made it.
+    #[must_use]
+    pub fn take_peak_bytes(&self) -> u64;
+    /// Percent of the configured budget. Entries leave in least-recently-used order until the rest
+    /// fits. At 0 the caches of the engines are emptied too.
     pub fn limit_memo(&self, percent: u8);
 }
 
@@ -7341,6 +7358,10 @@ pub async fn open_sqlite(
     run_id: RunId,
     clock: Arc<dyn Clock>,
 ) -> Result<Stores, StoreError>;
+
+/// Copies `vault-ledger.db` of one project into another as one consistent file, also while other
+/// processes write to it. `false`: there is none.
+pub async fn copy_vault_ledger(from: &Path, to: &Path) -> Result<bool, StoreError>;
 
 /// Implements [`VaultGate`]. The only owner of the vault.
 pub struct Gate {
@@ -8039,6 +8060,8 @@ pub enum JacclCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ProfileArg {
     Gate,
+    /// `dev` with the 30-minute soak of NFR-003.
+    Nightly,
     Dev,
     Smoke,
 }
@@ -8157,16 +8180,23 @@ impl Clock for SystemClock {
     }
 }
 
-/// Process and system values come from `localrsi-probe`, data-plane bytes from the fabric.
+/// Process and system values come from `localrsi-probe`, data-plane bytes from the fabric and the
+/// observatory. `account` holds what the process owned before and after it opened its source, and
+/// the most that the data plane has held (`08` section 7.3).
 struct HostMonitor {
     data_plane: fabric::DataPlane,
+    account: Mutex<Option<Account>>,
 }
 
 impl HostPort for HostMonitor {
     fn sample(&self) -> HostSample {
+        let sample = localrsi_probe::sample_host();
+        let observatory = localrsi_tui::resident_bytes();
+        let held = observatory + self.data_plane.resident_bytes();
+        let peak = observatory + self.data_plane.take_peak_bytes();
         HostSample {
-            data_plane_bytes: self.data_plane.resident_bytes(),
-            ..localrsi_probe::sample_host()
+            data_plane_bytes: self.settle(&sample, held, peak),
+            ..sample
         }
     }
 
@@ -8288,9 +8318,8 @@ pub async fn discover(
             verifier,
             redactor,
             clock,
-            host: Arc::new(HostMonitor {
-                data_plane: sealed.data_plane,
-            }),
+            // `before`: the footprint of the process before it opened the source.
+            host: Arc::new(HostMonitor::new(sealed.data_plane, before)),
             nonce_key,
             events,
             snapshots,
@@ -8701,6 +8730,28 @@ WHEN (SELECT command FROM runs WHERE run_id = NEW.run_id) = 'discover'
       OR NEW.m_run <> (SELECT COUNT(*) FROM hypotheses WHERE run_id = NEW.run_id)
       OR NEW.m_run <> (SELECT m_run FROM runs WHERE run_id = NEW.run_id))
 BEGIN SELECT RAISE(ABORT, 'open steps or wrong M at the freeze'); END;
+```
+
+**`crates/localrsi-swarm/migrations/state/0003_control_commands.sql`**
+
+```sql
+-- CP-161: every answer to an operator command, written in the transaction of the command. The
+-- reducer keeps the newest 64 as a cache. A repeat of an ID gets the stored answer, and the same
+-- ID with another payload is refused.
+CREATE TABLE control_commands (
+    run_id          BLOB    NOT NULL REFERENCES runs (run_id),
+    actor           TEXT    NOT NULL CHECK (actor IN ('tui', 'signal', 'governor')),
+    -- The 64 bits of the unsigned ID.
+    command_id      INTEGER NOT NULL,
+    payload_digest  BLOB    NOT NULL CHECK (length(payload_digest) = 32),
+    ack_json        TEXT    NOT NULL CHECK (json_valid(ack_json)),
+    PRIMARY KEY (run_id, actor, command_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER control_commands_no_update BEFORE UPDATE ON control_commands
+BEGIN SELECT RAISE(ABORT, 'control_commands is append-only'); END;
+CREATE TRIGGER control_commands_no_delete BEFORE DELETE ON control_commands
+BEGIN SELECT RAISE(ABORT, 'control_commands is append-only'); END;
 ```
 
 **`crates/localrsi-swarm/migrations/vault_ledger/0001_init.sql`**
@@ -9377,6 +9428,28 @@ CREATE TRIGGER vault_charges_counted BEFORE INSERT ON vault_charges
 FOR EACH ROW EXECUTE FUNCTION require_manifest();
 CREATE TRIGGER vault_tests_closed BEFORE INSERT ON vault_tests
 FOR EACH ROW EXECUTE FUNCTION reject_charged_test();
+```
+
+**`crates/localrsi-swarm/migrations/postgres/0003_control_commands.sql`**
+
+```sql
+-- `state/0003_control_commands.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE control_commands (
+    run_id          BYTEA    NOT NULL REFERENCES runs (run_id),
+    actor           TEXT    NOT NULL CHECK (actor IN ('tui', 'signal', 'governor')),
+    -- The 64 bits of the unsigned ID.
+    command_id      BIGINT NOT NULL,
+    payload_digest  BYTEA    NOT NULL CHECK (octet_length(payload_digest) = 32),
+    ack_json        TEXT    NOT NULL CHECK (ack_json IS NULL OR ack_json::json IS NOT NULL),
+    PRIMARY KEY (run_id, actor, command_id)
+);
+
+CREATE TRIGGER control_commands_no_update BEFORE UPDATE ON control_commands
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER control_commands_no_delete BEFORE DELETE ON control_commands
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 ```
 
 ### 7.4 Transactions
