@@ -242,6 +242,14 @@ localrsi discover --replay <run_id>                 # no model calls
 | `--fdr-method bh\|by` | `bh` | `by` allows any dependence between findings |
 | `--fwer` | off | Holm correction instead of a false discovery rate |
 | `--max-finalists <n>` | `64` | Cap of the Discovery screen (`05`, section 5) |
+| `--provider local\|openrouter\|sarvam\|openai\|together\|fireworks\|custom` | `local` | Model preset. Every preset but `local` needs `--allow-egress transcripts` and is refused before any name is resolved (FR-038) |
+| `--endpoint <url>` | from `probe` | OpenAI-compatible server of the model |
+| `--api-key-env <var>` | the preset's | Environment variable that holds the key. Keys are never flags or files |
+| `--max-dollars <usd>` | none | Spend cap of priced routes; required when a route is priced (ARC-40) |
+| `--hybrid-frontier <model>` | none | Route hard steps to this frontier model, within `--max-dollars` |
+| `--allow-private-net` | off | Accept a Postgres host on a private network (FR-026) |
+| `--template db-discovery\|classical-ml\|pretrain-research\|lora-research\|rl-env` | `db-discovery` | Research template (`09`). `lora-research` and `rl-env` are v0.2 contracts and are refused |
+| `--target <column>` | none | Label column of `--template classical-ml` |
 
 **Trust boundary on live Postgres.** With `--snapshot`, and always for files, agents query a copy that does not contain the Vault: isolation `physical`. Without it, one database holds both sides, and the separation is the query rewriter with its optimization fence and sanitized errors: isolation `rewriter`. Both are supported. A level between them, `database_role`, is reserved for a later version, so in v0.1 `--min-isolation database-role` is met only by `physical`. When a live Postgres run starts without `--snapshot`, the CLI prints this difference and recommends the flag. The level is printed in every report and recorded in every certificate.
 
@@ -332,7 +340,7 @@ localrsi train --resume <train_id>
 localrsi train --rollback                              # reactivate the previous adapter (FR-077)
 ```
 
-`--tier` takes `auto`, `0`, `1`, `2` or `3`. `--from-base` lets Tier 2 start without a certified Tier 1 adapter.
+`--tier` takes `auto`, `0`, `1`, `2` or `3`. `--from-base` lets Tier 2 start without a certified Tier 1 adapter. `train` takes the backend flags of `discover` (`--provider`, `--endpoint`, `--api-key-env`, `--max-dollars`, `--hybrid-frontier`); Tiers 1 to 3 need a local server with `/tokenize` and the model's weights on the machine.
 
 | Tier | Method | Changes weights | Training signal | Entry condition |
 | :--- | :--- | :--- | :--- | :--- |
@@ -400,6 +408,7 @@ localrsi cluster join <host:port> --code <c>  # on each worker
 localrsi cluster status
 localrsi train --from-runs <id> --tier 2 --cluster         # Mode A
 localrsi cluster jaccl plan                   # check cabling and RDMA, print the hostfile
+localrsi cluster jaccl plan --hostfile <file> # the same, from a measured hostfile
 localrsi train --from-runs <id> --tier 1 --cluster jaccl   # Mode B
 localrsi cluster jaccl launch --model <m>     # Mode C
 ```
@@ -444,10 +453,11 @@ Rollout workers generate text. SQL tool calls are executed by the coordinator, s
 
 | Flag | Applies to | Meaning |
 | :--- | :--- | :--- |
-| `--profile gate\|dev\|smoke` | `b1` to `b5`, `all` | Default `dev`. Only `gate` receipts count for a release |
+| `--profile gate\|dev\|smoke` | `b1` to `b5`, `all`, `systems` | Default `dev`. Only `gate` receipts count for a release |
 | `--resume` | `b1` to `b5`, `all` | Continue an interrupted attempt |
 | `--estimate` | `b1` to `b5`, `all` | Print token, time, disk and dollar ceilings, then exit |
 | `--dataset <key>`, `--model <key>` | `b2` | One dataset; one model |
+| `--model <key>` and the backend flags of `discover` | `b1`, `all` | The swarm model. Without `--endpoint` or a cloud preset, `smoke` and `dev` use a scripted model; `gate` refuses with exit 5 |
 | `--track a\|b` | `b3` | One track |
 | `--part a\|b`, `--nodes <file>` | `b5` | One part; the machines to use |
 
