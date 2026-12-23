@@ -70,6 +70,8 @@ const RELEASE_WINDOW: u64 = 7 * 3_600;
 pub(super) const MAX_MB_PER_HOUR: f64 = 1.0;
 /// NFR-011.
 pub(super) const MAX_OVERHEAD_MS: f64 = 5.0;
+/// Below this [`load_share`] neither gate can pass.
+pub(super) const MIN_LOAD: f64 = 0.8;
 
 /// What a process of [`main`] does.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -108,10 +110,22 @@ impl Load {
         if since.as_secs() < self.burst_seconds {
             return 200.0;
         }
-        // An overnight run has the same agents as a short one, so its turns are longer.
-        let rate = TURNS_PER_SECOND.min(TURNS / self.seconds().max(1) as f64);
-        f64::from(LANES) * 1e3 / rate
+        f64::from(LANES) * 1e3 / turns_per_second(self.seconds() as f64)
     }
+}
+
+/// An overnight run has the same agents as a short one, so its turns are longer.
+fn turns_per_second(seconds: f64) -> f64 {
+    TURNS_PER_SECOND.min(TURNS / seconds.max(1.0))
+}
+
+/// The part of the planned model calls that the window really had. A swarm that pauses, for example
+/// because the battery is low, has no overhead and its memory stays flat, which proves nothing.
+pub(super) fn load_share(overhead: Option<Overhead>, soak: &Map<String, Value>) -> Option<f64> {
+    let seconds = |name| super::number(soak, name);
+    let (warmup, window) = (seconds("warmup_seconds")?, seconds("window_seconds")?);
+    let planned = turns_per_second(warmup + window) * window;
+    Some(overhead.map_or(0.0, |overhead| overhead.steps as f64) / planned.max(1.0))
 }
 
 // ---------------------------------------------------------------- the process
@@ -868,6 +882,24 @@ mod tests {
     fn gaps_start() -> Instant {
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         *START.get_or_init(Instant::now)
+    }
+
+    /// Found when a battery at 13% paused the swarm: no step was slow and no byte was added.
+    #[test]
+    fn a_swarm_that_stood_still_proves_nothing() {
+        let soak = json!({"warmup_seconds": 30, "window_seconds": 60});
+        let share = |steps| {
+            let overhead = Overhead {
+                steps,
+                p50_ms: 1.0,
+                p99_ms: 2.0,
+            };
+            load_share(Some(overhead), soak.as_object().unwrap()).unwrap()
+        };
+        assert!((share(1_260) - 1.0).abs() < 1e-9);
+        assert!(share(1_100) >= MIN_LOAD && share(900) < MIN_LOAD);
+        assert_eq!(load_share(None, soak.as_object().unwrap()), Some(0.0));
+        assert_eq!(load_share(None, &Map::new()), None);
     }
 
     #[test]

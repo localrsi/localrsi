@@ -847,6 +847,8 @@ Fairness rules: it passes the same functional fixtures as the Rust code, it is w
 | Lower end at 1 MB per hour or more, and at least 1 MB grown in the window | Fail |
 | Anything else | Void. The window is too short to tell |
 
+**The load must have been there.** A swarm that pauses, for example on a low battery, has no overhead and flat memory. Neither gate can pass unless the window had at least 80% of its planned model calls, counted from the gaps. A failure counts in any case.
+
 A minute cannot show 1 MB per hour: that is one page. `dev` finds gross leaks only, and its receipt says `void` when it cannot tell more.
 
 ---

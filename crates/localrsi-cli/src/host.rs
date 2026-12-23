@@ -132,15 +132,28 @@ impl HostPort for HostMonitor {
             _ => held,
         };
         tracing::trace!(?now, held, peak, data_plane_bytes, "host sample");
-        HostSample {
+        without_battery_in_tests(HostSample {
             rss_bytes: now.map(|now| now.resident),
             data_plane_bytes,
             ..sample
-        }
+        })
     }
 
     fn limit_memo(&self, percent: u8) {
         self.data_plane.limit_memo(percent);
+    }
+}
+
+/// Below 20% on battery a run pauses until the charge is back (`08` section 8.4). A test that runs
+/// a swarm would then wait for hours, so an unoptimized build has no battery.
+fn without_battery_in_tests(sample: HostSample) -> HostSample {
+    if !cfg!(debug_assertions) {
+        return sample;
+    }
+    HostSample {
+        on_battery: None,
+        battery_percent: None,
+        ..sample
     }
 }
 
@@ -210,6 +223,21 @@ mod tests {
         assert_eq!(process.governed(at(75, 11), 0, 40), 20);
         // Idle pages beyond everything the data plane ever held are somebody else's.
         assert_eq!(process.governed(at(85, 11), 0, 0), 30);
+    }
+
+    #[test]
+    fn a_test_does_not_wait_for_the_charger() {
+        let sample = without_battery_in_tests(HostSample {
+            on_battery: Some(true),
+            battery_percent: Some(5),
+            free_disk_bytes: Some(1),
+            ..HostSample::default()
+        });
+        let expected = HostSample {
+            free_disk_bytes: Some(1),
+            ..HostSample::default()
+        };
+        assert_eq!(sample, expected);
     }
 
     #[test]

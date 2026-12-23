@@ -1052,6 +1052,14 @@ pub fn evaluate(raw: &[Value]) -> Evaluated {
     let overhead =
         single(raw, "sys7/overhead").and_then(|v| soak::Overhead::read(v.get("gap_buckets_ms")));
     let steps = overhead.map_or(0, |o| o.steps) as usize;
+    let values = single(raw, "sys8/soak");
+    let load = values.and_then(|v| soak::load_share(overhead, v));
+    // A good value counts only if the swarm had its load. A bad one always does.
+    let under_load = |good: bool| {
+        let busy = load.is_some_and(|load| load >= soak::MIN_LOAD);
+        (busy || !good).then_some(good)
+    };
+    metrics.insert("sys8_load_share".into(), metric(load, "ratio", steps));
     metrics.insert(
         "sys7_overhead_p50_ms".into(),
         metric(overhead.map(|o| o.p50_ms), "ms", steps),
@@ -1062,11 +1070,10 @@ pub fn evaluate(raw: &[Value]) -> Evaluated {
     );
     gates.push(GateRow::new(
         "G-B4-09",
-        "p99 < 5 ms per step",
+        "p99 < 5 ms per step; void below 80% of the planned load",
         overhead.map(|o| o.p99_ms),
-        overhead.map(|o| o.p99_ms < soak::MAX_OVERHEAD_MS),
+        overhead.and_then(|o| under_load(o.p99_ms < soak::MAX_OVERHEAD_MS)),
     ));
-    let values = single(raw, "sys8/soak");
     let fit = values.and_then(soak::Fit::read);
     let samples = values
         .and_then(|v| v.get("samples")?.as_array())
@@ -1086,9 +1093,9 @@ pub fn evaluate(raw: &[Value]) -> Evaluated {
     }
     gates.push(GateRow::new(
         "G-B4-10",
-        "slope < 1 MB per hour, 95% confidence; void if the window is too short to tell",
+        "slope < 1 MB per hour, 95% confidence; void if the window is too short to tell, or below 80% of the planned load",
         fit.map(|f| f.mb_per_hour),
-        fit.and_then(|f| f.verdict()),
+        fit.and_then(|f| f.verdict()).and_then(under_load),
     ));
     Evaluated { metrics, gates }
 }
