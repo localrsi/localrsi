@@ -1,0 +1,86 @@
+VERDICT: FIXES_NEEDED
+
+**Do not merge.** The branch improves several controls substantially, but still permits circular tests, adaptive Vault selection, fabricated statistical evidence, and invalid promotion evidence. Both statistical departures identified by Claude are unsound.
+
+Audited `a162c09..e2da390`, all seven commits. Read-only verification included 87 passing prebuilt Rust tests, 114 passing Python tests (2 skipped), validator self-tests, and five valid manifests. I independently reproduced the SQL semantics, reward rounding, validator overflow, and worker deadline failures. Rust binaries were prebuilt, so findings below include source-traced paths without full end-to-end execution.
+
+**Path abbreviations** — `Q,V,W,S,D,C` denote `crates/localrsi-{sql-vault,verifier,swarm,specialize,data-fabric,cli}/src` respectively. `T=C/template`, `P=workers/pretrain-runner/localrsi_pretrain_runner`, `Y=templates`.
+
+### 1. Sealed AST, lineage and certification
+
+| Severity | Finding, reproduction and required fix |
+|---|---|
+| **Critical** | **P2-C1/H2/H5** `Q/seal.rs:136,1195–1202`, `V/roles.rs:159–164` — The bare-column NULL exemption ignores expression provenance. `WITH s AS (SELECT x,y,CASE WHEN (x=0 AND y<0) OR (x=1 AND y>=0) THEN 1 END AS k FROM t) SELECT x AS grp,y AS value FROM s WHERE k IS NOT NULL` suppresses the outcome predicate. Reproduced means −51 and +50 on alternating groups. Exempt only proven direct source-column NULL checks. |
+| **Critical** | **P2-H2** `Q/seal.rs:1195,1597`, `V/roles.rs:159` — Compute `m=avg(y) OVER (PARTITION BY x)` in one CTE, then `k=CASE WHEN m=max(m) OVER () OR m=min(m) OVER () THEN 1 END` in another. Filter `k IS NOT NULL` to reselect Vault extremes without ranking functions. Track selection dependencies through derived columns and reject adaptive windows. |
+| **Critical** | **P2-C1/H5** `Q/seal.rs:525–530,1634,1654`, `V/roles.rs:140–177` — `SELECT CASE WHEN count(*) OVER w<=100 THEN 'a' ELSE 'b' END AS grp,y AS value FROM t WHERE x=x WINDOW w AS (ORDER BY y)` splits 200 distinct outcomes perfectly. Reproduced means −50.5/+49.5. Named windows escape output capture. Expand inherited specifications at each use and propagate ordering dependencies. |
+| **High** | **P2-H2** `Q/seal.rs:499–505,730–755` — PostgreSQL `SELECT DISTINCT ON (x) x,y FROM t ORDER BY x,y DESC` selects each maximum. Outer output-alias ordering is treated as presentation. Reject `DISTINCT ON` in inferential claims or freeze its selection on Discovery. |
+| **Critical** | **P2-C1** `V/roles.rs:39–42,111–119,140–158`, `V/falsify/mod.rs:132–135` — Declare measure `*` and submit `SELECT x AS row_label,x AS col_label,count(*) AS n FROM t GROUP BY x`. Perfect self-association passes the role check and disables outcome falsifiers. Restrict `*` to validated volume templates and require disjoint contingency axes. |
+| **Critical** | **P2-C1/H5** `V/roles.rs:39,103–129`, `W/frame.rs:438–452` — `SELECT x AS grp,1000000 AS n,avg(y) AS mean,0.000001 AS variance FROM t GROUP BY x` fabricates Welch precision. `n` is unchecked and value dependencies are unioned. Validate each aggregate structurally or recompute moments from trusted rows. |
+| **Critical** | **P2-C1** `W/runtime/turn.rs:497`, `W/runtime/tool.rs:406–412`, `D/ticket.rs:72–85` — An otherwise legitimate `x AS grp,y AS value` can have its groups rewritten from `y` by the subsequent transform on both partitions. Disable arbitrary inferential transforms or verify their output lineage independently. |
+| **High** | **P2-C1/H5** `V/roles.rs:83,123,166–177`, `V/falsify/plan.rs:299–310` — Join two tables containing `y`, measure `B.y`, declare `A.y`. Alternatively group by an undeclared outcome proxy and satisfy the task feature with `WHERE x=x`. Require qualified column identity and exact contrast-defining dependencies. |
+| **High** | **P2-C1** `W/runtime/action.rs:405–410`, `W/runtime/turn.rs:515–532`, `V/falsify/plan.rs:1068,1163` — Supplying `key:["id","confounder"]` retains the invented key and excludes that confounder from FB-2. Derive keys exclusively from verified ontology or reject conflicts. |
+| **High** | **P2-H3 — unsound departure** `V/falsify/plan.rs:1658–1687`, `V/falsify/mod.rs:60–65` — 1,000 singleton patients plus 20 patients with ten visits give 1.176 rows/entity globally, passing 1.2. Restrict the claim to repeat patients and the tested ratio is 10. Count actual eligible units after predicates, joins, aggregation and missing-value removal. Bind the window to the measurement. |
+| **High** | **P2-L5 — unsound departure** `V/falsify/simpson.rs:264–278,325–345`, `V/falsify/mod.rs:87–91,225–246` — With 50 per arm, strata counts 45:5 versus 5:45 and means A=9/0, B=10/1 produce a strong crude advantage despite reversal within both strata. FB-2 returns inapplicable/Pass. Entirely truncated candidates can also pass. Require `Unresolved` whenever informative coverage is absent, including Vault. |
+
+### 2. Statistical rigor and reward
+
+| Severity | Finding, reproduction and required fix |
+|---|---|
+| **High** | **P2-H4** `V/falsify/baseline.rs:44–51,113–118,182–185` — Forecast chronology remains policy-controlled. Text labels `1,10,2` reorder history, and hardcoded season 1 makes seasonal naive identical to last value. A period-two series illustrates the weak comparator. Derive chronological blocks, horizon and season from verified time metadata. |
+| **High** | **PairedSkill calibration** `V/falsify/baseline.rs:66–72`, `V/stats/resample.rs:152–158,175–197` — Seven blocks leave two scored blocks. Equal positive gains yield zero centered bootstrap spread and one-sided `p=1/10001`, although two positive signs occur with probability ¼ under a symmetric null. Require sufficient independent blocks and a calibrated paired null test. |
+| **Medium** | **P2-H4** `V/falsify/evidence.rs:105–114`, `V/falsify/baseline.rs:102`, `D/ticket.rs:270–279` — A literal block label `!` is treated as NULL by FB-4 but retained by measurement. Represent nullable labels using `Option<String>` throughout. |
+| **Medium** | **P2-M4** `V/multiplicity.rs:183,310–323,357`, `V/stats/resample.rs:196`, `W/gate.rs:175–176` — At α=.0125 and D=200, B=16,000 gives two-sided minimum `2/16001`, above `.0000625`. BY's harmonic factor is also omitted. Over-cap rejection occurs after Vault access. Freeze correction- and tail-aware counts before opening, retaining rejected hypotheses in M. |
+| **High** | **P2-M5** `V/stats/regression.rs:255–260,279`, `V/stats/mod.rs:119` — Nonperfect OLS with zero HC3 error receives extreme significance without `PerfectCorrelation`. Repro points `3×(-1,-1), (0,-.125), 2×(0,0), (0,.125), 3×(1,1)` concentrate residuals at zero slope weight. Treat zero coefficient uncertainty as unresolved regardless of R². |
+| **Medium** | **P2-M6** `V/grounding/lexer.rs:92,291–297,349`, `crates/localrsi-types/src/verify.rs:441`, `W/report.rs:491` — “Revenue fell by \`fifty\` percent” and “zero percent” evade counting. Identifier syntax alone grants exemption, and 0/0 still grounds. Require actual schema membership and fail closed on unsupported numeric words. |
+| **Medium** | **Reward ordering** `V/reward.rs:47–53,67–72,214` — Default policy is strictly ordered. Arbitrary accepted policies are not. With process=.5, abstain=.49999999999999994, false=.1, security=.2, maximum abstention and minimum verification both round to `.25`. Validate actual floating-point endpoint inequalities. |
+| **Medium** | **Reward contract** `Y/db-discovery.yaml:76–78`, `V/reward.rs:195–214` — YAML permits positive partial-credit outcomes and unscaled process scores. Its maximum false-claim score is .12 versus runtime 0. Encode the class gates and process scaling in the schema and manifest. |
+
+### 3. Specialize, reopening and training
+
+| Severity | Finding, reproduction and required fix |
+|---|---|
+| **High** | **P2-H1** `D/fabric.rs:398–401,546–548`, `D/ontology.rs:319–324`, `S/pipeline.rs:1157–1160` — `--group` enforces entity isolation. `--time` alone permits recurring patients across the cutoff and reports “not counted.” Both flags enforce entity placement without a Vault time rule. Enforce both constraints or refuse their combination. Require an independently verified entity key for any zero-overlap guarantee. |
+| **High** | **P2-M7** `S/audit.rs:703,759–769`, `S/split.rs:217–235,271–287` — Duplicate features on days 1 and 100 form one unit assigned by its latest time. Day 1 can enter Validation while day 50 remains Fit. Purge using complete unit time intervals and reject boundary-straddling clusters. |
+| **High** | **C-1 residual** `D/files/mod.rs:159–172,221–227`, `C/discover.rs:435–445` — Input hashes precede separate CSV scans/conversion and later Parquet reads. A same-schema, same-count replacement between these operations can seal different bytes under the recorded fingerprint. Hash and consume a single immutable staged snapshot. |
+| **High** | **C-1 residual** `D/fabric.rs:631–642`, `D/partition.rs:149–165` — Cached partitions are accepted by split hash, table names and their own file hashes. A foreign manifest with the same temporal split and names is insufficiently bound to the current dataset. Compare the manifest catalog fingerprint against the expected run fingerprint before reuse. |
+| **High** | **M-4 / train blocker** `C/train.rs:169,415,428`, `C/model.rs:310`, `crates/localrsi-inference/src/providers.rs:109`, `crates/localrsi-probe/src/catalog.rs:128` — Production descriptors supply `weights_hash: None`. Fresh training, Tier 0 and resume hit the weights refusal. **WP3 did not introduce this blocker** — `a162c09:C/train.rs:270` already required it. Compute and verify loaded-weight identity, and separate prompt-only training requirements. |
+| **High** | **M-4 resume** `C/train.rs:180,386–409,532` — Change the stored launch's `from_runs` while retaining the request. Resume trusts the sidecar without rederiving job identity. Existing launch files are also written before run validation. Bind immutable launch content into the request and verify the derived job ID. |
+| **High** | **P2-H5 regression** `S/env.rs:366,957,1372,1405`, `Q/fingerprint.rs:273–285,458` — Real canonicalization renames `grp,n,mean,variance` to `c1…`. Fit reads original aliases, holdout replays canonical SQL and fails shape recognition. Preserve executable output names and use canonical SQL solely for identity. |
+| **High** | **P2-M10** `S/train.rs:137–146,786–794,886–892,956–957`, `S/env.rs:1225–1234` — Repeat a database through multiple runs. Curriculum counts environment slots, while promotion identifies real databases by index. One database can occupy training and multiple held-out slots. Partition and bootstrap unique stable dataset identities, including imported trajectories and ancestry. |
+| **High** | **P2-M11** `S/env.rs:801,1273–1281`, `V/falsify/leakage.rs:34` — Permanent failure of required evidence such as `fb3.null.00` is skipped, then `MissingEvidence` propagates through `?` and ends the run. Explicitly map missing required evidence to unresolved/p=1 for that claim. |
+| **High** | **P2-M11/M8** `S/train.rs:255,348`, `S/env.rs:606,1365–1369`, `S/online.rs:449–452,644` — At 1,999 claims a group of eight overshoots the cap. Resume resets counters. Exhaustion after step 25 can retain a validated best before the step-50 reward audit. Reserve durable per-claim capacity and audit pending evidence before every promotion exit. |
+| **Medium** | **P2-L8** `S/env.rs:1098–1107`, `Q/fingerprint.rs:656` — Investigator prose was removed, but SQL string literals survive canonicalization and enter the Skeptic prompt. A tautological text comparison carries arbitrary persuasion. Render structured SQL with literal placeholders. |
+| **Low** | **P2-L9 contract drift** `crates/localrsi-types/src/specialize.rs:281`, `docs/sdlc/03-CRATE-CONTRACTS.md:5343` — Workers emit `off_policy`, while the documented `TrainMetrics` omits it. Synchronize the optional field and serialization contract. |
+
+### 4. Pretrain and templates
+
+| Severity | Finding, reproduction and required fix |
+|---|---|
+| **High** | **11c receipt integrity** `T/receipts.rs:520–535,590–595,802,836–842` — The branch's own passing fixture accepts **one sealed document, 40 clusters, p=.0001**. That cluster count and Monte Carlo p-value are impossible under the frozen protocol. Reconcile source/cluster counts, bytes, method, replicate grid and delta against locks and scores. |
+| **High** | **11c trial binding** `T/receipts.rs:188,210–225`, `T/mod.rs:761` — An arbitrary valid-hex genome fingerprint, inconsistent schedule horizon, negative wall time or omitted maximum step duration can pass checks. Receipt hash may be null. Bind the requested genome, recompute receipt digests and require complete nonnegative measurements matching the budget. |
+| **High** | **11c wall ceiling** `P/engine.py:585–599`, `P/runner.py:409–415`, `T/mod.rs:758` — Reproduced `max_steps=1`, wall=1s, fake-clock increment=.5s returning **ok, wall=2s**. Step completion precedes the ceiling check. Gate also sets step ceiling to infinity. Enforce limits after every step and independently supervise each frozen run. |
+| **High** | **11c corpus confinement** `T/corpus.rs:336,401–411,435` — Ancestor directories are resolved by pathname after identity checks. Leaf no-follow cannot guarantee parent confinement during concurrent directory changes. Use descriptor-relative no-follow traversal throughout and bound cumulative directory entries. |
+| **High** | **11c memory** `T/mod.rs:509`, `T/worker.rs:507–519` — A 512 MiB plan is raised to 1 GiB. Heartbeat RSS is worker-reported and periodic. Honor the smaller plan and enforce an independent process-level ceiling. |
+| **Medium** | **11c isolation/deadlines** `T/worker.rs:70–84,387,423` — Interpreter selection still trusts inherited PATH. Header and payload receive separate timers, allowing 29+59 seconds for a nominal 60-second frame. Pin a trusted interpreter and calculate one absolute frame deadline before reading the header. |
+| **High** | **Multiplicity** `C/discover.rs:136,159–163`, `T/mod.rs:474,771` — Pretrain dispatch bypasses correction selection. `--fwer` and BY requests still receive BH. Reject unsupported corrections explicitly or bind the selected correction into the freeze and apply it. |
+| **Medium** | **11c §3** `Y/validate.py:510–511,575,865` — Reproduced uncaught `OverflowError` with two curriculum weights of `1e308`, and with an integer of `10**400`. Bound numeric conversion and catch summation overflow as structured validation errors. |
+| **Medium** | **11c §3** `Y/validate.py:861–865,1133` — `--emit` reparses the file after validation. A changed file can produce unvalidated JSON. Retain and emit the already validated object. |
+| **Medium** | **11c schema** `Y/template.schema.json:42–55,125–129`, `Y/pretrain-research.yaml:108`, `T/mod.rs:222–236,798` — Schema alone accepts null numeric defaults and bucketless axes. Declared receipt version 1 differs from emitted version 2, with only presence checks. Add conditional type requirements and validate a versioned receipt schema. |
+
+### Verified-Closed
+
+| Scope | Controls verified |
+|---|---|
+| P2-C1/H2/H5 | Direct circular expressions, ordinary CTE aliases, measure-dependent HAVING/subqueries, explicit LIMIT/OFFSET, inner ordering and enumerated ranking windows refused. Lineage enters hypothesis identity. |
+| P2-H3/H4 | Independence has production callers. Direct self-supplied baseline losses removed. Missing forecast pairs dropped, with the >5% refusal. |
+| P2-M4/M5/M6 | Ordinary one-sided resampling adjustment, regression minimum 10 rows, flagged perfect fits receiving p=1, tens/hundreds/dozens and numeric backticks. |
+| P2-L4/L7 | Signed bounded decreases and checked MILP arithmetic. |
+| Reward | Default extrema strictly separate security −.20, false [−.08,0], abstention [.08,.24], verified [.40,1]. |
+| C-1/M-4 | Stored split and dataset comparisons, separate training folds, sealed-manifest overwrite refusal, resume request lookup and starting-adapter selection. |
+| P2-H1/M7 | Explicit group placement, measured cross-Vault group count, development forecast time boundaries and >20% Validation fallback refusal. |
+| P2-M8/M9/M12/L9 | Planted-truth filtering before top 20, minimum ten audited claims, role/token-specific IDs, conflicting ID refusal, fixed test seeds/counts and worker off-policy propagation. |
+| 11c §1–2 | V2 domain/partition locks, training-seed-independent split, freeze vectors, fresh Gate worker, three overlap audits, accepted-only advancement, environment allowlist, 0700/0600 modes and operation deadlines. |
+| 11c §3 | Duplicate partitions, boolean schema versions, literal `1e999`, decreasing effective cloud budgets, inverted ranges, traversal, malformed escapes, missing bucket checks and numeric version tuples rejected by Python. |
+| SQL-61 | `W/runtime/engine.rs:354–361` checks breach cancellation after acquiring the SQL slot. |
+
+**Merge gate:** Close the Critical and High findings, add adversarial integration tests using the real sealer and Vault Gate, and demonstrate a successful production-descriptor training/resume cycle. No files were modified.
