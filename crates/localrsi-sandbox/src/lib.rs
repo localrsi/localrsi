@@ -42,6 +42,7 @@ use localrsi_types::{
 
 mod columns;
 mod pool;
+mod programs;
 mod protocol;
 mod source;
 #[cfg(test)]
@@ -51,13 +52,21 @@ mod worker;
 pub use source::{code_hash, engine};
 
 use pool::{Ending, Pool};
+use programs::{Program, Programs};
 use protocol::{Job, Reply, Surroundings, Task, cut};
+
+/// Bytes in live allocations of this process, as `monty-alloc` counts them for the memory limit of
+/// a worker. `None` where it is not the global allocator. Memory of C libraries is not in it.
+#[must_use]
+pub fn live_heap_bytes() -> Option<u64> {
+    let live = monty_types::LIVE_MEMORY.load(std::sync::atomic::Ordering::Relaxed);
+    (live > 0).then_some(live as u64)
+}
 
 /// Rows in one message batch. Part of the input hash, so it never changes.
 const BATCH_ROWS: usize = 65_536;
 /// `04` section 7.4.
 const MAX_MESSAGE_CHARS: usize = 256;
-const CRASHES_UNTIL_BLOCKED: u8 = 2;
 
 /// Runs all `monty` code, from agents and from certified programs, in a pool of
 /// `localrsi __sandbox-worker` processes. The only implementation of [`SandboxExecutor`].
@@ -66,15 +75,8 @@ pub struct WorkerSandbox {
     redactor: Option<Arc<dyn Redactor>>,
     seed: u64,
     now: UnixMillis,
-    programs: Mutex<HashMap<ContentHash, Program>>,
-}
-
-/// What this run has learned about a program.
-#[derive(Debug, Clone, Copy, Default)]
-struct Program {
-    crashes: u8,
-    /// SBX-15. `None` before two runs were compared.
-    deterministic: Option<bool>,
+    /// What this run has learned about its programs.
+    programs: Mutex<Programs>,
 }
 
 impl WorkerSandbox {
@@ -86,7 +88,7 @@ impl WorkerSandbox {
             redactor: None,
             seed: 0,
             now: UnixMillis(0),
-            programs: Mutex::new(HashMap::new()),
+            programs: Mutex::new(Programs::default()),
         }
     }
 
@@ -170,26 +172,24 @@ impl WorkerSandbox {
     }
 
     fn program(&self, code: ContentHash) -> Program {
-        let programs = self.programs.lock().unwrap_or_else(PoisonError::into_inner);
-        programs.get(&code).copied().unwrap_or_default()
+        let mut programs = self.programs.lock().unwrap_or_else(PoisonError::into_inner);
+        programs.get(code)
     }
 
     fn remember(&self, code: ContentHash, change: impl FnOnce(&mut Program)) -> Program {
         let mut programs = self.programs.lock().unwrap_or_else(PoisonError::into_inner);
-        let program = programs.entry(code).or_default();
-        change(program);
-        *program
+        programs.change(code, change)
     }
 
     /// Runs a job of a program, and blocks the program at its second crash (FR-032).
     async fn run(&self, code: ContentHash, job: &Job) -> Result<(Reply, u64), SandboxError> {
-        if self.program(code).crashes >= CRASHES_UNTIL_BLOCKED {
+        if self.program(code).is_blocked() {
             return Err(SandboxError::Blocked);
         }
         let report = self.pool.run(job).await;
         if matches!(report.ending, Ending::Crashed) {
             let program = self.remember(code, |p| p.crashes = p.crashes.saturating_add(1));
-            if program.crashes >= CRASHES_UNTIL_BLOCKED {
+            if program.is_blocked() {
                 return Err(SandboxError::Blocked);
             }
         }
