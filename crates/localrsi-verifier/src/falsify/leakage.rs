@@ -168,13 +168,19 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
 
 /// Child rows that came after a row they belong to are a consequence of it at best. The claim may
 /// have left them out by itself, so what counts is whether it needs them. In the repeated claim
-/// each row has the children that came before its own time.
+/// each row has exactly the children that came at or before its own time.
+///
+/// P5-C2a-fix4 #5: only an exact repeat decides. If a key had more sets of known children than
+/// the repeat tells apart, some rows lost children they knew, and if the claim could not be
+/// repeated at all, nothing says whether it needs the late ones: both are undecided, whatever
+/// the repeat shows. A repeat that holds only approximately never passes.
 fn late_children(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError> {
     for (name, frame) in Frame::all(evidence, "fb3.children.") {
         let (n, late) = (frame.sum("n")?, frame.sum("late")?);
         if late == 0.0 {
             continue;
         }
+        let share = (format!("late_share[{name}]"), late / n);
         let answer = repeat(evidence, "fb3", &format!("known.{name}"), false)?;
         if answer == Answer::Weak {
             return Ok(Some(
@@ -182,35 +188,37 @@ fn late_children(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError>
                     "Some related rows came after the row they belong to, and the claim is too \
                      weak to tell whether it needs them.",
                 )
-                .with(format!("late_share[{name}]"), late / n),
+                .with(share.0, share.1),
             ));
         }
-        // Each row lost only the children that came after it (P5-C2a-fix3 #5), except where more
-        // rows shared a key than the repair tells apart: the last of them lost the children that
-        // came after the first of them, and an effect that goes with those may be honest.
-        let mixed = if frame.has("mixed") {
-            frame.sum("mixed")?
-        } else {
-            0.0
+        // `mixed` is what earlier plans called it. Without either, exactness is not shown.
+        let inexact = match ["inexact", "mixed"].into_iter().find(|c| frame.has(c)) {
+            Some(column) => frame.sum(column)?,
+            None => 1.0,
         };
-        if mixed > 0.0 && matches!(answer, Answer::Fails(_)) {
+        if inexact > 0.0 || answer == Answer::Unknown {
+            let reason = if answer == Answer::Unknown {
+                "Some related rows came after the row they belong to, and the claim could not be \
+                 repeated without them."
+            } else {
+                "Some related rows came after the row they belong to, and rows of one key knew \
+                 more different sets of them than the repeat tells apart, so it is not exact."
+            };
             return Ok(Some(
-                Finding::unresolved(
-                    "The effect needs related rows that came after the first of several rows with \
-                     their key, and the claim does not say which of them each row knew.",
-                )
-                .with(format!("late_share[{name}]"), late / n)
-                .changed(answer.change()),
+                Finding::unresolved(reason)
+                    .with(share.0, share.1)
+                    .with(format!("inexact[{name}]"), inexact)
+                    .changed(answer.change()),
             ));
         }
-        if matches!(answer, Answer::Unknown | Answer::Fails(_)) {
+        if let Answer::Fails(change) = answer {
             return Ok(Some(
                 Finding::reject(
                     CheckId::AvailabilityTime,
                     "The effect needs related rows that came only after the row they belong to.",
                 )
-                .with(format!("late_share[{name}]"), late / n)
-                .changed(answer.change()),
+                .with(share.0, share.1)
+                .changed(Some(change)),
             ));
         }
     }

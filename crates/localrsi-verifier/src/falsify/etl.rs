@@ -9,7 +9,7 @@ use super::{
     Finding,
     evidence::{Cell, Exposure, Frame, Levels, cells, contrast},
     is_volume,
-    plan::{INCIDENT_ROWS, INCIDENT_SHARE},
+    plan::{INCIDENT_ROWS, INCIDENT_SHARE, REFERENCE_KEY},
     repeat::{Answer, repeat},
 };
 use crate::math::ln_normal_sf;
@@ -557,15 +557,22 @@ struct UnitBreak {
     days: f64,
     /// Share of the shifted rows that are on those days.
     covered: f64,
-    /// The block looks like usual values in another unit: it went on for days, has enough rows to
-    /// have a spread, the spread is that of the usual values, and its rows took the place of usual
-    /// ones. Ten expensive orders on one day have none of that, and a query cannot tell them from
-    /// an error.
+    /// The block is usual values in another unit: it went on for days, has enough rows to have a
+    /// spread, the spread is that of the usual values, its rows took the place of usual ones, and
+    /// either nearly all rows of its days moved or its rows are off their own reference in the
+    /// unit of the outcome. Ten expensive orders on one day have none of that, and thirty that
+    /// replaced ordinary ones on three days only the first four (P5-C2a-fix4 #6): a query cannot
+    /// tell them from an error.
     corroborated: bool,
     /// Usual rows that the days of the block lack against a typical day, as a share of its shifted
     /// rows. A unit break turns usual rows into shifted ones and leaves the day as large as ever;
     /// real purchases at a hundred times the price come on top of a full day (P5-C2a-fix3 #6).
     displaced: f64,
+    /// Share of all rows of the days of the block that are shifted to its side.
+    bulk: f64,
+    /// Share of the shifted rows on those days that are off their own reference by the same
+    /// rule, if a reference in the unit of the outcome explains its usual rows.
+    referenced: Option<f64>,
 }
 
 impl UnitBreak {
@@ -577,6 +584,13 @@ impl UnitBreak {
     const MIN_DISPLACED: f64 = 0.5;
     /// Days without the block, to say how many rows a day has.
     const TYPICAL_DAYS: usize = 7;
+    /// A whole day in another unit: at most a tenth of its rows keep the usual scale.
+    const BULK_SHARE: f64 = 0.9;
+    /// Shifted rows that must have a reference, and that must be off it.
+    const REFERENCED_SHARE: f64 = 0.8;
+    /// The ratio to the reference must spread at most this share of the outcome's own spread, or
+    /// the reference does not say what a value should be.
+    const REFERENCE_SPREAD: f64 = 0.5;
 
     fn find(evidence: &EvidenceSet) -> Result<Option<Self>, VerifyError> {
         let Ok(frame) = Frame::get(evidence, "fb1.scale.day") else {
@@ -624,6 +638,17 @@ impl UnitBreak {
                 let inside: f64 = on.iter().map(|&day| side[day]).sum();
                 let days = on.len() as f64;
                 let displaced = Self::displaced(&usual, &all, &on, inside);
+                let rows_on: f64 = on.iter().map(|&day| all[day]).sum();
+                let bulk = if rows_on > 0.0 { inside / rows_on } else { 0.0 };
+                let buckets = frame.optional_numbers("bucket")?;
+                let days_on: BTreeSet<i64> = on
+                    .iter()
+                    .filter_map(|&day| buckets.get(day).copied().flatten())
+                    .map(|bucket| bucket as i64)
+                    .collect();
+                let referenced = Self::referenced(evidence, name, &days_on, inside)?;
+                let unit_like = bulk >= Self::BULK_SHARE
+                    || referenced.is_some_and(|share| share >= Self::REFERENCED_SHARE);
                 return Ok(Some(Self {
                     factor: factor.copysign(mean),
                     rows,
@@ -633,8 +658,11 @@ impl UnitBreak {
                     corroborated: days >= Self::SUSTAINED_DAYS
                         && inside >= Self::SUSTAINED_ROWS
                         && deviation >= 0.5 * usually
-                        && displaced >= Self::MIN_DISPLACED,
+                        && displaced >= Self::MIN_DISPLACED
+                        && unit_like,
                     displaced,
+                    bulk,
+                    referenced,
                 }));
             }
         }
@@ -658,8 +686,53 @@ impl UnitBreak {
         lacking / shifted
     }
 
+    /// Of the `shifted` rows on `days`, the share that is off its own reference on the same side
+    /// ([`REFERENCE_KEY`]). `None` without a reference, if one that explains the usual rows
+    /// lacks for too many of them, or if it does not explain the usual rows: then it says
+    /// nothing about what a value should have been.
+    fn referenced(
+        evidence: &EvidenceSet,
+        side: &str,
+        days: &BTreeSet<i64>,
+        shifted: f64,
+    ) -> Result<Option<f64>, VerifyError> {
+        let Ok(frame) = Frame::get(evidence, REFERENCE_KEY) else {
+            return Ok(None);
+        };
+        let total = |name: &str| -> Result<f64, VerifyError> { Ok(frame.sums(name)?.iter().sum()) };
+        let spread = |n: f64, sum: f64, squares: f64| {
+            (n > 1.0).then(|| (squares / n - (sum / n).powi(2)).max(0.0).sqrt())
+        };
+        let n = total("n_usual")?;
+        let own = spread(n, total("s_usual")?, total("s2_usual")?);
+        let ratio = spread(n, total("q_usual")?, total("q2_usual")?);
+        let explains = matches!((own, ratio), (Some(own), Some(ratio))
+            if own > 0.0 && ratio <= Self::REFERENCE_SPREAD * own);
+        if !explains {
+            return Ok(None);
+        }
+        let buckets = frame.optional_numbers("bucket")?;
+        let (found, off) = (
+            frame.sums(&format!("n_{side}"))?,
+            frame.sums(&format!("r_{side}"))?,
+        );
+        let (mut with, mut disagree) = (0.0, 0.0);
+        for (i, bucket) in buckets.into_iter().enumerate() {
+            if bucket.is_some_and(|bucket| days.contains(&(bucket as i64))) {
+                with += found[i];
+                disagree += off[i];
+            }
+        }
+        Ok((shifted > 0.0 && with >= Self::REFERENCED_SHARE * shifted).then(|| disagree / with))
+    }
+
     fn describe(self, finding: Finding) -> Finding {
+        let finding = match self.referenced {
+            Some(share) => finding.with("unit_break_referenced", share),
+            None => finding,
+        };
         finding
+            .with("unit_break_bulk", self.bulk)
             .with("unit_break_rows", self.rows)
             .with("unit_break_days", self.days)
             .with("unit_break_covered", self.covered)

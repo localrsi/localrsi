@@ -761,7 +761,7 @@ async fn fix3_5_a_late_child_is_late_for_its_own_fact_and_known_to_a_later_one()
             late > 0.45 * pairs && late < 0.55 * pairs,
             "{late} of {pairs}"
         );
-        assert_eq!(total(children, "mixed"), 0.0);
+        assert_eq!(total(children, "inexact"), 0.0);
         let (raw, known) = (
             &evidence["fb3.claim.raw"],
             &evidence["fb3.claim.known.00:kind"],
@@ -790,6 +790,228 @@ async fn fix3_5_a_late_child_is_late_for_its_own_fact_and_known_to_a_later_one()
             "{leaky}"
         );
     }
+}
+
+/// Customers with `orders` orders on consecutive days of their own, at noon. Every other customer
+/// also has a coupon of each `(after, kind)` at 18:00 of the day of its order number `after`
+/// (from 1), so before its next order, and orders that are `lifted` by 20.
+async fn coupon_days(orders: i64, coupons: &[(i64, &str)], lifted: bool) -> World {
+    let (mut placed, mut sent) = (Vec::new(), Vec::new());
+    for customer in 0..200 {
+        let start = customer * 3 % 60;
+        let couponed = customer % 2 == 0;
+        for place in 0..orders {
+            let id = 100 * customer + place;
+            let lift = if couponed && lifted { 20.0 } else { 0.0 };
+            let amount = 50.0 + 20.0 * noise(id, 6) + lift;
+            placed.push(format!(
+                "{id},{customer},{},{amount:.2}",
+                at(start + place, 0)
+            ));
+        }
+        if couponed {
+            for (j, (after, kind)) in coupons.iter().enumerate() {
+                let id = 100 * customer + j as i64;
+                sent.push(format!(
+                    "{id},{customer},{},{kind}",
+                    at(start + after - 1, 360)
+                ));
+            }
+        }
+    }
+    World::new(
+        &[
+            ("orders", "order_id,customer_id,ordered_at,amount", placed),
+            ("coupons", "coupon_id,customer_id,sent_at,kind", sent),
+        ],
+        "tables:\n  - {name: orders, class: temporal, column: ordered_at, primary_key: [order_id]}\n  \
+         - {name: coupons, class: temporal, column: sent_at, primary_key: [coupon_id]}\n\
+         relations:\n  - {from: coupons, columns: [customer_id], to: orders, \
+         to_columns: [customer_id]}\n",
+    )
+    .await
+}
+
+/// Orders in `a` if their customer has a coupon of `kind`.
+fn coupon_claim(kind: &str) -> Claim {
+    let sql = format!(
+        "SELECT CASE WHEN c.customer_id IS NOT NULL THEN 'a' ELSE 'b' END AS grp, \
+         count(*) AS n, avg(o.amount) AS mean, var_samp(o.amount) AS variance \
+         FROM orders AS o LEFT JOIN (SELECT DISTINCT customer_id FROM coupons \
+         WHERE kind = '{kind}') AS c ON c.customer_id = o.customer_id GROUP BY 1"
+    );
+    let mut about = claim(
+        "orders",
+        "order_id",
+        "amount",
+        &["coupons.kind"],
+        MOMENTS,
+        &sql,
+    );
+    about.lineage.event_time = Some("ordered_at".to_owned());
+    about
+}
+
+/// `n` of a query on the Discovery rows of `world`.
+async fn rows_of(world: &World, sql: &str) -> f64 {
+    total(&world.ask(&Redacted::text(&ByteRedactor, sql)).await, "n")
+}
+
+/// The rows of group `name` in a claim's result.
+fn group_rows(result: &QueryResult, name: &str) -> f64 {
+    let groups = labels(result, "grp").into_iter().zip(numbers(result, "n"));
+    let rows = groups.filter(|(group, _)| group == name);
+    rows.map(|(_, n)| n.expect("a count")).sum()
+}
+
+/// P5-C2a-fix4 #5: twelve orders per customer on twelve days, a coupon `a` between orders 8 and
+/// 9 and a coupon `b` between orders 9 and 10. Rows past the eighth of a key shared the last
+/// part and the children known to the first of them, so orders 9 to 12 lost both coupons. Each
+/// order knows the coupons of its own time now: order 9 knows `a` and not `b`, order 10 both.
+/// The repeated claim puts exactly the orders that came after a coupon into its group, which an
+/// independent join of each order with its coupons counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn fix4_5_the_ninth_and_tenth_facts_know_the_children_of_their_own_time() {
+    let world = coupon_days(12, &[(8, "a"), (9, "b")], false).await;
+    let mut known = BTreeMap::new();
+    for kind in ["a", "b"] {
+        let about = coupon_claim(kind);
+        let (evidence, _) = world.examine(&about).await;
+        let children = &evidence["fb3.children.00:kind"];
+        // Three sets of known coupons per customer: none, `a`, both.
+        assert_eq!(total(children, "inexact"), 0.0, "{kind}");
+        assert!(total(children, "late") > 0.0, "{kind}");
+        let (raw, repeated) = (
+            &evidence["fb3.claim.raw"],
+            &evidence["fb3.claim.known.00:kind"],
+        );
+        assert_eq!(total(repeated, "n"), total(raw, "n"), "{kind}");
+        let exact = world
+            .ask(&Redacted::text(
+                &ByteRedactor,
+                &format!(
+                    "SELECT 'all' AS grp, count(*) AS n FROM orders AS o JOIN coupons AS c \
+                     ON c.customer_id = o.customer_id WHERE c.kind = '{kind}' \
+                     AND c.sent_at <= o.ordered_at"
+                ),
+            ))
+            .await;
+        let exact = total(&exact, "n");
+        assert!(exact > 0.0, "{kind}");
+        assert_eq!(group_rows(repeated, "a"), exact, "{kind}");
+        assert!(group_rows(repeated, "a") < group_rows(raw, "a"), "{kind}");
+        known.insert(kind, exact);
+    }
+    // The orders that know `a` and not `b` are the ninth ones: each had its own cutoff.
+    let ninth = world
+        .ask(&Redacted::text(
+            &ByteRedactor,
+            "SELECT 'all' AS grp, count(*) AS n FROM orders AS o JOIN coupons AS a \
+             ON a.customer_id = o.customer_id AND a.kind = 'a' AND a.sent_at <= o.ordered_at \
+             WHERE o.order_id - 100 * o.customer_id = 8",
+        ))
+        .await;
+    assert!(total(&ninth, "n") > 0.0);
+    assert_eq!(known["a"] - known["b"], total(&ninth, "n"));
+}
+
+/// P5-C2a-fix4 #5: a coupon before each of twelve orders gives a customer twelve sets of known
+/// coupons, more than the eight parts of the repeat. The repeat still holds, because the lift
+/// belongs to the couponed customers and not to their coupons, but it is not exact, and an
+/// approximate repeat never passes. With six orders it is exact, and the claim passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn fix4_5_an_approximate_repeat_that_holds_is_undecided() {
+    for (orders, exact) in [(12, false), (6, true)] {
+        let coupons: Vec<(i64, &str)> = (1..orders).map(|after| (after, "promo")).collect();
+        let world = coupon_days(orders, &coupons, true).await;
+        let (evidence, report) = world.examine(&coupon_claim("promo")).await;
+        let children = &evidence["fb3.children.00:kind"];
+        assert!(total(children, "late") > 0.0, "{orders}");
+        assert_eq!(
+            total(children, "inexact"),
+            f64::from(u8::from(!exact)),
+            "{orders}"
+        );
+        let (raw, repeated) = (
+            &evidence["fb3.claim.raw"],
+            &evidence["fb3.claim.known.00:kind"],
+        );
+        assert!(group_rows(repeated, "a") < group_rows(raw, "a"), "{orders}");
+        let leakage = verdict(&report, FalsifierKind::Leakage);
+        if exact {
+            assert_eq!(leakage, &Verdict::Pass, "{orders}");
+        } else {
+            assert!(matches!(leakage, Verdict::Unresolved { .. }), "{leakage:?}");
+        }
+    }
+}
+
+/// P5-C2a-fix4 #5: the knowledge states are counted once per key and time, and every row joins
+/// back to the state of its own key and time. Orders 3 and 4 of a customer are placed at the same
+/// minute and share a state, each keeping its row; orders without a customer have no coupons and
+/// are still measured, in part 1. The repeat has exactly the rows of the claim, and its couponed
+/// group is exactly the orders that came after a coupon of their customer.
+#[tokio::test(flavor = "multi_thread")]
+async fn fix4_5_rows_sharing_a_key_and_a_time_or_without_a_key_are_each_measured_once() {
+    let (mut placed, mut sent) = (Vec::new(), Vec::new());
+    for customer in 0..200 {
+        let start = customer * 3 % 60;
+        for (place, offset) in [0, 1, 2, 2, 3, 4].into_iter().enumerate() {
+            let id = 100 * customer + place as i64;
+            let amount = 50.0 + 20.0 * noise(id, 6);
+            placed.push(format!(
+                "{id},{customer},{},{amount:.2}",
+                at(start + offset, 0)
+            ));
+        }
+        if customer % 2 == 0 {
+            sent.push(format!(
+                "{customer},{customer},{},promo",
+                at(start + 1, 360)
+            ));
+        }
+    }
+    for id in 0..40 {
+        let amount = 50.0 + 20.0 * noise(id, 7);
+        placed.push(format!("{},,{},{amount:.2}", 100_000 + id, at(id % 60, 0)));
+    }
+    let world = World::new(
+        &[
+            ("orders", "order_id,customer_id,ordered_at,amount", placed),
+            ("coupons", "coupon_id,customer_id,sent_at,kind", sent),
+        ],
+        "tables:\n  - {name: orders, class: temporal, column: ordered_at, primary_key: [order_id]}\n  \
+         - {name: coupons, class: temporal, column: sent_at, primary_key: [coupon_id]}\n\
+         relations:\n  - {from: coupons, columns: [customer_id], to: orders, \
+         to_columns: [customer_id]}\n",
+    )
+    .await;
+    let (evidence, _) = world.examine(&coupon_claim("promo")).await;
+    let children = &evidence["fb3.children.00:kind"];
+    assert_eq!(total(children, "inexact"), 0.0);
+    assert!(total(children, "late") > 0.0);
+    let (raw, repeated) = (
+        &evidence["fb3.claim.raw"],
+        &evidence["fb3.claim.known.00:kind"],
+    );
+    let keyless = "SELECT 'all' AS grp, count(*) AS n FROM orders WHERE customer_id IS NULL";
+    assert!(rows_of(&world, keyless).await > 0.0);
+    let shared = "SELECT 'all' AS grp, count(*) AS n FROM orders AS o JOIN orders AS p \
+                  ON p.customer_id = o.customer_id AND p.ordered_at = o.ordered_at \
+                  AND p.order_id <> o.order_id";
+    assert!(rows_of(&world, shared).await > 0.0);
+    assert_eq!(total(repeated, "n"), total(raw, "n"));
+    let exact = "SELECT 'all' AS grp, count(*) AS n FROM orders AS o JOIN coupons AS c \
+                 ON c.customer_id = o.customer_id WHERE c.kind = 'promo' \
+                 AND c.sent_at <= o.ordered_at";
+    let exact = rows_of(&world, exact).await;
+    assert!(exact > 0.0 && exact < group_rows(raw, "a"), "{exact}");
+    assert_eq!(group_rows(repeated, "a"), exact);
+    assert_eq!(
+        group_rows(repeated, "b"),
+        total(raw, "n") - exact,
+        "every other row, the keyless ones included, is in the other group"
+    );
 }
 
 /// `11d`, P5-A: `(a|b, c)` and `(a, b|c)` were one key, so two rows looked like one loaded twice.
@@ -914,8 +1136,11 @@ async fn fix3_6_sustained_premium_purchases_are_no_unit_break() {
     assert_eq!(etl.metrics["unit_break_days"].get(), 3.0);
 }
 
-/// Three days on which the app reported cents, and one real order at the usual price in cents on
+/// Four days on which the app reported cents, and one real order at the usual price in cents on
 /// another day. The repair removes the days' shifted rows, and neither that order nor a low value.
+/// The shifted rows are half of each day and nothing else in the data says what an amount should
+/// be, so the effect that needs them is undecided (P5-C2a-fix4 #6): a premium line that replaced
+/// the app's orders on those days would look the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn d4_a_unit_break_is_repaired_on_its_days_and_on_its_side() {
     let real = |n: i64| n == 1_000;
@@ -934,12 +1159,6 @@ async fn d4_a_unit_break_is_repaired_on_its_days_and_on_its_side() {
     let raw = rows("fb1.claim.raw");
     assert_eq!(rows("fb1.claim.scaled_high"), raw - 39.0);
     assert_eq!(rows("fb1.claim.scaled_low"), raw);
-    assert_eq!(
-        verdict(&report, FalsifierKind::EtlOutage),
-        &Verdict::Reject {
-            check: CheckId::RowCountCliff
-        }
-    );
     // The shifted rows took the place of usual ones: the days are no larger than the others.
     let etl = report
         .results
@@ -947,6 +1166,172 @@ async fn d4_a_unit_break_is_repaired_on_its_days_and_on_its_side() {
         .find(|r| r.falsifier == FalsifierKind::EtlOutage)
         .expect("FB-1");
     assert!(etl.metrics["unit_break_displaced"].get() > 0.8, "{etl:?}");
+    assert!(etl.metrics["unit_break_bulk"].get() < 0.6, "{etl:?}");
+    assert!(!evidence.contains_key("fb1.scale.reference"));
+    assert!(
+        matches!(&etl.verdict, Verdict::Unresolved { .. }),
+        "{:?}",
+        etl.verdict
+    );
+}
+
+fn etl_result(report: &FalsificationReport) -> &localrsi_types::verify::FalsifierResult {
+    let mut results = report.results.iter();
+    let found = results.find(|r| r.falsifier == FalsifierKind::EtlOutage);
+    found.expect("FB-1")
+}
+
+/// P5-C2a-fix4 #6, Astra's repro: days of 100 orders, and on three of them 10 app orders at a
+/// hundred times the usual price in place of 10 ordinary ones, so every day has 100 orders. The
+/// displaced usual rows made this a corroborated unit break and the claim was refuted. Nothing
+/// says that the 30 orders are in another unit: they are a tenth of their days, and the data has
+/// no reference for what an order should cost. Undecided, never refuted.
+#[tokio::test(flavor = "multi_thread")]
+async fn fix4_6_premium_purchases_replacing_ordinary_ones_are_not_refuted() {
+    let premium = |n: i64, day: i64| (20..23).contains(&day) && n % 100 < 20 && n % 2 == 0;
+    let rows: Vec<String> = (0..8_000)
+        .map(|n| {
+            let day = n / 100;
+            let channel = if n % 2 == 0 { "app" } else { "web" };
+            let amount = if premium(n, day) {
+                100.0 * usual(n)
+            } else {
+                usual(n)
+            };
+            format!("{n},{},{channel},{amount:.2}", at(day, n % 100))
+        })
+        .collect();
+    let world = World::new(
+        &[("orders", "order_id,ordered_at,channel,amount", rows)],
+        "tables:\n  - {name: orders, class: temporal, column: ordered_at, primary_key: [order_id]}\n",
+    )
+    .await;
+    let sql = "SELECT channel AS grp, count(*) AS n, avg(amount) AS mean, \
+               var_samp(amount) AS variance FROM orders GROUP BY channel";
+    let mut claim = claim("orders", "order_id", "amount", &["channel"], MOMENTS, sql);
+    claim.lineage.event_time = Some("ordered_at".to_owned());
+    let (evidence, report) = world.examine(&claim).await;
+    assert_eq!(total(&evidence["fb1.scale.day"], "n_high"), 30.0);
+    // The effect is the 30 orders: without them it is gone.
+    let raw = &evidence["fb1.claim.raw"];
+    assert_eq!(
+        total(&evidence["fb1.claim.scaled_high"], "n"),
+        total(raw, "n") - 30.0
+    );
+    let etl = etl_result(&report);
+    assert!(
+        matches!(&etl.verdict, Verdict::Unresolved { .. }),
+        "{:?}",
+        etl.verdict
+    );
+    // What made it a unit break before: three days, 30 rows, every one in place of a usual one.
+    assert_eq!(etl.metrics["unit_break_days"].get(), 3.0);
+    assert!(etl.metrics["unit_break_displaced"].get() >= 0.9, "{etl:?}");
+    assert!(etl.metrics["unit_break_bulk"].get() < 0.2, "{etl:?}");
+}
+
+/// Orders of 200 days, 20 a day, each of one of 50 products with a list price in cents. `amount`
+/// makes the amount of an order from its number, its day and its product's list price, and
+/// `product` may give it another product.
+async fn priced_shop(
+    amount: impl Fn(i64, i64, f64) -> f64,
+    product: impl Fn(i64, i64) -> Option<i64>,
+) -> (World, Claim) {
+    let price = |id: i64| (100_000.0 * (0.3 * (noise(id, 8) - 0.5)).exp()).round();
+    let mut products: Vec<String> = (0..50).map(|id| format!("{id},{}", price(id))).collect();
+    // A premium product at a hundred times the usual list price.
+    products.push(format!("99,{}", 100.0 * price(99)));
+    let list = |id: i64| {
+        if id == 99 {
+            100.0 * price(99)
+        } else {
+            price(id)
+        }
+    };
+    let orders: Vec<String> = (0..4_000)
+        .map(|n| {
+            let day = n / 20;
+            let channel = if n % 2 == 0 { "app" } else { "web" };
+            let id = product(n, day).unwrap_or(n * 7 % 50);
+            let paid = amount(n, day, list(id) * (0.1 * (noise(n, 9) - 0.5)).exp());
+            format!("{n},{},{channel},{id},{paid:.2}", at(day, n % 20))
+        })
+        .collect();
+    let world = World::new(
+        &[
+            (
+                "orders",
+                "order_id,ordered_at,channel,product_id,amount_cents",
+                orders,
+            ),
+            ("products", "product_id,list_price_cents", products),
+        ],
+        "tables:\n  - {name: orders, class: temporal, column: ordered_at, primary_key: [order_id]}\n  \
+         - {name: products, class: static, primary_key: [product_id]}\n\
+         relations:\n  - {from: orders, columns: [product_id], to: products, \
+         to_columns: [product_id]}\n",
+    )
+    .await;
+    let sql = "SELECT channel AS grp, count(*) AS n, avg(amount_cents) AS mean, \
+               var_samp(amount_cents) AS variance FROM orders GROUP BY channel";
+    let mut about = claim(
+        "orders",
+        "order_id",
+        "amount_cents",
+        &["channel"],
+        MOMENTS,
+        sql,
+    );
+    about.lineage.event_time = Some("ordered_at".to_owned());
+    (world, about)
+}
+
+/// P5-C2a-fix4 #6, E5: on ten days the app reported dollars instead of cents, half of each day.
+/// No bulk, but each of those orders is a hundred times below its own product's list price, a
+/// column in the same unit. That is a unit break, and the effect that needs it is refuted. Real
+/// purchases of a premium product at its own list price are a hundred times above the usual
+/// amounts too, and agree with their reference: undecided, never refuted.
+#[tokio::test(flavor = "multi_thread")]
+async fn fix4_6_a_unit_break_against_the_list_price_of_its_product_is_refuted() {
+    let broken = |n: i64, day: i64| (40..50).contains(&day) && n % 2 == 0;
+    let (world, claim) = priced_shop(
+        |n, day, amount| {
+            if broken(n, day) {
+                amount / 100.0
+            } else {
+                amount
+            }
+        },
+        |_, _| None,
+    )
+    .await;
+    let (evidence, report) = world.examine(&claim).await;
+    assert!(evidence.contains_key("fb1.scale.reference"));
+    assert_eq!(total(&evidence["fb1.scale.day"], "n_low"), 100.0);
+    assert_eq!(total(&evidence["fb1.scale.reference"], "r_low"), 100.0);
+    let etl = etl_result(&report);
+    assert_eq!(
+        etl.verdict,
+        Verdict::Reject {
+            check: CheckId::RowCountCliff
+        },
+        "{etl:?}"
+    );
+    assert!(etl.metrics["unit_break_bulk"].get() < 0.6, "{etl:?}");
+    assert_eq!(etl.metrics["unit_break_referenced"].get(), 1.0);
+    // The same orders, of the premium product at its own price.
+    let (world, claim) =
+        priced_shop(|_, _, amount| amount, |n, day| broken(n, day).then_some(99)).await;
+    let (evidence, report) = world.examine(&claim).await;
+    assert_eq!(total(&evidence["fb1.scale.day"], "n_high"), 100.0);
+    assert_eq!(total(&evidence["fb1.scale.reference"], "r_high"), 0.0);
+    let etl = etl_result(&report);
+    assert!(
+        matches!(&etl.verdict, Verdict::Unresolved { .. }),
+        "{:?}",
+        etl.verdict
+    );
+    assert_eq!(etl.metrics["unit_break_referenced"].get(), 0.0);
 }
 
 /// `11d`, P5-A: the repair of a table in a schema. The guard takes the claim's own query apart, so

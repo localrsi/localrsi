@@ -341,11 +341,23 @@ fn cents(dice: &mut Dice) -> (Claim, Data) {
     (claim("amount", &["device"], None), made)
 }
 
-/// From the first day of the window on, a tenth of the amounts is in cents.
+/// On the days of the window nearly every amount is in cents: the whole of each day moved, which
+/// no purchase does (P5-C2a-fix4 #6).
 fn cents_in_window(dice: &mut Dice) -> (Claim, Data) {
+    part_of_window_in_cents(dice, 0.95)
+}
+
+/// From the first day of the window on, a tenth of the amounts is in cents. Nothing in the data
+/// says what an amount should be, and a tenth of a day could be real purchases a hundred times
+/// as large: a claim that needs them is undecided, never refuted (P5-C2a-fix4 #6).
+pub fn tenth_of_window_in_cents(dice: &mut Dice) -> (Claim, Data) {
+    part_of_window_in_cents(dice, 0.1)
+}
+
+fn part_of_window_in_cents(dice: &mut Dice, share: f64) -> (Claim, Data) {
     let mut events = events(dice);
     for e in &mut events {
-        if e.in_window() && dice.chance(0.1) {
+        if e.in_window() && dice.chance(share) {
             e.amount = e.amount.map(|a| a * 100.0);
         }
     }

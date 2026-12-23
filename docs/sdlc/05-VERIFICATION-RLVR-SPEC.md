@@ -457,10 +457,12 @@ The rule of step 7 decides. For `mature`, which also removes good rows, `p > 0.0
 
 | The claim without those values | Verdict |
 | :--- | :--- |
-| Fails, and the break is corroborated: at least 3 days, 30 rows, and at least half the spread of the usual values | `Reject` |
-| Fails, and it is not corroborated. Ten orders at a hundred times the usual price may be real | `Unresolved` |
+| Fails, and the break is corroborated: at least 3 days, 30 rows, at least half the spread of the usual values, usual rows displaced (at least half as many as are shifted, against the median day), and unit evidence: either at least 90% of the rows of its days are shifted, or at least 80% of the shifted rows are off their own reference by the same rule (`fb1.scale.reference`) | `Reject` |
+| Fails, and it is not corroborated. Ten orders at a hundred times the usual price may be real, and so may thirty that replaced ordinary ones on three days | `Unresolved` |
 | Holds, and the days of the break have at least 80% of the shifted values | No finding |
 | Could not be repeated, or too many of the shifted values are on other days | `Unresolved` |
+
+**Unit evidence** (P5-C2a-fix4 #6). Displacement alone proves nothing: thirty premium purchases in place of thirty ordinary ones leave a day as large as ever. A reference is a numeric column of a parent row (many-to-one, unique target) whose name ends in the same unit as the outcome, such as `list_price_cents` of an order's product for `amount_cents`. It counts only if it explains the outcome: among usual rows the ratio `log10|y| - log10|ref|` spreads at most half as much as `log10|y|`, and at least 80% of the shifted rows have one. A value in another unit is a power of ten off its own reference; a premium purchase is one of a premium product and agrees with it.
 
 The queries are put together from the parts of the sealed query, in which every base table has a name of its own. A table in a schema is thus repaired wherever the claim reads it. They are optional evidence: without them steps 1 to 8 decide, except that a unit break which was found is never left as a pass.
 
@@ -507,7 +509,7 @@ Without a prediction time or a training split in the claim, four of them are fou
 
 | Check | Evidence |
 | :--- | :--- |
-| Availability time, child table | The claim is repeated without child rows that came after a row they belong to (`fb3.claim.known.*`). Step 7 of FB-1 decides. `Unresolved` if the repeated claim is too weak to tell, or if it fails and some of the removed rows were known to a later row with the same key |
+| Availability time, child table | The claim is repeated with each row of the entity table seeing exactly the child rows of its key at or before its own time (`fb3.claim.known.*`). What a row knows depends only on its key and its time, and two times of a key know the same children exactly when as many distinct child times lie at or before them, so the times of a key fall into states, counted once per key and time. Each state is one part of the repeat, up to 8, added up; a row without a time keeps every child, in a state of its own, and a row without a key has none. Step 7 of FB-1 decides. `Unresolved` if the repeated claim is too weak to tell, if it could not be repeated, or if a key has more than 8 states (`inexact`), whether the approximate repeat fails or holds (P5-C2a-fix4 #5) |
 | Window overlap | A number that a joined table holds about a group of rows fits the mean outcomes of those groups better than chance allows: the `F` of the lack of fit is below what sampling noise alone gives. It was computed from the same outcomes |
 | Entity overlap | Near-copies: rows equal in every column but the identifiers. The claim is repeated with one row of each (`fb3.claim.single`). Reject if one group loses more than a fifth of its rows, and the effect fails step 7 of FB-1 or the other group loses almost none |
 | Availability time, snapshot (D-5) | A joined column whose name says that it holds the latest state (`status`, `stage`, `lifetime`, `balance`, `last` and so on), on a table without `available_at` or `updated_at`. `confirmed_legitimate` in the ontology file releases it |
@@ -526,7 +528,7 @@ A predictive finding must beat the best simple rule out of sample.
 
 **Order of the blocks.** A block label is a date, a timestamp, a month or a whole number. The verifier orders the blocks by what the labels say, so `10` comes after `2`, and measures distances in the largest step that fits all of them. Any other label is `Unresolved`. Because the claim writes the labels itself, FB-1 and FB-4 compare them with the event time of the rows (`fb1.blocks`), and labels that do not follow it are `Unresolved`. A missing label is a null and never a value that a real label could have.
 
-**Forecast baselines.** Each block is forecast from the mean outcomes of the blocks before it alone; the first 5 have no forecast and are not scored. Candidate seasons are the ones of the calendar for that step and every short one. The baseline is the rule with the smallest loss over the scored blocks. It is chosen in hindsight, which can only make the test harder to pass.
+**Forecast baselines.** Each block is forecast from the mean outcomes of the blocks before it alone; the first 5 have no forecast and are not scored. Candidate seasons are the ones of the calendar for that step and every short one. A seasonal rule is scored from the end of its first season and takes part if that leaves at least 8 blocks: the daily season of 34 hourly blocks has 10 (P5-C2a-fix4 #7). Each rule is compared with the prediction on the blocks it scores, and the baseline is the rule that the prediction beats least, the smallest `1 - L_model / L_rule`. On equal blocks that is the rule with the smallest loss. It is chosen in hindsight, which can only make the test harder to pass.
 
 ```text
 skill = 1 - L_model / L_best_baseline

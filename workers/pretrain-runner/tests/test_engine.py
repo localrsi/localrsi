@@ -205,6 +205,9 @@ class BudgetTest(unittest.TestCase):
         self.assertGreater(result.steps, 5)
         self.assertEqual(len(result.step_seconds), result.steps)
         self.assertEqual(result.tokens_seen, result.steps * result.tokens_per_step)
+        # P5-C2a-fix4 #11: every step trains on exactly the tokens of a full batch.
+        self.assertEqual(result.tokens_per_step, result.step_tokens)
+        self.assertGreater(result.step_tokens, 0)
 
     def test_step_ceiling_stops_the_run(self):
         clock = FakeClock(tick=2.0)

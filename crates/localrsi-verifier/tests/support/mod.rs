@@ -1134,8 +1134,8 @@ impl Engine<'_> {
         result(vec![
             ("n", whole([late.len() as f64])),
             ("late", whole([late.iter().filter(|l| **l).count() as f64])),
-            // An event has its own key, so no later event shares its contacts.
-            ("mixed", whole([0.0])),
+            // An event has its own key, so no later event shares its contacts: one state a key.
+            ("inexact", whole([0.0])),
         ])
     }
 

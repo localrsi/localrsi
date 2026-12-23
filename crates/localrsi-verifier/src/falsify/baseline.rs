@@ -16,6 +16,9 @@ const RESAMPLES: u32 = 10_000;
 const MAX_P: f64 = 0.025;
 /// Earlier blocks that a naive forecast needs.
 const MIN_HISTORY: usize = 5;
+/// Blocks after its first season that a seasonal rule needs to take part: each is forecast from
+/// a block one season back, and the skill test needs [`MIN_BLOCKS`] of them.
+const MIN_SEASONAL_PAIRS: usize = MIN_BLOCKS;
 /// Rows of the losses query that may lack an outcome or a prediction (P2-H4). Above this the
 /// comparison says nothing about the rows that were left out.
 pub(crate) const MAX_MISSING_SHARE: f64 = 0.05;
@@ -93,10 +96,10 @@ impl History {
 ///
 /// The order of the blocks, the distance between them and the seasons come from what their labels
 /// say about time ([`Timeline`]). A block is forecast from the mean outcomes of the blocks before
-/// it alone (rolling origin); the first [`MIN_HISTORY`] have no forecast and are left out, and so
-/// are those in the first season of the longest seasonal rule. Of the simple rules the one with
-/// the smallest loss over all scored blocks is the baseline. That choice sees the outcomes, which
-/// can only favour the baseline. Losses are absolute errors.
+/// it alone (rolling origin); the first [`MIN_HISTORY`] have no forecast, and a seasonal rule
+/// has none in its first season. Each rule is compared with the prediction on the blocks it
+/// forecasts, and the one that the prediction beats least is the baseline. That choice sees the
+/// outcomes, which can only favour the baseline. Losses are absolute errors.
 pub(crate) fn forecast_losses(
     block: &[String],
     outcome: &[f64],
@@ -130,57 +133,75 @@ fn forecast_losses_at(
             found: rows.len() as u64,
         });
     }
-    // P5-C2a-fix3 #7: a seasonal rule has nothing to say in its first season, and a rule that
-    // is scored there loses to any prediction that knew the season. One takes part only if a full
-    // season after the first block leaves at least half of the blocks to score, and the blocks are
-    // scored from the end of the longest one, so that every rule forecasts each from its history.
+    // P5-C2a-fix4 #7: a seasonal rule has nothing to say in its first season, so it is scored
+    // from there on, and it takes part if that leaves [`MIN_SEASONAL_PAIRS`] blocks. A daily
+    // season of 34 hourly blocks has 10. Requiring half of the history kept it out, and a
+    // prediction that only knew the hour of the day beat every rule that was left.
     let periods: Vec<i64> = rows.keys().copied().collect();
     let origin = periods.first().copied().unwrap_or(0);
     let after = |season: i64| periods.partition_point(|p| p.saturating_sub(origin) < season);
-    let needed = MIN_BLOCKS.max(periods.len().div_ceil(2));
     let seasons: Vec<i64> = timeline
         .seasons
         .iter()
         .copied()
-        .filter(|season| periods.len() - after(*season) >= needed)
+        .filter(|season| periods.len().saturating_sub(after(*season)) >= MIN_SEASONAL_PAIRS)
         .collect();
-    let start = seasons
-        .iter()
-        .map(|season| after(*season))
-        .fold(MIN_HISTORY, usize::max);
-    let rules: Vec<Rule> = [Rule::Mean, Rule::Median, Rule::Last, Rule::Drift]
+    let rules: Vec<(Rule, usize)> = [Rule::Mean, Rule::Median, Rule::Last, Rule::Drift]
         .into_iter()
-        .chain(seasons.iter().map(|season| Rule::Seasonal(*season)))
+        .map(|rule| (rule, MIN_HISTORY))
+        .chain(
+            seasons
+                .iter()
+                .map(|season| (Rule::Seasonal(*season), after(*season).max(MIN_HISTORY))),
+        )
         .collect();
     let mut history = History::new(&seasons);
-    let mut losses = vec![crate::math::Sum::default(); rules.len()];
-    let mut forecasts: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
-    for (period, members) in &rows {
-        if history.means.len() >= start {
-            let values = rules
-                .iter()
-                .map(|rule| history.predict(*rule, *period))
-                .collect::<Option<Vec<f64>>>()
-                .ok_or_else(|| invalid("no simple rule fits this history"))?;
-            for (loss, value) in losses.iter_mut().zip(&values) {
-                for row in members {
-                    loss.add((outcome[*row] - value).abs());
-                }
-            }
-            forecasts.push(values);
+    // The forecast of every rule for each block from its first scored one on.
+    let mut forecasts: Vec<Vec<Option<f64>>> = Vec::with_capacity(rows.len());
+    for (index, (period, members)) in rows.iter().enumerate() {
+        let mut values = Vec::with_capacity(rules.len());
+        for (rule, start) in &rules {
+            values.push(if index >= *start {
+                let value = history.predict(*rule, *period);
+                Some(value.ok_or_else(|| invalid("no simple rule fits this history"))?)
+            } else {
+                None
+            });
         }
+        forecasts.push(values);
         let mean = sum(members.iter().map(|row| outcome[*row])) / members.len() as f64;
         history.add(*period, crate::math::finite(mean)?.get());
     }
+    // Each rule against the prediction on the blocks that the rule scores. The baseline is the
+    // rule that the prediction beats least, `1 - L_model / L_rule`, which on equal blocks is the
+    // rule with the smallest loss. A rule without any error is beaten by nothing.
+    let skill = |r: usize| {
+        let (mut rule, mut own) = (crate::math::Sum::default(), crate::math::Sum::default());
+        for (members, values) in rows.values().zip(&forecasts) {
+            let Some(value) = values[r] else { continue };
+            for row in members {
+                rule.add((outcome[*row] - value).abs());
+                own.add((outcome[*row] - prediction[*row]).abs());
+            }
+        }
+        if rule.get() > 0.0 {
+            1.0 - own.get() / rule.get()
+        } else {
+            f64::NEG_INFINITY
+        }
+    };
+    let skills: Vec<f64> = (0..rules.len()).map(skill).collect();
     let best = (0..rules.len())
-        .min_by(|a, b| losses[*a].get().total_cmp(&losses[*b].get()))
+        .min_by(|a, b| skills[*a].total_cmp(&skills[*b]).then(a.cmp(b)))
         .unwrap_or(0);
     let (mut kept, mut model, mut baseline) = (Vec::new(), Vec::new(), Vec::new());
-    for (number, (members, values)) in (0u32..).zip(rows.values().skip(start).zip(&forecasts)) {
+    let scored = rows.values().zip(&forecasts);
+    let scored = scored.filter_map(|(members, values)| Some((members, values[best]?)));
+    for (number, (members, value)) in (0u32..).zip(scored) {
         for row in members {
             kept.push(number);
             model.push(crate::math::finite((outcome[*row] - prediction[*row]).abs())?.get());
-            baseline.push(crate::math::finite((outcome[*row] - values[best]).abs())?.get());
+            baseline.push(crate::math::finite((outcome[*row] - value).abs())?.get());
         }
     }
     Losses::new(&kept, &model, &baseline)

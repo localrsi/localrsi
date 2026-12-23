@@ -531,6 +531,44 @@ fn fix3_7_hourly_whole_numbers_have_the_season_of_a_day() {
     assert_eq!(with.verdict, below, "{with:?}");
 }
 
+/// P5-C2a-fix4 #7 (Astra's repro): `y = (t % 24)^2` for `t in 0..34` repeats every 24 hours.
+/// A season took part only if half of the history came after it, so the daily season of 34
+/// hourly blocks, with 10 blocks a day apart, was never a baseline, and a prediction that knew
+/// the hour passed. Every season with 8 such pairs takes part now, scored on its own blocks.
+#[test]
+fn fix4_7_a_daily_season_of_34_hourly_blocks_is_a_baseline() {
+    let hours: Vec<String> = (0..34).map(|t| t.to_string()).collect();
+    let daily = |t: usize| ((t % 24) * (t % 24)) as f64;
+    // The seasonal rule makes no error on the 10 blocks after the first day.
+    let exact: Vec<f64> = (0..34).map(daily).collect();
+    let losses = super::forecast_losses(&hours, &exact, &exact).unwrap();
+    assert_eq!(losses.baseline_total(), 0.0);
+    let labels: Vec<&str> = hours.iter().map(String::as_str).collect();
+    let found = forecast(&labels, &exact, &exact);
+    assert_eq!(
+        found.verdict,
+        Verdict::Reject {
+            check: CheckId::TrivialTask
+        },
+        "{found:?}"
+    );
+    // With a little noise, a prediction that knows the hour errs like the seasonal rule, and
+    // does not beat it.
+    let wobble = |i: usize| ((i * 7919) % 13) as f64 / 13.0 - 0.5;
+    let outcome: Vec<f64> = (0..34).map(|t| daily(t) + wobble(t)).collect();
+    let prediction: Vec<f64> = (0..34).map(|t| daily(t) + wobble(t + 5)).collect();
+    let found = forecast(&labels, &outcome, &prediction);
+    assert_eq!(
+        found.verdict,
+        Verdict::Reject {
+            check: CheckId::BelowBaseline
+        },
+        "{found:?}"
+    );
+    // Its p over the 10 blocks after the first day does not reach the one-sided 0.025.
+    assert!(found.metrics["skill_p"].get() > 0.025, "{found:?}");
+}
+
 /// P5-C2a-fix3 #7: a missing block was looked up one season at a time back to the first one, so
 /// the valid labels `0..20` and `1000000000000..` took about 1.4e11 lookups for one forecast. The
 /// blocks seen are indexed by their remainder, and each forecast is one lookup per rule.
@@ -776,8 +814,8 @@ fn outage(claim: &Claim, evidence: &EvidenceSet) -> super::Finding {
 /// falsifier passing.
 #[test]
 fn d4_a_unit_break_without_its_repair_is_unresolved() {
-    // Four days on which 25 of 100 values are in cents.
-    let (claim, evidence) = scale_world(|day| if (10..14).contains(&day) { 25 } else { 0 });
+    // Four days on which 95 of 100 values are in cents: nearly the whole of each day.
+    let (claim, evidence) = scale_world(|day| if (10..14).contains(&day) { 95 } else { 0 });
     let raw = || repeated((2_000, 1.1), (2_000, 1.0));
     let with = |repairs: Vec<(&str, localrsi_types::data::QueryResult)>| {
         let mut evidence = evidence.clone();
@@ -789,15 +827,19 @@ fn d4_a_unit_break_without_its_repair_is_unresolved() {
     let open = |finding: &super::Finding| matches!(finding.verdict, Verdict::Unresolved { .. });
     let missing = with(vec![]);
     assert!(open(&missing), "{missing:?}");
-    assert_eq!(missing.metrics["unit_break_rows"].get(), 100.0);
+    assert_eq!(missing.metrics["unit_break_rows"].get(), 380.0);
     assert_eq!(missing.metrics["unit_break_days"].get(), 4.0);
+    assert!(
+        missing.metrics["unit_break_bulk"].get() >= 0.9,
+        "{missing:?}"
+    );
     // The repair of the side that was not detected answers nothing.
     let other = with(vec![("raw", raw()), ("scaled_low", raw())]);
     assert!(open(&other), "{other:?}");
     // Repeated without the shifted rows, the claim decides.
     let gone = with(vec![
         ("raw", raw()),
-        ("scaled_high", repeated((1_900, 1.0), (2_000, 1.0))),
+        ("scaled_high", repeated((1_620, 1.0), (2_000, 1.0))),
     ]);
     assert_eq!(
         gone.verdict,
@@ -807,9 +849,85 @@ fn d4_a_unit_break_without_its_repair_is_unresolved() {
     );
     let holds = with(vec![
         ("raw", raw()),
-        ("scaled_high", repeated((1_900, 1.1), (2_000, 1.0))),
+        ("scaled_high", repeated((1_620, 1.1), (2_000, 1.0))),
     ]);
     assert_eq!(holds.verdict, Verdict::Pass, "{holds:?}");
+}
+
+/// [`super::plan::REFERENCE_KEY`] for [`scale_world`]: `shifted` rows of each day are off the
+/// usual scale, `off` of them also off their own reference, and the ratio to the reference
+/// spreads by `spread` where the values themselves spread by 0.1.
+fn reference_frame(
+    shifted: impl Fn(i64) -> i64,
+    off: impl Fn(i64) -> i64,
+    spread: f64,
+) -> localrsi_types::data::QueryResult {
+    let count = |day: i64| shifted(day) as f64;
+    let day = |f: &dyn Fn(i64) -> f64| real((0..40).map(f));
+    table(vec![
+        ("bucket", whole((0..40).map(|day| 20_000 + day))),
+        ("n_usual", day(&|d| 100.0 - count(d))),
+        ("s_usual", day(&|_| 0.0)),
+        ("s2_usual", day(&|d| 0.01 * (100.0 - count(d)))),
+        ("q_usual", day(&|_| 0.0)),
+        ("q2_usual", day(&|d| spread * spread * (100.0 - count(d)))),
+        ("n_low", day(&|_| 0.0)),
+        ("r_low", day(&|_| 0.0)),
+        ("n_high", day(&count)),
+        ("r_high", day(&|d| off(d) as f64)),
+    ])
+}
+
+/// P5-C2a-fix4 #6: displacement alone is no unit evidence. Thirty premium purchases that replace
+/// thirty ordinary ones, ten on each of three days of 100, look like a part of those days in
+/// another unit, and so does a quarter of four days. Without independent evidence the effect
+/// that needs them is undecided, never refuted. A reference in the unit of the outcome, like
+/// the list price of each order's product, decides: off it by the break, the values are in
+/// another unit; on it, they are real purchases of something expensive.
+#[test]
+fn fix4_6_a_partial_unit_break_is_refuted_only_against_a_reference_in_its_unit() {
+    let judge = |shifted: &dyn Fn(i64) -> i64, reference| {
+        let (claim, mut evidence) = scale_world(shifted);
+        let rows: i64 = (0..40).map(shifted).sum();
+        for (key, answer) in [
+            ("raw", repeated((2_000, 1.1), (2_000, 1.0))),
+            ("scaled_high", repeated((2_000 - rows, 1.0), (2_000, 1.0))),
+        ] {
+            evidence.insert(format!("fb1.claim.{key}"), answer);
+        }
+        if let Some(reference) = reference {
+            evidence.insert(super::plan::REFERENCE_KEY.to_owned(), reference);
+        }
+        outage(&claim, &evidence)
+    };
+    let open = |finding: &super::Finding| matches!(finding.verdict, Verdict::Unresolved { .. });
+    let refuted = Verdict::Reject {
+        check: CheckId::RowCountCliff,
+    };
+    // Astra's repro: ten of 100 on each of three days, and the days are no larger than others.
+    let premium = |day: i64| if (20..23).contains(&day) { 10 } else { 0 };
+    let replaced = judge(&premium, None);
+    assert!(open(&replaced), "{replaced:?}");
+    assert!(replaced.metrics["unit_break_displaced"].get() >= 0.5);
+    assert!(replaced.metrics["unit_break_bulk"].get() < 0.9);
+    assert_eq!(replaced.metrics["unit_break_rows"].get(), 30.0);
+    // The same with a reference that they agree with: a premium product at its own price.
+    let agrees = judge(&premium, Some(reference_frame(premium, |_| 0, 0.03)));
+    assert!(open(&agrees), "{agrees:?}");
+    assert_eq!(agrees.metrics["unit_break_referenced"].get(), 0.0);
+    // A quarter of four days: undecided without a reference, refuted against one it is off.
+    let quarter = |day: i64| if (10..14).contains(&day) { 25 } else { 0 };
+    assert!(open(&judge(&quarter, None)));
+    let off = judge(&quarter, Some(reference_frame(quarter, quarter, 0.03)));
+    assert_eq!(off.verdict, refuted, "{off:?}");
+    assert_eq!(off.metrics["unit_break_referenced"].get(), 1.0);
+    // A reference whose ratio spreads like the values says nothing about what a value should be.
+    let loose = judge(&quarter, Some(reference_frame(quarter, quarter, 0.1)));
+    assert!(open(&loose), "{loose:?}");
+    assert!(!loose.metrics.contains_key("unit_break_referenced"));
+    // Nearly the whole of each day moved: that is a unit, with or without a reference.
+    let bulk = |day: i64| if (10..14).contains(&day) { 95 } else { 0 };
+    assert_eq!(judge(&bulk, None).verdict, refuted);
 }
 
 /// `11d`, P5-A, E5: ten real orders at a hundred times the usual price are no unit break. On ten
@@ -838,15 +956,20 @@ fn d4_real_premium_orders_are_not_taken_for_a_unit_break() {
 }
 
 /// `11d`, P5-A: some calls came after the visit they belong to. A repeat that is too weak to show
-/// the effect at all says nothing, and neither does one that also removes calls which a later visit
-/// with the same key did know.
+/// the effect at all says nothing. P5-C2a-fix4 #5: neither does an approximate one, in which a key
+/// had more sets of known calls than the repeat tells apart, nor a claim that could not be
+/// repeated. Only an exact repeat passes or refutes.
 #[test]
 fn d5_an_inconclusive_repeat_of_late_children_is_unresolved() {
     let mut claim = forecast_claim();
     claim.test = StatTest::WelchT;
     claim.measurement.shape = SampleShape::GroupedMoments;
-    let judge = |mixed: i64, raw, known| {
-        let evidence: EvidenceSet = BTreeMap::from([
+    let judge = |inexact: Option<i64>, raw: Option<_>, known: Option<_>| {
+        let mut children = vec![("n", whole([400])), ("late", whole([100]))];
+        if let Some(inexact) = inexact {
+            children.push(("inexact", whole([inexact])));
+        }
+        let mut evidence: EvidenceSet = BTreeMap::from([
             (
                 "fb3.null.00:promo".to_owned(),
                 table(vec![
@@ -857,36 +980,30 @@ fn d5_an_inconclusive_repeat_of_late_children_is_unresolved() {
                     ("sum_y_null", real([0.0])),
                 ]),
             ),
-            (
-                "fb3.children.00:promo".to_owned(),
-                table(vec![
-                    ("n", whole([400])),
-                    ("late", whole([100])),
-                    ("mixed", whole([mixed])),
-                ]),
-            ),
-            ("fb3.claim.raw".to_owned(), raw),
-            ("fb3.claim.known.00:promo".to_owned(), known),
+            ("fb3.children.00:promo".to_owned(), table(children)),
         ]);
+        if let (Some(raw), Some(known)) = (raw, known) {
+            evidence.insert("fb3.claim.raw".to_owned(), raw);
+            evidence.insert("fb3.claim.known.00:promo".to_owned(), known);
+        }
         super::leakage::check(&claim, &evidence).unwrap().verdict
     };
-    let strong = || repeated((100, 1.0), (100, 0.0));
-    let nothing = || repeated((100, 0.1), (100, 0.0));
+    let strong = || Some(repeated((100, 1.0), (100, 0.0)));
+    let nothing = || Some(repeated((100, 0.1), (100, 0.0)));
     let late = Verdict::Reject {
         check: CheckId::AvailabilityTime,
     };
+    let open = |verdict: Verdict| matches!(verdict, Verdict::Unresolved { .. });
     // The claim has no effect to begin with, so its loss cannot be observed.
-    assert!(matches!(
-        judge(0, nothing(), nothing()),
-        Verdict::Unresolved { .. }
-    ));
-    // Every late call was late for each visit of its key: the effect needs the future.
-    assert_eq!(judge(0, strong(), nothing()), late);
-    // Forty of them were known to another visit. Which visit used which call is not in the claim.
-    assert!(matches!(
-        judge(40, strong(), nothing()),
-        Verdict::Unresolved { .. }
-    ));
-    // Without any of them the effect is the same, so it does not matter.
-    assert_eq!(judge(40, strong(), strong()), Verdict::Pass);
+    assert!(open(judge(Some(0), nothing(), nothing())));
+    // Exact: every row lost only the calls that came after it, and the effect is gone.
+    assert_eq!(judge(Some(0), strong(), nothing()), late);
+    // Exact, and the effect is the same without them, so it does not need them.
+    assert_eq!(judge(Some(0), strong(), strong()), Verdict::Pass);
+    // Approximate: a key had more sets of known calls than parts. Failing or holding, undecided.
+    assert!(open(judge(Some(1), strong(), nothing())));
+    assert!(open(judge(Some(1), strong(), strong())));
+    // Nothing shows that the repeat is exact, or there is no repeat at all.
+    assert!(open(judge(None, strong(), strong())));
+    assert!(open(judge(Some(0), None, None)));
 }

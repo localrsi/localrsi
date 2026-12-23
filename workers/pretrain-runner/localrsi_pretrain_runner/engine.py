@@ -253,6 +253,18 @@ class Sampler:
         return xs, ys
 
 
+def _tokens_in(model, ys: list[list[int]]) -> int:
+    """Tokens a step trains on: the backend's own count, or every position of the batch."""
+    counter = getattr(model, "tokens_in", None)
+    return counter(ys) if counter is not None else sum(len(y) for y in ys)
+
+
+def _step_tokens(model, rows: int, seq_len: int) -> int:
+    """`_tokens_in` of a full batch: `Sampler.batch` yields `rows` rows of exactly `seq_len`
+    bytes. The Rust core recomputes the same number from the genome (P5-C2a-fix4 #11)."""
+    return _tokens_in(model, [[0] * seq_len for _ in range(rows)])
+
+
 # ---- budget and result ----------------------------------------------------------------------
 
 MAX_STEPS = 10_000_000  # hard cap on any run; bounds the per-step timing array to 80 MB
@@ -336,7 +348,7 @@ class TrainResult:
     steps: int = 0
     tokens_seen: int = 0
     tokens_per_step: int = 0
-    max_tokens_per_step: int = 0
+    step_tokens: int = 0
     wall_seconds: float = 0.0
     step_seconds: array = field(default_factory=lambda: array("d"))
     loss_count: int = 0
@@ -394,7 +406,7 @@ class TrainResult:
             steps=self.steps,
             tokens_seen=self.tokens_seen,
             tokens_per_step=self.tokens_per_step,
-            max_tokens_per_step=self.max_tokens_per_step,
+            step_tokens=self.step_tokens,
             wall_seconds=self.wall_seconds,
             step_seconds=self.step_seconds,
             peak_memory_bytes=self.peak_memory_bytes,
@@ -624,7 +636,7 @@ def train(
         skipped_domains=sampler.skipped,
         curriculum_fallback=sampler.fallback,
         short_documents=sampler.short_documents,
-        max_tokens_per_step=rows * a["seq_len"],
+        step_tokens=_step_tokens(model, rows, a["seq_len"]),
     )
     result.memory_source = memory.source
     horizon = budget.horizon
@@ -679,8 +691,7 @@ def train(
             loss, norm = model.step(xs, ys, lr)
             t1 = clock.now()
             loss, norm = float(loss), float(norm)
-            counter = getattr(model, "tokens_in", None)
-            tokens = counter(ys) if counter is not None else sum(len(y) for y in ys)
+            tokens = _tokens_in(model, ys)
             result.tokens_per_step = tokens
             result.steps += 1
             result.tokens_seen += tokens

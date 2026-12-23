@@ -67,7 +67,7 @@ lock_v2(partition, docs) = sha256(hash_parts("localrsi.pretrain.lock.v2",
   - Without `max_steps`, the run is time-based, and `schedule_steps` is required.
 - `eval_window` (default 32, at most 8192) sets the evaluation protocol `document_windows.v1`: non-overlapping windows inside each document. A non-finite log-probability, a positive log-probability beyond 1e-12 of noise, or a non-finite measurement is an integrity failure.
 - An accepted trial's receipt carries `freeze_entry = {exact, steps, schedule_steps}`, which goes into the manifest unchanged. Rejected trials carry `null`.
-- The core refuses a trial receipt whose numbers disagree (P5-C2a-fix3 #11). `assessment.measured_bpb` must equal `inner_eval.bpb`. An accepted trial must rank exactly that BPB, scored over every Inner byte (`inner_eval.scored_bytes` is the Inner lock's `bytes`), and must have completed exactly `max_steps` steps. Unless the verdict is `rejected_integrity`, `tokens_seen = steps * tokens_per_step`, and each completed step has 1 to `batch_size * seq_len` tokens.
+- The core refuses a trial receipt whose numbers disagree (P5-C2a-fix3 #11). `assessment.measured_bpb` must equal `inner_eval.bpb`. An accepted trial must rank exactly that BPB, scored over every Inner byte (`inner_eval.scored_bytes` is the Inner lock's `bytes`), and must have completed exactly `max_steps` steps. Unless the verdict is `rejected_integrity`, `tokens_seen = steps * tokens_per_step`, and each completed step has exactly the tokens its backend trains on for the genome (P5-C2a-fix4 #11): `min(batch_size, 4) * min(seq_len, 8)` on the python backend (`tokens_in`), `batch_size * seq_len` on numpy, mlx and torch.
 
 ### Freeze manifest
 

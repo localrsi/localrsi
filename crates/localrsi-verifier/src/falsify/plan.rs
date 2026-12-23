@@ -54,13 +54,14 @@ const COHORT: &str = "claim_cohort";
 /// Columns of [`COHORT`]: the group that the claim's SQL gives a row, and the value it measures.
 const COHORT_GROUP: &str = "localrsi_cohort_group";
 const COHORT_VALUE: &str = "localrsi_cohort_value";
-/// Rows of the entity table that share a key with a child table and are told apart one by one
-/// when late children are taken away. The later ones share a part, and the children that all of
-/// them knew (P5-C2a-fix3 #5).
+/// Sets of known children that the rows of one key of the entity table may have when late
+/// children are taken away, one part of the repeated claim each (P5-C2a-fix4 #5). A key with
+/// more makes the repeat inexact, and FB-3 undecided.
 const FACT_PARTS: usize = 8;
-/// Columns that the fact parts add to a copy of the entity table.
+/// Columns of the knowledge states of the entity table, one row per key and time.
 const FACT_TIME: &str = "localrsi_fact_time";
 const FACT_PART: &str = "localrsi_fact_part";
+const FACT_STATE: &str = "localrsi_fact_state";
 /// Delays after a calendar day that an exposure may have.
 const MAX_LAG_DAYS: u32 = 7;
 /// Days between two short loads of one incident. A day in between is suspicious too: it may count as
@@ -1177,6 +1178,13 @@ impl<'a> Planner<'a> {
                     self.sql(time)
                 ),
             );
+            if let Some(reference) = self.reference(outcome) {
+                self.add(
+                    FB,
+                    REFERENCE_KEY,
+                    &self.referenced(&y, &size, &median, &reference, &day, time),
+                );
+            }
             // Only values on the side of the break, and only on its days: a real price a hundred
             // times the usual one stays where no other row is off the scale.
             for (side, limit) in [
@@ -1201,6 +1209,89 @@ impl<'a> Planner<'a> {
                 self.repair(FB, &format!("scaled_{side}"), table, &body);
             }
         }
+    }
+
+    /// A number that a parent row holds in the unit of the outcome, like the `list_price_cents`
+    /// of the product of an order for its `amount_cents` (P5-C2a-fix4 #6). Both names declare
+    /// the unit. A value in another unit is a power of ten off its own reference; a real premium
+    /// purchase is a purchase of a premium product, and agrees with it. The first one, by source
+    /// and by name, if there are several.
+    fn reference(&self, outcome: &Column<'a>) -> Option<Column<'a>> {
+        let unit = unit_of(&outcome.column.name)?;
+        self.sources
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter(|(_, source)| source.reach == Reach::One && !source.joins.is_empty())
+            .flat_map(|(at, source)| {
+                let mut columns: Vec<&VisibleColumn> = source
+                    .table
+                    .columns
+                    .iter()
+                    .filter(|c| is_numeric(&c.logical_type) && !source.key.contains(&c.name))
+                    .filter(|c| unit_of(&c.name) == Some(unit))
+                    .collect();
+                columns.sort_by(|a, b| a.name.cmp(&b.name));
+                columns.into_iter().map(move |c| Column::new(at, c))
+            })
+            .next()
+    }
+
+    /// [`REFERENCE_KEY`]: per day, the rows off the usual scale of the outcome on each side, and
+    /// how many of them are off their own reference on the same side, by the same rule. The
+    /// usual rows also give the spread of the outcome and of its ratio to the reference, which
+    /// says whether the reference explains the outcome at all.
+    fn referenced(
+        &self,
+        y: &str,
+        size: &str,
+        median: &str,
+        reference: &Column<'_>,
+        day: &str,
+        time: &Column<'_>,
+    ) -> String {
+        let r = format!("CAST({} AS double precision)", self.sql(reference));
+        let ratio = format!("{size} - CASE WHEN {r} <> 0 THEN ln(abs({r})) / ln(10.0) END");
+        let from = self.from(&[reference]);
+        let middle = format!(
+            "SELECT max(CASE WHEN w.r <= 0.5 THEN w.s END) AS s FROM (SELECT v.s AS s, \
+             percent_rank() OVER (ORDER BY v.s) AS r FROM (SELECT {ratio} AS s FROM {from} \
+             WHERE {y} <> 0 AND {r} <> 0) AS v) AS w"
+        );
+        let count = |condition: &str, value: &str| {
+            format!("CAST(sum(CASE WHEN {condition} THEN {value} ELSE 0 END) AS double precision)")
+        };
+        let usual = format!("abs(s.s) <= {OFF_SCALE}");
+        let (low, high) = (format!("s.s < -{OFF_SCALE}"), format!("s.s > {OFF_SCALE}"));
+        let columns = [
+            ("n_usual", count(&usual, "1")),
+            ("s_usual", count(&usual, "s.s")),
+            ("s2_usual", count(&usual, "s.s * s.s")),
+            ("q_usual", count(&usual, "s.q")),
+            ("q2_usual", count(&usual, "s.q * s.q")),
+            ("n_low", count(&low, "1")),
+            (
+                "r_low",
+                count(&format!("{low} AND s.q < -{OFF_SCALE}"), "1"),
+            ),
+            ("n_high", count(&high, "1")),
+            (
+                "r_high",
+                count(&format!("{high} AND s.q > {OFF_SCALE}"), "1"),
+            ),
+        ];
+        let columns: Vec<String> = columns
+            .iter()
+            .map(|(name, sum)| format!("{sum} AS {name}"))
+            .collect();
+        format!(
+            "SELECT s.bucket AS bucket, {} FROM (SELECT {day} AS bucket, {size} - m.s AS s, \
+             ({ratio}) - c.s AS q FROM {from} JOIN ({median}) AS m ON 1 = 1 \
+             JOIN ({middle}) AS c ON 1 = 1 WHERE {} IS NOT NULL AND {y} <> 0 AND {r} <> 0) AS s \
+             GROUP BY s.bucket ORDER BY s.bucket",
+            columns.join(", "),
+            self.sql(time)
+        )
     }
 
     /// A time column named after the outcome: `refunded_at` for `refunded`. It says when an
@@ -1764,13 +1855,21 @@ impl<'a> Planner<'a> {
     /// Children that happened after a row they belong to, like a coupon that was sent because of
     /// a refund. A claim may already leave them out, so it is measured again without them.
     ///
-    /// Availability is a matter of each row and its own time (P5-C2a-fix3 #5). Rows of the entity
-    /// table may share a key, like the orders of one customer: a coupon of day 5 is late for the
-    /// order of day 1 and known to the order of day 10. The claim is measured once per part of
-    /// the entity table that has at most one row per key, the `j`-th row of each key by time,
-    /// with the children that this row knew, and the parts are added up. Rows past the
-    /// [`FACT_PARTS`]-th of a key share the last part, with the children known to all of them;
-    /// `mixed` says that a key had that many.
+    /// Availability is a matter of each row and its own time. Rows of the entity table may share
+    /// a key, like the orders of one customer: a coupon of day 5 is late for the order of day 1
+    /// and known to the order of day 10. What a row knows depends only on its key and its time:
+    /// the children of that key at or before it (P5-C2a-fix4 #5). Two times of a key know the
+    /// same children exactly when the same number of distinct child times lie at or before
+    /// them, so the times of a key fall into states, counted once per key and time, however many
+    /// rows share them. The claim is measured once per state, the `j`-th of every key together,
+    /// each row of the entity table in the part of its own key and time, with the children that
+    /// state knew. The parts are added up, and every row sees exactly its own children. A key
+    /// with more than [`FACT_PARTS`] states cannot be measured that way, and `inexact` says so.
+    ///
+    /// A row without a time is not known to be late for any child, and keeps all of them, in a
+    /// state of its own. A row whose key is missing has no children and is measured in part 1.
+    /// The states are one grouped query over the two tables, with no row numbers, so a part reads
+    /// its tables at most two subqueries deep.
     fn late_children(
         &mut self,
         when: Option<&str>,
@@ -1786,75 +1885,86 @@ impl<'a> Planner<'a> {
         };
         let (foreign, own) = (foreign.clone(), own.clone());
         let (child, entity) = (source.table, self.sources[0].table);
-        if [FACT_TIME, FACT_PART].iter().any(|added| {
-            entity
-                .columns
-                .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(added))
-        }) {
-            return;
-        }
-        let list = |alias: &str, names: &[String], named: bool| {
-            let parts: Vec<String> = names
-                .iter()
-                .enumerate()
-                .map(|(i, key)| {
-                    let suffix = if named {
-                        format!(" AS k{i}")
-                    } else {
-                        String::new()
-                    };
-                    format!("{alias}.{}{suffix}", quoted(key))
-                })
-                .collect();
-            parts.join(", ")
-        };
-        let on: Vec<String> = foreign
+        // The key of the entity table, and the same key named `k0`, `k1`, ... in the states.
+        let own_keys: Vec<String> = own.iter().map(|key| format!("f.{}", quoted(key))).collect();
+        let own_named: Vec<String> = own
             .iter()
             .enumerate()
-            .map(|(i, key)| format!("o.k{i} = g.{}", quoted(key)))
+            .map(|(i, key)| format!("f.{} AS k{i}", quoted(key)))
+            .collect();
+        let state_keys: Vec<String> = (0..own.len()).map(|i| format!("p.k{i}")).collect();
+        let state_named: Vec<String> = (0..own.len()).map(|i| format!("p.k{i} AS k{i}")).collect();
+        // A child and the row it belongs to, a row and its state, a child and the state of its key.
+        let child_row: Vec<String> = foreign
+            .iter()
+            .zip(&own)
+            .map(|(fk, key)| format!("g.{} = f.{}", quoted(fk), quoted(key)))
+            .collect();
+        let state_row: Vec<String> = own
+            .iter()
+            .enumerate()
+            .map(|(i, key)| format!("p.k{i} = f.{}", quoted(key)))
+            .collect();
+        let state_child: Vec<String> = foreign
+            .iter()
+            .enumerate()
+            .map(|(i, fk)| format!("o.k{i} = g.{}", quoted(fk)))
             .collect();
         let t = self.seconds(time);
         let when = format!("date_part('epoch', g.{})", quoted(when));
-        // Every row of the entity table with its time and its part.
-        let ranked = format!(
-            "SELECT {}, {t} AS \"{FACT_TIME}\", least(row_number() OVER (PARTITION BY {} \
-             ORDER BY {t}), {FACT_PARTS}) AS \"{FACT_PART}\" FROM {} AS f",
-            all_columns(entity, "f"),
-            list("f", &own, false),
-            table_name(&entity.table),
+        // One row per key and time of the entity table: its state, the rank of the children it
+        // knew among those of its key, a time without a value in a state of its own.
+        let rank = format!(
+            "dense_rank() OVER (PARTITION BY {} ORDER BY count(DISTINCT {when}), \
+             CASE WHEN {t} IS NULL THEN 1 ELSE 0 END)",
+            own_keys.join(", ")
         );
-        // Pairs of a row and a child with its key.
-        let counts = format!(
-            "SELECT CAST(count(*) AS bigint) AS n, \
-             CAST(sum(CASE WHEN {when} > o.t THEN 1 ELSE 0 END) AS bigint) AS late, \
-             CAST(coalesce(max(CASE WHEN o.m > {FACT_PARTS} THEN 1 ELSE 0 END), 0) AS bigint) \
-             AS mixed FROM {} AS g JOIN (SELECT {}, {t} AS t, count(*) OVER (PARTITION BY {}) \
-             AS m FROM {} AS f) AS o ON {} WHERE o.t IS NOT NULL AND g.{} IS NOT NULL",
-            table_name(&child.table),
-            list("f", &own, true),
-            list("f", &own, false),
+        let states = format!(
+            "SELECT {}, {t} AS \"{FACT_TIME}\", {rank} AS \"{FACT_STATE}\", \
+             least({rank}, {FACT_PARTS}) AS \"{FACT_PART}\" FROM {} AS f LEFT JOIN {} AS g \
+             ON {} AND ({when} <= {t} OR {t} IS NULL) GROUP BY {}, {t}",
+            own_named.join(", "),
             table_name(&entity.table),
-            on.join(" AND "),
+            table_name(&child.table),
+            child_row.join(" AND "),
+            own_keys.join(", "),
+        );
+        // Pairs of a row and a child with its key, and whether a key has too many states.
+        let counts = format!(
+            "SELECT a.n AS n, a.late AS late, b.inexact AS inexact FROM (SELECT \
+             CAST(count(*) AS bigint) AS n, \
+             CAST(sum(CASE WHEN {when} > {t} THEN 1 ELSE 0 END) AS bigint) AS late \
+             FROM {} AS g JOIN {} AS f ON {} WHERE {t} IS NOT NULL AND g.{} IS NOT NULL) AS a \
+             JOIN (SELECT CAST(coalesce(max(CASE WHEN s.\"{FACT_STATE}\" > {FACT_PARTS} THEN 1 \
+             ELSE 0 END), 0) AS bigint) AS inexact FROM ({states}) AS s) AS b ON 1 = 1",
+            table_name(&child.table),
+            table_name(&entity.table),
+            child_row.join(" AND "),
             quoted(&feature.column.name)
         );
         self.add(FB, format!("fb3.children.{name}"), &counts);
         let parts: Vec<Vec<(&TableRef, String)>> = (1..=FACT_PARTS)
             .map(|part| {
+                // Every row in the part of its key and time; a row without a key in part 1.
                 let facts = format!(
-                    "SELECT {} FROM ({ranked}) AS f WHERE f.\"{FACT_PART}\" = {part}",
-                    all_columns(entity, "f")
+                    "SELECT {} FROM {} AS f LEFT JOIN ({states}) AS p ON {} AND ({t} = \
+                     p.\"{FACT_TIME}\" OR ({t} IS NULL AND p.\"{FACT_TIME}\" IS NULL)) \
+                     WHERE coalesce(p.\"{FACT_PART}\", 1) = {part}",
+                    all_columns(entity, "f"),
+                    table_name(&entity.table),
+                    state_row.join(" AND "),
                 );
-                // A child is kept for the rows of this part that it came before, all of them.
+                // The children that this state knew: those at or before its times. The times of
+                // one state know the same ones, so the earliest says which.
                 let known = format!(
-                    "SELECT {} FROM {} AS g LEFT JOIN (SELECT {}, min(r.\"{FACT_TIME}\") AS a \
-                     FROM ({ranked}) AS r WHERE r.\"{FACT_PART}\" = {part} GROUP BY {}) AS o \
+                    "SELECT {} FROM {} AS g LEFT JOIN (SELECT {}, min(p.\"{FACT_TIME}\") AS a \
+                     FROM ({states}) AS p WHERE p.\"{FACT_PART}\" = {part} GROUP BY {}) AS o \
                      ON {} WHERE o.a IS NULL OR {when} <= o.a",
                     all_columns(child, "g"),
                     table_name(&child.table),
-                    list("r", &own, true),
-                    list("r", &own, false),
-                    on.join(" AND ")
+                    state_named.join(", "),
+                    state_keys.join(", "),
+                    state_child.join(" AND "),
                 );
                 vec![(&entity.table, facts), (&child.table, known)]
             })
@@ -2186,6 +2296,23 @@ fn definitions_with(
 
 /// Key of the times of [`Planner::blocks`].
 pub(super) const BLOCKS_KEY: &str = "fb1.blocks";
+
+/// Key of the scale of the outcome against a reference in its unit ([`Planner::referenced`]).
+pub(super) const REFERENCE_KEY: &str = "fb1.scale.reference";
+
+/// Units that a column name may end in, after its last `_`: `amount_cents`, `latency_ms`.
+const UNITS: [&str; 34] = [
+    "cents", "pence", "usd", "eur", "gbp", "jpy", "inr", "cny", "chf", "cad", "aud", "dollars",
+    "euros", "ms", "seconds", "secs", "minutes", "mins", "hours", "hrs", "bytes", "kb", "mb", "gb",
+    "kib", "mib", "gib", "grams", "kg", "lbs", "km", "miles", "liters", "kwh",
+];
+
+/// The unit that a column's name declares.
+fn unit_of(name: &str) -> Option<&'static str> {
+    let (_, last) = name.rsplit_once('_')?;
+    let last = last.to_ascii_lowercase();
+    UNITS.iter().find(|unit| **unit == last).copied()
+}
 
 /// Key of the counts of [`Planner::domain`].
 pub(super) const DOMAIN_KEY: &str = "fb1.domain";

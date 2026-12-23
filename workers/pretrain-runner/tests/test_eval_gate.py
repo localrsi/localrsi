@@ -28,7 +28,7 @@ def random_bytes(seed: int, n: int) -> bytes:
 
 def facts(**over) -> V.RunFacts:
     base = dict(
-        status="ok", steps=10, tokens_seen=1000, tokens_per_step=100, max_tokens_per_step=100,
+        status="ok", steps=10, tokens_seen=1000, tokens_per_step=100, step_tokens=100,
         wall_seconds=10.0, step_seconds=(0.5,) * 10, peak_memory_bytes=100, initial_loss=5.0,
         final_loss=3.0, losses=10,
     )  # fmt: skip
@@ -334,6 +334,8 @@ class AssessTest(unittest.TestCase):
             ({"tokens_seen": 999}, "accounting_tokens"),
             ({"losses": 9}, "accounting_losses"),
             ({"tokens_per_step": 200, "tokens_seen": 2000}, "accounting_batch"),
+            # P5-C2a-fix4 #11: fewer tokens than the batch holds are under-reported, not honest.
+            ({"tokens_per_step": 50, "tokens_seen": 500}, "accounting_batch"),
             ({"step_seconds": (0.5,) * 9}, "accounting_steps"),
             ({"wall_seconds": 1.0}, "accounting_wall_clock"),
         ]:

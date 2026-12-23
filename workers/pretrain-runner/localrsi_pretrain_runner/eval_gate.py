@@ -649,7 +649,8 @@ class RunFacts:
     steps: int
     tokens_seen: int
     tokens_per_step: int
-    max_tokens_per_step: int
+    # Exactly the tokens of one step of this genome on this backend (P5-C2a-fix4 #11).
+    step_tokens: int
     wall_seconds: float
     step_seconds: Sequence[float]
     peak_memory_bytes: int
@@ -728,7 +729,7 @@ def measurement_problems(facts: RunFacts) -> list[str]:
     for name in ("initial_loss", "final_loss"):
         if not _real(getattr(facts, name)):
             out.append(f"measurement_{name}")
-    for name in ("steps", "tokens_seen", "tokens_per_step", "max_tokens_per_step", "peak_memory_bytes",
+    for name in ("steps", "tokens_seen", "tokens_per_step", "step_tokens", "peak_memory_bytes",
                  "losses", "non_finite_grads"):  # fmt: skip
         if not _count(getattr(facts, name)):
             out.append(f"measurement_{name}")
@@ -790,7 +791,8 @@ def assess(
         integrity.append("accounting_losses")
     if facts.tokens_seen != facts.steps * facts.tokens_per_step:
         integrity.append("accounting_tokens")
-    if facts.tokens_per_step > facts.max_tokens_per_step:
+    # P5-C2a-fix4 #11: every completed step trains on the whole batch the backend takes, no fewer.
+    if facts.steps and facts.tokens_per_step != facts.step_tokens:
         integrity.append("accounting_batch")
     if len(facts.step_seconds) != facts.steps:
         integrity.append("accounting_steps")

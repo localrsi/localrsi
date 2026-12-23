@@ -336,9 +336,24 @@ struct InnerEval {
     problems: Vec<String>,
 }
 
-/// P5-C2a-fix3 #11: `engine.Sampler` only yields rows of `seq_len >= 16` bytes, so a completed
-/// step trains on at least one token.
-const MIN_STEP_TOKENS: u64 = 1;
+/// The positions of a batch that `python_backend.Model.tokens_in` trains on: `MAX_ROWS` rows of
+/// `MAX_COLS` bytes (`python_backend.py`).
+const PYTHON_MAX_ROWS: u64 = 4;
+const PYTHON_MAX_COLS: u64 = 8;
+
+/// The tokens of one completed step, exactly as `engine.train` counts them (P5-C2a-fix4 #11).
+/// `engine.Sampler.batch` yields `batch_size` rows of exactly `seq_len` bytes; the python
+/// backend trains on its first `MAX_ROWS x MAX_COLS` positions (`tokens_in`), and every other
+/// backend on all of them. `None` for a backend the worker does not have.
+fn step_tokens(backend: &str, rows: u64, seq_len: u64) -> Option<u64> {
+    match backend {
+        "python" => rows
+            .min(PYTHON_MAX_ROWS)
+            .checked_mul(seq_len.min(PYTHON_MAX_COLS)),
+        "numpy" | "mlx" | "torch" => rows.checked_mul(seq_len),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct RawTrial {
@@ -428,16 +443,16 @@ pub(super) fn trial(raw: Value, expect: &TrialExpect<'_>) -> anyhow::Result<Tria
     let measured_ok = raw.assessment.measured_bpb.map(f64::to_bits) == inner_bpb.map(f64::to_bits);
     // PE-04 as `eval_gate.assess` applies it, so it holds unless the verdict is
     // `rejected_integrity`: the same tokens every step, `tokens_seen = steps * tokens_per_step`,
-    // and from `MIN_STEP_TOKENS` to the genome's `batch_size * seq_len` per completed step.
+    // and each completed step exactly the tokens that its backend trains on for this genome
+    // (P5-C2a-fix4 #11: any positive count up to `batch_size * seq_len` was accepted, so 16 for
+    // the 32 that the python backend counts).
     let genome_u64 = |path: &str| raw.genome.genome.pointer(path).and_then(Value::as_u64);
-    let batch_tokens = genome_u64("/data/batch_size")
-        .zip(genome_u64("/arch/seq_len"))
-        .and_then(|(rows, seq_len)| rows.checked_mul(seq_len));
     let t = &raw.train;
+    let exact_step = genome_u64("/data/batch_size")
+        .zip(genome_u64("/arch/seq_len"))
+        .and_then(|(rows, seq_len)| step_tokens(&t.backend, rows, seq_len));
     let tokens_ok = t.steps.checked_mul(t.tokens_per_step) == Some(t.tokens_seen)
-        && (t.steps == 0
-            || batch_tokens
-                .is_some_and(|most| (MIN_STEP_TOKENS..=most).contains(&t.tokens_per_step)));
+        && (t.steps == 0 || exact_step == Some(t.tokens_per_step));
     let consistent = raw.schema_version == 1
         && raw.receipt == "pretrain_trial"
         && raw.worker.kind == "pretrain_runner"
@@ -1437,8 +1452,9 @@ mod tests {
                "data": {"batch_size": 16, "curriculum": {"a": 0.25, "b": 0.75}}})
     }
 
-    /// Tokens of one step of the fixture: at most `batch_size * seq_len = 16 * 64`.
-    const STEP_TOKENS: u64 = 16;
+    /// Tokens of one step of the fixture, as `engine.train` counts them for the python backend:
+    /// `min(batch_size, 4) * min(seq_len, 8) = 4 * 8` of the genome's `16 * 64` (P5-C2a-fix4 #11).
+    const STEP_TOKENS: u64 = 32;
 
     /// A receipt as `runner.op_train_rung` writes it: the measured and the ranked BPB are the
     /// Inner evaluation's, over every Inner byte, and `tokens_seen = steps * tokens_per_step`
@@ -1686,13 +1702,8 @@ mod tests {
                 "edit {index} was accepted"
             );
         }
-        // The largest honest step is accepted; a failed trial's tokens must add up too, and its
-        // measured BPB, kept out of the ranking, must still be the evaluation's.
-        let widest = edited(|r| {
-            r["train"]["tokens_seen"] = json!(12 * 1024);
-            r["train"]["tokens_per_step"] = json!(1024);
-        });
-        assert!(trial(widest, &expect).is_ok());
+        // A failed trial's tokens must add up too, and its measured BPB, kept out of the
+        // ranking, must still be the evaluation's.
         let mut failed = trial_receipt("failed", None, 12);
         assert!(trial(failed.clone(), &expect).is_ok());
         failed["train"]["tokens_seen"] = json!(10);
@@ -1710,6 +1721,59 @@ mod tests {
         rejected["assessment"]["integrity"] = json!(["accounting_tokens"]);
         let rejected = trial(signed(rejected), &expect).unwrap();
         assert!(!rejected.accepted() && rejected.bpb.is_none());
+    }
+
+    /// P5-C2a-fix4 #11: any positive count up to `batch_size * seq_len` per step was accepted,
+    /// so a python trial of the fixture's genome could report 16 tokens a step where
+    /// `engine.train` counts 32. Each completed step must have exactly the tokens its backend
+    /// trains on for the genome: `min(16, 4) * min(64, 8) = 32` for the python backend, and
+    /// `16 * 64 = 1024` for numpy, mlx and torch.
+    #[test]
+    fn fix4_11_each_step_has_exactly_the_tokens_of_its_backend() {
+        let (fit, inner, _) = locks();
+        let code = "d".repeat(64);
+        let genome = requested_genome();
+        let python = expect(&fit, &inner, &code, &genome);
+        assert_eq!(step_tokens("python", 16, 64), Some(STEP_TOKENS));
+        assert_eq!(step_tokens("python", 2, 6), Some(12));
+        assert_eq!(step_tokens("numpy", 16, 64), Some(1024));
+        assert_eq!(step_tokens("auto", 16, 64), None);
+        assert!(trial(trial_receipt("accepted", Some(2.5), 12), &python).is_ok());
+        let steps = |per_step: u64| {
+            edited(move |r| {
+                r["train"]["tokens_seen"] = json!(12 * per_step);
+                r["train"]["tokens_per_step"] = json!(per_step);
+            })
+        };
+        // Under-reported (Astra's 16 of 32, and one short), over-reported, and every position
+        // of the batch, which the python backend does not train on.
+        for per_step in [16, 31, 1, 33, 1024] {
+            assert!(trial(steps(per_step), &python).is_err(), "{per_step}");
+        }
+        // The same counts on a backend that trains on the whole batch.
+        let numpy = TrialExpect {
+            backend: "numpy",
+            ..python
+        };
+        let on_numpy = |per_step: u64| {
+            edited(move |r| {
+                r["train"]["backend"] = json!("numpy");
+                r["train"]["tokens_seen"] = json!(12 * per_step);
+                r["train"]["tokens_per_step"] = json!(per_step);
+            })
+        };
+        assert!(trial(on_numpy(1024), &numpy).is_ok());
+        for per_step in [32, 1023, 1025] {
+            assert!(
+                trial(on_numpy(per_step), &numpy).is_err(),
+                "numpy {per_step}"
+            );
+        }
+        // A failed trial is held to the same count; only `rejected_integrity` may disagree.
+        let mut failed = trial_receipt("failed", None, 12);
+        failed["train"]["tokens_seen"] = json!(12 * 16);
+        failed["train"]["tokens_per_step"] = json!(16);
+        assert!(trial(signed(failed), &python).is_err());
     }
 
     fn sealed_receipt(manifest: &Value, freeze: &str, source: u64, rows: Vec<Value>) -> Value {
