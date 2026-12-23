@@ -487,9 +487,83 @@ fn e2e_specialize_leakage_audit() {
 fn e2e_pretrain_research_template() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("p");
-    let output = run(localrsi(&project)
+    let first = pretrain_receipt(&project, "1");
+    let baseline = first["baseline_inner_bpb"].as_f64().unwrap();
+    let best = first["best"]["inner_bpb"].as_f64().unwrap();
+    assert!(
+        best < baseline,
+        "BPB {best} must beat the baseline {baseline}"
+    );
+    let rungs = first["rungs"].as_array().unwrap();
+    let first_rung = rungs[0]["best_inner_bpb"].as_f64().unwrap();
+    let last_rung = rungs[rungs.len() - 1]["best_inner_bpb"].as_f64().unwrap();
+    assert!(
+        last_rung < first_rung,
+        "BPB decreases over the rungs: {first_rung} -> {last_rung}"
+    );
+    assert_eq!(first["gate"], "passed", "{first}");
+    assert_eq!(first["isolation_level"], "physical");
+    assert_eq!(first["llm_tokens"], 0);
+    // 11c: the freeze names the resolved backend and the full v2 manifest.
+    assert_eq!(first["backend"], "python");
+    assert_eq!(first["manifest"]["backend"], "python");
+    assert_eq!(first["manifest"]["schema"], "localrsi.pretrain.freeze.v2");
+    assert_eq!(first["manifest"]["locks"], first["corpus_lock"]);
+    assert_eq!(first["sealed"]["finalists"][0]["certified"], true);
+    // Every receipt field the template declares is present.
+    for field in [
+        "run_id",
+        "template",
+        "template_version",
+        "seed",
+        "dataset_hash",
+        "split_hash",
+        "corpus_lock",
+        "code_hash",
+        "genome_hash",
+        "isolation_level",
+        "backend",
+        "backend_version",
+        "hardware",
+        "rung",
+        "steps",
+        "tokens_seen",
+        "wall_seconds",
+        "max_step_seconds",
+        "peak_memory_bytes",
+        "inner_bpb",
+        "verdict",
+        "reward",
+    ] {
+        assert!(first.get(field).is_some(), "{field} missing");
+    }
+    // Rung budgets of the template: 30, 300 and 1200 seconds.
+    let walls: Vec<f64> = rungs
+        .iter()
+        .map(|r| r["wall_seconds"].as_f64().unwrap())
+        .collect();
+    assert_eq!(walls, [30.0, 300.0, 1200.0]);
+
+    // 11c, High: another training seed must not move a document across the Vault boundary.
+    let second = pretrain_receipt(&project, "2");
+    assert_eq!(second["corpus_lock"], first["corpus_lock"]);
+    assert_eq!(second["split_hash"], first["split_hash"]);
+    assert_eq!(second["dataset_hash"], first["dataset_hash"]);
+    assert_ne!(second["run_id"], first["run_id"]);
+    // The same corpus is the same Vault lineage: the second run is charged the first's tests.
+    assert_eq!(second["vault"]["m_prior"], first["vault"]["m_run"]);
+    assert_eq!(second["vault"]["look"], 2);
+}
+
+/// The receipt of a `pretrain-research` run with the Python backend.
+fn pretrain_receipt(project: &Path, seed: &str) -> Value {
+    let output = run(localrsi(project)
         .env("LOCALRSI_PRETRAIN_BACKEND", "python")
+        // A provider key in the parent never reaches the worker (11 M-5); the run still works.
+        .env("OPENROUTER_API_KEY", "sk-or-not-a-real-key")
         .args([
+            "--seed",
+            seed,
             "discover",
             "--template",
             "pretrain-research",
@@ -497,29 +571,38 @@ fn e2e_pretrain_research_template() {
             "9",
         ]));
     assert_eq!(code(&output), 0, "{}", said(&output));
-    let receipt = std::fs::read_dir(project.join("runs"))
+    let run_dirs: Vec<PathBuf> = std::fs::read_dir(project.join("runs"))
         .unwrap()
         .flatten()
-        .map(|entry| entry.path().join("receipt.json"))
-        .find(|path| path.exists())
-        .unwrap();
-    let receipt: Value = serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
-    let baseline = receipt["baseline_inner_bpb"].as_f64().unwrap();
-    let best = receipt["best"]["inner_bpb"].as_f64().unwrap();
-    assert!(
-        best < baseline,
-        "BPB {best} must beat the baseline {baseline}"
-    );
-    let rungs = receipt["rungs"].as_array().unwrap();
-    let first = rungs[0]["best_inner_bpb"].as_f64().unwrap();
-    let last = rungs[rungs.len() - 1]["best_inner_bpb"].as_f64().unwrap();
-    assert!(
-        last < first,
-        "BPB decreases over the rungs: {first} -> {last}"
-    );
-    assert_eq!(receipt["gate"], "passed", "{receipt}");
-    assert_eq!(receipt["isolation_level"], "physical");
-    assert_eq!(receipt["llm_tokens"], 0);
+        .map(|entry| entry.path())
+        .collect();
+    let receipts: Vec<Value> = run_dirs
+        .iter()
+        .filter_map(|dir| std::fs::read(dir.join("receipt.json")).ok())
+        .map(|bytes| serde_json::from_slice(&bytes).unwrap())
+        .filter(|receipt: &Value| receipt["seed"] == seed)
+        .collect();
+    assert_eq!(receipts.len(), 1);
+    receipts.into_iter().next().unwrap()
+}
+
+/// 11c, section 2: a corpus with a symbolic link is refused (exit 3) before any worker starts.
+#[test]
+fn e2e_pretrain_research_refuses_a_linked_corpus() {
+    let dir = tempfile::tempdir().unwrap();
+    let corpus = dir.path().join("corpus");
+    std::fs::create_dir_all(corpus.join("prose")).unwrap();
+    std::fs::write(corpus.join("prose/a.txt"), b"alpha").unwrap();
+    let secret = dir.path().join("outside.txt");
+    std::fs::write(&secret, b"not part of the corpus").unwrap();
+    std::os::unix::fs::symlink(&secret, corpus.join("prose/link.txt")).unwrap();
+    let output = run(localrsi(&dir.path().join("p")).args([
+        "discover",
+        corpus.to_str().unwrap(),
+        "--template",
+        "pretrain-research",
+    ]));
+    assert_eq!(code(&output), 3, "{}", said(&output));
 }
 
 fn http(addr: SocketAddr, path: &str, token: Option<&str>) -> u16 {
