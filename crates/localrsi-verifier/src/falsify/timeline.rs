@@ -31,32 +31,51 @@ const CADENCES: [i64; 12] = [
 ];
 
 /// Seconds that one unit of whole-number labels stands for, from the first event time in each
-/// block (P5-C2a-fix3 #7): the length of a week divided by a whole number, within 2% of the mean
-/// distance. `None` for labels that are no whole numbers, or times that say nothing.
+/// block (P5-C2a-fix3/4 #7): robust median half-span slope across sorted blocks so a single late
+/// boundary event cannot skew the cadence. Standard cadences ([`CADENCES`]) match within 5%;
+/// non-standard divisors of a week require a tight 0.5% fit so jittery hourly blocks never snap
+/// to an adjacent divisor such as 3,780 s and drop lag 24. Returns `None` when ambiguous.
 pub(crate) fn cadence(labels: &[String], first: &[f64]) -> Option<i64> {
-    let units: Vec<i64> = labels
+    let mut pairs: Vec<(i64, f64)> = labels
         .iter()
-        .map(|label| digits(label))
+        .zip(first)
+        .map(|(label, &ts)| Some((digits(label)?, ts)))
         .collect::<Option<_>>()?;
-    let at = |pick: fn(&(usize, &i64), &(usize, &i64)) -> std::cmp::Ordering| {
-        units
-            .iter()
-            .enumerate()
-            .min_by(pick)
-            .map(|(i, unit)| (i, *unit))
-    };
-    let (start, low) = at(|a, b| a.1.cmp(b.1))?;
-    let (end, high) = at(|a, b| b.1.cmp(a.1))?;
-    let (from, to) = (*first.get(start)?, *first.get(end)?);
-    if high <= low {
+    if pairs.len() < 2 {
         return None;
     }
-    let length = (to - from) / (high - low) as f64;
+    pairs.sort_unstable_by_key(|(unit, _)| *unit);
+    let half = (pairs.len() / 2).max(1);
+    let mut slopes: Vec<f64> = Vec::with_capacity(pairs.len().saturating_sub(half));
+    for i in 0..pairs.len().saturating_sub(half) {
+        let (u0, t0) = pairs[i];
+        let (u1, t1) = pairs[i + half];
+        if u1 > u0 {
+            let slope = (t1 - t0) / (u1 - u0) as f64;
+            if slope.is_finite() && slope >= 1.0 {
+                slopes.push(slope);
+            }
+        }
+    }
+    if slopes.is_empty() {
+        return None;
+    }
+    slopes.sort_unstable_by(f64::total_cmp);
+    let n = slopes.len();
+    let length = f64::midpoint(slopes[(n - 1) / 2], slopes[n / 2]);
     if !length.is_finite() || length < 1.0 {
         return None;
     }
+    let nearest_standard = CADENCES.into_iter().min_by(|a, b| {
+        (*a as f64 - length)
+            .abs()
+            .total_cmp(&(*b as f64 - length).abs())
+    })?;
+    if (nearest_standard as f64 - length).abs() <= 0.05 * length {
+        return Some(nearest_standard);
+    }
     let week = 7 * DAY;
-    let nearest = (1..=week)
+    let nearest_divisor = (1..=week)
         .take_while(|parts| parts * parts <= week)
         .filter(|parts| week % parts == 0)
         .flat_map(|parts| [parts, week / parts])
@@ -65,7 +84,7 @@ pub(crate) fn cadence(labels: &[String], first: &[f64]) -> Option<i64> {
                 .abs()
                 .total_cmp(&(*b as f64 - length).abs())
         })?;
-    ((nearest as f64 - length).abs() <= 0.02 * length).then_some(nearest)
+    ((nearest_divisor as f64 - length).abs() <= 0.005 * length).then_some(nearest_divisor)
 }
 
 /// Steps of `seconds` each after which the calendar repeats.

@@ -594,6 +594,11 @@ fn fix4_7_all_rules_are_scored_on_the_same_shared_suffix() {
         },
         "{found:?}"
     );
+    // A single late event in the final hourly block (`+3590 s`) must not skew cadence inference
+    // to an adjacent non-standard week divisor (such as 3,780 s) and drop the 24-hour season.
+    let mut first: Vec<f64> = (0..34).map(|t| (t * 3_600) as f64).collect();
+    first[33] += 3_590.0;
+    assert_eq!(super::timeline::cadence(&hours, &first), Some(3_600));
 }
 
 /// P5-C2a-fix3 #7: a missing block was looked up one season at a time back to the first one, so
