@@ -212,7 +212,7 @@ pub async fn mesh(app: &App, hostfile: Option<&Path>) -> anyhow::Result<MeshPlan
     })
 }
 
-fn write_hostfile(app: &App, plan: &MeshPlan) -> anyhow::Result<PathBuf> {
+pub fn write_hostfile(app: &App, plan: &MeshPlan) -> anyhow::Result<PathBuf> {
     Ok(plan.write_hostfile(&app.project.join("cluster"))?)
 }
 

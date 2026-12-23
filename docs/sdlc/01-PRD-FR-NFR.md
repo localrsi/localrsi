@@ -338,7 +338,7 @@ The 200-example threshold is a v0.1 default stored in config. `B3` reports perfo
 localrsi train --from-runs <run_id>... --tier auto
 localrsi train --from-runs <run_id> --tier 2 --model qwen3-8b
 localrsi train --from-runs <run_id> --cluster          # Tier 4, Mode A (same as --cluster lan)
-localrsi train --from-runs <run_id> --cluster jaccl    # Tier 4, Mode B, Thunderbolt 5 only
+localrsi train --from-runs <run_id> --cluster jaccl    # Tier 4, Mode B, refused in v0.1 (FR-083)
 localrsi train --resume <train_id>
 localrsi train --rollback                              # reactivate the previous adapter (FR-077)
 ```
@@ -412,14 +412,14 @@ localrsi cluster status
 localrsi train --from-runs <id> --tier 2 --cluster         # Mode A
 localrsi cluster jaccl plan                   # check cabling and RDMA, print the hostfile
 localrsi cluster jaccl plan --hostfile <file> # the same, from a measured hostfile
-localrsi train --from-runs <id> --tier 1 --cluster jaccl   # Mode B
+localrsi train --from-runs <id> --tier 1 --cluster jaccl   # Mode B, refused in v0.1 (FR-083)
 localrsi cluster jaccl launch --model <m>     # Mode C
 ```
 
 | Mode | Use it for | Needs |
 | :--- | :--- | :--- |
 | 4A. Async LAN | Rollouts in parallel; the model fits on each machine | 2 or more machines, 1 GbE or better |
-| 4B. JACCL over Thunderbolt 5 | Data-parallel LoRA training with `mlx.distributed`. Every machine holds the whole model; LoRA gradients cross the link | Thunderbolt 5 on every node (for example M4 Max or M3 Ultra), macOS 26.2 or later, RDMA enabled by the user, a direct cable between every pair |
+| 4B. JACCL over Thunderbolt 5 (planned; refused in v0.1) | Data-parallel LoRA training with `mlx.distributed`. Every machine holds the whole model; LoRA gradients cross the link | Thunderbolt 5 on every node (for example M4 Max or M3 Ultra), macOS 26.2 or later, RDMA enabled by the user, a direct cable between every pair |
 | 4C. Sharded inference | A model that fits no single machine, as teacher or swarm model | As 4B, or exo |
 
 A 192 GB Mac Studio is an M2 Ultra with Thunderbolt 4. It has no RDMA over Thunderbolt and always uses Mode 4A.
@@ -745,7 +745,7 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | FR-080 | Broadcast adapters | P0 | Transfers are `blake3`-verified and applied atomically. Rounds are sized to meet NFR-033 on the measured link |
 | FR-081 | Bound staleness | P0 | Every rollout carries its adapter version. Rollouts older than the limit (default 2 versions) are dropped and counted |
 | FR-082 | Tolerate node loss and return | P0 | A lost worker's tasks are reassigned within 30 s. A returning node syncs the current adapter first. Coordinator loss is recoverable from its checkpoint |
-| FR-083 | Launch JACCL jobs | P1 | `cluster jaccl plan` validates Thunderbolt 5, macOS version, RDMA state and full mesh, and names each missing cable. `train --cluster jaccl` (Mode B, data-parallel LoRA) and `cluster jaccl launch` (Mode C, sharded inference) run the same checks, write the hostfile and call `mlx.launch --backend jaccl`. All refuse with exit 5 if any check fails |
+| FR-083 | Launch JACCL jobs | P1 | `cluster jaccl plan` validates Thunderbolt 5, macOS version, RDMA state and full mesh, and names each missing cable. `train --cluster jaccl` (Mode B, data-parallel LoRA) and `cluster jaccl launch` (Mode C, sharded inference) run the same checks and write `<project>/cluster/jaccl-hosts.json`. All refuse with exit 5 if any check fails. Mode C then calls `mlx.launch --backend jaccl`. Mode B is not in v0.1, because its trainer cannot add gradients across Macs: the command names the hostfile and refuses with exit 3. It never trains on one Mac instead. Known gap: no command measures the MLX version of each Mac, and an unknown version fails the check, so in v0.1 all three end with exit 5 |
 | FR-084 | Keep data on the coordinator | P0 | Workers receive prompts and adapters only. A capture of worker traffic contains no connection string, partition file or Vault value |
 
 ### 4.11 Compile and watch (`localrsi-swarm`)
