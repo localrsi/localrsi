@@ -21,6 +21,7 @@ mod dsn;
 mod engine;
 mod fabric;
 mod files;
+mod isolate;
 #[doc(hidden)]
 pub mod link_check;
 mod names;
@@ -45,6 +46,7 @@ pub use fabric::{
     open_with, split_hash,
 };
 pub use files::{DuckDb, TableIntake};
+pub use isolate::EntityOverlap;
 pub use ontology::{Neighborhood, neighborhoods, pack_schema};
 pub use profile::{ColumnProfile, TableProfile};
 pub use sidecar::ProcessSidecarHost;

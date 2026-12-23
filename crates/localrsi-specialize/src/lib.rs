@@ -46,6 +46,7 @@ use localrsi_types::{
 use tokio_util::sync::CancellationToken;
 
 pub use adapter::{AdapterStore, adapter_hash, promote, rollback};
+pub use audit::{VaultOverlap, describe_vault_overlap};
 pub use batch::training_data;
 pub use conformal::{AdaptiveLevel, Calibration, cv_plus};
 pub use env::{ChatCodec, PlantedSignal, PlantedTruth, Prompts, default_policy};

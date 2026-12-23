@@ -148,8 +148,9 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
     }
     let lease = stores.runs.acquire_lease(run_id, "cli", 15_000).await?;
     let gate_sandbox: Arc<dyn SandboxExecutor> = Arc::new(WorkerSandbox::for_gate(executable()?));
-    // `--group` and `--time` are placements of their own: with a group the Vault is split by it,
-    // so no entity has rows on both sides; the fabric counts and refuses any (`11b`, P2-H1).
+    // `--group` and `--time` are placements of their own: with a group no entity has rows on both
+    // sides of the Vault, with a time the Vault holds the latest rows, and with both flags both
+    // hold. The fabric counts entities on both sides and refuses any (`11b` and `11e`, P2-H1).
     let pins = fabric::SplitPins {
         group: config.group.first().cloned(),
         time: config.time.clone(),
@@ -180,24 +181,36 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
             .await?;
     }
     // The pins decide whenever a flag is given; this is the choice without them.
-    let preference = if !config.group.is_empty() {
-        SplitPreference::Entity
-    } else if config.time.is_some() {
+    let preference = if config.time.is_some() {
         SplitPreference::Temporal
+    } else if !config.group.is_empty() {
+        SplitPreference::Entity
     } else {
         SplitPreference::Auto
     };
     let split = open.propose_split(config.seed, preference)?;
+    let overlap = open.entity_overlap(&split).await?;
+    let overlap = overlap
+        .into_iter()
+        .map(|entry| localrsi_specialize::VaultOverlap {
+            column: entry.column,
+            rows: entry.rows,
+            distinct: entry.distinct,
+            shared: entry.shared,
+        })
+        .collect::<Vec<_>>();
     let sealed = open.seal(split, false).await?;
     app.note(format!(
-        "vault isolation: {:?}; {} Discovery rows, {} Vault rows",
-        sealed.report.isolation, sealed.report.discovery_rows, sealed.report.vault_rows
+        "vault isolation: {:?}; {} Discovery rows, {} Vault rows, {} quarantined",
+        sealed.report.isolation,
+        sealed.report.discovery_rows,
+        sealed.report.vault_rows,
+        sealed.report.quarantined_rows
     ));
-    if let (Some(group), Some(shared)) = (config.group.first(), sealed.groups_shared) {
-        app.note(format!(
-            "`{group}` values with rows in development and in the Vault: {shared}"
-        ));
-    }
+    app.note(format!(
+        "entities in development and in the Vault: {}",
+        localrsi_specialize::describe_vault_overlap(&config.group, &overlap)
+    ));
 
     let backend: Option<Arc<dyn InferenceBackend>> = if needs_model(&args) {
         let backends = model::connect(
@@ -240,7 +253,7 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
                 codec: None,
                 hardware,
                 split: sealed.report,
-                vault_groups_shared: sealed.groups_shared,
+                vault_overlap: overlap,
                 project_dir: app.project.clone(),
                 run_dir: run_dir.clone(),
             },

@@ -6946,6 +6946,13 @@ impl OpenSource {
         preference: SplitPreference,
     ) -> Result<VaultSplitSpec, DataError>;
 
+    /// Values of each key-like column with rows in Discovery and in the Vault (`04`, 3.4).
+    /// Counts only, and for the operator and the audit: they include Vault rows.
+    pub async fn entity_overlap(
+        &self,
+        split: &VaultSplitSpec,
+    ) -> Result<Vec<EntityOverlap>, DataError>;
+
     /// Phase `Seal`. Consumes the unsealed source, so nothing can query it afterwards.
     /// Idempotent: a resumed run finds its partition files by `split_hash`. Statistics and the
     /// ontology are computed here, from Discovery only.
@@ -6956,8 +6963,19 @@ impl OpenSource {
     ) -> Result<SealedSource, DataError>;
 }
 
+pub struct EntityOverlap {
+    /// Every divided table with the column for the `--group` column, else one table.
+    pub tables: Vec<TableRef>,
+    pub column: String,
+    pub rows: u64,
+    pub distinct: u64,
+    pub shared: u64,
+}
+
 pub struct SealedSource {
     pub report: VaultSplitReport,
+    /// Shared values of the `--group` column: `Some(0)`, or `None` without one.
+    pub groups_shared: Option<u64>,
     pub discovery: DiscoveryHandle,
     /// Four entries when `with_inner_folds` was set, else empty.
     pub folds: Vec<FoldSources>,

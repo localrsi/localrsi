@@ -41,7 +41,7 @@ pub(crate) fn split_hash(split: &VaultSplitSpec) -> Result<ContentHash, DataErro
 }
 
 /// Spec `04`, section 3.4.
-fn salt(seed: u64, dataset: ContentHash) -> String {
+pub(crate) fn salt(seed: u64, dataset: ContentHash) -> String {
     let mut material = seed.to_le_bytes().to_vec();
     material.extend_from_slice(&dataset.0);
     let key = blake3::derive_key("localrsi vault split v1", &material);
@@ -105,9 +105,12 @@ pub(crate) fn propose(
     })
 }
 
-/// The proposed split keeps the operator's columns (`11b`, P2-H1): a pinned group is the entity
-/// column of an entity split, and a pinned time alone is the column of a temporal split.
+/// The proposed split keeps the operator's columns (`11b`, P2-H1): a pinned group alone is the
+/// entity column of an entity split, and a pinned time is the column of a temporal split. With
+/// both, every divided table is split by that time and has the group, so that
+/// [`crate::isolate`] can keep each entity on one side of the cutoff.
 pub(crate) fn check_pins(
+    survey: &Survey,
     split: &VaultSplitSpec,
     pins: &crate::fabric::SplitPins,
 ) -> Result<(), DataError> {
@@ -119,7 +122,34 @@ pub(crate) fn check_pins(
         })
     };
     match (&pins.group, &pins.time) {
-        (Some(group), _) => {
+        (Some(group), Some(time)) => {
+            if !matches!(split.rule, SplitRule::Temporal { .. }) || !keyed(time, false) {
+                return Err(split_error(format!(
+                    "no split keeps each `{group}` on one side of a cutoff in `{time}`: the time \
+                     must be on most rows and on more than a few days"
+                )));
+            }
+            let mut key = None;
+            for entry in split.tables.iter().filter(|e| !is_static(&e.class)) {
+                let table = survey.position(&entry.table).map(|at| &survey.tables[at]);
+                let grouped = table.is_some_and(|table| table.column_type(group).is_some());
+                let timed =
+                    matches!(&entry.class, TableClass::Temporal { column } if column == time);
+                if !grouped || !timed {
+                    return Err(split_error(both_needed(&entry.table, group, time)));
+                }
+                // Entities are matched across tables, so the values have to compare as they are.
+                let this = table.and_then(|table| table.column_type(group));
+                if *key.get_or_insert(this) != this {
+                    return Err(split_error(format!(
+                        "`{group}` has another type in `{}` than in the other tables, so its \
+                         values cannot be matched (VLT-04)",
+                        entry.table
+                    )));
+                }
+            }
+        }
+        (Some(group), None) => {
             if !matches!(split.rule, SplitRule::Entity { .. }) || !keyed(group, true) {
                 return Err(split_error(format!(
                     "the split cannot be made by entity `{group}`; check that it identifies at \
@@ -138,6 +168,15 @@ pub(crate) fn check_pins(
         (None, None) => {}
     }
     Ok(())
+}
+
+/// Why `--group` and `--time` cannot hold together for `table`.
+pub(crate) fn both_needed(table: &TableRef, group: &str, time: &str) -> String {
+    format!(
+        "--group and --time together keep each entity on one side of a cutoff in time, which needs \
+         `{group}` and `{time}` in every table; `{table}` lacks one of them. Join them into one \
+         table, or use one of the flags"
+    )
 }
 
 fn temporal(

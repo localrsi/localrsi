@@ -72,8 +72,13 @@ rows!(FitRows, ValidationRows, CalibrationRows);
 
 #[derive(Debug, Clone)]
 pub(crate) struct Split {
-    /// `None` for a row without a usable label, group or time.
+    /// `None` for a row without a usable label, group or time, and for a row that a split in time
+    /// left out ([`Split::straddling`], [`Split::purged`]).
     pub parts: Vec<Option<Part>>,
+    /// Rows of units with times in more than one part.
+    pub straddling: u64,
+    /// Rows of units that end within the purge gap before a later part.
+    pub purged: u64,
     pub sizes: SplitSizes,
     pub hash: ContentHash,
 }
@@ -204,38 +209,63 @@ fn stratified(input: &SplitInput<'_>, units: &BTreeMap<usize, Vec<usize>>) -> Ha
     out
 }
 
-/// Blocks in time order. Equal times stay together, and a cluster goes where its latest row goes,
-/// so no fit row is newer than a later part.
-fn temporal(
+/// First time of each part, in the order of the scope. Blocks of rows in time order; equal times
+/// stay together. A part that gets no row starts at infinity.
+fn boundaries(
     scope: Scope,
     units: &BTreeMap<usize, Vec<usize>>,
     times: &[Option<f64>],
-) -> HashMap<usize, Part> {
-    let mut latest: Vec<(f64, usize, usize)> = units
-        .iter()
-        .map(|(root, rows)| {
-            let last = rows
-                .iter()
-                .filter_map(|row| times[*row])
-                .fold(f64::NEG_INFINITY, f64::max);
-            (last, *root, rows.len())
-        })
+) -> Vec<f64> {
+    let mut order: Vec<f64> = units
+        .values()
+        .flatten()
+        .filter_map(|row| times[*row])
         .collect();
-    latest.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    let rows: u64 = latest.iter().map(|(_, _, n)| *n as u64).sum();
+    order.sort_by(f64::total_cmp);
     let shares = scope.shares();
-    let (mut out, mut seen, mut part, mut limit) = (HashMap::new(), 0u64, 0, shares[0].1);
+    let mut starts = vec![f64::INFINITY; shares.len()];
+    starts[0] = f64::NEG_INFINITY;
+    let (mut part, mut limit) = (0, shares[0].1);
     let mut previous = f64::NEG_INFINITY;
-    for (time, root, size) in latest {
-        while seen * 1000 >= rows * limit && time > previous && part + 1 < shares.len() {
+    for (seen, time) in order.iter().enumerate() {
+        while (seen * 1000) as u64 >= order.len() as u64 * limit
+            && *time > previous
+            && part + 1 < shares.len()
+        {
             part += 1;
+            starts[part] = *time;
             limit += shares[part].1;
         }
-        out.insert(root, shares[part].0);
-        seen += size as u64;
-        previous = time;
+        previous = *time;
     }
-    out
+    starts
+}
+
+/// Where a split in time puts a unit.
+enum Place {
+    In(Part),
+    /// Its rows lie in more than one part.
+    Straddles,
+    /// It ends less than the gap before a later part.
+    Purged,
+}
+
+/// Places a unit by its complete interval `[first, last]`, never by one of its rows (`11e`,
+/// P2-M7). A unit is a set of copies, so whichever part it went to, a unit across a boundary
+/// would put an old row into a later part, or a later row into an earlier one, beside its copy.
+/// It is rejected. With a gap, a unit that ends too close before a boundary is purged, so that
+/// no lag of a later row reaches it.
+fn place(scope: Scope, starts: &[f64], gap: Option<f64>, (first, last): (f64, f64)) -> Place {
+    let part_of = |time: f64| starts.iter().rposition(|start| *start <= time).unwrap_or(0);
+    let part = part_of(last);
+    if part_of(first) != part {
+        return Place::Straddles;
+    }
+    let near = |start: &f64| last < *start && gap.is_some_and(|gap| *start - last <= gap);
+    if starts[part + 1..].iter().any(near) {
+        return Place::Purged;
+    }
+    Place::In(scope.shares()[part].0)
 }
 
 /// The median step between consecutive times of one series, or of all rows without groups.
@@ -258,35 +288,6 @@ fn step(
     }
     steps.sort_by(f64::total_cmp);
     steps.get(steps.len() / 2).copied().unwrap_or(0.0)
-}
-
-/// Removes the units of a part whose latest time is less than `gap` before the first time of a
-/// later part, so that no lag reaches across a boundary (`11b`, P2-M7).
-fn purged(
-    mut assigned: HashMap<usize, Part>,
-    units: &BTreeMap<usize, Vec<usize>>,
-    times: &[Option<f64>],
-    gap: f64,
-) -> HashMap<usize, Part> {
-    let latest = |root: &usize| {
-        units[root]
-            .iter()
-            .filter_map(|row| times[*row])
-            .fold(f64::NEG_INFINITY, f64::max)
-    };
-    let mut starts: BTreeMap<Part, f64> = BTreeMap::new();
-    for (root, part) in &assigned {
-        let at = latest(root);
-        let start = starts.entry(*part).or_insert(at);
-        *start = start.min(at);
-    }
-    assigned.retain(|root, part| {
-        let at = latest(root);
-        !starts
-            .iter()
-            .any(|(other, start)| other > part && at < *start && *start - at <= gap)
-    });
-    assigned
 }
 
 /// Number of keys that occur in more than one part.
@@ -319,12 +320,27 @@ pub(crate) fn split(mut input: SplitInput<'_>) -> Result<Split, SwarmError> {
     for row in (0..rows).filter(|row| input.usable[*row]) {
         units.entry(input.clusters.find(row)).or_default().push(row);
     }
+    let (mut straddling, mut purged) = (0, 0);
     let assigned = match input.times {
-        Some(times) if series => {
-            let gap = step(&units, input.groups, times);
-            purged(temporal(input.scope, &units, times), &units, times, gap)
+        Some(times) => {
+            let starts = boundaries(input.scope, &units, times);
+            let gap = series.then(|| step(&units, input.groups, times));
+            let mut assigned = HashMap::with_capacity(units.len());
+            for (root, members) in &units {
+                let own = members.iter().filter_map(|row| times[*row]);
+                let span = own.fold((f64::INFINITY, f64::NEG_INFINITY), |(first, last), at| {
+                    (first.min(at), last.max(at))
+                });
+                match place(input.scope, &starts, gap, span) {
+                    Place::In(part) => {
+                        assigned.insert(*root, part);
+                    }
+                    Place::Straddles => straddling += members.len() as u64,
+                    Place::Purged => purged += members.len() as u64,
+                }
+            }
+            assigned
         }
-        Some(times) => temporal(input.scope, &units, times),
         None => stratified(&input, &units),
     };
     let mut parts = vec![None; rows];
@@ -351,10 +367,16 @@ pub(crate) fn split(mut input: SplitInput<'_>) -> Result<Split, SwarmError> {
     ]
     .contains(&0)
     {
+        let what = if straddling > 0 {
+            "a split in time into Fit, Calibration and Validation, without rows whose copies lie \
+             on both sides of a boundary"
+        } else {
+            "a split into Fit, Calibration and Validation without shared entities"
+        };
         return Err(insufficient(
-            "a split into Fit, Calibration and Validation without shared entities",
+            what,
             input.scope.shares().len() as u64,
-            units.len() as u64,
+            assigned.len() as u64,
         ));
     }
     let tags: Vec<u8> = parts
@@ -365,7 +387,13 @@ pub(crate) fn split(mut input: SplitInput<'_>) -> Result<Split, SwarmError> {
         "localrsi.specialize_split.v1",
         &[&input.seed.to_le_bytes(), &input.dataset.0, &tags],
     );
-    Ok(Split { parts, sizes, hash })
+    Ok(Split {
+        parts,
+        straddling,
+        purged,
+        sizes,
+        hash,
+    })
 }
 
 #[cfg(test)]
@@ -436,6 +464,59 @@ mod tests {
         // history at all.
         let whole = split_of(&groups, &usable);
         assert_eq!(whole.sizes.groups_shared, 0);
+    }
+
+    /// The counterexample of `11e` on P2-M7: copies on days 1 and 100 are one unit. Placed by its
+    /// latest day it entered a later part and took day 1 with it, while day 50 stayed in Fit.
+    #[test]
+    fn p2_m7_a_unit_across_a_time_boundary_is_rejected_whole() {
+        let days = 120usize;
+        let usable = vec![true; days];
+        let times: Vec<Option<f64>> = (0..days).map(|r| Some(r as f64)).collect();
+        for series in [false, true] {
+            for scope in [Scope::WholeFile, Scope::Development { vault_rows: 0 }] {
+                let mut request = input(days, &usable, scope);
+                request.clusters.join(1, 100);
+                request.times = Some(&times);
+                request.series = series;
+                let split = split(request).unwrap();
+                assert_eq!((split.parts[1], split.parts[100]), (None, None));
+                assert_eq!(split.straddling, 2);
+                // Whatever is left is in time order, without exception.
+                let mut end = f64::NEG_INFINITY;
+                for (part, _) in scope.shares() {
+                    let of: Vec<f64> = (0..days)
+                        .filter(|r| split.parts[*r] == Some(*part))
+                        .filter_map(|r| times[r])
+                        .collect();
+                    let first = of.iter().copied().fold(f64::INFINITY, f64::min);
+                    assert!(end < first, "{part:?} starts at {first}, after {end}");
+                    end = of.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                }
+                assert_eq!(split.parts[50].is_some(), split.parts[51].is_some());
+            }
+        }
+    }
+
+    /// Copies that lie in one block stay together there, and a unit is purged as a whole when its
+    /// last row, not its first, comes too close to the next part.
+    #[test]
+    fn p2_m7_the_purge_uses_the_whole_interval_of_a_unit() {
+        let days = 100usize;
+        let usable = vec![true; days];
+        let times: Vec<Option<f64>> = (0..days).map(|r| Some(r as f64)).collect();
+        let mut request = input(days, &usable, Scope::Development { vault_rows: 0 });
+        request.clusters.join(3, 59);
+        request.clusters.join(5, 40);
+        request.times = Some(&times);
+        request.series = true;
+        let split = split(request).unwrap();
+        // Validation starts on day 60, so day 59 is within one step of it.
+        assert_eq!(split.parts[60], Some(Part::Validation));
+        assert_eq!((split.parts[3], split.parts[59]), (None, None));
+        assert_eq!(split.parts[5], Some(Part::Fit));
+        assert_eq!(split.parts[40], Some(Part::Fit));
+        assert_eq!((split.straddling, split.purged), (0, 3));
     }
 
     fn split_of(groups: &[Option<u32>], usable: &[bool]) -> Split {
@@ -550,6 +631,21 @@ mod tests {
                 series: false,
             };
             if let Ok(split) = split(request) {
+                if temporal {
+                    // P2-M7: no row of a part is newer than a row of a later part.
+                    for (a, first) in split.parts.iter().enumerate() {
+                        for (b, second) in split.parts.iter().enumerate() {
+                            let (Some(first), Some(second)) = (first, second) else {
+                                continue;
+                            };
+                            let order = Scope::WholeFile.shares();
+                            let at = |part| order.iter().position(|(p, _)| *p == part);
+                            if at(*first) < at(*second) {
+                                prop_assert!(times[a] < times[b], "{} {}", a, b);
+                            }
+                        }
+                    }
+                }
                 prop_assert_eq!(split.sizes.groups_shared, 0);
                 prop_assert_eq!(shared(&split.parts, &groups), 0);
                 for (a, b) in links.iter().filter(|(a, b)| usable[*a] && usable[*b]) {

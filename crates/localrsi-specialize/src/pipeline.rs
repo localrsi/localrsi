@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     SpecializeDeps,
     adapter::{AdapterStore, blocking, is_plain, write_atomic},
-    audit::{Audited, run as audit},
+    audit::{Audited, VaultOverlap, add_vault_overlap, describe_vault_overlap, run as audit},
     conformal::{Calibration, Scored, calibrate},
     env::{ChatCodec, default_policy},
     frame::Frame,
@@ -74,10 +74,10 @@ pub struct SpecializeContext {
     pub hardware: HardwareProfile,
     /// How the data plane sealed the Vault.
     pub split: VaultSplitReport,
-    /// Values of `--group` with rows in development and in the Vault, counted by the data plane
-    /// where both sides are visible; it refuses any above 0. `None` without `--group` (`11b`,
-    /// P2-H1).
-    pub vault_groups_shared: Option<u64>,
+    /// Values of each column that could name an entity with rows in development and in the
+    /// Vault, counted by the data plane where both sides are visible (`11b` and `11e`, P2-H1).
+    /// It refuses any for `--group`; the audit judges the other columns.
+    pub vault_overlap: Vec<VaultOverlap>,
     pub project_dir: PathBuf,
     /// The run's directory inside the project, where workers write.
     pub run_dir: PathBuf,
@@ -217,7 +217,12 @@ async fn stages(
 ) -> Result<RunReceipt, SwarmError> {
     let (table, frame) = read(settings, deps).await?;
     let (copy, vault_rows) = (settings.clone(), deps.context.split.vault_rows);
-    let data = blocking(move || audit(frame, &copy, Scope::Development { vault_rows })).await?;
+    let mut data = blocking(move || audit(frame, &copy, Scope::Development { vault_rows })).await?;
+    add_vault_overlap(
+        &mut data.report,
+        &settings.group,
+        &deps.context.vault_overlap,
+    );
     let split = ContentHash::of_parts(
         "localrsi.specialize_split.v1",
         &[&deps.context.split.split_hash.0, &data.split.hash.0],
@@ -263,6 +268,14 @@ async fn stages(
         tried: vec![],
         data,
     };
+    let split = &pipeline.data.split;
+    if split.straddling + split.purged > 0 {
+        pipeline.notes.push(format!(
+            "The development split in time left out {} rows whose copies lie on both sides of a \
+             boundary and {} rows that end within one step of the next block.",
+            split.straddling, split.purged
+        ));
+    }
     pipeline.scale = pipeline.mase()?;
     pipeline.finish(gate).await
 }
@@ -1140,7 +1153,7 @@ impl Pipeline<'_> {
              - Route: {}\n- Data: `{}`, {} development rows\n\
              - Split: Fit {}, Calibration {}, Validation {}, Vault {}; `{}`\n\
              - Groups shared within development: {}; between development and Vault: {}\n\
-             - Vault isolation: {:?}\n- Seed: {}\n",
+             - Vault isolation: {:?}; quarantined rows: {}\n- Seed: {}\n",
             self.settings.target,
             shipped.name,
             report.task,
@@ -1154,11 +1167,9 @@ impl Pipeline<'_> {
             size.vault_rows,
             report.split_hash,
             size.groups_shared,
-            self.deps.context.vault_groups_shared.map_or_else(
-                || "not counted without --group".to_owned(),
-                |n| n.to_string()
-            ),
+            describe_vault_overlap(&self.settings.group, &self.deps.context.vault_overlap),
             self.deps.context.split.isolation,
+            self.deps.context.split.quarantined_rows,
             self.settings.seed,
         );
         // Writing to a string cannot fail.

@@ -373,28 +373,43 @@ fn write_visits(file: &Path) {
     std::fs::write(file, csv).unwrap();
 }
 
-/// P2-H1: with `--group`, alone or beside `--time`, the Vault is split by that column and the
-/// fabric counts 0 shared values; `--time` alone splits in time. No flag combination is refused.
+/// P2-H1: `--group` splits the Vault by that column. With `--time` beside it both rules hold, and
+/// the rows that break one are quarantined. The zero is printed only for a group whose values
+/// repeat, as counted on both sides; `--time` alone finds the patients on both sides and blocks.
 #[test]
 fn p2_h1_specialize_splits_the_vault_by_the_operator_columns() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("visits.csv");
     write_visits(&data);
-    let cases: [(&[&str], bool); 3] = [
-        (&["--group", "patient_id"], true),
-        (&["--group", "patient_id", "--time", "visit_ts"], true),
-        (&["--time", "visit_ts"], false),
-    ];
-    for (number, (flags, counted)) in cases.into_iter().enumerate() {
-        let output = run(localrsi(&dir.path().join(format!("p{number}")))
+    let audit = |name: &str, flags: &[&str]| {
+        let output = run(localrsi(&dir.path().join(name))
             .arg("specialize")
             .arg(&data)
             .args(["--target", "readmitted", "--audit-only"])
             .args(flags));
-        let text = said(&output);
-        assert!(matches!(code(&output), 0 | 4), "{flags:?}: {text}");
-        assert!(text.contains("vault isolation"), "{flags:?}: {text}");
-        let line = "`patient_id` values with rows in development and in the Vault: 0";
-        assert_eq!(text.contains(line), counted, "{flags:?}: {text}");
-    }
+        (code(&output), said(&output))
+    };
+    const ZERO: &str = "0 of 200 `patient_id` values, counted on both sides";
+
+    let (exit, text) = audit("group", &["--group", "patient_id"]);
+    assert_eq!(exit, 0, "{text}");
+    assert!(text.contains(ZERO), "{text}");
+    assert!(text.contains(" Vault rows, 0 quarantined"), "{text}");
+
+    let (exit, text) = audit("both", &["--group", "patient_id", "--time", "visit_ts"]);
+    assert_eq!(exit, 0, "{text}");
+    assert!(text.contains("vault isolation: Physical"), "{text}");
+    assert!(text.contains(ZERO), "{text}");
+    assert!(!text.contains(" Vault rows, 0 quarantined"), "{text}");
+
+    let (exit, text) = audit("time", &["--time", "visit_ts"]);
+    assert_eq!(exit, 4, "{text}");
+    assert!(text.contains("no guarantee without --group"), "{text}");
+    assert!(
+        text.contains("`patient_id` values are on both sides"),
+        "{text}"
+    );
+    assert!(!text.contains("counted on both sides"), "{text}");
+    let blocker = "RepeatedEntityWithoutGroup (patient_id)";
+    assert_eq!(text.matches(blocker).count(), 1, "{text}");
 }

@@ -391,6 +391,7 @@ struct World {
     backend: Arc<EchoBackend>,
     tiers: Vec<ResearchTier>,
     codec: bool,
+    overlap: Vec<VaultOverlap>,
 }
 
 /// A policy with a skill: it reads that share of the tickets correctly. Good advice helps.
@@ -549,6 +550,7 @@ impl World {
             skills,
             tiers: vec![],
             codec: true,
+            overlap: vec![],
             home,
         }
     }
@@ -597,7 +599,7 @@ impl World {
                     vault_rows: self.gate.vault.rows as u64,
                     quarantined_rows: 0,
                 },
-                vault_groups_shared: None,
+                vault_overlap: self.overlap.clone(),
                 project_dir: self.home.path().to_owned(),
                 run_dir: self.home.path().join("runs/r"),
             },
@@ -662,7 +664,7 @@ async fn fr066_fr067_a_better_tabular_model_ships_after_one_look() {
         "one-split tree",
         "Physical",
         "## Limitations",
-        "between development and Vault: not counted without --group",
+        "between development and Vault: no guarantee without --group",
     ] {
         assert!(card.contains(part), "{part} is missing:\n{card}");
     }
@@ -805,6 +807,71 @@ fn shops(start: impl Fn(usize) -> usize) -> Data {
             ("sales", Arc::new(Float64Array::from(y))),
         ],
         target: "sales",
+    }
+}
+
+fn counted(column: &str, rows: u64, distinct: u64, shared: u64) -> VaultOverlap {
+    VaultOverlap {
+        column: column.to_owned(),
+        rows,
+        distinct,
+        shared,
+    }
+}
+
+/// `11e`, P2-H1: patients on both sides of a cutoff in time block the run before any model, even
+/// when each has a single development row, where the rows alone show nothing.
+#[tokio::test]
+async fn p2_h1_an_entity_on_both_sides_of_the_vault_blocks_without_a_group() {
+    let mut data = table(1_000, false);
+    let clinics = StringArray::from_iter_values((0..1_000).map(|r| format!("c{}", r % 40)));
+    data.columns.push(("clinic", Arc::new(clinics)));
+    let mut world = World::new(&data);
+    world.overlap = vec![
+        counted("patient_id", 1_000, 800, 200),
+        // A type code repeats on both sides and is no entity.
+        counted("admission_type_id", 1_000, 3, 3),
+        counted("age", 1_000, 60, 60),
+    ];
+    let error = world.run().await.unwrap_err();
+    assert_eq!(exit_code(&error), 4);
+    let text = error.to_string();
+    assert!(text.contains("patient_id"), "{text}");
+    assert!(
+        !text.contains("admission_type_id") && !text.contains("(age)"),
+        "{text}"
+    );
+    assert_eq!(world.looks(), 0);
+    assert!(lock(&world.zoo_calls).is_empty());
+
+    // The same count beside a declared group is a warning, and the card repeats it.
+    world.settings.group = vec!["clinic".to_owned()];
+    world.overlap.push(counted("clinic", 1_000, 40, 0));
+    world.run().await.unwrap();
+    let (_, card) = world.artifact();
+    assert!(
+        card.contains(
+            "Vault: 0 of 40 `clinic` values, counted on both sides; 200 of 800 `patient_id`"
+        ),
+        "{card}"
+    );
+}
+
+/// `11e`, P2-H1: "zero shared" is printed only for a declared key that names entities, with a
+/// measured count.
+#[test]
+fn p2_h1_no_zero_overlap_guarantee_without_a_verified_entity_key() {
+    let group = ["visit_id".to_owned()];
+    let zero = |rows, distinct| [counted("visit_id", rows, distinct, 0)];
+    let line = describe_vault_overlap(&group, &zero(900, 300));
+    assert_eq!(line, "0 of 300 `visit_id` values, counted on both sides");
+    for (group, overlap) in [
+        (&[][..], &zero(900, 300)[..]),
+        (&group[..], &[][..]),
+        (&group[..], &zero(900, 900)[..]),
+    ] {
+        let line = describe_vault_overlap(group, overlap);
+        assert!(line.starts_with("no guarantee"), "{line}");
     }
 }
 

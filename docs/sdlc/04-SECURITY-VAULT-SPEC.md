@@ -271,7 +271,7 @@ Training uses three partitions, `Discovery / InnerHoldout / SealedVault`. The 60
 | Rule | Requirement |
 | :--- | :--- |
 | VLT-01 | The split is fixed and recorded before the first LLM call. The planner is the only component that reads split-key distributions from the whole table |
-| VLT-02 | One run uses one policy, `temporal` or `entity`, for all tables |
+| VLT-02 | One run uses one policy, `temporal` or `entity`, for all tables. `--group` beside `--time` adds the entity rule of section 3.4 to a temporal split |
 | VLT-03 | A row that cannot be placed is quarantined. Predicates use `IS TRUE`, so SQL `NULL` never means "visible" |
 
 ### 3.2 Table classes
@@ -342,6 +342,14 @@ Rust form: `(u64::from_be_bytes(h[0..8]) >> 4) % 100`. DataFusion uses the Rust 
 
 If two tables join on keys of different types, the ontology must declare a common type before the run starts.
 
+**`--group` beside `--time`.** Both rules hold, or the run is refused with exit 4:
+
+- The split is temporal. An entity with rows on both sides of the cutoff, in one table or in two, keeps only the rows of the side that its hash bucket names. Its other rows, and rows without a group value, are quarantined.
+- So every Vault row is later than every Discovery row, and no entity has rows on both sides. The cost is data: an entity that crosses the cutoff loses the rows of one side, and the number of quarantined rows is printed.
+- Every table that the split divides needs both columns, and the group has one type in all of them. The rule is applied while partition files are written, so a live Postgres source needs `--snapshot`. Inner folds are refused.
+
+**Shared entities are measured, never assumed.** The data plane counts the values of every key-like column with rows on both sides, with the statements that write the partition files, before it writes any. A count above 0 for the `--group` column refuses the seal. `specialize` prints a count of 0 only for a `--group` column whose values repeat; a value of its own in every row names rows, not entities. In every other case it prints "no guarantee". Without `--group`, a column that names an entity and has values on both sides is a blocker (FR-063).
+
 ### 3.5 Rewriter
 
 The rewriter validates, resolves and rewrites in one pass. It returns each query's output columns so outer scopes can resolve them.
@@ -403,6 +411,8 @@ Clause coverage: `FROM`, all join forms and `ON`; `WHERE`, `HAVING`, `SELECT` li
 | VLT-20 | On PostgreSQL every guard ends with `OFFSET 0`. The planner does not merge a subquery that has `LIMIT` or `OFFSET` and does not push outer predicates into it, so agent expressions run only on rows that passed the guard. A conformance test MUST check this through `EXPLAIN` on each supported major version, 14 to 18 |
 | VLT-21 | Guard predicates MUST be total: they cannot raise an error for any stored value. Allowed: native comparisons, `IS TRUE`, integer-to-text, `uuid`-to-text and text-to-text casts, `||`, `convert_to`, `sha256`, `encode`, `substr`, `EXISTS`, and, only on the 15 hex digits of section 3.4, the casts to `bit(60)` and `bigint` and `% 100`. An integral `numeric` key may be cast to `bigint` after the planner has checked its range (VLT-04). The database encoding must be UTF8 |
 | VLT-22 | Files and `--snapshot` do not rely on a fence. Partitions are written to separate directories, and the Discovery `SessionContext` registers only its own. The rewriter still runs as a second layer |
+| VLT-23 | Every input file is copied once into the run directory, made read-only and hashed there. Scans, conversion and partitions read that copy, never the original, so the dataset fingerprint names the bytes that were sealed. A `.duckdb` file is copied and hashed together with its `.wal` |
+| VLT-24 | Partition files are used again only when the split, the entity rule and the dataset fingerprint in their manifest are those of the run. Files of another dataset are refused and never overwritten |
 
 **[tested]** Same sealed query, `V18` in section 4, with and without the fence:
 

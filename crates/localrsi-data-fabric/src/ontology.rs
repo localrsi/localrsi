@@ -267,9 +267,11 @@ impl Overrides {
     }
 
     /// The operator's `--group` and `--time` (`specialize`, `11b` P2-H1), as placements of every
-    /// table that has the column. A group always makes the split an entity split by that column;
-    /// a time beside it becomes the event time. Refused when the ontology file splits such a
-    /// table otherwise, or when no table has the column. Static and hidden tables are kept.
+    /// table that has the column. A group alone makes an entity split by that column, a time
+    /// makes a temporal split. Both make a temporal split in which each entity is on one side
+    /// too, so a table with only one of the two columns is refused. Refused as well when the
+    /// ontology file splits such a table otherwise, or when no table has the column. Static and
+    /// hidden tables are kept.
     pub(crate) fn pin(
         &mut self,
         tables: &[TableSchema],
@@ -287,42 +289,58 @@ impl Overrides {
                 "no table has the column `{column}` that {flag} names"
             ))
         };
+        let grouped = pins.group.as_deref().map(holding).unwrap_or_default();
+        let timed = pins.time.as_deref().map(holding).unwrap_or_default();
+        if let Some(group) = pins.group.as_deref().filter(|_| grouped.is_empty()) {
+            return Err(missing("--group", group));
+        }
+        if let Some(time) = pins.time.as_deref().filter(|_| timed.is_empty()) {
+            return Err(missing("--time", time));
+        }
         // Reference data and hidden tables stay as the ontology file declares them.
-        let mut place = |table: TableRef, placement: Placement| -> Result<(), DataError> {
+        let kept = |placements: &BTreeMap<TableRef, Placement>, table: &TableRef| {
+            let found = placements.get(table);
+            matches!(found, Some(Placement::Static { .. } | Placement::Hidden))
+        };
+        if let (Some(group), Some(time)) = (&pins.group, &pins.time) {
+            let lacks = |table: &&TableRef| {
+                grouped.contains(table) != timed.contains(table) && !kept(&self.placements, table)
+            };
+            if let Some(table) = grouped.iter().chain(&timed).find(lacks) {
+                let why = crate::plan::both_needed(table, group, time);
+                return Err(crate::reason::split(why));
+            }
+        }
+        // Whether the table has the placement now.
+        let mut place = |table: TableRef, placement: Placement| -> Result<bool, DataError> {
             match self.placements.get(&table) {
-                Some(Placement::Static { .. } | Placement::Hidden) => Ok(()),
+                _ if kept(&self.placements, &table) => Ok(false),
                 Some(found) if *found != placement => Err(connect(format!(
                     "the ontology file gives `{table}` another split class than --group or --time"
                 ))),
                 _ => {
                     self.placements.insert(table, placement);
-                    Ok(())
+                    Ok(true)
                 }
             }
         };
-        if let Some(group) = &pins.group {
-            let found = holding(group);
-            if found.is_empty() {
-                return Err(missing("--group", group));
-            }
-            for table in found {
-                let column = group.clone();
-                place(table, Placement::Entity { column })?;
-            }
-        }
-        if let Some(time) = &pins.time {
-            let found = holding(time);
-            if found.is_empty() {
-                return Err(missing("--time", time));
-            }
-            for table in found {
-                if pins.group.is_none() {
-                    let column = time.clone();
-                    place(table.clone(), Placement::Temporal { column })?;
-                    self.anchor.get_or_insert_with(|| table.clone());
+        match (&pins.group, &pins.time) {
+            (Some(group), None) => {
+                for table in grouped {
+                    let column = group.clone();
+                    place(table, Placement::Entity { column })?;
                 }
-                self.event_times.insert(table, time.clone());
             }
+            (_, Some(time)) => {
+                for table in timed {
+                    let column = time.clone();
+                    if place(table.clone(), Placement::Temporal { column })? {
+                        self.anchor.get_or_insert_with(|| table.clone());
+                        self.event_times.insert(table, time.clone());
+                    }
+                }
+            }
+            (None, None) => {}
         }
         Ok(())
     }

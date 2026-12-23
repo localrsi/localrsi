@@ -898,7 +898,7 @@ S0 infer task -> S1 audit -> S2 split and seal -> S3 baseline -> S4 route -> S5 
 | SP-01 | S0 | Text or categorical target with 2 values: binary. 3 to 50 values: multiclass. Numeric with more than 20 distinct values: regression; with a time column and regular spacing: forecasting. JSON target: extraction. Free text: generation. Print the reason. `--task` overrides |
 | SP-02 | S1 | Run every test in section 6.3, plus: exact duplicate rows (hash of all features); near-duplicate text (MinHash, 128 permutations, Jaccard ≥ 0.9); conflicting labels for equal features; duplicated entities with no declared group |
 | SP-03 | S1 | A finding is `Blocker` (exit 4) or `Warning`. Dropping a column to fix a blocker is recorded |
-| SP-04 | S2 | Near-duplicate clusters and entity groups are assigned as a whole. Vault 40%; the remaining 60% splits into Fit 60%, Calibration 20% and Validation 20% |
+| SP-04 | S2 | Near-duplicate clusters and entity groups are assigned as a whole. Vault 40%; the remaining 60% splits into Fit 60%, Calibration 20% and Validation 20%. In a split by time a unit is placed by its complete interval, from its first to its last row: a unit with rows in more than one part is left out, and with a purge gap so is a unit whose last row is within the gap before a later part. The audit warns with the number of rows left out |
 | SP-05 | S2 | The metric is fixed before training. Minority class below 20%: PR-AUC for binary, macro-F1 for multiclass. Balanced: ROC-AUC or accuracy. Regression: MAE. Forecasting: MASE. Extraction: exact field match |
 | SP-06 | S3 | Baselines from section 6.4, and for text tasks the unmodified local model with a Tier 0 prompt |
 | SP-07 | S4 | Follow the routing table in `01`, section 2.5 |
