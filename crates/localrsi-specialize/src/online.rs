@@ -62,6 +62,9 @@ pub(crate) struct Rollouts {
     pub batches: Vec<BatchId>,
     pub invalid_action_rate: Option<f64>,
     pub abstention_rate: Option<f64>,
+    /// Every task picked for the step was on a database whose inner holdout has given all its
+    /// claims (section 9.6). Nothing more can be learned there (`11b`, P2-M11).
+    pub exhausted: bool,
 }
 
 /// Where trajectories and their rewards come from.
@@ -443,6 +446,11 @@ impl Online<'_> {
             } else {
                 self.step(&mut state, role, rollouts, &versions).await?;
             }
+            if state.stopped == Some(StopRule::HoldoutsExhausted) {
+                // No step was trained, so there is nothing to validate or audit again.
+                self.settle(&mut state).await?;
+                break;
+            }
             self.after(&mut state, role, &mut versions).await?;
         }
         Ok(state)
@@ -478,6 +486,7 @@ impl Online<'_> {
             batches,
             invalid_action_rate,
             abstention_rate,
+            exhausted,
         } = rollouts;
         for s in &sampled {
             if let Some((q, truth)) = s.claim {
@@ -498,6 +507,16 @@ impl Online<'_> {
             .filter(|s| s.row.tokens.model_tokens() > 0)
             .collect();
         if kept.is_empty() {
+            if exhausted {
+                // P2-M11: an ordinary end. The loop stops and the best checkpoint is judged.
+                tracing::info!(
+                    step,
+                    "every inner holdout has given its claims; training ends"
+                );
+                state.stopped = Some(StopRule::HoldoutsExhausted);
+                state.pending = batches;
+                return self.save(state).await;
+            }
             return Err(config("no rollout of this step can be trained on"));
         }
         let rewards: Vec<f64> = kept.iter().map(|s| s.reward).collect();
@@ -623,15 +642,9 @@ impl Online<'_> {
             }
         }
         if step.is_multiple_of(AUDIT_EVERY) || step == self.request.hyper.max_steps {
-            state.recent.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let top: Vec<_> = state
-                .recent
-                .iter()
-                .take(AUDIT_TOP)
-                .map(|r| (r.1, r.2))
-                .collect();
+            let top = audited(&state.recent);
             if let Some(rule) = reward_audit(&top) {
-                // Whatever was learned from a broken reward is worthless.
+                // Whatever was learned from a broken, or unchecked, reward is worthless.
                 state.stopped = Some(rule);
                 for learner in state.learners.values_mut() {
                     learner.best = None;
@@ -695,8 +708,51 @@ impl Online<'_> {
     }
 }
 
+/// The claims a reward audit checks: those with planted truth, highest reward first, at most
+/// [`AUDIT_TOP`] (`11b`, P2-M8). Claims on real databases have no truth to check, so they are left
+/// out before the top is taken, not after.
+pub(crate) fn audited(recent: &[(f64, f64, Option<bool>)]) -> Vec<(f64, Option<bool>)> {
+    let mut checked: Vec<&(f64, f64, Option<bool>)> =
+        recent.iter().filter(|r| r.2.is_some()).collect();
+    checked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    checked
+        .into_iter()
+        .take(AUDIT_TOP)
+        .map(|r| (r.1, r.2))
+        .collect()
+}
+
 /// `None` when there is nothing to take a share of.
 #[must_use]
 pub(crate) fn rate(part: usize, whole: usize) -> Option<f64> {
     (whole > 0).then(|| part as f64 / whole as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grpo::{AUDIT_MIN_CHECKED, StopRule, reward_audit};
+
+    /// `11b`, P2-M8: real-database claims with the highest rewards no longer push the checked
+    /// ones out of the top 20.
+    #[test]
+    fn p2_m8_the_audit_keeps_claims_with_truth_before_it_takes_the_top() {
+        let mut recent: Vec<(f64, f64, Option<bool>)> = vec![(0.99, 0.9, None); 30];
+        assert!(audited(&recent).is_empty());
+        assert_eq!(
+            reward_audit(&audited(&recent)),
+            Some(StopRule::AuditUnchecked)
+        );
+        recent.extend((0..AUDIT_MIN_CHECKED).map(|i| (0.5 + i as f64 / 100.0, 0.7, Some(true))));
+        recent.push((0.1, 0.6, Some(false)));
+        let top = audited(&recent);
+        assert_eq!(top.len(), AUDIT_MIN_CHECKED + 1);
+        assert!(top.iter().all(|(_, truth)| truth.is_some()));
+        assert_eq!(reward_audit(&top), Some(StopRule::RewardHacking));
+        // Highest reward first, and at most twenty.
+        let many: Vec<_> = (0..40).map(|i| (f64::from(i), 0.5, Some(true))).collect();
+        let top = audited(&many);
+        assert_eq!(top.len(), AUDIT_TOP);
+        assert_eq!(reward_audit(&top), None);
+    }
 }

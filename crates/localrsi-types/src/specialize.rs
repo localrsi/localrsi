@@ -275,6 +275,10 @@ pub struct TrainMetrics {
     pub abstention_rate: Option<UnitF64>,
     pub tokens_per_second: Option<FiniteF64>,
     pub active_memory_bytes: Option<u64>,
+    /// Rows the worker left out of the loss because their importance ratio was too far from 1
+    /// (TR-41). `None` when the worker did not count them (`11b`, P2-L9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_policy: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

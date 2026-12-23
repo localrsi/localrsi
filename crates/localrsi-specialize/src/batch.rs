@@ -23,7 +23,7 @@ use localrsi_types::{
     id::ContentHash,
 };
 
-use crate::{math::config, trajectory::TokenRow};
+use crate::{math::config, selfplay::Role, trajectory::TokenRow};
 
 /// Rows per record batch: far below the 8 MiB frame limit at 4,096 tokens.
 const ROWS_PER_BATCH: usize = 64;
@@ -38,6 +38,41 @@ pub(crate) struct Row {
     pub chosen: Option<bool>,
     /// Reward and advantage. Online methods only.
     pub scored: Option<(f64, f64)>,
+}
+
+/// The ID of a row that is not a whole trajectory, such as a Skeptic's turn: a hash of the role,
+/// the group and the row's own tokens and mask (`11b`, P2-M9). Workers look reference
+/// log-probabilities up by this ID, so two rows with other tokens must never share one.
+pub(crate) fn row_id(role: Role, group: u64, tokens: &TokenRow) -> [u8; 16] {
+    let role = match role {
+        Role::Investigator => b"investigator".as_slice(),
+        Role::Skeptic => b"skeptic".as_slice(),
+    };
+    let mut body = Vec::with_capacity(tokens.tokens.len() * 5 + 8);
+    body.extend((tokens.tokens.len() as u64).to_le_bytes());
+    for (token, mask) in tokens.tokens.iter().zip(&tokens.mask) {
+        body.extend(token.to_le_bytes());
+        body.push(u8::from(*mask));
+    }
+    let hash = ContentHash::of_parts("localrsi.row.v1", &[role, &group.to_le_bytes(), &body]);
+    let mut out = [0; 16];
+    out.copy_from_slice(&hash.0[..16]);
+    out
+}
+
+/// P2-M9: one ID names one sequence of tokens. The same trajectory twice, as in two DPO pairs, is
+/// harmless; two different sequences under one ID would make the worker use the wrong reference,
+/// or fail on lengths.
+fn unique(rows: &[Row]) -> Result<(), SwarmError> {
+    let mut seen: BTreeMap<[u8; 16], &Row> = BTreeMap::new();
+    for row in rows {
+        if let Some(other) = seen.insert(row.id, row)
+            && (other.tokens.tokens != row.tokens.tokens || other.tokens.mask != row.tokens.mask)
+        {
+            return Err(config("two different training rows have the same ID"));
+        }
+    }
+    Ok(())
 }
 
 fn arrow(error: ArrowError) -> SwarmError {
@@ -152,6 +187,7 @@ impl Drop for Published {
 }
 
 pub(crate) fn publish(rows: &[Row]) -> Result<Published, SwarmError> {
+    unique(rows)?;
     let batches = rows
         .chunks(ROWS_PER_BATCH)
         .map(encode)
@@ -224,6 +260,33 @@ mod tests {
         assert!(training_data(hash).is_some());
         drop(b);
         assert!(training_data(hash).is_none());
+    }
+
+    /// `11b`, P2-M9.
+    #[test]
+    fn p2_m9_row_ids_follow_role_and_tokens_and_collisions_are_refused() {
+        let base = row(7, None);
+        let mut other = base.clone();
+        other.tokens.tokens[0] = 99;
+        let id = |role, r: &Row| row_id(role, r.group, &r.tokens);
+        assert_eq!(id(Role::Skeptic, &base), id(Role::Skeptic, &base));
+        assert_ne!(id(Role::Skeptic, &base), id(Role::Skeptic, &other));
+        assert_ne!(id(Role::Skeptic, &base), id(Role::Investigator, &base));
+        assert_ne!(
+            id(Role::Skeptic, &base),
+            row_id(Role::Skeptic, base.group + 1, &base.tokens)
+        );
+        // An Investigator row and a Skeptic row of one game with the old shared ID.
+        let collision = [base.clone(), other.clone()];
+        assert!(matches!(
+            publish(&collision),
+            Err(SwarmError::Config { .. })
+        ));
+        // The same row twice names the same reference.
+        assert!(publish(&[base.clone(), base.clone()]).is_ok());
+        let mut fixed = other;
+        fixed.id = id(Role::Skeptic, &fixed);
+        assert!(publish(&[base, fixed]).is_ok());
     }
 
     #[test]

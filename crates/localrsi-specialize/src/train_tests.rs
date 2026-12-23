@@ -857,6 +857,7 @@ impl World {
                 planted,
                 prompts: Prompts::default(),
                 skeptic_adapter: self.skeptic.clone(),
+                databases: BTreeMap::new(),
             },
         };
         (deps, trainer)
@@ -1091,7 +1092,7 @@ async fn fr071_rft_then_dpo_with_the_rft_adapter_as_reference() {
     request.hyper.batch_size = 8;
     let world = World {
         gain: 0.15,
-        databases: 14,
+        databases: 16,
         ..World::new(&request)
     };
     let (result, trainer) = world.train(&request).await;
@@ -1126,13 +1127,16 @@ async fn fr071_rft_then_dpo_with_the_rft_adapter_as_reference() {
     let blob = std::fs::read(world.home.path().join("runs/r/trajectories.jsonl")).unwrap();
     let name = hash("trajectories");
     let next = World {
-        databases: 14,
+        databases: 16,
         ..World::new(&request)
     };
     lock(&next.runs.blobs).insert(name, blob);
     let copied = next.home.path().join(&rft.path);
     std::fs::create_dir_all(copied.parent().unwrap()).unwrap();
     std::fs::copy(world.home.path().join(&rft.path), &copied).unwrap();
+    // P2-M10: the parent's ancestry travels with it.
+    let ancestry = |home: &Path| home.join(format!("adapters/{}/ancestry.json", rft.adapter_hash));
+    std::fs::copy(ancestry(world.home.path()), ancestry(next.home.path())).unwrap();
     lock(&next.skills).insert(rft.adapter_hash, 0.6);
     request.dataset_hash = Some(name);
     let (result, trainer) = next.train(&request).await;
@@ -1414,4 +1418,137 @@ async fn fr070_tier_0_writes_a_versioned_prompt_file_without_vault_reads() {
     // No weight update, no Python.
     assert!(lock(&trainer.calls).is_empty());
     world.assert_no_vault_reads();
+}
+
+// ---------------------------------------------------------------- `11b`, P2-M10 and P2-M11
+
+/// P2-M10: one held-out database has no spread, so fewer than five refuse before any step.
+#[tokio::test]
+async fn p2_m10_fewer_than_five_held_out_databases_refuse() {
+    let request = grpo_request(3);
+    // Half of nine databases is four.
+    let world = World {
+        databases: 9,
+        ..World::new(&request)
+    };
+    let (result, trainer) = world.train(&request).await;
+    let error = result.unwrap_err();
+    assert_eq!(crate::exit_code(&error), 4, "{error}");
+    assert!(error.to_string().contains("databases held out"), "{error}");
+    assert!(lock(&trainer.calls).is_empty() && lock(&world.reads).is_empty());
+}
+
+/// P2-M10: the promoted adapter records what it was trained on, and the receipt says the same.
+#[tokio::test]
+async fn p2_m10_promotion_records_the_training_databases() {
+    let request = grpo_request(8);
+    let world = World::new(&request);
+    let receipt = world.train(&request).await.0.unwrap();
+    let promoted = receipt.adapter_hash.unwrap();
+    let promotion = &world.runs.bodies(ReceiptKind::AdapterPromotion)[0];
+    assert!(promotion["databases"].as_u64().unwrap() >= 5);
+    let recorded: Vec<ContentHash> =
+        serde_json::from_value(promotion["training_databases"].clone()).unwrap();
+    let store = AdapterStore::new(world.home.path().to_owned());
+    let ancestry = store.ancestry(promoted).unwrap().unwrap();
+    assert_eq!(recorded, ancestry.iter().copied().collect::<Vec<_>>());
+    // Held-out databases are not in it: 24 databases, at least 5 held out.
+    assert!(!ancestry.is_empty() && ancestry.len() <= DATABASES - 5);
+}
+
+/// P2-M10: databases a parent was trained on are never held out to judge its child, and a
+/// parent whose ancestry is unknown is refused.
+#[tokio::test]
+async fn p2_m10_the_parents_ancestry_is_never_held_out() {
+    let mut request = grpo_request(3);
+    let world = World::new(&request);
+    let parent = world.adapter(9, 0.6);
+    request.init_adapter = Some(parent.clone());
+    let error = world.train(&request).await.0.unwrap_err();
+    assert!(error.to_string().contains("training databases"), "{error}");
+
+    let (deps, _) = world.deps();
+    let everything: BTreeSet<ContentHash> = (0..DATABASES)
+        .map(|e| crate::train::identity(&deps.context, e))
+        .collect();
+    let excluded: BTreeSet<ContentHash> = everything.iter().take(10).copied().collect();
+    let curriculum = Curriculum::new(&deps, 7, MIN_TASKS, 5, &excluded).unwrap();
+    let held: BTreeSet<ContentHash> = curriculum
+        .held_out
+        .iter()
+        .map(|t| crate::train::identity(&deps.context, t.environment))
+        .collect();
+    assert!(held.len() >= 5);
+    assert!(held.is_disjoint(&excluded));
+    assert!(curriculum.trained.is_superset(&excluded));
+    // Every database is in the ancestry: nothing can be held out.
+    assert!(Curriculum::new(&deps, 7, MIN_TASKS, 5, &everything).is_err());
+
+    let store = AdapterStore::new(world.home.path().to_owned());
+    store
+        .record_ancestry(parent.adapter_hash, &excluded)
+        .unwrap();
+    let (receipt, trainer) = world.train(&request).await;
+    receipt.unwrap();
+    assert!(!lock(&trainer.calls).is_empty());
+    for promotion in world.runs.bodies(ReceiptKind::AdapterPromotion) {
+        let recorded: BTreeSet<ContentHash> =
+            serde_json::from_value(promotion["training_databases"].clone()).unwrap();
+        assert!(
+            recorded.is_superset(&excluded),
+            "the parent's databases are inherited"
+        );
+    }
+}
+
+/// P2-M11: when every inner holdout has given its claims, training ends with a named stop rule
+/// instead of an error, so the best checkpoint still reaches the promotion decision.
+#[tokio::test]
+async fn p2_m11_exhausted_holdouts_stop_training_without_an_error() {
+    let request = grpo_request(5);
+    let world = World::new(&request);
+    let (deps, _) = world.deps();
+    let curriculum = Curriculum::new(&deps, request.seed, MIN_TASKS, 5, &BTreeSet::new()).unwrap();
+    let policy = default_policy().unwrap();
+    let mut table = Table::new(&deps, request.job_id, "qwen3-4b", 1, curriculum, policy);
+    table.groups = 5;
+    {
+        let mut claims = lock(&table.arena.holdout_claims);
+        for environment in 0..DATABASES {
+            for fold in 0..4 {
+                claims.insert((environment, fold), 2_000);
+            }
+        }
+    }
+    let seats = vec![
+        Policies {
+            investigator: 0,
+            skeptic: None
+        };
+        table.games(Role::Investigator)
+    ];
+    let rollouts = table.rollouts(Role::Investigator, 0, &seats).await.unwrap();
+    assert!(rollouts.exhausted && rollouts.sampled.is_empty());
+
+    let online = Online {
+        trainer: deps.trainer.clone(),
+        pool: deps.rollouts.clone(),
+        player: &table,
+        store: AdapterStore::new(world.home.path().to_owned()),
+        ledger: crate::receipt::Ledger {
+            runs: deps.runs.clone(),
+            lease: deps.lease.clone(),
+        },
+        request: request.clone(),
+        grpo: grpo_spec(),
+        self_play: None,
+        run_dir: deps.context.run_dir.clone(),
+        cancel: CancellationToken::new(),
+    };
+    let state = online.run().await.unwrap();
+    assert_eq!(
+        state.stopped,
+        Some(crate::grpo::StopRule::HoldoutsExhausted)
+    );
+    assert_eq!(state.step, 0);
 }

@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     TrainDeps,
     adapter::{AdapterStore, blocking, promote, write_atomic},
-    batch::Row,
+    batch::{Row, row_id},
     env::{
         Arena, ChatCodec, Game, PlantedTruth, Played, Prompts, Round, Seats, Task, default_policy,
         tasks,
@@ -49,6 +49,8 @@ const RFT_EPOCHS: u64 = 3;
 const COLLECT: u32 = 8;
 const DPO_MIN_PAIRS: usize = 50;
 const VALIDATION_TASKS: usize = 40;
+/// TR-06 resamples databases: with fewer, the interval has no spread (`11b`, P2-M10).
+pub(crate) const MIN_HELD_OUT_DATABASES: usize = 5;
 /// Games played side by side, so that a large round does not hold every conversation in memory.
 const CHUNK: usize = 256;
 
@@ -67,20 +69,54 @@ pub struct TrainContext {
     pub prompts: Prompts,
     /// For self-play: the Skeptic's first adapter.
     pub skeptic_adapter: Option<LoraAdapterRef>,
+    /// Stable identities of the databases that have no planted truth, by index into
+    /// `TrainDeps::environments`, such as the Vault fingerprint of the run they come from. They
+    /// are recorded as the ancestry of every adapter (`11b`, P2-M10). Missing entries fall back to
+    /// the index, which is stable only within one job.
+    pub databases: BTreeMap<usize, ContentHash>,
+}
+
+/// The identity of a training database across jobs: its planted hash, the one the caller gave,
+/// or its index.
+pub(crate) fn identity(context: &TrainContext, environment: usize) -> ContentHash {
+    if let Some(planted) = context.planted.get(&environment) {
+        return planted.database_hash;
+    }
+    context
+        .databases
+        .get(&environment)
+        .copied()
+        .unwrap_or_else(|| {
+            ContentHash::of_parts(
+                "localrsi.environment.v1",
+                &[&(environment as u64).to_le_bytes()],
+            )
+        })
 }
 
 /// Which task is used for what. The three sets share no task, and `held_out` shares no database
-/// with the others.
+/// with the others or with the ancestry of the starting adapters.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Curriculum {
     pub synthetic: Vec<Task>,
     pub real: Vec<Task>,
     pub validation: Vec<Task>,
     pub held_out: Vec<Task>,
+    /// Identities of every database that is not held out: what this job trains on.
+    pub trained: BTreeSet<ContentHash>,
 }
 
 impl Curriculum {
-    pub fn new(deps: &TrainDeps, seed: u64, held_out: usize) -> Result<Self, SwarmError> {
+    /// At least `held_out` tasks on at least `databases` databases are held out. `excluded` are
+    /// databases that a starting adapter was trained on: they may be trained on again, but never
+    /// held out (`11b`, P2-M10).
+    pub fn new(
+        deps: &TrainDeps,
+        seed: u64,
+        held_out: usize,
+        databases: usize,
+        excluded: &BTreeSet<ContentHash>,
+    ) -> Result<Self, SwarmError> {
         let planted = &deps.context.planted;
         if deps.environments.iter().any(|folds| folds.len() != 4) {
             return Err(config("every training database needs its four folds"));
@@ -99,10 +135,15 @@ impl Curriculum {
         let mut out = Self::default();
         let mut held = 0;
         for at in order {
-            if out.held_out.len() < held_out && held < all.len() / 2 {
+            let database = identity(&deps.context, at);
+            let wanted = out.held_out.len() < held_out || held < databases;
+            if wanted && held < all.len() / 2 && !excluded.contains(&database) {
                 out.held_out.extend(all[at].iter().cloned());
                 held += 1;
-            } else if planted.contains_key(&at) {
+                continue;
+            }
+            out.trained.insert(database);
+            if planted.contains_key(&at) {
                 out.synthetic.extend(all[at].iter().cloned());
             } else {
                 out.real.extend(all[at].iter().cloned());
@@ -114,6 +155,13 @@ impl Curriculum {
                 "tasks on databases held out from training",
                 held_out as u64,
                 out.held_out.len() as u64,
+            ));
+        }
+        if held < databases {
+            return Err(insufficient(
+                "databases held out from training and from the starting adapter's ancestry",
+                databases as u64,
+                held as u64,
             ));
         }
         if out.synthetic.is_empty() {
@@ -296,7 +344,9 @@ impl Player for Table<'_> {
         let fold = self.fold(step);
         let share = role.synthetic_share(self.synthetic_share);
         let mut picked = self.curriculum.step(self.seed, step, self.groups, share);
+        let wanted = !picked.is_empty();
         picked.retain(|t| self.arena.is_open(t.environment, fold));
+        // P2-M11: every database of the step has used up its holdout claims in this fold.
         let games: Vec<Game> = picked
             .iter()
             .flat_map(|task| (0..self.group_size).map(move |copy| (task, copy)))
@@ -315,6 +365,7 @@ impl Player for Table<'_> {
             .await?;
         let mut out = Rollouts {
             batches,
+            exhausted: wanted && picked.is_empty(),
             ..Rollouts::default()
         };
         let (mut actions, mut valid, mut signal, mut declined) = (0u32, 0u32, 0, 0);
@@ -347,7 +398,8 @@ impl Player for Table<'_> {
                         reward: s.reward.total.get(),
                         claim: None,
                         row: Row {
-                            id: t.id(),
+                            // P2-M9: the Skeptic's own tokens, never the Investigator's ID.
+                            id: row_id(Role::Skeptic, s.group, &s.row),
                             group: s.group,
                             tokens: s.row,
                             adapter_version: s.adapter_version,
@@ -500,7 +552,7 @@ async fn job(
         tier_of(&request.method),
         &request.base_model,
     )?;
-    let curriculum = Curriculum::new(deps, request.seed, MIN_TASKS)?;
+    let mut excluded = BTreeSet::new();
     for adapter in request.init_adapter.iter().chain(&context.skeptic_adapter) {
         if adapter.base_model != request.base_model
             || adapter.base_weights_hash != request.base_weights_hash
@@ -508,8 +560,27 @@ async fn job(
             return Err(config("the starting adapter belongs to another base model"));
         }
         let (files, adapter) = (store.clone(), adapter.clone());
-        blocking(move || files.verify(&adapter).map(|_| ())).await?;
+        let ancestry = blocking(move || {
+            files.verify(&adapter)?;
+            files.ancestry(adapter.adapter_hash)
+        })
+        .await?;
+        // P2-M10: without it, no database can be shown to be held out from the parent.
+        let ancestry = ancestry.ok_or_else(|| {
+            config(
+                "the starting adapter has no recorded training databases; train it again with \
+                 this version, or start from the base model",
+            )
+        })?;
+        excluded.extend(ancestry);
     }
+    let curriculum = Curriculum::new(
+        deps,
+        request.seed,
+        MIN_TASKS,
+        MIN_HELD_OUT_DATABASES,
+        &excluded,
+    )?;
     if !deps.trainer.supports(&request.method) {
         return Err(localrsi_types::error::TrainerError::Unsupported {
             capability: format!("{:?}", tier_of(&request.method)),
@@ -596,7 +667,7 @@ async fn job(
         }
     };
     ledger.enter(RunPhase::Challenge).await?;
-    let active = decide(request, deps, ledger, &table, &store, candidates).await?;
+    let active = decide(request, deps, ledger, &table, &store, candidates, &excluded).await?;
     ledger
         .close(
             Closing {
@@ -808,8 +879,17 @@ async fn decide(
     table: &Table<'_>,
     store: &AdapterStore,
     candidates: Candidates,
+    parents: &BTreeSet<ContentHash>,
 ) -> Result<Option<ContentHash>, SwarmError> {
     let active = deps.project.active_adapter(&request.base_model).await?;
+    // P2-M10: what every candidate of this job has seen, its parents' databases included.
+    let ancestry: BTreeSet<ContentHash> = table
+        .curriculum
+        .trained
+        .iter()
+        .chain(parents)
+        .copied()
+        .collect();
     // Versions of a job only grow, and training used fewer than two per step and role.
     let mut version = 1_000_000 + request.hyper.max_steps * 4;
     let mut next = || {
@@ -827,6 +907,8 @@ async fn decide(
             );
             continue;
         };
+        let (files, hash, seen) = (store.clone(), candidate.adapter_hash, ancestry.clone());
+        blocking(move || files.record_ancestry(hash, &seen)).await?;
         deps.project.put_adapter(request.job_id, &candidate).await?;
         let new = serve(pool, request.job_id, Some(&candidate), next()).await?;
         // The Skeptic is judged on claims of the Investigator it will meet.
@@ -871,11 +953,13 @@ async fn decide(
                 })
             })
             .collect();
-        if pairs.len() < MIN_TASKS {
+        let databases = pairs.iter().map(|p| p.database).collect::<BTreeSet<_>>();
+        if pairs.len() < MIN_TASKS || databases.len() < MIN_HELD_OUT_DATABASES {
             tracing::info!(
                 ?role,
                 tasks = pairs.len(),
-                "no promotion: too few comparable tasks"
+                databases = databases.len(),
+                "no promotion: too few comparable tasks or held-out databases"
             );
             continue;
         }
@@ -883,13 +967,14 @@ async fn decide(
             Role::Investigator => "investigator",
             Role::Skeptic => "skeptic",
         };
-        let verdict: PromotionReport = report(
+        let mut verdict: PromotionReport = report(
             name,
             candidate.adapter_hash,
             incumbent.map(|a| a.adapter_hash),
             &pairs,
             request.seed,
         )?;
+        verdict.training_databases = ancestry.iter().copied().collect();
         let receipt = ledger
             .put(ReceiptKind::AdapterPromotion, 1, &verdict)
             .await?;

@@ -36,6 +36,10 @@ pub struct PromotionReport {
     pub ci95_high: FiniteF64,
     /// `ci95_low > 0`.
     pub promoted: bool,
+    /// Every database the candidate and its parents were trained on, sorted. None of them is
+    /// among the held-out databases above (`11b`, P2-M10).
+    #[serde(default)]
+    pub training_databases: Vec<ContentHash>,
 }
 
 /// Mean paired difference with its 95% interval from a bootstrap over databases, then tasks:
@@ -94,6 +98,7 @@ pub(crate) fn report(
         ci95_low: finite(low)?,
         ci95_high: finite(high)?,
         promoted: low > 0.0,
+        training_databases: Vec::new(),
     })
 }
 
