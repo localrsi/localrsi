@@ -13,6 +13,7 @@ mod discover;
 mod exit;
 mod host;
 mod model;
+mod opening;
 mod probe;
 mod program;
 mod scaffold;
@@ -151,6 +152,8 @@ fn start(cli: Cli) -> anyhow::Result<Exit> {
                 ),
             ));
         }
+        // NFR-018: a project of an earlier version may be open to other users of this machine.
+        localrsi_swarm::store::private::close(&app.project)?;
         dispatch(&app, cli.command).await
     })
 }

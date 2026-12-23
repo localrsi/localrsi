@@ -26,7 +26,7 @@ use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use clap::Parser;
 use futures_util::{StreamExt, stream};
-use localrsi_swarm::Route;
+use localrsi_swarm::{Route, store::private};
 use localrsi_types::{
     error::InferenceError,
     id::ContentHash,
@@ -49,7 +49,7 @@ use super::{
 use crate::{
     app::{App, write_atomic},
     cli::{Cli, Command, Exit, ProfileArg},
-    discover::{self, Launch, Memory, Mode, SourceRecord},
+    discover::{self, Launch, Memory, Mode, Source, SourceRecord},
     exit::exit_of,
     model::{self, BackendChoice},
 };
@@ -168,7 +168,7 @@ async fn swarm(dir: &Path, load: Load) -> anyhow::Result<Value> {
     let db = trapbench::generate(load.seed, "S1-1", trapbench::Scale::Smoke)
         .map_err(|error| anyhow!(error))?;
     let data = dir.join("data");
-    std::fs::create_dir_all(&data)?;
+    private::build(&data)?;
     db.write_csv(&data)?;
     let ontology_file = dir.join("ontology.yaml");
     write_atomic(&ontology_file, ontology(&db).as_bytes())?;
@@ -205,7 +205,6 @@ async fn swarm(dir: &Path, load: Load) -> anyhow::Result<Value> {
     config.control.pruning = false;
     config.agent.max_steps = 1_000;
     config.agent.max_tool_calls = 2_000;
-    let (run_id, _) = discover::run_id_of(&config)?;
     let launch = Launch {
         schema_version: discover::LAUNCH_SCHEMA,
         name: db.scenario.clone(),
@@ -229,17 +228,22 @@ async fn swarm(dir: &Path, load: Load) -> anyhow::Result<Value> {
         max_lanes: LANES,
         cost_milli: 1_000,
         falsify: true,
+        price: None,
     };
     let mode = Mode::Given {
         routes: vec![route],
+        meter: None,
         nonce_key: None,
     };
     let memory = Memory {
         memo_bytes: MEMO_BYTES,
         ..Memory::default()
     };
+    let opened = discover::open_source(&app, &launch, None, memory).await?;
+    let run_id = discover::run_id_of(&config, &opened)?;
+    let source = Source::Opened(Box::new(opened));
     let ended = Box::pin(discover::execute(
-        &app, run_id, config, launch, mode, None, memory,
+        &app, run_id, config, launch, mode, source, memory,
     ))
     .await;
     match ended {
@@ -524,7 +528,7 @@ impl InferenceBackend for Paced {
 /// Runs the load in a process of its own and weighs it.
 pub(super) async fn measure(exe: &Path, scratch: &Path, load: Load) -> anyhow::Result<Vec<Trial>> {
     let dir = scratch.join("swarm");
-    std::fs::create_dir_all(&dir)?;
+    private::build(&dir)?;
     let log = dir.join("stderr.log");
     let mut child = tokio::process::Command::new(exe)
         .arg("__swarm-soak")

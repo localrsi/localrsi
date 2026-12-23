@@ -127,18 +127,36 @@ RETURNING score;
 -- vault-ledger.db. Once per hypothesis, in the transaction of charge_vault and before it.
 INSERT INTO vault_tests (freeze_hash, hypothesis_id) VALUES (:freeze, :hypothesis);
 
+-- name: link_lineage
+-- vault-ledger.db. Before charge_vault, once per lineage that earlier versions gave to this data.
+INSERT INTO former_lineages (lineage, former) VALUES (:lineage, :former) ON CONFLICT (lineage, former) DO NOTHING;
+
 -- name: charge_vault
 -- Its own transaction, taken with BEGIN IMMEDIATE. Durable before the first vault read.
-WITH prior AS (
+-- An earlier charge counts if it was for this very vault, or for one of its kin: the same lineage, a
+-- lineage that an earlier version gave to it, or, step by step, any lineage charged for the same vault.
+WITH RECURSIVE linked (lineage, other) AS (
+    SELECT f.lineage, f.former FROM former_lineages AS f
+    UNION
+    SELECT a.lineage, b.lineage FROM vault_charges AS a
+    JOIN vault_charges AS b ON b.vault_fingerprint = a.vault_fingerprint
+), kin (lineage) AS (
+    SELECT c.lineage FROM vault_charges AS c WHERE c.lineage = :lineage OR c.vault_fingerprint = :vault
+    UNION
+    SELECT f.former FROM former_lineages AS f WHERE f.lineage = :lineage
+    UNION
+    SELECT linked.other FROM kin JOIN linked ON linked.lineage = kin.lineage
+), prior AS (
     SELECT COALESCE(SUM(c.m_run), 0) AS m, COUNT(*) FILTER (WHERE c.finalists > 0) AS uses FROM vault_charges AS c
-    WHERE c.lineage = :lineage
-      AND NOT (c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
-               AND (c.range_end_ms < :range_start OR c.range_start_ms > :range_end))
+    WHERE c.vault_fingerprint = :vault
+       OR (c.lineage IN (SELECT kin.lineage FROM kin)
+           AND NOT (c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
+                    AND (c.range_end_ms < :range_start OR c.range_start_ms > :range_end)))
 )
 INSERT INTO vault_charges (freeze_hash, run_id, vault_fingerprint, lineage, range_start_ms, range_end_ms,
                            m_run, finalists, m_prior, uses_prior, ledger_new, charged_ms)
 SELECT :freeze, :run, :vault, :lineage, :range_start, :range_end, :m_run, :finalists, prior.m, prior.uses,
-       CASE WHEN EXISTS (SELECT 1 FROM vault_charges AS c WHERE c.lineage = :lineage) THEN 0 ELSE 1 END,
+       CASE WHEN EXISTS (SELECT 1 FROM vault_charges AS c JOIN kin ON kin.lineage = c.lineage) THEN 0 ELSE 1 END,
        :now
 FROM prior WHERE TRUE
 ON CONFLICT (freeze_hash) DO NOTHING;

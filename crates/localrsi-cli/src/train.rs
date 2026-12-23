@@ -162,6 +162,7 @@ async fn train(
     }
     .or_else(|| plan.swarm_model.clone())
     .ok_or_else(|| refuse(Exit::Preflight, "no model fits this machine; pass --model"))?;
+    let priced = model::check_spend(&backend, &model_key)?;
     if tier != ResearchTier::Tier0Gepa {
         localrsi_specialize::check_tier(&plan, tier, &model_key).map_err(|error| {
             refuse(
@@ -234,7 +235,7 @@ async fn train(
     let run_id = run_of(request.job_id);
     let seed = request.seed;
     let run_dir = app.run_dir(run_id);
-    std::fs::create_dir_all(&run_dir)?;
+    app.private_dir(&run_dir)?;
     let stores = localrsi_swarm::open_sqlite(&app.project, run_id, app.clock.clone()).await?;
     let record = stores
         .runs
@@ -253,6 +254,9 @@ async fn train(
     if closed && run_dir.join("receipt.json").exists() {
         app.note(format!("training run {run_id} is complete"));
         return Ok(Exit::Success);
+    }
+    if priced && run_dir.join(TRAIN_LAUNCH).exists() {
+        return Err(model::refuse_restart(run_id));
     }
     let lease = stores.runs.acquire_lease(run_id, "cli", 15_000).await?;
     // Only now: the run exists and is ours (`11e`, M-4).
@@ -706,7 +710,7 @@ async fn planted_environment(
         .map_err(|error| refuse(Exit::Failure, error.to_string()))?;
     let dir = run_dir.join("synthetic").join(scenario);
     let data = dir.join("data");
-    std::fs::create_dir_all(&data)?;
+    app.private_dir(&data)?;
     db.write_csv(&data)?;
     let ontology = dir.join("ontology.yaml");
     write_atomic(&ontology, crate::bench::b1::ontology(&db).as_bytes())?;
@@ -934,6 +938,8 @@ mod tests {
                 endpoint: Some("http://127.0.0.1:8080".to_owned()),
                 api_key_env: None,
                 max_dollars: None,
+                price_in: None,
+                price_out: None,
                 hybrid_frontier: None,
                 model: Some("m".to_owned()),
             },

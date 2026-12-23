@@ -18,7 +18,7 @@ use localrsi_types::{
         Classify, DataError, ErrorClass, QueryFailure, SandboxError, SqlGuardError, StoreError,
         VerifyError,
     },
-    id::{AgentId, ContentHash},
+    id::{AgentId, ContentHash, StepId},
     inference::{InferenceBackend, LoraAdapterRef},
     redact::{Redacted, Redactor},
     sandbox::SandboxLimits,
@@ -32,6 +32,7 @@ use super::{
     prompt::{Levels, WarmCache},
 };
 use crate::{
+    SpendMeter,
     core::{event::Cause, reducer, state::RunHeader},
     frame::{Batches, Frame},
     search::blackboard::CardPartition,
@@ -50,6 +51,7 @@ pub(crate) struct Engines {
     pub(crate) levels: Levels,
     /// In the order of `RunHeader::routes`.
     pub(crate) served: Vec<Served>,
+    pub(crate) meter: Option<Arc<dyn SpendMeter>>,
     pub(crate) discovery: DiscoveryHandle,
     /// The sandbox, and the only code that looks into a batch.
     pub(crate) batches: Arc<dyn Batches>,
@@ -274,6 +276,11 @@ pub(crate) struct Answer {
 }
 
 impl Engines {
+    /// Micro-dollars that `step` has cost in this process. `None` if nobody counts them.
+    pub(crate) fn metered(&self, step: StepId) -> Option<u64> {
+        self.meter.as_ref().map(|meter| meter.step_cost(step).0)
+    }
+
     pub(crate) fn request(&self, sql: &Redacted<String>) -> SqlRequest {
         SqlRequest {
             sql: sql.clone(),

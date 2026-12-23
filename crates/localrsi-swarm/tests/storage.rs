@@ -109,6 +109,12 @@ async fn the_ledger_is_copied_whole_while_others_open_and_close_it() {
         let copy = tempfile::tempdir().unwrap();
         let copied = copy_vault_ledger(project.path(), copy.path()).await;
         assert!(copied.unwrap());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = std::fs::metadata(copy.path().join("vault-ledger.db")).unwrap();
+            assert_eq!(file.permissions().mode() & 0o777, 0o600);
+        }
         let file = settings(&copy.path().join("vault-ledger.db"), 512).create_if_missing(false);
         let pool = SqlitePool::connect_with(file).await.unwrap();
         let whole: String = sqlx::query_scalar("PRAGMA integrity_check")
@@ -121,7 +127,7 @@ async fn the_ledger_is_copied_whole_while_others_open_and_close_it() {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(migrated, 2);
+        assert_eq!(migrated, 3);
         let known = "SELECT COUNT(*) FROM sqlite_master WHERE name = 'pairs'";
         let known: i64 = sqlx::query_scalar(known).fetch_one(&pool).await.unwrap();
         if known == 1 {
@@ -182,7 +188,9 @@ impl Fixture {
     /// The database a recipe belongs to.
     fn pool(&self, recipe: Recipe) -> &SqlitePool {
         match recipe {
-            Recipe::ListTest | Recipe::ChargeVault | Recipe::ReadCharge => &self.db.vault_ledger,
+            Recipe::ListTest | Recipe::LinkLineage | Recipe::ChargeVault | Recipe::ReadCharge => {
+                &self.db.vault_ledger
+            }
             Recipe::EvictMemo => &self.db.memo,
             Recipe::Calibration | Recipe::PromoteAdapter => &self.db.project,
             _ => &self.db.state,
@@ -413,7 +421,7 @@ async fn files_are_migrated_and_have_the_specified_settings() {
     let db = &fixture.db;
     for (pool, migrations, synchronous, cache) in [
         (&db.state, 3, 1, -2048),
-        (&db.vault_ledger, 2, 2, -512),
+        (&db.vault_ledger, 3, 2, -512),
         (&db.memo, 1, 1, -512),
         (&db.project, 1, 1, -512),
     ] {
@@ -578,6 +586,11 @@ async fn every_recipe_runs_through_the_life_of_a_run() {
     ] {
         assert!(f.run(recipe, &train).await.unwrap().is_none());
     }
+    let lineage = [
+        ("lineage", Value::Blob(&chain)),
+        ("former", Value::Blob(&chain)),
+    ];
+    f.run(Recipe::LinkLineage, &lineage).await.unwrap();
     let all: BTreeSet<&str> = Recipe::ALL.iter().map(|recipe| recipe.name()).collect();
     assert_eq!(f.used, all);
 }

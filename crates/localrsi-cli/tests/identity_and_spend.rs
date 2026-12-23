@@ -1,0 +1,444 @@
+//! Regressions of the independent audit (`11`) on run identity, the vault ledger, spending and
+//! file modes: H-1, H-2, H-3, H-4, M-1 and M-3. Offline: the model is a loopback mock of a llama.cpp
+//! server.
+
+use std::{
+    net::SocketAddr,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::header,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+
+fn localrsi(project: &Path) -> Command {
+    let binary = std::env::var_os("LOCALRSI_BIN");
+    let mut command = Command::new(binary.unwrap_or_else(|| env!("CARGO_BIN_EXE_localrsi").into()));
+    command
+        .arg("--project")
+        .arg(project)
+        .env_remove("LOCALRSI_ENDPOINT")
+        .env("RUST_LOG", "warn");
+    command
+}
+
+fn run(command: &mut Command) -> Output {
+    command.output().unwrap()
+}
+
+fn code(output: &Output) -> i32 {
+    output.status.code().unwrap_or(-1)
+}
+
+fn said(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+const CLAIM: &str = r#"{"action": "claim", "claim": {"statement": "Orders placed in the app are refunded more often than web orders", "table": "orders", "measure": "refunded", "features": ["channel"], "sql": "SELECT CASE WHEN channel = 'app' THEN 'a' ELSE 'b' END AS grp, count(*) AS n, sum(refunded) AS successes FROM orders GROUP BY 1", "test": "two_proportion_z", "direction": "two_sided"}}"#;
+
+/// Dollars per answer, as the server reports them.
+const COST: f64 = 0.0123;
+
+/// Answers every Scout with one claim and every Skeptic with no objection. Counts its answers.
+struct Mock {
+    addr: SocketAddr,
+    turns: Arc<AtomicU64>,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Mock {
+    fn start() -> Self {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let turns = Arc::new(AtomicU64::new(0));
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({"object": "list", "data": [
+                        {"id": "mock-model", "object": "model", "owned_by": "llamacpp"}]}))
+                }),
+            )
+            .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
+            .route(
+                "/props",
+                get(|| async {
+                    Json(json!({
+                        "total_slots": 4,
+                        "default_generation_settings": {"n_ctx": 8192},
+                    }))
+                }),
+            )
+            .route("/lora-adapters", get(|| async { Json(json!([])) }))
+            .route("/v1/chat/completions", post(chat))
+            .with_state(turns.clone());
+        let listener = runtime
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self {
+            addr,
+            turns,
+            _runtime: runtime,
+        }
+    }
+
+    fn turns(&self) -> u64 {
+        self.turns.load(Ordering::Relaxed)
+    }
+}
+
+async fn chat(State(turns): State<Arc<AtomicU64>>, Json(body): Json<Value>) -> Response {
+    turns.fetch_add(1, Ordering::Relaxed);
+    let messages = body["messages"].as_array().cloned().unwrap_or_default();
+    let system = messages[0]["content"].as_str().unwrap_or_default();
+    let first = !messages.iter().any(|m| m["role"] == "assistant");
+    let text = if system.contains("You are one of many analysts") && first {
+        CLAIM.to_owned()
+    } else if system.contains("You examine one claim") || system.contains("You are one of many") {
+        json!({"action": "answer", "summary": "no flaw found"}).to_string()
+    } else if body.get("response_format").is_some() {
+        r#"{"probe_ok": true}"#.to_owned()
+    } else {
+        "one two three four five six seven eight nine ten".to_owned()
+    };
+    // Only a priced run reads the cost. It is not what the tokens cost at any price in here.
+    let usage = json!({"prompt_tokens": 500, "completion_tokens": 50, "cost": COST});
+    if body["stream"] != true {
+        return Json(json!({
+            "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": text}}],
+            "usage": usage,
+        }))
+        .into_response();
+    }
+    let events = [
+        json!({"choices": [{"index": 0, "delta": {"content": text}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+        json!({"choices": [], "usage": usage, "timings": {"cache_n": 0}}),
+    ];
+    let mut out = String::new();
+    for event in events {
+        out.push_str(&format!("data: {event}\n\n"));
+    }
+    out.push_str("data: [DONE]\n\n");
+    ([(header::CONTENT_TYPE, "text/event-stream")], out).into_response()
+}
+
+/// The same numbers on every machine: `draw(n)` is below `n`.
+fn draws(mut state: u64) -> impl FnMut(u64) -> u64 {
+    move |n| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    }
+}
+
+/// App orders are refunded more often than web orders. `salt` changes the rows, not the columns.
+fn write_data(dir: &Path, salt: u64) {
+    std::fs::create_dir_all(dir).unwrap();
+    let mut customers = String::from("customer_id,region\n");
+    for c in 1..=1000 {
+        customers.push_str(&format!("{c},{}\n", ["north", "south", "east"][c % 3]));
+    }
+    std::fs::write(dir.join("customers.csv"), customers).unwrap();
+    let mut draw = draws(salt);
+    let mut orders = String::from("order_id,customer_id,event_ts,channel,amount,refunded\n");
+    for o in 1..=3000u64 {
+        let app = draw(10) < 3;
+        let refunded = u8::from(draw(100) < if app { 30 } else { 8 });
+        orders.push_str(&format!(
+            "{o},{},2026-{:02}-{:02}T12:00:00Z,{},{}.00,{refunded}\n",
+            1 + draw(1000),
+            1 + o / 501,
+            1 + draw(28),
+            if app { "app" } else { "web" },
+            10 + draw(490)
+        ));
+    }
+    std::fs::write(dir.join("orders.csv"), orders).unwrap();
+}
+
+fn discover(project: &Path, data: &Path, mock: &Mock) -> Command {
+    let mut command = localrsi(project);
+    command
+        .arg("discover")
+        .arg(data)
+        .args(["--model", "mock-model", "--endpoint"])
+        .arg(format!("http://{}", mock.addr))
+        .args("--trajectories 4 --split entity --accept-split --max-hours 0.05".split(' '));
+    command
+}
+
+/// Runs a discovery to its end. Returns its directory and its receipt.
+fn discovered(project: &Path, data: &Path, mock: &Mock) -> (PathBuf, Value) {
+    let output = run(&mut discover(project, data, mock));
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let id = stdout.lines().find_map(|line| line.strip_prefix("Run "));
+    let dir = project.join("runs").join(id.expect("a run ID").trim());
+    let receipt = std::fs::read(dir.join("receipt.json")).unwrap();
+    (dir, serde_json::from_slice(&receipt).unwrap())
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+/// Every directory and file below `dir`, and `dir` itself, with its mode.
+fn modes(dir: &Path, found: &mut Vec<(PathBuf, bool, u32)>) {
+    found.push((dir.to_owned(), true, mode(dir)));
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        if entry.file_type().unwrap().is_dir() {
+            modes(&entry.path(), found);
+        } else {
+            found.push((entry.path(), false, mode(&entry.path())));
+        }
+    }
+}
+
+/// M-1: nothing that a discovery writes is open to another user of the machine, and a project
+/// that was open is closed. The directory above the project keeps its mode.
+#[test]
+fn m1_a_discovery_leaves_no_open_directory_or_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let (outer, data) = (dir.path().join("outer"), dir.path().join("data"));
+    let project = outer.join("p");
+    write_data(&data, 1);
+    // As version 0.1 before the audit left them.
+    std::fs::create_dir_all(project.join("runs/older")).unwrap();
+    for open in ["outer", "outer/p", "outer/p/runs", "outer/p/runs/older"] {
+        let open = dir.path().join(open);
+        std::fs::set_permissions(open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (run_dir, _) = discovered(&project, &data, &mock);
+    let turns = mock.turns();
+    let replay = run(localrsi(&project)
+        .args(["discover", "--replay"])
+        .arg(run_dir.file_name().unwrap()));
+    assert_eq!(code(&replay), 0, "{}", said(&replay));
+    assert_eq!(mock.turns(), turns, "a replay asks no model");
+
+    let mut found = Vec::new();
+    modes(&project, &mut found);
+    for file in [
+        "receipt.json",
+        "report.md",
+        "transcripts.jsonl",
+        "state.db",
+        "launch.json",
+    ] {
+        assert!(
+            found.iter().any(|(path, ..)| path.ends_with(file)),
+            "{file}"
+        );
+    }
+    for (path, is_dir, mode) in found {
+        let wanted = if is_dir { 0o700 } else { 0o600 };
+        assert_eq!(mode, wanted, "{} is {mode:o}", path.display());
+    }
+    assert_eq!(mode(&outer), 0o755);
+}
+
+/// H-1: the data is part of the run ID. Another source, or new content under the same path, is
+/// another run with its own receipt, and a stored receipt is never returned for other data.
+#[test]
+fn h1_the_run_id_binds_the_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let (project, a, b) = (
+        dir.path().join("p"),
+        dir.path().join("a"),
+        dir.path().join("b"),
+    );
+    write_data(&a, 1);
+    write_data(&b, 2);
+    let (first, of_a) = discovered(&project, &a, &mock);
+    let (second, of_b) = discovered(&project, &b, &mock);
+    assert_ne!(first, second, "two datasets under the same flags");
+    assert_ne!(of_a["dataset_fingerprint"], of_b["dataset_fingerprint"]);
+
+    // Nothing changed: the same run, and no model is asked.
+    let turns = mock.turns();
+    assert_eq!(discovered(&project, &b, &mock), (second.clone(), of_b));
+    assert_eq!(mock.turns(), turns);
+
+    // New rows under the old path.
+    write_data(&a, 3);
+    let (third, now) = discovered(&project, &a, &mock);
+    assert_ne!(third, first);
+    assert_ne!(now["dataset_fingerprint"], of_a["dataset_fingerprint"]);
+
+    // `--resume` and `--replay` carry the ID. A receipt for data that is gone is refused.
+    let named = |flag: &str, run_dir: &Path| {
+        run(localrsi(&project)
+            .args(["discover", flag])
+            .arg(run_dir.file_name().unwrap()))
+    };
+    let kept = named("--resume", &second);
+    assert_eq!(code(&kept), 0, "{}", said(&kept));
+    let replayed = named("--replay", &second);
+    assert_eq!(code(&replayed), 0, "{}", said(&replayed));
+    let stale = named("--resume", &first);
+    assert_eq!(code(&stale), 3, "{}", said(&stale));
+    assert!(
+        said(&stale).contains("no longer the data"),
+        "{}",
+        said(&stale)
+    );
+}
+
+/// H-1 for `specialize`: the same file name with other rows is another run.
+#[test]
+fn h1_specialize_binds_the_rows_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    let data = dir.path().join("train.csv");
+    let audit = |salt: u64| {
+        let mut draw = draws(salt);
+        // `dose` is fine enough that no two rows are the same but for the patient.
+        let mut csv = String::from("patient,dose,label\n");
+        for i in 0..600 {
+            let dose = (draw(1000), draw(100_000));
+            csv.push_str(&format!(
+                "{},{}.{:05},{}\n",
+                i % 200,
+                dose.0,
+                dose.1,
+                draw(2)
+            ));
+        }
+        std::fs::write(&data, csv).unwrap();
+        let output = run(localrsi(&project)
+            .arg("specialize")
+            .arg(&data)
+            .args("--target label --group patient --audit-only".split(' ')));
+        assert_eq!(code(&output), 0, "{}", said(&output));
+        let runs = std::fs::read_dir(project.join("runs")).unwrap();
+        runs.flatten().count()
+    };
+    assert_eq!(audit(13), 1);
+    assert_eq!(audit(17), 2, "new rows under the same path are a new run");
+    assert_eq!(audit(17), 2, "the same rows are the same run");
+}
+
+/// H-2: M and the looks follow the data. A renamed directory with a renamed file starts at the
+/// second look, and the same data under the same flags is the same run.
+#[test]
+fn h2_a_renamed_directory_keeps_m_and_the_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let project = dir.path().join("p");
+    let (old, new) = (dir.path().join("orders"), dir.path().join("fresh-start"));
+    write_data(&old, 1);
+    let (first, receipt) = discovered(&project, &old, &mock);
+    assert_eq!(receipt["certification"]["look"], 1);
+    let m = receipt["m_run"].as_u64().unwrap();
+    assert!(m >= 1);
+
+    std::fs::rename(&old, &new).unwrap();
+    assert_eq!(discovered(&project, &new, &mock).0, first);
+
+    std::fs::rename(new.join("customers.csv"), new.join("people.csv")).unwrap();
+    let mut again = discover(&project, &new, &mock);
+    let output = run(again.args(["--seed", "2"]));
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    assert!(
+        said(&output).contains(&format!("(prior M on this Vault: {m}, look 2)")),
+        "{}",
+        said(&output)
+    );
+}
+
+/// H-3: a remote model without a known price is refused before a key is read or a file is opened,
+/// with and without a cap.
+#[test]
+fn h3_an_unpriced_remote_model_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, data) = (dir.path().join("p"), dir.path().join("data"));
+    write_data(&data, 1);
+    let start = |flags: &str| {
+        let output = run(localrsi(&project)
+            .args(["--allow-egress", "transcripts", "discover"])
+            .arg(&data)
+            .args(["--model", "some/unlisted-model"])
+            .args(flags.split(' ')));
+        (code(&output), said(&output))
+    };
+    let custom = "--provider custom --endpoint http://127.0.0.1:9";
+    for provider in ["--provider together", "--provider openai", custom] {
+        for cap in ["", " --max-dollars 5"] {
+            let (exit, text) = start(&format!("{provider}{cap}"));
+            assert_eq!(exit, 2, "{provider}{cap}: {text}");
+            assert!(text.contains("is not known"), "{provider}{cap}: {text}");
+        }
+        // With a price, the cap is the next thing that is missing.
+        let priced = format!("{provider} --price-in 0.5 --price-out 1.5");
+        let (exit, text) = start(&priced);
+        assert_eq!(exit, 2, "{text}");
+        assert!(text.contains("needs `--max-dollars`"), "{text}");
+    }
+    let (exit, text) = start("--provider together --max-dollars 5 --price-in 0.5");
+    assert_eq!(exit, 2, "one price is half a price: {text}");
+    assert!(!project.join("runs").exists(), "nothing was started");
+}
+
+/// H-4: the run store and the receipt hold what the provider billed, and a replay, which calls
+/// nobody, comes to the same amount.
+#[test]
+fn h4_the_receipt_has_what_the_provider_billed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let (project, data) = (dir.path().join("p"), dir.path().join("data"));
+    write_data(&data, 1);
+    let output = run(localrsi(&project)
+        .args(["--allow-egress", "transcripts", "discover"])
+        .arg(&data)
+        .args([
+            "--model",
+            "mock-model",
+            "--provider",
+            "custom",
+            "--endpoint",
+        ])
+        .arg(format!("http://{}", mock.addr))
+        .args("--price-in 0.5 --price-out 1.5 --max-dollars 5".split(' '))
+        .args("--trajectories 4 --split entity --accept-split --max-hours 0.05".split(' ')));
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    let run_dir = std::fs::read_dir(project.join("runs")).unwrap().next();
+    let run_dir = run_dir.unwrap().unwrap().path();
+    let receipt = |dir: &Path| -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join("receipt.json")).unwrap()).unwrap()
+    };
+    let billed = (mock.turns() as f64 * COST * 1e6).round() as u64;
+    assert!(billed > 0);
+    let spend = receipt(&run_dir)["spend"].as_u64().unwrap();
+    assert_eq!(spend, billed, "{} answers", mock.turns());
+
+    let id = run_dir.file_name().unwrap();
+    let replay = run(localrsi(&project).args(["discover", "--replay"]).arg(id));
+    assert_eq!(code(&replay), 0, "{}", said(&replay));
+    let scratch = project.join("replays").join(id).join("runs").join(id);
+    assert_eq!(receipt(&scratch)["spend"].as_u64(), Some(billed));
+}

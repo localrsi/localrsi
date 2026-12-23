@@ -245,11 +245,14 @@ localrsi discover --replay <run_id>                 # no model calls
 | `--provider local\|openrouter\|sarvam\|openai\|together\|fireworks\|custom` | `local` | Model preset. Every preset but `local` needs `--allow-egress transcripts` and is refused before any name is resolved (FR-038) |
 | `--endpoint <url>` | from `probe` | OpenAI-compatible server of the model |
 | `--api-key-env <var>` | the preset's | Environment variable that holds the key. Keys are never flags or files |
-| `--max-dollars <usd>` | none | Spend cap of priced routes; required when a route is priced (ARC-40) |
-| `--hybrid-frontier <model>` | none | Route hard steps to this frontier model, within `--max-dollars` |
+| `--max-dollars <usd>` | none | Spend cap of priced routes; required when a route is priced (ARC-40). It holds for the whole run: `--resume` goes on with what is already spent (ARC-41a) |
+| `--price-in <usd>`, `--price-out <usd>` | the built-in price table | Price of `--model` per million prompt and completion tokens. Only together. Required for a model that is not on this machine and not in the table: a cloud model that is not listed, `--provider custom`, a `:cloud` model of Ollama, or a `local` server whose `--endpoint` is not on loopback. An unknown price is refused with exit 2, with and without `--max-dollars`, before the source is opened. `0` is accepted only for a server of your own |
+| `--hybrid-frontier <model>` | none | Route hard steps to this frontier model, within `--max-dollars`, at its own price. It must be in the built-in price table |
 | `--allow-private-net` | off | Accept a Postgres host on a private network (FR-026) |
 | `--template db-discovery\|classical-ml\|pretrain-research\|lora-research\|rl-env` | `db-discovery` | Research template (`09`). `lora-research` and `rl-env` are v0.2 contracts and are refused |
 | `--target <column>` | none | Label column of `--template classical-ml` |
+
+**Which run it is.** The source is opened before the run has a name, because the run ID is derived from the configuration, the seed and the data: the dataset fingerprint, the contents of the `--ontology` file, `--snapshot`, and for a server its address and database. No path, user, password or connection string is part of it. The same command on the same data finds the same run and prints its stored receipt. Another source, or new content under the same path, is a new run. `--resume` and `--replay` name the run and never derive the ID again. A stored receipt is printed only while the source is still the data it was made from; otherwise the command exits with 3. `specialize` follows the same rule.
 
 **Trust boundary on live Postgres.** With `--snapshot`, and always for files, agents query a copy that does not contain the Vault: isolation `physical`. Without it, one database holds both sides, and the separation is the query rewriter with its optimization fence and sanitized errors: isolation `rewriter`. Both are supported. A level between them, `database_role`, is reserved for a later version, so in v0.1 `--min-isolation database-role` is met only by `physical`. When a live Postgres run starts without `--snapshot`, the CLI prints this difference and recommends the flag. The level is printed in every report and recorded in every certificate.
 
@@ -340,7 +343,7 @@ localrsi train --resume <train_id>
 localrsi train --rollback                              # reactivate the previous adapter (FR-077)
 ```
 
-`--tier` takes `auto`, `0`, `1`, `2` or `3`. `--from-base` lets Tier 2 start without a certified Tier 1 adapter. `train` takes the backend flags of `discover` (`--provider`, `--endpoint`, `--api-key-env`, `--max-dollars`, `--hybrid-frontier`); Tiers 1 to 3 need a local server with `/tokenize` and the model's weights on the machine.
+`--tier` takes `auto`, `0`, `1`, `2` or `3`. `--from-base` lets Tier 2 start without a certified Tier 1 adapter. `train` takes the backend flags of `discover` (`--provider`, `--endpoint`, `--api-key-env`, `--max-dollars`, `--price-in`, `--price-out`, `--hybrid-frontier`); Tiers 1 to 3 need a local server with `/tokenize` and the model's weights on the machine.
 
 | Tier | Method | Changes weights | Training signal | Entry condition |
 | :--- | :--- | :--- | :--- | :--- |
@@ -804,7 +807,7 @@ Thresholds are gated on R-MAC and R-LINUX. CI runs the model-free subset on ever
 | NFR-015 | No egress by default | P0 | 0 packets beyond loopback, the data source and paired nodes. No telemetry of any kind | Packet capture during a full run |
 | NFR-016 | Secret redaction | P0 | 100% recall on the fixture corpus. Doubling adversarial input raises time by no more than 2.2× | Corpus and scaling tests |
 | NFR-017 | Memory safety and supply chain | P0 | `forbid(unsafe_code)` in every crate without FFI. No known vulnerable or license-incompatible dependency | `cargo deny` and `cargo audit` in CI |
-| NFR-018 | Local file protection | P0 | Run directories are `0700`, files `0600` | Permission test |
+| NFR-018 | Local file protection | P0 | The project directory, `runs/`, each run and every other directory below it are `0700`, files `0600`, also after a project that was open to others is used again. A directory above the project, and a project that is or holds the working or home directory, keeps its mode | Permission test |
 
 ### 5.4 Statistical rigor
 

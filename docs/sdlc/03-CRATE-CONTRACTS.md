@@ -2447,7 +2447,8 @@ pub struct VaultSplitReport {
     pub split_hash: ContentHash,
     /// Schema, split policy, salt, and content hash or boundaries (VLT-51).
     pub vault_fingerprint: ContentHash,
-    /// Dataset identity that does not change with seed or cutoff: source name and schema.
+    /// Dataset identity that does not change with the seed, the cutoff or any name that the
+    /// operator chose: the column names of every table (VLT-51).
     pub lineage: ContentHash,
     pub isolation: VaultIsolation,
     pub discovery_rows: u64,
@@ -6679,12 +6680,13 @@ pub struct VaultClaim {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultCharge {
     pub m_run: u64,
-    /// Sum of earlier charges with the same lineage whose vault may overlap this one.
+    /// Sum of earlier charges on this vault, or with the same lineage and a vault that may
+    /// overlap this one.
     pub m_prior: u64,
     /// Number of those charges with `finalists > 0`. This opening is look `uses_prior + 1`
     /// (MT-14, SP-12).
     pub uses_prior: u64,
-    /// `true` when no earlier charge exists for this lineage.
+    /// `true` when no earlier charge exists for this vault or this lineage.
     pub ledger_new: bool,
 }
 
@@ -7165,6 +7167,14 @@ pub struct OpenSource {
 impl OpenSource {
     #[must_use]
     pub fn catalog(&self) -> &SchemaCatalog;
+    /// Which data this is, for the ID of a run (`01`, section 2.4): the dataset fingerprint, the
+    /// reviewed ontology, `snapshot`, and for a server its address and database. It has no path,
+    /// user, password or connection string.
+    #[must_use]
+    pub fn identity(&self) -> ContentHash;
+    /// Gives the source to a run that was named after it was opened.
+    #[must_use]
+    pub fn into_run(self, run_dir: &Path, memo: Arc<dyn MemoStore>) -> Self;
     pub fn propose_split(
         &self,
         seed: u64,
@@ -7199,6 +7209,8 @@ pub struct EntityOverlap {
 
 pub struct SealedSource {
     pub report: VaultSplitReport,
+    /// Lineages of this data under the rule of version 0.1, for `Stores::inherit_lineages` (VLT-54).
+    pub former_lineages: Vec<ContentHash>,
     /// Shared values of the `--group` column: `Some(0)`, or `None` without one.
     pub groups_shared: Option<u64>,
     pub discovery: DiscoveryHandle,
@@ -7343,6 +7355,13 @@ pub struct Stores {
 impl Stores {
     /// Numbers that the report cites about certified findings, before the FR-056 block (`G-B1-05`).
     pub async fn grounding(&self, run_id: RunId) -> Result<Grounding, StoreError>;
+    /// Records which lineages an earlier version gave to the data that `lineage` now names. Their
+    /// charges then count in `M` and in the looks. Called before the Vault Gate charges (VLT-54).
+    pub async fn inherit_lineages(
+        &self,
+        lineage: ContentHash,
+        former: &[ContentHash],
+    ) -> Result<(), StoreError>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -7389,6 +7408,20 @@ pub struct Route {
     pub cost_milli: u32,
     /// `false` keeps Skeptics off this route.
     pub falsify: bool,
+    /// What a turn is reserved at. `None` takes the price of the descriptor, where 0 on a
+    /// `RemoteApi` means that nobody knows it: such a route is refused (`11`, H-3).
+    pub price: Option<TokenPrice>,
+}
+
+/// Counts the real dollars of a run, over all of its routes (ARC-40). The run store records what
+/// the meter says, and tells it on a resume.
+pub trait SpendMeter: Send + Sync {
+    /// Called once, before the first turn: what the run has spent, and what it had reserved for
+    /// turns whose end nobody saw.
+    fn carry_over(&self, spent: MicroUsd);
+    /// What `step` has cost in this process, over all tries and models. A turn that broke off
+    /// counts with all that was reserved for it.
+    fn step_cost(&self, step: StepId) -> MicroUsd;
 }
 
 pub struct SwarmDeps {
@@ -7397,6 +7430,9 @@ pub struct SwarmDeps {
     pub discovery: DiscoveryHandle,
     /// 1 to 8, in a fixed order.
     pub routes: Vec<Route>,
+    /// `None` prices the tokens that the server reports, and a turn that broke off with all that
+    /// was reserved for it.
+    pub meter: Option<Arc<dyn SpendMeter>>,
     pub sandbox: Arc<dyn SandboxExecutor>,
     pub verifier: Arc<dyn Verifier>,
     pub redactor: Arc<dyn Redactor>,
@@ -7878,15 +7914,45 @@ pub struct BackendArgs {
     /// Hard cap on API spend for this run, in US dollars.
     #[arg(long, value_name = "USD", value_parser = dollars)]
     pub max_dollars: Option<f64>,
-    /// Frontier model for Skeptics and crossover; the swarm model stays the cheap Scout model.
+    /// Price of `--model` per million prompt tokens, in US dollars. A model that is not on this
+    /// machine and not in the built-in price table is refused without it.
+    #[arg(long, value_name = "USD", value_parser = rate, requires = "price_out")]
+    pub price_in: Option<f64>,
+    /// Price of `--model` per million completion tokens, in US dollars.
+    #[arg(long, value_name = "USD", value_parser = rate, requires = "price_in")]
+    pub price_out: Option<f64>,
+    /// Frontier model for Skeptics and crossover; the swarm model stays the cheap Scout model. It
+    /// must be in the built-in price table.
     #[arg(long, value_name = "MODEL")]
     pub hybrid_frontier: Option<String>,
+}
+
+impl BackendArgs {
+    /// A server on this machine: `endpoint`, or the first one `probe` finds.
+    pub fn local(endpoint: Option<String>) -> Self {
+        Self {
+            provider: ProviderArg::Local,
+            endpoint,
+            api_key_env: None,
+            max_dollars: None,
+            price_in: None,
+            price_out: None,
+            hybrid_frontier: None,
+        }
+    }
 }
 
 fn dollars(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
         Ok(value) if value.is_finite() && value > 0.0 => Ok(value),
         _ => Err("a positive number of dollars".to_owned()),
+    }
+}
+
+fn rate(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() && value >= 0.0 => Ok(value),
+        _ => Err("dollars per million tokens, 0 or more".to_owned()),
     }
 }
 
@@ -8383,6 +8449,7 @@ Because `specialize` and `cluster` see stores, sidecars and backends only as tra
 | `training_checkpoints`, `rollout_batches` | `state.db` | Checkpoint; batch | Insert only; state |
 | `vault_charges` | `vault-ledger.db` | Charge against a Vault | **Append-only** |
 | `vault_tests` | `vault-ledger.db` | Hypothesis that a charge stands for | **Append-only** |
+| `former_lineages` | `vault-ledger.db` | Lineage that an earlier version gave to the same data | **Append-only** |
 | `sql_memo` | `memo.db` | Cached Discovery result | Disposable |
 | `programs`, `adapters`, `cluster_nodes` | `project.db` | Program; adapter; paired node | Yes |
 | `predictions`, `prediction_outcomes` | `project.db` | Prediction; outcome | **Append-only** |
@@ -8806,6 +8873,25 @@ CREATE TRIGGER vault_tests_no_update BEFORE UPDATE ON vault_tests
 BEGIN SELECT RAISE(ABORT, 'vault_tests is append-only'); END;
 CREATE TRIGGER vault_tests_no_delete BEFORE DELETE ON vault_tests
 BEGIN SELECT RAISE(ABORT, 'vault_tests is append-only'); END;
+```
+
+**`crates/localrsi-swarm/migrations/vault_ledger/0003_former_lineages.sql`**
+
+```sql
+-- Up to version 0.1 a lineage was made of the source name and the schema. Renaming a directory
+-- changed it, and M and the looks began again. The charges keep the lineage they were written
+-- with. This table says which lineages of today they belong to.
+CREATE TABLE former_lineages (
+    lineage  BLOB NOT NULL CHECK (length(lineage) = 32),
+    former   BLOB NOT NULL CHECK (length(former) = 32),
+    PRIMARY KEY (lineage, former)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX vault_charges_by_vault ON vault_charges (vault_fingerprint);
+
+CREATE TRIGGER former_lineages_no_update BEFORE UPDATE ON former_lineages
+BEGIN SELECT RAISE(ABORT, 'former_lineages is append-only'); END;
+CREATE TRIGGER former_lineages_no_delete BEFORE DELETE ON former_lineages
+BEGIN SELECT RAISE(ABORT, 'former_lineages is append-only'); END;
 ```
 
 **`crates/localrsi-swarm/migrations/memo/0001_init.sql`**
@@ -9452,6 +9538,25 @@ CREATE TRIGGER control_commands_no_delete BEFORE DELETE ON control_commands
 FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 ```
 
+**`crates/localrsi-swarm/migrations/postgres/0004_former_lineages.sql`**
+
+```sql
+-- `vault_ledger/0003_former_lineages.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE former_lineages (
+    lineage  BYTEA NOT NULL CHECK (octet_length(lineage) = 32),
+    former   BYTEA NOT NULL CHECK (octet_length(former) = 32),
+    PRIMARY KEY (lineage, former)
+);
+CREATE INDEX vault_charges_by_vault ON vault_charges (vault_fingerprint);
+
+CREATE TRIGGER former_lineages_no_update BEFORE UPDATE ON former_lineages
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER former_lineages_no_delete BEFORE DELETE ON former_lineages
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+```
+
 ### 7.4 Transactions
 
 These statements carry the guarantees of `02`, section 6. `localrsi-swarm` keeps them as named constants. Parameters are written `:name`; `sqlx` binds them by position.
@@ -9588,18 +9693,36 @@ RETURNING score;
 -- vault-ledger.db. Once per hypothesis, in the transaction of charge_vault and before it.
 INSERT INTO vault_tests (freeze_hash, hypothesis_id) VALUES (:freeze, :hypothesis);
 
+-- name: link_lineage
+-- vault-ledger.db. Before charge_vault, once per lineage that earlier versions gave to this data.
+INSERT INTO former_lineages (lineage, former) VALUES (:lineage, :former) ON CONFLICT (lineage, former) DO NOTHING;
+
 -- name: charge_vault
 -- Its own transaction, taken with BEGIN IMMEDIATE. Durable before the first vault read.
-WITH prior AS (
+-- An earlier charge counts if it was for this very vault, or for one of its kin: the same lineage, a
+-- lineage that an earlier version gave to it, or, step by step, any lineage charged for the same vault.
+WITH RECURSIVE linked (lineage, other) AS (
+    SELECT f.lineage, f.former FROM former_lineages AS f
+    UNION
+    SELECT a.lineage, b.lineage FROM vault_charges AS a
+    JOIN vault_charges AS b ON b.vault_fingerprint = a.vault_fingerprint
+), kin (lineage) AS (
+    SELECT c.lineage FROM vault_charges AS c WHERE c.lineage = :lineage OR c.vault_fingerprint = :vault
+    UNION
+    SELECT f.former FROM former_lineages AS f WHERE f.lineage = :lineage
+    UNION
+    SELECT linked.other FROM kin JOIN linked ON linked.lineage = kin.lineage
+), prior AS (
     SELECT COALESCE(SUM(c.m_run), 0) AS m, COUNT(*) FILTER (WHERE c.finalists > 0) AS uses FROM vault_charges AS c
-    WHERE c.lineage = :lineage
-      AND NOT (c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
-               AND (c.range_end_ms < :range_start OR c.range_start_ms > :range_end))
+    WHERE c.vault_fingerprint = :vault
+       OR (c.lineage IN (SELECT kin.lineage FROM kin)
+           AND NOT (c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
+                    AND (c.range_end_ms < :range_start OR c.range_start_ms > :range_end)))
 )
 INSERT INTO vault_charges (freeze_hash, run_id, vault_fingerprint, lineage, range_start_ms, range_end_ms,
                            m_run, finalists, m_prior, uses_prior, ledger_new, charged_ms)
 SELECT :freeze, :run, :vault, :lineage, :range_start, :range_end, :m_run, :finalists, prior.m, prior.uses,
-       CASE WHEN EXISTS (SELECT 1 FROM vault_charges AS c WHERE c.lineage = :lineage) THEN 0 ELSE 1 END,
+       CASE WHEN EXISTS (SELECT 1 FROM vault_charges AS c JOIN kin ON kin.lineage = c.lineage) THEN 0 ELSE 1 END,
        :now
 FROM prior WHERE TRUE
 ON CONFLICT (freeze_hash) DO NOTHING;
@@ -9644,6 +9767,7 @@ WHERE batch_id = :batch AND state = 'accepted' RETURNING rollouts;
 | `ControlStore::commit` (internal to `localrsi-swarm`) | `append_control` per event, then the rows, then `append_event` per event |
 | Close of an epoch | Archive and card rows, agent rows, `close_epoch`; barrier |
 | `VaultLedger::charge` | `read_charge`. Without a row: `list_test` per hypothesis, `charge_vault`, `read_charge` |
+| `Stores::inherit_lineages` | `link_lineage` per former lineage, before the Vault Gate charges |
 | `put_checkpoint` after a GRPO step | Insert checkpoint, `consume_batch` per batch |
 | `promote_adapter` | `promote_adapter` |
 

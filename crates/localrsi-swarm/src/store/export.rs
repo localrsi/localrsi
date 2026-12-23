@@ -16,6 +16,7 @@ use tokio::io::AsyncWriteExt;
 use super::{
     access::{Packed, bytes, conflict, db, get, hash, key, unsigned, untag},
     control::{Grounding, Other, Totals},
+    private,
     sqlite::{Databases, backend},
 };
 use crate::core::event::ControlEvent;
@@ -45,6 +46,9 @@ enum Line<'a> {
         error: Option<serde_json::Value>,
         tool_deadline: bool,
         usage: localrsi_types::inference::TokenUsage,
+        /// Micro-dollars. Left out when the step cost nothing.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        spend: Option<u64>,
     },
     Stop {
         agent_id: AgentId,
@@ -84,7 +88,7 @@ pub(crate) const fn steers(command: &ControlCommand) -> bool {
 /// One epoch at a time, so the file may be larger than the memory. Renamed into place at the end.
 pub(super) async fn transcripts(store: &Databases, run: RunId) -> Result<(), StoreError> {
     let (path, part) = (store.dir.join(FILE), store.dir.join(format!("{FILE}.part")));
-    let mut file = tokio::fs::File::create(&part).await.map_err(backend)?;
+    let mut file = tokio::fs::File::from_std(private::create(&part).map_err(backend)?);
     let mut text = String::new();
     let first = "SELECT body_json FROM control_log WHERE run_id = ?1 AND lsn = 1";
     let first = sqlx::query(first)
@@ -153,7 +157,8 @@ pub(super) async fn transcripts(store: &Databases, run: RunId) -> Result<(), Sto
     file.write_all(text.as_bytes()).await.map_err(backend)?;
     file.sync_all().await.map_err(backend)?;
     drop(file);
-    tokio::fs::rename(&part, &path).await.map_err(backend)
+    tokio::fs::rename(&part, &path).await.map_err(backend)?;
+    private::sync_dir(&store.dir).map_err(backend)
 }
 
 async fn steps(
@@ -164,7 +169,7 @@ async fn steps(
 ) -> Result<(), StoreError> {
     // The rows of one turn share its index.
     let sql = "SELECT step_id, agent_id, step_index, visible_epoch, output_hash, error_json, prompt_tokens, cached_tokens, \
-                      completion_tokens, (SELECT MAX(tool.tool_deadline) FROM steps AS tool \
+                      completion_tokens, spend, (SELECT MAX(tool.tool_deadline) FROM steps AS tool \
                           WHERE tool.agent_id = steps.agent_id AND tool.step_index = steps.step_index) AS deadline \
                FROM steps WHERE run_id = ?1 AND applied_epoch = ?2 ORDER BY step_id";
     let rows = sqlx::query(sql)
@@ -200,6 +205,7 @@ async fn steps(
                     cached_prompt_tokens: unsigned(row, "cached_tokens")? as u32,
                     completion_tokens: unsigned(row, "completion_tokens")? as u32,
                 },
+                spend: Some(unsigned(row, "spend")?).filter(|spend| *spend > 0),
             },
         )?;
     }

@@ -450,12 +450,12 @@ For R2, `transcripts.jsonl` needs four record kinds. Records are in epoch order,
 
 ```json
 {"record":"header","schema_version":1,"run_id":"…","seed":7,"nonce_key":"…"}
-{"record":"step","step_id":"…","agent_id":"…","turn":3,"visible_epoch":11,"applied_epoch":12,"output":"…","tool_deadline":false,"usage":{"prompt_tokens":5120,"cached_prompt_tokens":4608,"completion_tokens":201}}
+{"record":"step","step_id":"…","agent_id":"…","turn":3,"visible_epoch":11,"applied_epoch":12,"output":"…","tool_deadline":false,"usage":{"prompt_tokens":5120,"cached_prompt_tokens":4608,"completion_tokens":201},"spend":1840}
 {"record":"stop","agent_id":"…","last_turn":7,"reason":"rung_pruned"}
 {"record":"epoch","epoch":12,"turns":32,"active_target":64,"routes":1,"held":0,"search_hash":"…"}
 ```
 
-Operator commands that steer are written as a fifth kind, `command`, with their epoch. The replay runs each epoch's steps, closes the epoch, and compares `search_hash`. The first difference names the epoch and the smallest differing `StepId`.
+`spend` is what the step cost in micro-dollars, and is left out when it is 0. A replay charges it to its budget, because a reported cost cannot be derived from the tokens. Operator commands that steer are written as a fifth kind, `command`, with their epoch. The replay runs each epoch's steps, closes the epoch, and compares `search_hash`. The first difference names the epoch and the smallest differing `StepId`.
 
 | Rule | Requirement |
 | :--- | :--- |

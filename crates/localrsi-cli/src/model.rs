@@ -1,18 +1,23 @@
-//! Model backends from the command line: presets, keys, the dollar cap and hybrid routing.
+//! Model backends from the command line: presets, keys, prices, the dollar cap and hybrid routing.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use localrsi_inference::{
     ApiKey, ConnectOptions, CostPolicy, DollarBudgetGovernor, HybridPolicy, HybridRouter,
-    ProviderConfig, ProviderPreset, Router, RouterConfig, Work,
+    ModelPricing, NanoUsd, ProviderConfig, ProviderPreset, Router, RouterConfig, Work,
+    catalog_price, is_ollama_cloud_model,
 };
-use localrsi_swarm::Route;
+use localrsi_redact::net::{AddressClass, classify};
+use localrsi_swarm::{Route, SpendMeter};
 use localrsi_types::{
     error::InferenceError,
     hardware::{HardwareProfile, TierPlan},
-    id::ContentHash,
+    id::{ContentHash, RunId, StepId},
     inference::{
         BackendCapabilities, BackendKind, CompletionChunk, CompletionRequest, CompletionStream,
         EgressClass, InferenceBackend, LoraAdapterRef, MemoryFootprint, ModelDescriptor,
@@ -41,6 +46,10 @@ pub struct BackendChoice {
     pub endpoint: Option<String>,
     pub api_key_env: Option<String>,
     pub max_dollars: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_in: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_out: Option<f64>,
     pub hybrid_frontier: Option<String>,
     pub model: Option<String>,
 }
@@ -52,6 +61,8 @@ impl BackendChoice {
             endpoint: args.endpoint.clone(),
             api_key_env: args.api_key_env.clone(),
             max_dollars: args.max_dollars,
+            price_in: args.price_in,
+            price_out: args.price_out,
             hybrid_frontier: args.hybrid_frontier.clone(),
             model: model.map(str::to_owned),
         }
@@ -73,6 +84,8 @@ impl BackendChoice {
             endpoint: self.endpoint.clone(),
             api_key_env: self.api_key_env.clone(),
             max_dollars: self.max_dollars,
+            price_in: self.price_in,
+            price_out: self.price_out,
             hybrid_frontier: self.hybrid_frontier.clone(),
         })
     }
@@ -119,6 +132,95 @@ pub fn check_egress(app: &App, args: &BackendArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether the endpoint is certainly on this machine. A name that only the resolver knows is not.
+fn is_here(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        // Refused later, by the check that says what is wrong with it.
+        return true;
+    };
+    let host = url.host_str().unwrap_or_default();
+    let address = host.trim_matches(['[', ']']).parse();
+    host == "localhost" || address.is_ok_and(|ip| classify(ip) == AddressClass::Loopback)
+}
+
+/// `--price-in` and `--price-out`.
+fn stated_price(args: &BackendArgs) -> anyhow::Result<Option<ModelPricing>> {
+    let (Some(prompt), Some(completion)) = (args.price_in, args.price_out) else {
+        return Ok(None);
+    };
+    let pricing = ModelPricing::per_million(prompt, None, completion)
+        .map_err(|_| refuse(Exit::Usage, "--price-in or --price-out is out of range"))?;
+    if pricing.is_free() && preset(args.provider).is_cloud() {
+        return Err(refuse(
+            Exit::Usage,
+            "a price of 0 is accepted only for a server of your own",
+        ));
+    }
+    Ok(Some(pricing))
+}
+
+/// What `name` costs, or `None` if nobody knows, which is not a price of zero (`11`, H-3).
+fn listed_price(args: &BackendArgs, name: &str) -> Option<ModelPricing> {
+    let preset = preset(args.provider);
+    let remote = preset != ProviderPreset::Local
+        || is_ollama_cloud_model(name)
+        || !args.endpoint.as_deref().is_none_or(is_here);
+    match preset {
+        ProviderPreset::Local if remote => None,
+        preset => catalog_price(preset, name).map(|(pricing, _)| pricing),
+    }
+}
+
+/// ARC-40, before anything is opened or sent: each model has a known price, and one that is not
+/// free runs only under a cap. Returns whether any model costs something.
+pub fn check_spend(args: &BackendArgs, model: &str) -> anyhow::Result<bool> {
+    let unknown = |name: &str, hint: &str| {
+        refuse(
+            Exit::Usage,
+            format!("the price of `{name}` is not known, and unknown is not free: {hint} (ARC-40)"),
+        )
+    };
+    let price = stated_price(args)?.or_else(|| listed_price(args, model));
+    let price = price.ok_or_else(|| {
+        unknown(
+            model,
+            "pass `--price-in` and `--price-out`, in dollars per million tokens, and \
+             `--max-dollars`",
+        )
+    })?;
+    let mut priced = !price.is_free();
+    if let Some(frontier) = &args.hybrid_frontier {
+        let price = listed_price(args, frontier).ok_or_else(|| {
+            unknown(
+                frontier,
+                "`--price-in` and `--price-out` are those of `--model`, so `--hybrid-frontier` \
+                 takes only models of the built-in price table",
+            )
+        })?;
+        priced |= !price.is_free();
+    }
+    if priced && args.max_dollars.is_none() {
+        return Err(refuse(
+            Exit::Usage,
+            "this model is priced: a run needs `--max-dollars` (ARC-40)",
+        ));
+    }
+    Ok(priced)
+}
+
+/// Only `discover` records what every turn cost, so only its cap survives a restart. Another run
+/// that stopped after it may have paid for something would start at zero again (`11`, H-4).
+pub fn refuse_restart(run_id: RunId) -> anyhow::Error {
+    refuse(
+        Exit::Policy,
+        format!(
+            "run {run_id} stopped before its end, and its dollars are not on record. To go on would \
+             start `--max-dollars` again from zero. Start a new run, for example with another \
+             `--seed`, or use a model without a price"
+        ),
+    )
+}
+
 /// ARC-40: a priced model runs only under a cap.
 pub fn max_spend(args: &BackendArgs) -> anyhow::Result<Option<MicroUsd>> {
     let Some(dollars) = args.max_dollars else {
@@ -134,6 +236,20 @@ pub fn max_spend(args: &BackendArgs) -> anyhow::Result<Option<MicroUsd>> {
 pub struct Backends {
     pub routes: Vec<Route>,
     pub primary: Arc<dyn InferenceBackend>,
+    pub meter: Arc<dyn SpendMeter>,
+}
+
+/// The governor counts what was billed. The run store records it from here.
+pub struct GovernorMeter(pub Arc<DollarBudgetGovernor>);
+
+impl SpendMeter for GovernorMeter {
+    fn carry_over(&self, spent: MicroUsd) {
+        self.0.carry_over(NanoUsd(spent.0.saturating_mul(1_000)));
+    }
+
+    fn step_cost(&self, step: StepId) -> MicroUsd {
+        MicroUsd(self.0.step_cost(step).unwrap_or_default().0.div_ceil(1_000))
+    }
 }
 
 /// Connects the model of a run. `model` is a catalog key, or the provider's model name.
@@ -171,13 +287,18 @@ pub async fn connect_base(
             "no model fits this machine and none was named: pass `--model`",
         ));
     };
-    let cheap = one(app, args, &name, hardware, slots, &governor, weights).await?;
-    let mut priced = is_priced(cheap.descriptor());
+    check_spend(args, &name)?;
+    let cost = |pricing| CostPolicy {
+        governor: governor.clone(),
+        pricing,
+        tier: None,
+    };
+    let stated = cost(stated_price(args)?);
+    let cheap = one(app, args, &name, hardware, slots, stated, weights).await?;
     let routes = match &args.hybrid_frontier {
         None => vec![route(&cheap, slots, 1_000, true)],
         Some(frontier) => {
-            let frontier = one(app, args, frontier, hardware, slots, &governor, None).await?;
-            priced |= is_priced(frontier.descriptor());
+            let frontier = one(app, args, frontier, hardware, slots, cost(None), None).await?;
             let hybrid = HybridRouter::new(
                 cheap.clone(),
                 frontier,
@@ -192,16 +313,10 @@ pub async fn connect_base(
             ]
         }
     };
-    if priced && args.max_dollars.is_none() {
-        return Err(refuse(
-            Exit::Usage,
-            "this model is priced: a run needs `--max-dollars` (ARC-40)",
-        ));
-    }
-    // Every priced backend holds a clone of `governor`, so the cap lives as long as the routes.
     Ok(Backends {
         routes,
         primary: cheap,
+        meter: Arc::new(GovernorMeter(governor)),
     })
 }
 
@@ -212,11 +327,9 @@ fn route(backend: &Arc<dyn InferenceBackend>, slots: u32, cost: u32, falsify: bo
         max_lanes: backend.slots().clamp(1, slots.max(1)),
         cost_milli: cost,
         falsify,
+        // `check_spend` has passed, so a price of 0 is known to be 0.
+        price: Some(backend.descriptor().price),
     }
-}
-
-fn is_priced(model: &ModelDescriptor) -> bool {
-    model.price.prompt.0 > 0 || model.price.completion.0 > 0
 }
 
 async fn one(
@@ -225,7 +338,7 @@ async fn one(
     name: &str,
     hardware: Option<&HardwareProfile>,
     slots: u32,
-    governor: &Arc<DollarBudgetGovernor>,
+    cost: CostPolicy,
     weights: Option<ContentHash>,
 ) -> anyhow::Result<Arc<dyn InferenceBackend>> {
     let preset = preset(args.provider);
@@ -255,11 +368,7 @@ async fn one(
         seed: app.seed,
         project_dir: app.project.clone(),
         provider: Some(ProviderConfig::new(preset)),
-        cost: CostPolicy {
-            governor: governor.clone(),
-            pricing: None,
-            tier: None,
-        },
+        cost,
         shutdown: app.cancel.child_token(),
         ..RouterConfig::default()
     };
@@ -348,12 +457,46 @@ pub fn generic(name: &str) -> ModelDescriptor {
     }
 }
 
+/// What each step of a recorded run cost. A replay calls no model that could be billed, and its
+/// budget has to move as it did then (NFR-029).
+pub struct RecordedSpend {
+    steps: HashMap<StepId, MicroUsd>,
+    /// Steps that this replay has asked for.
+    asked: Mutex<HashSet<StepId>>,
+}
+
+impl RecordedSpend {
+    pub fn new(steps: HashMap<StepId, MicroUsd>) -> Self {
+        Self {
+            steps,
+            asked: Mutex::default(),
+        }
+    }
+
+    fn asked(&self) -> MutexGuard<'_, HashSet<StepId>> {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl SpendMeter for RecordedSpend {
+    fn carry_over(&self, _: MicroUsd) {}
+
+    fn step_cost(&self, step: StepId) -> MicroUsd {
+        let cost = self
+            .steps
+            .get(&step)
+            .filter(|_| self.asked().contains(&step));
+        cost.copied().unwrap_or(MicroUsd(0))
+    }
+}
+
 /// A recorded run served under the descriptor of the model that recorded it, so every input hash
 /// and step ID is the one of the original run (CP-20, FR-096). It makes no network call.
 pub struct Recorded {
     descriptor: ModelDescriptor,
     inner: Arc<dyn InferenceBackend>,
     redactor: Arc<dyn Redactor>,
+    spend: Arc<RecordedSpend>,
 }
 
 impl Recorded {
@@ -361,11 +504,13 @@ impl Recorded {
         descriptor: ModelDescriptor,
         inner: Arc<dyn InferenceBackend>,
         redactor: Arc<dyn Redactor>,
+        spend: Arc<RecordedSpend>,
     ) -> Self {
         Self {
             descriptor,
             inner,
             redactor,
+            spend,
         }
     }
 }
@@ -405,6 +550,7 @@ impl InferenceBackend for Recorded {
         request: CompletionRequest,
     ) -> Result<CompletionStream, InferenceError> {
         let redactor = self.redactor.clone();
+        self.spend.asked().insert(request.step_id);
         let stream = self.inner.complete(request).await?;
         Ok(Box::pin(stream.map(move |chunk| match chunk {
             Ok(CompletionChunk::Text { delta }) => Ok(CompletionChunk::Text {
@@ -420,5 +566,123 @@ impl InferenceBackend for Recorded {
 
     async fn unload_adapter(&self, adapter: ContentHash) -> Result<(), InferenceError> {
         self.inner.unload_adapter(adapter).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exit::exit_of;
+
+    fn args(provider: ProviderArg, prices: Option<(f64, f64)>, cap: Option<f64>) -> BackendArgs {
+        BackendArgs {
+            provider,
+            price_in: prices.map(|(prompt, _)| prompt),
+            price_out: prices.map(|(_, completion)| completion),
+            max_dollars: cap,
+            ..BackendArgs::local(None)
+        }
+    }
+
+    /// Audit H-3: only a server on this machine is free without anybody saying so.
+    #[test]
+    fn h3_an_unknown_price_is_not_a_price_of_zero() {
+        use ProviderArg::{Custom, Fireworks, Local, Openai, Openrouter, Together};
+        let check = |args: &BackendArgs, model: &str| {
+            check_spend(args, model).map_err(|error| (exit_of(&error), error.to_string()))
+        };
+        for provider in [Openrouter, Openai, Together, Fireworks, Custom] {
+            for cap in [Some(5.0), None] {
+                let (exit, text) = check(&args(provider, None, cap), "a/new-model").unwrap_err();
+                assert_eq!(exit, Exit::Usage);
+                assert!(text.contains("--price-in"), "{text}");
+            }
+            let paid = Some((0.5, 1.5));
+            assert_eq!(
+                check(&args(provider, paid, Some(5.0)), "a/new-model"),
+                Ok(true)
+            );
+            let (exit, text) = check(&args(provider, paid, None), "a/new-model").unwrap_err();
+            assert_eq!(exit, Exit::Usage);
+            assert!(text.contains("--max-dollars"), "{text}");
+        }
+        // The table has a price for these.
+        assert_eq!(
+            check(&args(Openai, None, Some(5.0)), "gpt-5.4-mini"),
+            Ok(true)
+        );
+        assert!(check(&args(Openai, None, None), "gpt-5.4-mini").is_err());
+        assert_eq!(check(&args(Openrouter, None, None), "a/b:free"), Ok(false));
+        // Whoever runs the server may say that it is free. A cloud API is not theirs.
+        assert_eq!(check(&args(Custom, Some((0.0, 0.0)), None), "m"), Ok(false));
+        assert!(check(&args(Together, Some((0.0, 0.0)), Some(5.0)), "m").is_err());
+
+        assert_eq!(check(&args(Local, None, None), "qwen"), Ok(false));
+        assert!(check(&args(Local, None, None), "glm:cloud").is_err());
+        let at = |url: &str| BackendArgs::local(Some(url.to_owned()));
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://localhost:1/v1",
+            "http://[::1]:1",
+        ] {
+            assert_eq!(check(&at(url), "qwen"), Ok(false), "{url}");
+        }
+        for url in ["https://203.0.113.9/v1", "https://models.example/v1"] {
+            assert!(check(&at(url), "qwen").is_err(), "{url}");
+        }
+    }
+
+    /// H-3 and H-4: the flags name the price of `--model`, never that of the frontier model.
+    #[test]
+    fn h3_the_frontier_needs_a_price_of_its_own() {
+        let mut hybrid = args(ProviderArg::Openrouter, Some((0.1, 0.2)), Some(5.0));
+        hybrid.hybrid_frontier = Some("a/new-frontier".to_owned());
+        let refused = check_spend(&hybrid, "a/scout").unwrap_err();
+        assert!(
+            refused.to_string().contains("--hybrid-frontier"),
+            "{refused}"
+        );
+        hybrid.hybrid_frontier = Some("anthropic/claude-opus-5.6".to_owned());
+        assert!(check_spend(&hybrid, "a/scout").unwrap());
+    }
+
+    /// H-3: a resumed run goes on at the price it was started with, and an old launch record
+    /// still reads.
+    #[test]
+    fn h3_the_price_is_kept_with_the_run() {
+        let args = args(ProviderArg::Custom, Some((0.5, 1.5)), Some(5.0));
+        let choice = BackendChoice::new(&args, Some("m"));
+        let json = serde_json::to_string(&choice).unwrap();
+        let read: BackendChoice = serde_json::from_str(&json).unwrap();
+        let again = read.args().unwrap();
+        assert_eq!((again.price_in, again.price_out), (Some(0.5), Some(1.5)));
+        let old = r#"{"provider":"local","endpoint":null,"api_key_env":null,"max_dollars":null,
+            "hybrid_frontier":null,"model":"m"}"#;
+        let old: BackendChoice = serde_json::from_str(old).unwrap();
+        assert_eq!((old.price_in, old.price_out), (None, None));
+    }
+
+    /// Audit H-4: the store counts micro-dollars, rounded up, and gives them back on a resume.
+    #[test]
+    fn h4_the_meter_is_the_governor() {
+        let governor = DollarBudgetGovernor::new(Some(1.0)).unwrap();
+        let meter = GovernorMeter(governor.clone());
+        let step = StepId::derive(&[b"a step"]);
+        assert_eq!(meter.step_cost(step), MicroUsd(0));
+        meter.carry_over(MicroUsd(999_000));
+        let tier = localrsi_inference::CostTier::Frontier;
+        assert!(governor.reserve(tier, step, NanoUsd(2_000_000)).is_err());
+        let held = governor.reserve(tier, step, NanoUsd(1_000_000)).unwrap();
+        held.settle(NanoUsd(1_001), NanoUsd::ZERO);
+        assert_eq!(meter.step_cost(step), MicroUsd(2));
+    }
+
+    #[test]
+    fn h4_a_replay_spends_what_was_recorded_once_it_asks() {
+        let step = StepId::derive(&[b"a step"]);
+        let spend = RecordedSpend::new(HashMap::from([(step, MicroUsd(7))]));
+        assert_eq!(spend.step_cost(step), MicroUsd(0));
+        spend.asked().insert(step);
+        assert_eq!(spend.step_cost(step), MicroUsd(7));
     }
 }

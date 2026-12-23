@@ -38,7 +38,7 @@ use super::{
 use crate::{
     app::{App, write_atomic},
     cli::{B1Args as SuiteArgs, DiscoverArgs, Exit, ProfileArg},
-    discover::{self, Launch, Memory, Mode, SourceRecord},
+    discover::{self, Launch, Memory, Mode, Source, SourceRecord},
     exit::refuse,
     host::Footprint,
     model::{self, BackendChoice},
@@ -432,7 +432,7 @@ async fn run_unit(
     plan: &Plan,
 ) -> anyhow::Result<Ran> {
     let data = dir.join("data");
-    std::fs::create_dir_all(&data)?;
+    app.private_dir(&data)?;
     db.write_csv(&data)?;
     let ontology_file = dir.join("ontology.yaml");
     write_atomic(&ontology_file, ontology.as_bytes())?;
@@ -505,17 +505,18 @@ async fn run_unit(
             max_lanes: 16,
             cost_milli: 1_000,
             falsify: true,
+            price: None,
         };
         (
             Mode::Given {
                 routes: vec![route],
+                meter: None,
                 nonce_key: None,
             },
             "trapbench-scripted".to_owned(),
         )
     };
     let config = discover::swarm_config(&unit_app, &unit, model_key.clone())?;
-    let (run_id, _) = discover::run_id_of(&config)?;
     let launch = Launch {
         schema_version: discover::LAUNCH_SCHEMA,
         name: db.scenario.clone(),
@@ -531,7 +532,11 @@ async fn run_unit(
         backend: BackendChoice::new(&unit.backend, Some(&model_key)),
         routes: Vec::new(),
     };
-    let receipt = discover::execute(&unit_app, run_id, config, launch, mode, None, HARNESS).await?;
+    let opened = discover::open_source(&unit_app, &launch, None, HARNESS).await?;
+    let run_id = discover::run_id_of(&config, &opened)?;
+    let source = Source::Opened(Box::new(opened));
+    let receipt =
+        discover::execute(&unit_app, run_id, config, launch, mode, source, HARNESS).await?;
     let stores = localrsi_swarm::open_sqlite(&unit_app.project, run_id, app.clock.clone()).await?;
     let hypotheses = stores.runs.hypotheses(run_id, None).await?;
     let vault_p = stores
@@ -663,6 +668,9 @@ pub async fn run(app: &App, suite: &SuiteArgs) -> anyhow::Result<Exit> {
     }
     if live(suite) {
         model::check_egress(app, &suite.backend)?;
+        if let Some(model) = &suite.model {
+            model::check_spend(&suite.backend, model)?;
+        }
     }
     let plan = plan(suite.suite.profile, app.seed);
     let mut envelope = Envelope::new("b1", suite.suite.profile);

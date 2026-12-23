@@ -32,6 +32,7 @@ use crate::{
         arena::{AgentSlot, Archetype},
         event::{ClaimFacts, ControlEvent, Fault, Method, TurnKey, TurnOutcome, TurnResult, Usage},
         note::Note,
+        state::RouteHeader,
     },
     search::{blackboard::DiscoveryWitness, island::UNNAMED},
     store::{access::Packed, control::Side},
@@ -61,6 +62,8 @@ pub(crate) struct TurnJob {
     head: ContentHash,
     compacted_at: u16,
     prompt_tokens: u32,
+    /// Micro-dollars held for this turn.
+    reserved: u64,
     temperature_milli: u16,
     top_p_milli: u16,
     prefix: [u64; 4],
@@ -79,6 +82,7 @@ impl TurnJob {
             head: slot.transcript_head,
             compacted_at: slot.compacted_at,
             prompt_tokens: slot.prompt_tokens,
+            reserved: slot.reserved_spend,
             temperature_milli: slot.temperature_milli,
             top_p_milli: slot.top_p_milli,
             prefix: slot.prefix,
@@ -122,6 +126,7 @@ pub(crate) async fn run(
             ));
         }
     };
+    let before = engines.metered(job.step);
     let mut heard = Heard::default();
     let deadline = start + Duration::from_millis(whole);
     let ended = tokio::select! {
@@ -133,10 +138,14 @@ pub(crate) async fn run(
     };
     let usage = heard.usage(job.prompt_tokens);
     let decode_ms = heard.first.map_or(0, millis_since);
-    let price = engines.header.routes.get(usize::from(job.route));
-    let spend = price.map_or(0, |route| {
-        route.price(u64::from(usage.prompt), u64::from(usage.completion))
-    });
+    // The stream is gone by now, and with it the reservation of a turn that broke off.
+    let spend = match (engines.metered(job.step), before) {
+        (Some(after), Some(before)) => after.saturating_sub(before),
+        _ => {
+            let route = engines.header.routes.get(usize::from(job.route));
+            route.map_or(0, |route| heard.spend(route, job.reserved, &ended))
+        }
+    };
     match ended {
         Err(Broken::Cancelled) => none(TurnOutcome {
             decode_ms,
@@ -180,6 +189,8 @@ struct Heard {
     sent: bool,
     /// The first token, and how long after the request it came.
     first: Option<Instant>,
+    /// The server took the request.
+    taken: bool,
     first_ms: u64,
     usage: Option<TokenUsage>,
 }
@@ -199,6 +210,24 @@ impl Heard {
                 completion: self.text.len() as u32 / BYTES_PER_TOKEN,
             },
             _ => Usage::default(),
+        }
+    }
+
+    /// Without a meter: the reported tokens at the price of the route. Nobody can say what a turn
+    /// cost that broke off, so it costs all that was reserved. A refused request costs nothing.
+    fn spend(&self, route: &RouteHeader, reserved: u64, ended: &Result<(), Broken>) -> u64 {
+        if let Some(usage) = self.usage.filter(|usage| usage.prompt_tokens > 0) {
+            return route.price(usage.prompt_tokens.into(), usage.completion_tokens.into());
+        }
+        let lost = matches!(
+            ended,
+            Err(Broken::Cancelled
+                | Broken::Failed(_, Fault::Stall | Fault::Deadline | Fault::Stream, _))
+        );
+        if self.sent && (self.taken || lost) {
+            reserved
+        } else {
+            0
         }
     }
 
@@ -253,6 +282,7 @@ async fn listen(
         Err(_) => return Err(stalled()),
     };
     sent();
+    heard.taken = true;
     loop {
         // The wait for the first token began with the request.
         let patience = if heard.first.is_none() {
@@ -665,4 +695,54 @@ fn coarse(fingerprint: &QueryFingerprint, claim: &Claim, method: Method) -> u32 
     parts.extend([claim.lineage.measure.as_bytes(), &shape, &grouping, &family]);
     let hash = ContentHash::of_parts("localrsi.coarse.v1", &parts).0;
     u32::from_le_bytes([hash[0], hash[1], hash[2], hash[3]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Audit H-4: what a turn cost when no meter counts it.
+    #[test]
+    fn h4_a_turn_that_broke_off_costs_its_reservation() {
+        let mut route = crate::core::state::tests::header(1, 8, 2, 6, 4).routes[0].clone();
+        (route.price_prompt, route.price_completion) = (1_000_000, 10_000_000);
+        let heard = |taken, usage| Heard {
+            text: "a visible text of thirty bytes".to_owned(),
+            sent: true,
+            taken,
+            usage,
+            ..Heard::default()
+        };
+        let failed = |fault| Err(Broken::Failed(ErrorClass::Transient, fault, 0));
+        let cost = |heard: &Heard, ended| heard.spend(&route, 900, &ended);
+
+        let reported = TokenUsage {
+            prompt_tokens: 100,
+            cached_prompt_tokens: 0,
+            completion_tokens: 5,
+        };
+        assert_eq!(cost(&heard(true, Some(reported)), Ok(())), 150);
+        // Cut, stalled, cancelled, or finished without a report: nobody knows, so all of it.
+        for ended in [
+            Ok(()),
+            Err(Broken::Cancelled),
+            failed(Fault::Stream),
+            failed(Fault::Server),
+        ] {
+            assert_eq!(cost(&heard(true, None), ended), 900);
+        }
+        // No answer came, and the server may still be at it.
+        for fault in [Fault::Stall, Fault::Deadline] {
+            assert_eq!(cost(&heard(false, None), failed(fault)), 900);
+        }
+        for fault in [
+            Fault::Connect,
+            Fault::RateLimited,
+            Fault::Refused,
+            Fault::Request,
+        ] {
+            assert_eq!(cost(&heard(false, None), failed(fault)), 0);
+        }
+        assert_eq!(cost(&Heard::default(), Err(Broken::Cancelled)), 0);
+    }
 }

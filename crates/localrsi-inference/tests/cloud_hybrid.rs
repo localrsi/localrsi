@@ -384,17 +384,22 @@ async fn a_call_without_a_bill_is_charged_only_if_it_may_have_run() {
 }
 
 #[tokio::test]
-async fn a_cap_needs_a_price() {
+async fn h3_a_remote_model_needs_a_price_with_and_without_a_cap() {
     let server = Arc::new(Model::new(Kind::Muse));
     let url = serve_axum(server.clone()).await;
-    let model = on_loopback(ProviderPreset::OpenRouter, "some/new-model", &url);
-    let config = cloud_config(ProviderPreset::OpenRouter, Some(1.0));
-    let error = Router::connect(model, keyed(EgressClass::Transcripts), config).await;
-    let error = error.err().unwrap();
-    assert!(
-        matches!(error, InferenceError::Unsupported { .. }),
-        "{error}"
-    );
+    for provider in [ProviderPreset::OpenRouter, ProviderPreset::Together] {
+        for cap in [Some(1.0), None] {
+            let model = on_loopback(provider, "some/new-model", &url);
+            let config = cloud_config(provider, cap);
+            let error = Router::connect(model, keyed(EgressClass::Transcripts), config).await;
+            let error = error.err().unwrap();
+            assert!(
+                matches!(&error, InferenceError::Unsupported { capability }
+                    if capability.contains("price is not known")),
+                "{error}"
+            );
+        }
+    }
     assert!(server.seen.lock().unwrap().is_empty());
 }
 
@@ -433,6 +438,34 @@ async fn turn(pair: &Pair, work: Work, n: u32) -> (Arm, RouteReason, String) {
     let routed = pair.hybrid.complete(work, request(n)).await.unwrap();
     let text = collect(routed.stream).await.unwrap().text;
     (routed.arm, routed.reason, text)
+}
+
+/// Audit H-4: whoever reserves dollars for a lane sees the price of the arm that it may use, and
+/// the governor knows what the turn really cost.
+#[tokio::test]
+async fn h4_a_frontier_turn_is_priced_as_one() {
+    let pair = pair(100.0, HybridPolicy::default()).await;
+    let price = |work| pair.hybrid.lane(work).descriptor().price;
+    assert_eq!(price(Work::scout(0)), TokenPrice::default());
+    for work in [Work::skeptic(), Work::crossover(), Work::scout(2)] {
+        assert_eq!(price(work), quarter().token_price(), "{work:?}");
+    }
+    let lane = pair.hybrid.lane(Work::skeptic());
+    let mut named = lane.descriptor().clone();
+    named.price = TokenPrice::default();
+    // The rest names the model that takes every request in the end, so no step ID changes.
+    assert_eq!(&named, pair.hybrid.backend(Arm::Cheap).descriptor());
+
+    pair.cloud.push(openrouter_answer("deep", json!(0.02)));
+    let stream = lane.complete(request(1)).await.unwrap();
+    collect(stream).await.unwrap();
+    assert_eq!(pair.governor.step_cost(request(1).step_id), Some(usd(0.02)));
+    let stream = pair.hybrid.lane(Work::scout(0)).complete(request(2)).await;
+    collect(stream.unwrap()).await.unwrap();
+    assert_eq!(
+        pair.governor.step_cost(request(2).step_id),
+        Some(NanoUsd::ZERO)
+    );
 }
 
 #[tokio::test]

@@ -366,12 +366,13 @@ pub struct VaultClaim {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultCharge {
     pub m_run: u64,
-    /// Sum of earlier charges with the same lineage whose vault may overlap this one.
+    /// Sum of earlier charges on this vault, or with the same lineage and a vault that may
+    /// overlap this one.
     pub m_prior: u64,
     /// Number of those charges with `finalists > 0`. This opening is look `uses_prior + 1`
     /// (MT-14, SP-12).
     pub uses_prior: u64,
-    /// `true` when no earlier charge exists for this lineage.
+    /// `true` when no earlier charge exists for this vault or this lineage.
     pub ledger_new: bool,
 }
 

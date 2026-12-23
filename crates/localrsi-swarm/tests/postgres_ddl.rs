@@ -7,19 +7,21 @@ use std::collections::BTreeSet;
 use localrsi_swarm::store::recipes::Recipe;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-const SQLITE: [&str; 7] = [
+const SQLITE: [&str; 8] = [
     include_str!("../migrations/state/0001_init.sql"),
     include_str!("../migrations/state/0002_control_plane.sql"),
     include_str!("../migrations/state/0003_control_commands.sql"),
     include_str!("../migrations/vault_ledger/0001_init.sql"),
     include_str!("../migrations/vault_ledger/0002_manifest.sql"),
+    include_str!("../migrations/vault_ledger/0003_former_lineages.sql"),
     include_str!("../migrations/memo/0001_init.sql"),
     include_str!("../migrations/project/0001_init.sql"),
 ];
-const POSTGRES: [&str; 3] = [
+const POSTGRES: [&str; 4] = [
     include_str!("../migrations/postgres/0001_init.sql"),
     include_str!("../migrations/postgres/0002_control_plane.sql"),
     include_str!("../migrations/postgres/0003_control_commands.sql"),
+    include_str!("../migrations/postgres/0004_former_lineages.sql"),
 ];
 
 /// Without comments, with single spaces.

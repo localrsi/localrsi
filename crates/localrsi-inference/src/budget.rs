@@ -10,6 +10,9 @@
 //! | Neither: cancelled, cut, broken off | The whole reservation, as `unconfirmed_usd` |
 //! | It refused the request, or was never reached | Nothing |
 //!
+//! A model that is not on this machine needs a price before it is called at all: one that nobody
+//! stated is unknown, not zero (`11`, H-3).
+//!
 //! Amounts are integers. A nano-dollar is needed because one token of a cheap model costs less
 //! than a micro-dollar.
 
@@ -28,7 +31,7 @@ use localrsi_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{endpoint::is_remote_model, providers::ProviderPreset};
+use crate::providers::ProviderPreset;
 
 const NANO: f64 = 1e9;
 const MILLION: u128 = 1_000_000;
@@ -381,18 +384,19 @@ pub struct CostPolicy {
 #[derive(Debug, Clone)]
 pub(crate) struct Billing {
     pub governor: Arc<DollarBudgetGovernor>,
-    /// `None`: only a cost that the provider reports is counted.
-    pub pricing: Option<ModelPricing>,
+    pub pricing: ModelPricing,
     tier: CostTier,
 }
 
 impl Billing {
+    /// `remote`: `model` does not run on this machine.
     pub fn new(
         policy: &CostPolicy,
         provider: ProviderPreset,
         model: &ModelDescriptor,
+        remote: bool,
     ) -> Result<Self, InferenceError> {
-        let listed = if is_remote_model(model) {
+        let listed = if remote {
             // Not free only because nobody said what it costs.
             Some(provider)
                 .filter(|provider| *provider != ProviderPreset::Local)
@@ -406,18 +410,15 @@ impl Billing {
         let pricing = policy
             .pricing
             .or(stated)
-            .or(listed.map(|(pricing, _)| pricing));
-        if pricing.is_none() && policy.governor.cap.is_some() {
-            return Err(InferenceError::Unsupported {
-                capability: "a dollar cap for a model whose price is not known: set \
-                             `CostPolicy::pricing`"
+            .or(listed.map(|(pricing, _)| pricing))
+            .ok_or_else(|| InferenceError::Unsupported {
+                capability: "a remote model whose price is not known: set `CostPolicy::pricing`"
                     .to_owned(),
-            });
-        }
-        let tier = policy.tier.unwrap_or_else(|| match (listed, pricing) {
-            (Some((_, tier)), _) if stated.is_none() && policy.pricing.is_none() => tier,
-            (_, Some(pricing)) if pricing.is_free() => CostTier::Local,
-            (_, Some(pricing)) if pricing.completion < FRONTIER_FROM => CostTier::Cheap,
+            })?;
+        let tier = policy.tier.unwrap_or_else(|| match listed {
+            Some((_, tier)) if stated.is_none() && policy.pricing.is_none() => tier,
+            _ if pricing.is_free() => CostTier::Local,
+            _ if pricing.completion < FRONTIER_FROM => CostTier::Cheap,
             _ => CostTier::Frontier,
         });
         Ok(Self {
@@ -428,8 +429,7 @@ impl Billing {
     }
 
     pub fn upper_bound(&self, request: &CompletionRequest) -> NanoUsd {
-        self.pricing
-            .map_or(NanoUsd::ZERO, |pricing| pricing.upper_bound(request))
+        self.pricing.upper_bound(request)
     }
 
     pub fn reserve(&self, step: StepId, amount: NanoUsd) -> Result<Bill, BudgetExhausted> {
@@ -452,15 +452,13 @@ pub enum CostSource {
     Priced,
     /// The provider said nothing, so the most it can be.
     UpperBound,
-    /// The model has no known price and the provider reported no cost. Counted as zero.
-    Unknown,
 }
 
 /// One dispatched request that has to be paid for. Dropping it charges the upper bound.
 #[derive(Debug)]
 pub(crate) struct Bill {
     reservation: Reservation,
-    pricing: Option<ModelPricing>,
+    pricing: ModelPricing,
 }
 
 impl Bill {
@@ -470,15 +468,11 @@ impl Bill {
         usage: Option<TokenUsage>,
         reported: Option<NanoUsd>,
     ) -> (NanoUsd, CostSource) {
-        let saved = match (usage, self.pricing) {
-            (Some(usage), Some(pricing)) => pricing.savings(usage),
-            _ => NanoUsd::ZERO,
-        };
-        let (cost, source) = match (reported, usage, self.pricing) {
-            (Some(cost), ..) => (cost, CostSource::Reported),
-            (None, Some(usage), Some(pricing)) => (pricing.cost(usage), CostSource::Priced),
-            (None, _, None) => (NanoUsd::ZERO, CostSource::Unknown),
-            (None, None, Some(_)) => return self.charge_all(),
+        let saved = usage.map_or(NanoUsd::ZERO, |usage| self.pricing.savings(usage));
+        let (cost, source) = match (reported, usage) {
+            (Some(cost), _) => (cost, CostSource::Reported),
+            (None, Some(usage)) => (self.pricing.cost(usage), CostSource::Priced),
+            (None, None) => return self.charge_all(),
         };
         self.reservation.settle(cost, saved);
         (cost, source)
@@ -486,11 +480,7 @@ impl Bill {
 
     pub fn charge_all(self) -> (NanoUsd, CostSource) {
         // `Drop` charges it.
-        let source = match self.pricing {
-            Some(_) => CostSource::UpperBound,
-            None => CostSource::Unknown,
-        };
-        (self.reservation.amount, source)
+        (self.reservation.amount, CostSource::UpperBound)
     }
 
     pub fn release(self) -> (NanoUsd, CostSource) {
@@ -609,6 +599,12 @@ impl DollarBudgetGovernor {
             cap,
             ledger: Mutex::default(),
         }))
+    }
+
+    /// Counts `spent` dollars of an earlier process of the same run, so that a run that is resumed
+    /// goes on under the cap it began with (`11`, H-4).
+    pub fn carry_over(&self, spent: NanoUsd) {
+        self.with(|ledger| ledger.spent = ledger.spent.saturating_add(spent));
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Ledger) -> T) -> T {
@@ -896,6 +892,19 @@ mod tests {
     }
 
     #[test]
+    fn h4_a_resumed_run_goes_on_under_its_cap() {
+        let governor = DollarBudgetGovernor::new(Some(1.0)).unwrap();
+        governor.carry_over(NanoUsd(900_000_000));
+        let hold = |nano| governor.reserve(CostTier::Cheap, step(1), NanoUsd(nano));
+        let refused = hold(200_000_000).unwrap_err();
+        assert_eq!(refused.spent, NanoUsd(900_000_000));
+        hold(100_000_000).unwrap().settle(NanoUsd(5), NanoUsd::ZERO);
+        // What an earlier process spent belongs to no step of this one.
+        assert_eq!(governor.step_cost(step(1)), Some(NanoUsd(5)));
+        assert!(governor.is_below(0.2));
+    }
+
+    #[test]
     fn free_calls_run_after_the_cap_is_gone() {
         let governor = DollarBudgetGovernor::new(Some(0.0)).unwrap();
         assert!(
@@ -932,30 +941,38 @@ mod tests {
     }
 
     #[test]
-    fn a_price_is_free_only_if_somebody_says_so() {
-        let governor = DollarBudgetGovernor::new(Some(1.0)).unwrap();
+    fn h3_a_price_is_free_only_if_somebody_says_so() {
         let capped = CostPolicy {
-            governor,
+            governor: DollarBudgetGovernor::new(Some(1.0)).unwrap(),
             ..CostPolicy::default()
         };
         let local = crate::fake::descriptor("m", BackendKind::Vllm);
-        let billing = Billing::new(&capped, ProviderPreset::Local, &local).unwrap();
-        assert_eq!(billing.pricing, Some(ModelPricing::FREE));
+        let billing = Billing::new(&capped, ProviderPreset::Local, &local, false).unwrap();
+        assert_eq!(billing.pricing, ModelPricing::FREE);
         assert_eq!(billing.tier, CostTier::Local);
 
         let mut remote = crate::fake::descriptor("m", BackendKind::RemoteApi);
-        for provider in [ProviderPreset::Local, ProviderPreset::OpenRouter] {
-            assert!(Billing::new(&capped, provider, &remote).is_err());
-            let counted = Billing::new(&CostPolicy::default(), provider, &remote).unwrap();
-            assert_eq!(counted.pricing, None);
+        // The cap makes no difference: without one, an unknown cost would only go unseen.
+        for policy in [&capped, &CostPolicy::default()] {
+            for provider in [
+                ProviderPreset::Local,
+                ProviderPreset::Custom,
+                ProviderPreset::OpenRouter,
+                ProviderPreset::Together,
+            ] {
+                assert!(Billing::new(policy, provider, &remote, true).is_err());
+            }
         }
-        let mut hosted = local;
-        hosted.backend_model = "glm:cloud".to_owned();
-        assert!(Billing::new(&capped, ProviderPreset::Local, &hosted).is_err());
+        let stated = CostPolicy {
+            pricing: Some(ModelPricing::FREE),
+            ..CostPolicy::default()
+        };
+        let billing = Billing::new(&stated, ProviderPreset::Custom, &remote, true).unwrap();
+        assert_eq!(billing.pricing, ModelPricing::FREE);
 
         remote.price.completion = MicroUsd(9_000_000);
-        let billing = Billing::new(&capped, ProviderPreset::Custom, &remote).unwrap();
-        assert_eq!(billing.pricing.unwrap().completion, NanoUsd(9_000_000_000));
+        let billing = Billing::new(&capped, ProviderPreset::Custom, &remote, true).unwrap();
+        assert_eq!(billing.pricing.completion, NanoUsd(9_000_000_000));
         assert_eq!(billing.tier, CostTier::Frontier);
     }
 
@@ -963,8 +980,9 @@ mod tests {
     fn a_descriptor_from_the_catalog_keeps_the_cached_rate() {
         for entry in CATALOG {
             let model = entry.provider.descriptor("m", entry.model, 1000);
-            let billing = Billing::new(&CostPolicy::default(), entry.provider, &model).unwrap();
-            assert_eq!(billing.pricing, Some(entry.pricing), "{}", entry.model);
+            let policy = CostPolicy::default();
+            let billing = Billing::new(&policy, entry.provider, &model, true).unwrap();
+            assert_eq!(billing.pricing, entry.pricing, "{}", entry.model);
             assert_eq!(billing.tier, entry.tier, "{}", entry.model);
             assert!(entry.pricing.cached_prompt <= entry.pricing.prompt);
         }

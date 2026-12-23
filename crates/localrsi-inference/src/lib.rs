@@ -64,6 +64,7 @@ pub use budget::{
     DollarBudgetGovernor, InvalidAmount, ModelPricing, NanoUsd, Reservation, catalog_price,
 };
 pub use config::{BreakerPolicy, KvCacheType, LoopPolicy, RetryPolicy, RouterConfig, Timeouts};
+pub use endpoint::is_ollama_cloud_model;
 pub use failure::CircuitOpen;
 pub use fake::{Script, ScriptEvent, ScriptedBackend, ScriptedFailure, SeenRequest};
 pub use hybrid::{

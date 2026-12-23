@@ -22,7 +22,7 @@ use localrsi_types::{
 
 use crate::{
     app::App,
-    cli::{BackendArgs, ClusterCommand, Exit, JacclCommand, ProviderArg},
+    cli::{BackendArgs, ClusterCommand, Exit, JacclCommand},
     exit::refuse,
 };
 
@@ -140,17 +140,12 @@ async fn join(app: &App, coordinator: &str, code: &str) -> anyhow::Result<Exit> 
         .next()
         .ok_or_else(|| refuse(Exit::Usage, "the coordinator address does not resolve"))?;
     let dir = worker_dir(app);
+    app.private_dir(&dir)?;
     localrsi_cluster::join(address, code, &node_name(), dir.clone()).await?;
     let cluster = localrsi_cluster::joined_coordinator(&dir)?;
     app.say(format!("paired with {cluster}"));
     let (hardware, plan) = crate::probe::detect().await?;
-    let local = BackendArgs {
-        provider: ProviderArg::Local,
-        endpoint: None,
-        api_key_env: None,
-        max_dollars: None,
-        hybrid_frontier: None,
-    };
+    let local = BackendArgs::local(None);
     let backends = match crate::model::connect(app, &local, None, Some(&hardware), Some(&plan))
         .await
     {

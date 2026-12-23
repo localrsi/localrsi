@@ -6,26 +6,25 @@
 use std::sync::Arc;
 
 use localrsi_data_fabric as fabric;
-use localrsi_sandbox::WorkerSandbox;
 use localrsi_specialize::ChatCodec;
 use localrsi_types::{
     hardware::{HardwareProfile, TierPlan},
-    id::{ContentHash, RunId},
+    id::ContentHash,
     inference::InferenceBackend,
-    sandbox::SandboxExecutor,
     schema,
     specialize::{SpecializeConfig, SpecializeRoute, TaskKind},
     store::NewRun,
-    swarm::{BudgetSpec, RunConfig, RunPhase, RunReceipt, RunStatus, SplitPreference},
+    swarm::{BudgetSpec, RunConfig, RunPhase, RunReceipt, SplitPreference},
     verify::Verifier,
 };
 
 use crate::{
-    app::{App, executable, workers_dir, write_atomic},
+    app::{App, workers_dir, write_atomic},
     cli::{Exit, RouteArg, SpecializeArgs},
-    discover::{Launch, SourceRecord},
+    discover::{Launch, MEMO_BYTES, SourceRecord},
     exit::refuse,
     model::{self, BackendChoice},
+    opening::{self, Slot},
 };
 
 /// Below this many labeled rows, text tasks stay at prompt optimization (FR-065).
@@ -83,15 +82,11 @@ pub fn config(app: &App, args: &SpecializeArgs) -> anyhow::Result<SpecializeConf
     })
 }
 
-pub fn run_id_of(config: &SpecializeConfig) -> anyhow::Result<(RunId, ContentHash)> {
-    let hash = ContentHash::of_json(
-        "localrsi.config.v1",
-        &RunConfig::Specialize {
-            config: Box::new(config.clone()),
-        },
-    )?;
-    let seed = config.seed.to_le_bytes();
-    Ok((RunId::derive(&[&hash.0, &seed, &1u32.to_le_bytes()]), hash))
+fn config_hash(config: &SpecializeConfig) -> anyhow::Result<ContentHash> {
+    let run = RunConfig::Specialize {
+        config: Box::new(config.clone()),
+    };
+    Ok(ContentHash::of_json("localrsi.config.v1", &run)?)
 }
 
 /// A model is needed only for the text routes.
@@ -106,10 +101,12 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
         model::check_egress(app, &args.backend)?;
     }
     let config = config(app, &args)?;
-    let (run_id, config_hash) = run_id_of(&config)?;
     let (hardware, plan) = crate::probe::detect().await?;
-    let run_dir = app.run_dir(run_id);
-    std::fs::create_dir_all(&run_dir)?;
+    let named = args.model.as_ref().or(plan.swarm_model.as_ref());
+    let priced = match named.filter(|_| needs_model(&args)) {
+        Some(model) => model::check_spend(&args.backend, model)?,
+        None => false,
+    };
     let data = std::path::absolute(&args.data)?;
     let launch = Launch {
         schema_version: 1,
@@ -128,7 +125,27 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
         backend: BackendChoice::new(&args.backend, args.model.as_deref()),
         routes: Vec::new(),
     };
-    launch.write(&run_dir)?;
+    // `--group` and `--time` are placements of their own: with a group no entity has rows on both
+    // sides of the Vault, with a time the Vault holds the latest rows, and with both flags both
+    // hold. The fabric counts entities on both sides and refuses any (`11b` and `11e`, P2-H1).
+    let pins = fabric::SplitPins {
+        group: config.group.first().cloned(),
+        time: config.time.clone(),
+    };
+    let slot = Slot::take(app)?;
+    let source = fabric::SourceConfig {
+        name: launch.name.clone(),
+        location: fabric::SourceLocation::Files(vec![data]),
+        snapshot: false,
+        withheld: Vec::new(),
+        ontology_yaml: None,
+        run_dir: slot.dir().to_owned(),
+    };
+    // The data names the run, so it is opened first (`11`, H-1).
+    let opened = slot.open(app, source, pins, MEMO_BYTES).await?;
+    let config_hash = config_hash(&config)?;
+    let run_id = opening::run_id(config_hash, config.seed, 1, opened.identity());
+    let run_dir = app.run_dir(run_id);
 
     let stores = localrsi_swarm::open_sqlite(&app.project, run_id, app.clock.clone()).await?;
     let record = stores
@@ -142,40 +159,20 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
             code_version: env!("CARGO_PKG_VERSION").to_owned(),
         })
         .await?;
-    if record.status == RunStatus::Completed && run_dir.join("receipt.json").exists() {
+    let (open, slot) = opened.enter(&run_dir, stores.memo.clone());
+    let dataset = open.catalog().dataset_fingerprint;
+    if let Some(receipt) = opening::finished(&run_dir, &record, dataset)? {
         app.note(format!(
             "run {run_id} is complete; its receipt is unchanged"
         ));
-        return finish(app, &crate::discover::read_receipt(&run_dir)?, &config);
+        return finish(app, &receipt, &config);
     }
+    // From `Profile` on a model may have been asked.
+    if priced && record.phase >= RunPhase::Profile {
+        return Err(model::refuse_restart(run_id));
+    }
+    launch.write(&run_dir)?;
     let lease = stores.runs.acquire_lease(run_id, "cli", 15_000).await?;
-    let gate_sandbox: Arc<dyn SandboxExecutor> = Arc::new(WorkerSandbox::for_gate(executable()?));
-    // `--group` and `--time` are placements of their own: with a group no entity has rows on both
-    // sides of the Vault, with a time the Vault holds the latest rows, and with both flags both
-    // hold. The fabric counts entities on both sides and refuses any (`11b` and `11e`, P2-H1).
-    let pins = fabric::SplitPins {
-        group: config.group.first().cloned(),
-        time: config.time.clone(),
-    };
-    let open = fabric::open_pinned(
-        fabric::SourceConfig {
-            name: launch.name.clone(),
-            location: fabric::SourceLocation::Files(vec![data]),
-            snapshot: false,
-            withheld: Vec::new(),
-            ontology_yaml: None,
-            run_dir: run_dir.clone(),
-        },
-        pins,
-        fabric::FabricDeps {
-            redactor: app.redactor.clone(),
-            sandbox: gate_sandbox,
-            clock: app.clock.clone(),
-            memo: Some(stores.memo.clone()),
-            memo_memory_bytes: 64 << 20,
-        },
-    )
-    .await?;
     if record.phase == RunPhase::Connect {
         stores
             .runs
@@ -202,6 +199,10 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
         })
         .collect::<Vec<_>>();
     let sealed = open.seal(split, false).await?;
+    drop(slot);
+    stores
+        .inherit_lineages(sealed.report.lineage, &sealed.former_lineages)
+        .await?;
     app.note(format!(
         "vault isolation: {:?}; {} Discovery rows, {} Vault rows, {} quarantined",
         sealed.report.isolation,
@@ -248,6 +249,7 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
                 base_weights: text.as_ref().and_then(|text| text.base_weights),
                 hardware,
                 split: sealed.report,
+                dataset_fingerprint: dataset,
                 vault_overlap: overlap,
                 project_dir: app.project.clone(),
                 run_dir: run_dir.clone(),

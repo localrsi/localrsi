@@ -6,6 +6,7 @@ pub(crate) mod export;
 mod ledger;
 mod memo;
 mod observe;
+pub mod private;
 mod project;
 pub mod recipes;
 pub mod sqlite;
