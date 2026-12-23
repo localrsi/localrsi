@@ -539,14 +539,12 @@ async fn roles(
     claim: &Claim,
     fingerprint: &QueryFingerprint,
 ) -> Result<(), TurnResult> {
-    let (verifier, claim, fingerprint) = (
-        Arc::clone(&engines.verifier),
-        claim.clone(),
-        fingerprint.clone(),
-    );
+    let (shared, claim, fingerprint) = (Arc::clone(engines), claim.clone(), fingerprint.clone());
     let checked = engines
         .compute(Priority::Usual, move || {
-            verifier.check_roles(&claim, &fingerprint)
+            let (schema, ontology) = (shared.discovery.schema(), shared.discovery.ontology());
+            let verifier = &shared.verifier;
+            verifier.check_roles(&claim, &fingerprint, schema, ontology)
         })
         .await;
     match checked {
@@ -575,7 +573,9 @@ fn facts(engines: &Engines, claim: &Claim, fingerprint: &QueryFingerprint) -> Op
         sketch: fingerprint.sketch,
         coarse: coarse(fingerprint, claim, method),
         entity: known(&claim.lineage.entity.to_string())?,
-        measure: known(&claim.lineage.measure)?,
+        measure: known(&claim.lineage.measure)
+            // `table.column`, as a claim writes a measure of another table.
+            .or_else(|| known(claim.lineage.measure.rsplit('.').next()?))?,
         method,
         direction: claim.direction,
         complexity: fingerprint

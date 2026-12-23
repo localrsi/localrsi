@@ -58,10 +58,11 @@ type Groups = Vec<(String, Cell)>;
 
 /// `(group, n, successes)` or `(group, n, mean, variance)` of every group.
 ///
-/// These are the claim's own columns. A group with a null is left out, never read as 0 (P2-H4);
+/// These are the claim's own columns. A group with a null, its label too, is left out like in the
+/// claim's sample, and never read as 0 (P2-H4);
 /// only the variance of a single row may be null, as `var_samp` returns it.
 fn groups(frame: &Frame<'_>) -> Result<Groups, VerifyError> {
-    let (names, n) = (frame.text("grp")?, frame.optional_numbers("n")?);
+    let (names, n) = (frame.labels("grp")?, frame.optional_numbers("n")?);
     let cells: Vec<Option<Cell>> = if frame.has("successes") {
         let pairs = n.into_iter().zip(frame.optional_numbers("successes")?);
         pairs
@@ -91,7 +92,7 @@ fn groups(frame: &Frame<'_>) -> Result<Groups, VerifyError> {
     };
     let cells = names.into_iter().zip(cells);
     let mut groups: Groups = cells
-        .filter_map(|(name, cell)| Some((name, cell?)))
+        .filter_map(|(name, cell)| Some((name?, cell?)))
         .collect();
     groups.retain(|(_, cell)| cell.n > 0.0);
     groups.sort_by(|a, b| a.0.cmp(&b.0));

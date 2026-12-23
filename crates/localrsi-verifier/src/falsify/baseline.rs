@@ -1,32 +1,90 @@
 //! FB-4: a prediction must beat the best simple rule on rows it was not fitted on.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use localrsi_types::{error::VerifyError, id::HypothesisId, num::FiniteF64, verify::*};
 
-use super::{Finding, evidence::Frame, is_predictive};
+use super::{Finding, evidence::Frame, is_predictive, plan::BLOCKS_KEY, timeline::Timeline};
 use crate::{
     math::{invalid, sum},
-    stats::{Losses, plain, skill_test},
+    stats::{Losses, MIN_BLOCKS, plain, skill_test},
 };
 
 const MIN_SKILL: f64 = 0.02;
-const RESAMPLES: u32 = 2_000;
-/// Earlier blocks that a naive forecast needs: `best_naive_forecast` holds out a fifth of them.
+const RESAMPLES: u32 = 10_000;
+/// One-sided, as the lower end of a 95% interval would be.
+const MAX_P: f64 = 0.025;
+/// Earlier blocks that a naive forecast needs.
 const MIN_HISTORY: usize = 5;
 /// Rows of the losses query that may lack an outcome or a prediction (P2-H4). Above this the
 /// comparison says nothing about the rows that were left out.
 pub(crate) const MAX_MISSING_SHARE: f64 = 0.05;
 
+/// One simple forecast of a block from the blocks before it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Rule {
+    Mean,
+    Median,
+    Last,
+    Drift,
+    /// The latest value a whole number of these periods ago.
+    Seasonal(i64),
+}
+
+/// What the blocks before the current one say, updated block by block.
+#[derive(Default)]
+struct History {
+    means: BTreeMap<i64, f64>,
+    sorted: Vec<f64>,
+    total: crate::math::Sum,
+}
+
+impl History {
+    fn add(&mut self, period: i64, mean: f64) {
+        self.means.insert(period, mean);
+        let at = self.sorted.partition_point(|value| *value < mean);
+        self.sorted.insert(at, mean);
+        self.total.add(mean);
+    }
+
+    fn predict(&self, rule: Rule, period: i64) -> Option<f64> {
+        let (first, start) = self.means.first_key_value()?;
+        let (last, end) = self.means.last_key_value()?;
+        let n = self.sorted.len();
+        Some(match rule {
+            Rule::Mean => self.total.get() / n as f64,
+            Rule::Median => f64::midpoint(self.sorted[(n - 1) / 2], self.sorted[n / 2]),
+            Rule::Last => *end,
+            Rule::Drift => {
+                let slope = (end - start) / (last - first).max(1) as f64;
+                end + (period - last) as f64 * slope
+            }
+            Rule::Seasonal(season) => {
+                // A block may be missing, then the season before it answers. Without any the rule
+                // has nothing better than the last value.
+                let mut at = period - season * ((period - last + season - 1) / season).max(1);
+                while at >= *first {
+                    if let Some(value) = self.means.get(&at) {
+                        return Some(*value);
+                    }
+                    at -= season;
+                }
+                *end
+            }
+        })
+    }
+}
+
 /// Losses of a prediction and of the best naive forecast, both computed here (`05` section 6.4,
 /// P2-H4). The claim supplies the outcome and its own prediction, never a baseline.
 ///
-/// Blocks are numbered in time order. The baseline of block `k` is the best simple rule fitted on
-/// the mean outcomes of blocks `0..k`, chosen on the last fifth of them, so it never sees the rows
-/// it is compared on (rolling origin). Rows of the first [`MIN_HISTORY`] blocks have no baseline
-/// and are left out. Losses are absolute errors.
+/// The order of the blocks, the distance between them and the seasons come from what their labels
+/// say about time ([`Timeline`]). A block is forecast from the mean outcomes of the blocks before
+/// it alone (rolling origin); the first [`MIN_HISTORY`] have no forecast and are left out. Of the
+/// simple rules the one with the smallest loss over all scored blocks is the baseline. That
+/// choice sees the outcomes, which can only favour the baseline. Losses are absolute errors.
 pub(crate) fn forecast_losses(
-    block: &[u32],
+    block: &[String],
     outcome: &[f64],
     prediction: &[f64],
 ) -> Result<Losses, VerifyError> {
@@ -35,40 +93,102 @@ pub(crate) fn forecast_losses(
             "block, outcome and prediction have different lengths",
         ));
     }
-    let mut totals: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
-    for (b, y) in block.iter().zip(outcome) {
-        let entry = totals.entry(*b).or_default();
-        entry.0 += y;
-        entry.1 += 1.0;
+    let timeline = Timeline::read(block)?;
+    let mut rows: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+    for (row, period) in timeline.periods.iter().enumerate() {
+        rows.entry(*period).or_default().push(row);
     }
-    let means: Vec<(u32, f64)> = totals.iter().map(|(b, (s, n))| (*b, s / n)).collect();
-    let mut baseline_of: BTreeMap<u32, f64> = BTreeMap::new();
-    for (at, (b, _)) in means.iter().enumerate().skip(MIN_HISTORY) {
-        let history = means[..at]
-            .iter()
-            .map(|(_, mean)| crate::math::finite(*mean))
-            .collect::<Result<Vec<FiniteF64>, _>>()?;
-        let (_, predicted) = best_naive_forecast(&history, 1, 1)?;
-        if let Some(value) = predicted.first() {
-            baseline_of.insert(*b, value.get());
-        }
-    }
-    let (mut kept, mut model, mut baseline) = (Vec::new(), Vec::new(), Vec::new());
-    for ((b, y), p) in block.iter().zip(outcome).zip(prediction) {
-        if let Some(base) = baseline_of.get(b) {
-            kept.push(*b);
-            model.push(crate::math::finite((y - p).abs())?.get());
-            baseline.push(crate::math::finite((y - base).abs())?.get());
-        }
-    }
-    if baseline_of.len() < 2 {
+    if rows.len() < MIN_HISTORY + MIN_BLOCKS {
         return Err(VerifyError::InsufficientData {
             test: "paired skill".to_owned(),
-            needed: (MIN_HISTORY + 2) as u64,
-            found: means.len() as u64,
+            needed: (MIN_HISTORY + MIN_BLOCKS) as u64,
+            found: rows.len() as u64,
         });
     }
+    let rules: Vec<Rule> = [Rule::Mean, Rule::Median, Rule::Last, Rule::Drift]
+        .into_iter()
+        .chain(
+            timeline
+                .seasons
+                .iter()
+                .map(|season| Rule::Seasonal(*season)),
+        )
+        .collect();
+    let mut history = History::default();
+    let mut losses = vec![crate::math::Sum::default(); rules.len()];
+    let mut forecasts: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
+    for (period, members) in &rows {
+        if history.means.len() >= MIN_HISTORY {
+            let values = rules
+                .iter()
+                .map(|rule| history.predict(*rule, *period))
+                .collect::<Option<Vec<f64>>>()
+                .ok_or_else(|| invalid("no simple rule fits this history"))?;
+            for (loss, value) in losses.iter_mut().zip(&values) {
+                for row in members {
+                    loss.add((outcome[*row] - value).abs());
+                }
+            }
+            forecasts.push(values);
+        }
+        let mean = sum(members.iter().map(|row| outcome[*row])) / members.len() as f64;
+        history.add(*period, crate::math::finite(mean)?.get());
+    }
+    let best = (0..rules.len())
+        .min_by(|a, b| losses[*a].get().total_cmp(&losses[*b].get()))
+        .unwrap_or(0);
+    let (mut kept, mut model, mut baseline) = (Vec::new(), Vec::new(), Vec::new());
+    for (number, (members, values)) in (0u32..).zip(rows.values().skip(MIN_HISTORY).zip(&forecasts))
+    {
+        for row in members {
+            kept.push(number);
+            model.push(crate::math::finite((outcome[*row] - prediction[*row]).abs())?.get());
+            baseline.push(crate::math::finite((outcome[*row] - values[best]).abs())?.get());
+        }
+    }
     Losses::new(&kept, &model, &baseline)
+}
+
+/// Whether the blocks happened in the order, and at the distances, that their labels claim. The
+/// label is a part of the claim's own SQL, and a wrong one would hide history from the baseline or
+/// show it the future. `None` if they did.
+pub(super) fn chronology(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError> {
+    let unresolved = |reason| Ok(Some(Finding::unresolved(reason)));
+    let Ok(frame) = Frame::get(evidence, BLOCKS_KEY) else {
+        return unresolved(
+            "The rows of the forecast have no event time, so nothing says which block came first.",
+        );
+    };
+    if frame.truncated() {
+        return unresolved("The blocks were cut at the row limit.");
+    }
+    let labels = frame.text("block")?;
+    let Ok(timeline) = Timeline::read(&labels) else {
+        return unresolved(
+            "The blocks are no dates, timestamps or whole numbers, so nothing says which came first.",
+        );
+    };
+    let (first, last) = (frame.numbers("first")?, frame.numbers("last")?);
+    let mut order: Vec<usize> = (0..labels.len()).collect();
+    order.sort_unstable_by_key(|i| timeline.periods[*i]);
+    let ordered = order
+        .windows(2)
+        .all(|pair| last[pair[0]] <= first[pair[1]] && first[pair[0]] < first[pair[1]]);
+    let (Some(start), Some(end)) = (order.first(), order.last()) else {
+        return Ok(None);
+    };
+    let steps = timeline.periods[*end].max(1) as f64;
+    let length = (first[*end] - first[*start]) / steps;
+    // The first row of a block may come late in it, and months differ by days.
+    let even = order.iter().all(|i| {
+        let expected = first[*start] + timeline.periods[*i] as f64 * length;
+        (first[*i] - expected).abs() <= 1.5 * length
+    });
+    if ordered && even {
+        Ok(None)
+    } else {
+        unresolved("The labels of the blocks do not follow the event time of their rows.")
+    }
 }
 
 pub(super) fn check(
@@ -91,35 +211,37 @@ pub(super) fn check(
             "The measurement gives no outcomes and predictions before its transform.",
         ));
     }
-    let labels = frame.text("block")?;
+    let labels = frame.labels("block")?;
     let outcomes = frame.optional_numbers("outcome")?;
     let predictions = frame.optional_numbers("prediction")?;
     // A missing loss is not a perfect one: rows without both values are dropped in pairs, and
     // counted.
     let rows = labels.len();
-    let mut complete: Vec<(String, f64, f64)> = Vec::with_capacity(rows);
+    let (mut blocks, mut outcome, mut prediction) = (Vec::new(), Vec::new(), Vec::new());
     for ((label, y), p) in labels.into_iter().zip(outcomes).zip(predictions) {
-        if let (false, Some(y), Some(p)) = (label == "!", y, p) {
-            complete.push((label, y, p));
+        if let (Some(label), Some(y), Some(p)) = (label, y, p) {
+            blocks.push(label);
+            outcome.push(y);
+            prediction.push(p);
         }
     }
-    let missing = rows - complete.len();
+    let missing = rows - blocks.len();
     if rows == 0 || missing as f64 > MAX_MISSING_SHARE * rows as f64 {
         return Ok(
             Finding::unresolved("Too many rows have no outcome or no prediction.")
                 .with("rows_missing", missing as f64),
         );
     }
-    let names: BTreeSet<&str> = complete.iter().map(|row| row.0.as_str()).collect();
-    let numbers: BTreeMap<&str, u32> = names.into_iter().zip(0..).collect();
-    let blocks: Vec<u32> = complete.iter().map(|row| numbers[row.0.as_str()]).collect();
-    let outcome: Vec<f64> = complete.iter().map(|row| row.1).collect();
-    let prediction: Vec<f64> = complete.iter().map(|row| row.2).collect();
+    if Timeline::read(&blocks).is_err() {
+        return Ok(Finding::unresolved(
+            "The blocks are no dates, timestamps or whole numbers, so nothing says which came first.",
+        ));
+    }
     let losses = match forecast_losses(&blocks, &outcome, &prediction) {
         Ok(losses) => losses,
         Err(VerifyError::InsufficientData { .. }) => {
             return Ok(Finding::unresolved(
-                "Too few blocks to fit a naive forecast on earlier ones.",
+                "Too few blocks to forecast from earlier ones and to test the difference.",
             ));
         }
         Err(error) => return Err(error),
@@ -133,7 +255,9 @@ pub(super) fn check(
     let outcome = match skill_test(&losses, Direction::Greater, RESAMPLES, 0, hypothesis) {
         Ok(outcome) => outcome,
         Err(VerifyError::InsufficientData { .. }) => {
-            return Ok(Finding::unresolved("Fewer than two blocks of losses."));
+            return Ok(Finding::unresolved(
+                "In too few blocks do the prediction and the simple rule differ.",
+            ));
         }
         Err(error) => return Err(error),
     };
@@ -141,7 +265,8 @@ pub(super) fn check(
         return Ok(Finding::unresolved("The skill is not a finite number."));
     };
     let (value, low) = (skill.value.get(), skill.ci95_low.get());
-    let finding = if value >= MIN_SKILL && low > 0.0 {
+    let p = outcome.ln_p.exp();
+    let finding = if value >= MIN_SKILL && p <= MAX_P {
         Finding::pass("The prediction beats the best simple rule out of sample.")
     } else {
         Finding::reject(
@@ -152,6 +277,7 @@ pub(super) fn check(
     Ok(finding
         .with("skill", value)
         .with("skill_ci95_low", low)
+        .with("skill_p", p)
         .with("rows_missing", missing as f64))
 }
 

@@ -321,21 +321,20 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
             return Ok(describe(check, &candidate, &s, overall));
         }
     }
-    // "Within every stratum" says nothing if there were strata and none could be read (P2-L5).
-    if !candidates.is_empty() && informative == 0 && pairs == 0 {
-        // Two strata of `MIN_ARM` rows on each side need twice that many in the smaller arm. Below
-        // it no stratum can ever be compared: a matter of size, which FB-5 judges, and the text
-        // says so instead of claiming the effect holds within strata. Above it, strata that could
-        // have been compared were not, so confounding is not excluded.
+    // "Within every stratum" says nothing if no stratum could be read (P2-L5). Why does not
+    // matter: arms that are too small for two strata of `MIN_ARM` rows, strata that hold one arm
+    // each, too many levels, or no column to split by. Confounding is not excluded, and an effect
+    // that nobody compared within anything must not count as one that survived it.
+    if informative == 0 && pairs == 0 {
         let smaller = a.n.min(b.n);
-        let finding = if smaller < 2.0 * MIN_ARM {
-            Finding::not_applicable(
-                "The smaller arm has too few rows to be compared within two strata.",
-            )
+        let reason = if candidates.is_empty() && truncated == 0 {
+            "The tables have no other column that the comparison could be split by."
+        } else if smaller < 2.0 * MIN_ARM {
+            "The smaller arm has too few rows to be compared within two strata."
         } else {
-            Finding::unresolved("No candidate stratum had enough data to compare within it.")
+            "No candidate stratum had enough data to compare within it."
         };
-        return Ok(finding
+        return Ok(Finding::unresolved(reason)
             .with("effect", overall)
             .with("smaller_arm_rows", smaller)
             .with("candidates", candidates.len() as f64)

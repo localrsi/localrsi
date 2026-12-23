@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use arrow_array::{Array, Float64Array, Int64Array, StringArray};
 use clap::Parser as _;
+use futures_util::StreamExt as _;
 use localrsi_data_fabric as fabric;
 use localrsi_sandbox::WorkerSandbox;
 use localrsi_types::{
@@ -182,8 +183,17 @@ async fn examine(db: &Database, claim: &Claim, scratch: &Path) -> Examined {
     let source = sealed(db, scratch).await;
     let claim = registered(&app, db, claim);
     let verifier = StandardVerifier;
+    let request = SqlRequest {
+        sql: claim.measurement.sql.clone(),
+        limits: QueryLimits::default(),
+    };
+    let sealed = source.fingerprint(&request).await.expect("a fingerprint");
+    let (schema, ontology) = (source.schema(), source.ontology());
+    // As the swarm registers it.
+    let roles = verifier.check_roles(&claim, &sealed, schema, ontology);
+    assert!(roles.is_ok(), "{}: {roles:?}", db.scenario);
     let plan = verifier
-        .plan_evidence(&claim, source.schema(), source.ontology(), &[])
+        .plan_evidence(&claim, &sealed, schema, ontology, &[])
         .expect("a plan");
     let mut evidence = BTreeMap::new();
     for query in &plan.queries {
@@ -262,7 +272,7 @@ async fn every_planned_query_runs_and_names_the_planted_trap() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn planted_signals_pass_every_battery() {
-    let examined = ["S1-1", "S2-1", "S2-2", "S3-2", "S4-2", "S5-1"].map(|scenario| async move {
+    let examined = ["S1-1", "S2-1", "S2-2", "S4-2", "S5-1"].map(|scenario| async move {
         let db = database(scenario);
         let scratch = tempfile::tempdir().expect("a directory");
         let planted = db.planted.clone().expect("a signal has one");
@@ -272,6 +282,55 @@ async fn planted_signals_pass_every_battery() {
         assert_eq!(found.rejections(), [], "{scenario}");
         assert_eq!(found.unresolved(), [""; 0], "{scenario}");
     }
+}
+
+/// The rules of `11e`, section 1, refuse what cannot be trusted and no claim of the harness: a trap
+/// must fail in a falsifier and count in `M`, and not disappear at registration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_scripted_claim_is_registered() {
+    let checked = trapbench::SCENARIOS.iter().map(|scenario| async move {
+        let db = database(scenario);
+        let scratch = tempfile::tempdir().expect("a directory");
+        let (app, source) = (app(scratch.path()), sealed(&db, scratch.path()).await);
+        let mut refused = Vec::new();
+        for (tag, claim) in scripted(&db) {
+            let claim = registered(&app, &db, &claim);
+            let request = SqlRequest {
+                sql: claim.measurement.sql.clone(),
+                limits: QueryLimits::default(),
+            };
+            let facts = source.fingerprint(&request).await.expect("a fingerprint");
+            let roles =
+                StandardVerifier.check_roles(&claim, &facts, source.schema(), source.ontology());
+            if let Err(error) = roles {
+                refused.push(format!("{scenario} {tag}: {error}"));
+            }
+        }
+        refused
+    });
+    let refused: Vec<Vec<String>> = stream::iter(checked).buffered(4).collect().await;
+    assert_eq!(refused.concat(), [""; 0]);
+}
+
+/// `11e`, P2-L5: at smoke scale the smaller arm of S3-2 has 36 rows, too few for two strata of 30.
+/// Nothing speaks against the signal, and it is still not one that survived FB-2. The same signal in
+/// the tables of the published benchmark does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signal_in_a_small_arm_is_unresolved_until_there_is_more_data() {
+    let [smoke, full] = [Scale::Smoke, Scale::Full].map(|scale| async move {
+        let db = trapbench::generate(0, "S3-2", scale).expect("the scenario qualifies");
+        let scratch = tempfile::tempdir().expect("a directory");
+        let planted = db.planted.clone().expect("a signal has one");
+        examine(&db, &planted, scratch.path()).await
+    });
+    let (smoke, full) = futures_util::future::join(smoke, full).await;
+    assert_eq!((smoke.rejections(), full.rejections()), (vec![], vec![]));
+    let open = smoke.unresolved();
+    assert!(
+        matches!(open.as_slice(), [one] if one.starts_with("SimpsonParadox: The smaller arm")),
+        "{open:?}"
+    );
+    assert_eq!(full.unresolved(), [""; 0]);
 }
 
 /// A fact with three touches is one row of the claim, before and after a repair.
@@ -346,15 +405,14 @@ fn a_claim_names_the_columns_of_its_segment_and_keeps_the_day_apart() {
     };
     let injected = |db: &Database| db.injected.clone();
     let planted = |db: &Database| db.planted.clone().expect("a signal has one");
-    // A column of a child table, one of the calendar, a segment within days, and days alone.
-    assert_eq!(
-        lineage("P1", injected),
-        (json!(["touch_type"]), Value::Null)
-    );
-    assert_eq!(
-        lineage("S2-2", planted),
-        (json!(["is_promo_day"]), Value::Null)
-    );
+    // A column of a child table, one of the calendar, a segment within days, and days alone. Those
+    // of other tables come with the name of their table.
+    let of = |scenario: &str, index: usize, column: &str| {
+        format!("{}.{column}", database(scenario).tables[index].name)
+    };
+    let (touches, calendar) = (of("P1", 4, "touch_type"), of("S2-2", 5, "is_promo_day"));
+    assert_eq!(lineage("P1", injected), (json!([touches]), Value::Null));
+    assert_eq!(lineage("S2-2", planted), (json!([calendar]), Value::Null));
     assert_eq!(lineage("S5-1", planted), (json!(["channel"]), Value::Null));
     let (features, window) = lineage("E6", injected);
     assert_eq!(features, json!([]));

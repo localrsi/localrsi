@@ -166,7 +166,8 @@ pub async fn evolve_prompts(
         request.seed,
         curriculum,
         default_policy()?,
-    );
+    )
+    .await?;
     let agents = Agents {
         table,
         tasks,

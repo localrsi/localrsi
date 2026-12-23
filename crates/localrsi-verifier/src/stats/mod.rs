@@ -17,7 +17,8 @@ use localrsi_types::{
 };
 
 pub(crate) use groups::{Arm, Welch, cramers_v, welch};
-pub(crate) use resample::{Losses, MAX_RESAMPLES, skill_test};
+pub(crate) use resample::{Losses, MAX_RESAMPLES, MIN_BLOCKS, skill_test};
+pub(crate) use summary::MAX_ROWS_PER_ENTITY;
 pub use summary::{check_independence, gini, required_resamples, wilson_interval};
 
 use crate::math::{finite, invalid, p_from_ln};
@@ -315,7 +316,9 @@ fn input_hash(sample: &TestSample) -> ContentHash {
                     .zip(outcome)
                     .zip(prediction)
                     .map(|((block, m), b)| {
-                        let mut row = block.to_le_bytes().to_vec();
+                        // The length first, so that no label can stand for a part of a number.
+                        let mut row = (block.len() as u64).to_le_bytes().to_vec();
+                        row.extend(block.as_bytes());
                         row.extend(bits(&[m.get(), b.get()]));
                         row
                     })

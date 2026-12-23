@@ -5,7 +5,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use localrsi_types::{
-    data::{QueryReceipt, TableRef},
+    data::{QueryFingerprint, QueryReceipt, TableRef},
     error::{ErrorClass, StoreError, VerifyError},
     id::{ContentHash, HypothesisId},
     redact::Redacted,
@@ -404,12 +404,21 @@ async fn sample_frame(
     priority: Priority,
     claim: &Claim,
 ) -> Result<(Answer, Arc<Fetched>), Failed> {
+    // Code between the query and the test could write the groups from the outcome. No claim with a
+    // transform is registered, and one from an older log gets no sample either.
+    if claim.measurement.transform.is_some() {
+        return Err(permanent(Cause::Other));
+    }
     let answer = engines.fetch(&claim.measurement.sql, priority).await?;
-    let data = match &claim.measurement.transform {
-        Some(spec) => transform(engines, priority, &answer.data, spec).await?,
-        None => Arc::clone(&answer.data),
-    };
+    let data = Arc::clone(&answer.data);
     Ok((answer, data))
+}
+
+/// What the guard proves about the SQL of a claim. The plans of the verifier need it.
+async fn sealed(engines: &Arc<Engines>, claim: &Claim) -> Result<QueryFingerprint, Failed> {
+    let request = engines.request(&claim.measurement.sql);
+    let found = engines.discovery.fingerprint(&request).await;
+    found.map_err(|error| Failed::from(&error))
 }
 
 /// Test and standard battery in one effect (CP-70). The reducer has registered the claim before
@@ -494,21 +503,25 @@ async fn test(
     })
 }
 
-/// ST-21 before the test (P2-H3): with an entity key in the ontology, the claim's table may not
-/// average more than 1.2 rows per entity inside the claim's window, or its rows are not
-/// independent and no p-value of theirs is valid. The receipt of the count, if one was made.
+/// ST-21 before the test (P2-H3): the rows that the claim's own SQL measures may not repeat the
+/// entities of the ontology, or they are not independent and no p-value of theirs is valid. The
+/// receipt of the count, if one was made.
 async fn independent(
     engines: &Arc<Engines>,
     priority: Priority,
     claim: &Claim,
 ) -> Result<Option<StoredReceipt>, Failed> {
+    let fingerprint = sealed(engines, claim).await?;
     let (shared, owned) = (Arc::clone(engines), claim.clone());
     let query = engines
         .compute(priority, move || {
             let discovery = &shared.discovery;
-            shared
-                .verifier
-                .independence_query(&owned, discovery.schema(), discovery.ontology())
+            shared.verifier.independence_query(
+                &owned,
+                &fingerprint,
+                discovery.schema(),
+                discovery.ontology(),
+            )
         })
         .await?
         .map_err(|error| Failed::from(&error))?;
@@ -600,12 +613,17 @@ async fn battery(
     receipts: &mut Vec<StoredReceipt>,
 ) -> Result<FalsificationReport, Failed> {
     let plan = {
+        let fingerprint = sealed(engines, claim).await?;
         let (shared, claim) = (Arc::clone(engines), claim.clone());
         let plan = move || {
             let (schema, ontology) = (shared.discovery.schema(), shared.discovery.ontology());
-            shared
-                .verifier
-                .plan_evidence(&claim, schema, ontology, proposal.as_slice())
+            shared.verifier.plan_evidence(
+                &claim,
+                &fingerprint,
+                schema,
+                ontology,
+                proposal.as_slice(),
+            )
         };
         engines
             .compute(priority, plan)

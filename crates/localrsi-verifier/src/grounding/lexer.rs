@@ -1,5 +1,7 @@
 //! Finds the numbers of a text (`05` section 8.1). One pass over the bytes, no regular expression.
 
+use std::collections::BTreeSet;
+
 use localrsi_types::verify::NumberUnit;
 
 /// Half-open byte range.
@@ -287,14 +289,20 @@ fn ends_with_word(text: &str, word: &str) -> bool {
         })
 }
 
+/// The parts of the names of a schema, in lower case: `public.orders` gives `public` and `orders`.
+fn parts(names: &[String]) -> BTreeSet<String> {
+    let parts = names.iter().flat_map(|name| name.split('.'));
+    parts.map(str::to_lowercase).collect()
+}
+
 /// `name`, `schema.table` or `t.column_2`: what a code span may hold and stay exempt (GR-09).
-fn is_identifier(text: &str) -> bool {
+/// Looking like a name is not enough, because `fifty` does: every part is a name that the visible
+/// schema has (P2-M6).
+fn is_known(text: &str, known: &BTreeSet<String>) -> bool {
     !text.is_empty()
-        && text.split('.').all(|part| {
-            let mut chars = part.chars();
-            chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
-                && chars.all(|c| c.is_alphanumeric() || c == '_')
-        })
+        && text
+            .split('.')
+            .all(|part| known.contains(&part.to_lowercase()))
 }
 
 fn is_space(c: char) -> bool {
@@ -318,7 +326,8 @@ struct Suffix {
 }
 
 impl<'a> Lexer<'a> {
-    fn new(text: &'a str) -> Self {
+    fn new(text: &'a str, names: &[String]) -> Self {
+        let known = parts(names);
         let bytes = text.as_bytes();
         let mut exempt = Vec::new();
         let mut i = 0;
@@ -342,11 +351,11 @@ impl<'a> Lexer<'a> {
         let mut index = 0;
         while index < runs.len() {
             if let Some(end) = closing[index] {
-                // P2-M6: only a column or table name is exempt, never `50%` in backticks.
+                // P2-M6: only a column or table of the schema is exempt, never `50%` or `fifty`.
                 let inside = text
                     .get(runs[index].0 + runs[index].1..runs[end].0)
                     .unwrap_or_default();
-                if is_identifier(inside.trim_matches(' ')) {
+                if is_known(inside.trim_matches(' '), &known) {
                     exempt.push((runs[index].0, runs[end].0 + runs[end].1));
                 }
                 index = end + 1;
@@ -915,7 +924,13 @@ impl<'a> Lexer<'a> {
                 .iter()
                 .any(|word| ends_with_word(before, word))
                 || starts_with_word(self.after(end), " another"));
-        if compound || pronoun {
+        // "non-zero effect", "a zero-inflated count", "a zero-sum game".
+        let zero = value.mantissa == 0
+            && (ends_with_word(self.before(i), "non-")
+                || ["-inflated", "-sum"]
+                    .iter()
+                    .any(|tail| starts_with_word(self.after(last), tail)));
+        if compound || pronoun || zero {
             return None;
         }
         let suffix = self.suffix(last);
@@ -940,7 +955,7 @@ impl<'a> Lexer<'a> {
             .map_or(self.text.len(), |length| i + length)
     }
 
-    /// `1` to `99` at `i`: `seven`, `forty`, `thirty-five`.
+    /// `0` to `99` at `i`: `zero`, `seven`, `forty`, `thirty-five`.
     fn below_hundred(&self, i: usize) -> Option<(i128, usize)> {
         let end = self.word_end(i);
         let word = self.text.get(i..end)?;
@@ -949,6 +964,9 @@ impl<'a> Lexer<'a> {
                 .position(|w| word.eq_ignore_ascii_case(w))
                 .map(|p| p as i128)
         };
+        if word.eq_ignore_ascii_case("zero") {
+            return Some((0, end));
+        }
         if let Some(unit) = position(&WORDS, word) {
             return Some((unit + 1, end));
         }
@@ -1205,8 +1223,10 @@ impl<'a> Lexer<'a> {
 }
 
 /// Every number of `text`, in order.
-pub(super) fn numbers(text: &str) -> Vec<Number> {
-    let lexer = Lexer::new(text);
+///
+/// `names` are the tables and columns of the visible schema.
+pub(super) fn numbers(text: &str, names: &[String]) -> Vec<Number> {
+    let lexer = Lexer::new(text, names);
     let mut numbers = lexer.join(lexer.scan());
     for number in &mut numbers {
         lexer.context(number);

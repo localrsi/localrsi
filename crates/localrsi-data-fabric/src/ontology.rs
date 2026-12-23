@@ -507,6 +507,10 @@ pub(crate) fn graph(
         if let Some(share) = share {
             evidence.push(format!("containment={share:.3}"));
         }
+        if link.unique {
+            // The verifier joins a parent only by a key that is known to be unique.
+            evidence.push("unique_target".to_owned());
+        }
         let confidence = if link.declared {
             1.0
         } else {
@@ -517,7 +521,9 @@ pub(crate) fn graph(
             from_columns: link.from_columns.clone(),
             to: to.table.clone(),
             to_columns: link.to_columns.clone(),
-            cardinality: if from.primary_key == link.from_columns {
+            cardinality: if !link.unique {
+                Cardinality::ManyToMany
+            } else if from.primary_key == link.from_columns {
                 Cardinality::OneToOne
             } else {
                 Cardinality::ManyToOne

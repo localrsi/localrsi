@@ -288,6 +288,18 @@ pub(crate) fn columns(schema: &VisibleSchema) -> String {
     out
 }
 
+/// The names that a statement may put in backticks: every visible table and column.
+pub(crate) fn names(schema: &VisibleSchema) -> Vec<String> {
+    let tables = schema.tables.iter().map(|table| table.table.to_string());
+    let columns = schema.tables.iter().flat_map(|table| &table.columns);
+    let mut names: Vec<String> = tables
+        .chain(columns.map(|column| column.name.clone()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 const fn isolation(level: VaultIsolation) -> &'static str {
     match level {
         VaultIsolation::Physical => "physical",
@@ -345,8 +357,8 @@ struct Facts<'a> {
     totals: Totals,
     /// By finalist.
     checks: Vec<FalsificationReport>,
-    /// The author's words, if every number in them has a receipt.
-    statements: Vec<Option<String>>,
+    /// By finalist, what may be printed about it.
+    statements: Vec<Grounded>,
     /// Rules of section 8.4 that this platform leaves off.
     blind: Vec<&'static str>,
     columns: &'a str,
@@ -469,27 +481,61 @@ fn draft(
     out
 }
 
-/// NFR-021: the author's sentence, unless it has a number that no receipt has, and the count of
-/// all numbers of the finding.
+/// What the report may print about a finding. The default prints nothing.
+#[derive(Default)]
+struct Grounded {
+    /// The author's sentence, if every number in it has a receipt.
+    words: Option<String>,
+    /// Whether every number of the tables has one.
+    tables: bool,
+    /// All numbers of the finding, with the author's sentence in it even if it is left out.
+    receipt: Option<GroundingReport>,
+}
+
+/// NFR-021: a number of a certified finding is printed only with a successful grounding receipt.
+/// The author's sentence is checked together with the tables below it, so there is always a number
+/// to check, and an error is never read as "nothing to complain about" (P2-M6).
 async fn statement(
     ctx: &RunContext,
     finalist: &Finalist,
     certificate: &VaultCertificate,
     summary: &CertificationSummary,
-) -> Result<(Option<String>, Option<GroundingReport>), SwarmError> {
-    let (verifier, text) = (
-        Arc::clone(&ctx.verifier),
-        finalist.claim.statement.get().clone(),
-    );
+) -> Result<Grounded, SwarmError> {
+    let (verifier, names) = (Arc::clone(&ctx.verifier), Arc::clone(&ctx.names));
+    let text = finalist.claim.statement.get().clone();
     let (finding, values) = (
         finalist.registration.hypothesis_id,
         values(finalist, certificate, summary)?,
     );
-    let draft = draft(&text, certificate, summary);
+    let (whole, own) = (
+        draft(&text, certificate, summary),
+        draft("", certificate, summary),
+    );
     let checked = tokio::task::spawn_blocking(move || {
-        let ground = |text: &str| verifier.ground(text, Some(finding), &values).ok();
-        let grounded = ground(&text).is_some_and(|report| report.is_fully_grounded());
-        (grounded.then_some(text), ground(&draft))
+        let ground = |text: &str| {
+            let report = verifier.ground(text, Some(finding), &values, &names);
+            report
+                .inspect_err(|error| tracing::warn!(%finding, %error, "a finding was not grounded"))
+                .ok()
+        };
+        let grounded = |report: &Option<GroundingReport>| {
+            report
+                .as_ref()
+                .is_some_and(GroundingReport::is_fully_grounded)
+        };
+        let receipt = ground(&whole);
+        if grounded(&receipt) {
+            return Grounded {
+                words: Some(text),
+                tables: true,
+                receipt,
+            };
+        }
+        Grounded {
+            words: None,
+            tables: grounded(&ground(&own)),
+            receipt,
+        }
     });
     Ok(checked.await.map_err(backend)?)
 }
@@ -526,15 +572,15 @@ pub(crate) async fn render(
                 .2,
         );
         if certificate.verdict != VaultVerdict::Certified {
-            statements.push(None);
+            statements.push(Grounded::default());
             continue;
         }
         let summary = &certification.summary;
-        let (words, grounding) = statement(ctx, finalist, certificate, summary).await?;
-        if let Some(grounding) = grounding {
-            keep(ctx, finalist, &grounding).await?;
+        let grounded = statement(ctx, finalist, certificate, summary).await?;
+        if let Some(receipt) = &grounded.receipt {
+            keep(ctx, finalist, receipt).await?;
         }
-        statements.push(words);
+        statements.push(grounded);
     }
     let host = sample(ctx).await?;
     let known = [
@@ -782,19 +828,26 @@ fn findings(out: &mut String, facts: &Facts<'_>) {
             finalist.finding,
             claim_text(finalist)
         ));
-        match statement {
+        match &statement.words {
             Some(statement) => out.push_str(&format!("> {}\n\n", plain(statement, STATEMENT_CHARS))),
             None => out.push_str("The author's own sentence is left out, because its numbers could not be matched to receipts.\n\n"),
         }
-        out.push_str("| Side | n | Nulls dropped | Effect | 95% interval | Raw p |\n| :--- | ---: | ---: | :--- | :--- | :--- |\n");
-        result_row(out, "Discovery", &certificate.discovery);
-        if let Some(vault) = &certificate.vault {
-            result_row(out, "Vault", vault);
+        if statement.tables {
+            out.push_str("| Side | n | Nulls dropped | Effect | 95% interval | Raw p |\n| :--- | ---: | ---: | :--- | :--- | :--- |\n");
+            result_row(out, "Discovery", &certificate.discovery);
+            if let Some(vault) = &certificate.vault {
+                result_row(out, "Vault", vault);
+            }
+            out.push_str(&format!("\n{}.\n\n", adjusted(certificate, summary)));
+        } else {
+            out.push_str(
+                "NOT GROUNDED: this finding has no successful grounding receipt, so none of its numbers is printed. The \
+                 certificate in the store has them.\n\n",
+            );
         }
         out.push_str(&format!(
-            "\n{}. Vault isolation: {}.\n\n",
-            adjusted(certificate, summary),
-            isolation(certificate.isolation),
+            "Vault isolation: {}.\n\n",
+            isolation(certificate.isolation)
         ));
         for warning in &certificate.discovery.warnings {
             out.push_str(&format!("Warning of the test: {}.\n\n", code_name(warning)));

@@ -3,7 +3,7 @@
 //! (`--cluster jaccl`) starts only after the Thunderbolt 5 mesh preflight (FR-083).
 //!
 //! Environments are the Discovery side of earlier runs, sealed again with their four inner folds,
-//! and ten TrapBench signal databases with planted truth. The Vault ticket of every source is
+//! and TrapBench signal databases with planted truth. The Vault ticket of every source is
 //! dropped unopened: a training run makes zero Vault reads (FR-074).
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -19,13 +19,13 @@ use localrsi_types::{
     cluster::RolloutPool,
     data::TableRef,
     error::SwarmError,
-    hardware::{ResearchTier, TierPlan},
+    hardware::{HardwareProfile, ResearchTier, TierPlan},
     id::{ContentHash, RunId, TrainingJobId},
     inference::{ChatMessage, ChatRole, LoraAdapterRef, ModelDescriptor},
     num::{FiniteF64, UnitF64},
     sandbox::SandboxExecutor,
     schema,
-    specialize::{GrpoSpec, LoraSpec, TrainHyper, TrainMethod, TrainRequest},
+    specialize::{GrpoSpec, LoraSpec, TrainHyper, TrainMethod, TrainRequest, TrainerBackend},
     store::NewRun,
     swarm::{RunConfig, RunStatus, SplitPreference},
 };
@@ -38,14 +38,23 @@ use crate::{
     cli::{ClusterArg, Exit, TierArg, TrainArgs},
     discover,
     exit::refuse,
-    model,
+    model, weights,
 };
 
-/// Signal scenarios used as planted environments, two per skin. Promotion needs five databases
-/// held out from training, and at most half are held out (`11b`, P2-M10).
-const PLANTED: [&str; 10] = [
-    "S1-1", "S2-1", "S3-1", "S4-1", "S5-1", "S1-2", "S2-2", "S3-2", "S4-2", "S5-2",
+/// Signal scenarios used as planted environments, skin by skin.
+const PLANTED: [&str; 25] = [
+    "S1-1", "S2-1", "S3-1", "S4-1", "S5-1", "S1-2", "S2-2", "S3-2", "S4-2", "S5-2", "S1-3", "S2-3",
+    "S3-3", "S4-3", "S5-3", "S1-4", "S2-4", "S3-4", "S4-4", "S5-4", "S1-5", "S2-5", "S3-5", "S4-5",
+    "S5-5",
 ];
+
+/// The planted environments of a job with `real` databases of its own. Promotion needs 200 tasks
+/// on five databases held out from training, and at most half of all are held out (`11b`,
+/// P2-M10). A planted database has 36 tasks or more, so six are enough, also when every real one
+/// is held out and has almost none.
+fn planted_scenarios(real: usize) -> &'static [&'static str] {
+    &PLANTED[..(12 + real).min(PLANTED.len())]
+}
 const GRPO_STEPS: u64 = 100;
 
 fn finite(value: f64) -> anyhow::Result<FiniteF64> {
@@ -84,6 +93,25 @@ const fn tier_name(tier: ResearchTier) -> &'static str {
     }
 }
 
+/// What a training run needs of the machine it runs on. Tests bring their own.
+struct Machine {
+    hardware: HardwareProfile,
+    plan: TierPlan,
+    trainer: Arc<dyn TrainerBackend>,
+}
+
+impl Machine {
+    async fn detect(app: &App) -> anyhow::Result<Self> {
+        let (hardware, plan) = crate::probe::detect().await?;
+        let sidecars = fabric::ProcessSidecarHost::new(workers_dir(), app.redactor.clone());
+        Ok(Self {
+            hardware,
+            plan,
+            trainer: localrsi_specialize::sidecar_trainer(Arc::new(sidecars)),
+        })
+    }
+}
+
 pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
     if args.rollback {
         return rollback(app, &args).await;
@@ -99,6 +127,16 @@ pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
             hostfile.display()
         ));
     }
+    train(app, args, Machine::detect(app)).await
+}
+
+/// Starts or resumes one job. The machine is asked only after the stored job is known to be the
+/// one that was started.
+async fn train(
+    app: &App,
+    args: TrainArgs,
+    machine: impl Future<Output = anyhow::Result<Machine>>,
+) -> anyhow::Result<Exit> {
     // `--resume` continues the stored job with its own runs, tier, model and backend (`11`, M-4).
     let stored = match &args.resume {
         Some(id) => Some(stored_job(app, id).await?),
@@ -109,7 +147,11 @@ pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
         None => args.backend.clone(),
     };
     model::check_egress(app, &backend)?;
-    let (hardware, plan) = crate::probe::detect().await?;
+    let Machine {
+        hardware,
+        plan,
+        trainer,
+    } = machine.await?;
     let tier = match &stored {
         Some(job) => tier_of_number(job.launch.tier)?,
         None => tier(args.tier, &plan),
@@ -151,33 +193,48 @@ pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
     for run in &launch.from_runs {
         reopened.push(reopen_run(app, run, &sandbox).await?);
     }
-    let backends = model::connect(
+    let base = base_of_job(app, tier, &model_key).await?;
+    let backends = model::connect_base(
         app,
         &backend,
         Some(&model_key),
         Some(&hardware),
         Some(&plan),
+        // The placeholder of a prompt-only job is no weights hash that an adapter could have.
+        (tier != ResearchTier::Tier0Gepa).then_some(base),
     )
     .await?;
     let descriptor = backends.primary.descriptor().clone();
-    let (run_id, request) = match stored {
+    // Paired nodes load adapters themselves. Here the server has to, or the first adapter could
+    // not be judged, and the run would end after all of its rollouts.
+    if tier != ResearchTier::Tier0Gepa
+        && args.cluster != Some(ClusterArg::Lan)
+        && !descriptor.capabilities.lora_hot_swap
+    {
+        return Err(refuse(
+            Exit::Preflight,
+            format!(
+                "the model server cannot load adapters, so tier {} could not judge what it trains",
+                tier_name(tier)
+            ),
+        ));
+    }
+    let request = match stored {
         Some(job) => {
-            same_model(&job.request, &descriptor)?;
-            (job.run_id, job.request)
+            same_model(&job.request, &descriptor, base)?;
+            job.request
         }
         None => {
-            let base_weights_hash = weights_of(&descriptor)?;
             let project = crate::cluster::project_store(app).await?;
             let active = project.active_adapter(&descriptor.id).await?;
-            let init = starting_adapter(tier, active, launch.from_base, base_weights_hash)?;
-            let request = request(app, &launch, tier, &descriptor, &plan, init)?;
-            (RunId::derive(&[b"train", &request.job_id.0]), request)
+            let init = starting_adapter(tier, active, launch.from_base, base)?;
+            request(app, &launch, tier, &descriptor, base, &plan, init)?
         }
     };
+    let run_id = run_of(request.job_id);
     let seed = request.seed;
     let run_dir = app.run_dir(run_id);
     std::fs::create_dir_all(&run_dir)?;
-    launch.write(&run_dir)?;
     let stores = localrsi_swarm::open_sqlite(&app.project, run_id, app.clock.clone()).await?;
     let record = stores
         .runs
@@ -186,15 +243,23 @@ pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
             config: RunConfig::Train {
                 config: Box::new(request.clone()),
             },
-            config_hash: ContentHash::of_json("localrsi.config.v1", &request)?,
+            config_hash: ContentHash::of_json(CONFIG_DOMAIN, &request)?,
             code_version: env!("CARGO_PKG_VERSION").to_owned(),
         })
         .await?;
-    if record.status == RunStatus::Completed && run_dir.join("receipt.json").exists() {
+    // Prompt evolution trains nothing, so its run has no closing receipt in the store; the file is
+    // written last.
+    let closed = record.status == RunStatus::Completed || tier == ResearchTier::Tier0Gepa;
+    if closed && run_dir.join("receipt.json").exists() {
         app.note(format!("training run {run_id} is complete"));
         return Ok(Exit::Success);
     }
     let lease = stores.runs.acquire_lease(run_id, "cli", 15_000).await?;
+    // Only now: the run exists and is ours (`11e`, M-4).
+    launch.keep(&run_dir)?;
+    app.note(format!(
+        "training run {run_id}: continue it with `localrsi train --resume {run_id}`"
+    ));
 
     let mut environments = Vec::new();
     let mut planted = BTreeMap::new();
@@ -203,7 +268,7 @@ pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
         databases.insert(environments.len(), run.dataset);
         environments.push(sealed_folds(run.open, run.split).await?);
     }
-    for scenario in PLANTED {
+    for scenario in planted_scenarios(environments.len()) {
         let (folds, truth) = planted_environment(app, seed, &run_dir, scenario, &sandbox).await?;
         planted.insert(environments.len(), truth);
         environments.push(folds);
@@ -243,15 +308,12 @@ pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
         }
         _ => localrsi_specialize::local_rollouts(backends.primary.clone()),
     };
-    let sidecars: Arc<dyn localrsi_types::sidecar::SidecarHost> = Arc::new(
-        fabric::ProcessSidecarHost::new(workers_dir(), app.redactor.clone()),
-    );
     let deps = TrainDeps {
         runs: stores.runs.clone(),
         lease,
         environments,
         rollouts,
-        trainer: localrsi_specialize::sidecar_trainer(sidecars),
+        trainer,
         verifier: Arc::new(localrsi_verifier::StandardVerifier),
         project: stores.project.clone(),
         context: TrainContext {
@@ -312,6 +374,8 @@ fn failed(error: &SwarmError) -> anyhow::Error {
 
 /// `runs/<train_id>/train-launch.json`: what the command line said that the request does not
 /// hold, so that `--resume` continues the same job (`11`, M-4). Never a key or a connection string.
+/// The job ID in the request is derived from it, so it cannot change under a stored job
+/// (`11e`, M-4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct TrainLaunch {
     schema_version: u32,
@@ -323,7 +387,8 @@ struct TrainLaunch {
 }
 
 const TRAIN_LAUNCH: &str = "train-launch.json";
-const TRAIN_LAUNCH_SCHEMA: u32 = 1;
+/// 2: the job ID binds the whole launch and the whole request.
+const TRAIN_LAUNCH_SCHEMA: u32 = 2;
 
 impl TrainLaunch {
     fn read(run_dir: &Path) -> anyhow::Result<Option<Self>> {
@@ -338,11 +403,19 @@ impl TrainLaunch {
         Ok(Some(launch))
     }
 
-    fn write(&self, run_dir: &Path) -> anyhow::Result<()> {
-        write_atomic(
-            &run_dir.join(TRAIN_LAUNCH),
-            &serde_json::to_vec_pretty(self)?,
-        )
+    /// Writes the file once. A stored launch is never replaced.
+    fn keep(&self, run_dir: &Path) -> anyhow::Result<()> {
+        match Self::read(run_dir)? {
+            Some(stored) if stored == *self => Ok(()),
+            Some(_) => Err(refuse(
+                Exit::Policy,
+                "the run directory holds the launch of another training job",
+            )),
+            None => write_atomic(
+                &run_dir.join(TRAIN_LAUNCH),
+                &serde_json::to_vec_pretty(self)?,
+            ),
+        }
     }
 }
 
@@ -370,12 +443,12 @@ fn tier_of_number(number: u8) -> anyhow::Result<ResearchTier> {
 
 /// A training job as it was started.
 struct StoredJob {
-    run_id: RunId,
     request: TrainRequest,
     launch: TrainLaunch,
 }
 
-/// The request and launch of training run `id`, for `--resume` (`11`, M-4).
+/// The request and launch of training run `id`, for `--resume` (`11`, M-4). Refused with the
+/// policy exit unless both are the ones that the run ID was derived from (`11e`, M-4). Reads only.
 async fn stored_job(app: &App, id: &str) -> anyhow::Result<StoredJob> {
     let run_id: RunId = id
         .parse()
@@ -404,33 +477,54 @@ async fn stored_job(app: &App, id: &str) -> anyhow::Result<StoredJob> {
             ),
         )
     })?;
+    let job = job_id(&launch, &config)?;
+    let stored = ContentHash::of_json(CONFIG_DOMAIN, &*config)?;
+    if job != config.job_id || run_of(job) != run_id || stored != record.run.config_hash {
+        return Err(refuse(
+            Exit::Policy,
+            format!(
+                "the stored launch or request of training run {run_id} is not the one it was \
+                 started with, so it is not resumed; start again with --from-runs"
+            ),
+        ));
+    }
     Ok(StoredJob {
-        run_id,
         request: *config,
         launch,
     })
 }
 
-fn weights_of(descriptor: &ModelDescriptor) -> anyhow::Result<ContentHash> {
-    descriptor.weights_hash.ok_or_else(|| {
+/// The base of a job: the weights that the trainer will load from this machine. Tier 0 changes no
+/// weights and needs none, so its jobs name a placeholder (`11e`, M-4).
+async fn base_of_job(app: &App, tier: ResearchTier, model: &str) -> anyhow::Result<ContentHash> {
+    if tier == ResearchTier::Tier0Gepa {
+        return Ok(weights::prompt_only(model));
+    }
+    let found = weights::base_weights(&app.project, model).await?;
+    found.ok_or_else(|| {
         refuse(
             Exit::Preflight,
             format!(
-                "the weights of `{}` are not on this machine; training needs local weights",
-                descriptor.id
+                "the weights of `{model}` are not on this machine, and tier {} trains them: put \
+                 the model's `config.json` and safetensors files in `models/{model}` of the \
+                 project (tier 0 needs no weights)",
+                tier_name(tier)
             ),
         )
     })
 }
 
 /// A resumed job trains the model it started with.
-fn same_model(request: &TrainRequest, descriptor: &ModelDescriptor) -> anyhow::Result<()> {
-    let weights = weights_of(descriptor)?;
-    if descriptor.id != request.base_model || weights != request.base_weights_hash {
+fn same_model(
+    request: &TrainRequest,
+    descriptor: &ModelDescriptor,
+    base: ContentHash,
+) -> anyhow::Result<()> {
+    if descriptor.id != request.base_model || base != request.base_weights_hash {
         return Err(refuse(
             Exit::Usage,
             format!(
-                "the training run started on `{}`; the model server now serves other weights",
+                "the training run started on `{}`, whose weights on this machine are now others",
                 request.base_model
             ),
         ));
@@ -470,24 +564,28 @@ fn starting_adapter(
     }
 }
 
-/// The job: tier, base model, runs, seed and starting adapter. Another starting point is another
-/// job (`11`, M-4).
-fn job_id(
-    label: &[u8],
-    model: &str,
-    from_runs: &[String],
-    seed: u64,
-    start: Option<ContentHash>,
-) -> TrainingJobId {
-    let mut sources: Vec<&[u8]> = vec![label, model.as_bytes()];
-    sources.extend(from_runs.iter().map(String::as_bytes));
-    let seed = seed.to_le_bytes();
-    sources.push(&seed);
-    match &start {
-        Some(hash) => sources.extend([b"from adapter".as_slice(), hash.0.as_slice()]),
-        None => sources.push(b"from base"),
-    }
-    TrainingJobId::derive(&sources)
+const CONFIG_DOMAIN: &str = "localrsi.config.v1";
+
+/// The job is all that was asked for: the whole launch and the whole request, so other runs,
+/// another tier, backend, seed, base or starting adapter are another job (`11`, `11e`, M-4). The
+/// memory limit is left out, because it is a fact of the machine and not of the job.
+fn job_id(launch: &TrainLaunch, request: &TrainRequest) -> anyhow::Result<TrainingJobId> {
+    let unnamed = TrainRequest {
+        job_id: TrainingJobId([0; 16]),
+        memory_limit_bytes: 0,
+        ..request.clone()
+    };
+    let launch = ContentHash::of_json("localrsi.train_launch.v2", launch)?;
+    let request = ContentHash::of_json("localrsi.train_request.v1", &unnamed)?;
+    Ok(TrainingJobId::derive(&[
+        b"localrsi train",
+        &launch.0,
+        &request.0,
+    ]))
+}
+
+fn run_of(job: TrainingJobId) -> RunId {
+    RunId::derive(&[b"train", &job.0])
 }
 
 fn request(
@@ -495,10 +593,10 @@ fn request(
     launch: &TrainLaunch,
     tier: ResearchTier,
     descriptor: &ModelDescriptor,
+    base_weights_hash: ContentHash,
     plan: &TierPlan,
     init_adapter: Option<LoraAdapterRef>,
 ) -> anyhow::Result<TrainRequest> {
-    let base_weights_hash = weights_of(descriptor)?;
     let grpo = || -> anyhow::Result<GrpoSpec> {
         Ok(GrpoSpec {
             group_size: 8,
@@ -511,25 +609,20 @@ fn request(
             reward: localrsi_specialize::default_policy()?,
         })
     };
-    let (method, label): (TrainMethod, &[u8]) = match tier {
-        ResearchTier::Tier1Rft => (TrainMethod::Rft, b"rft"),
-        ResearchTier::Tier2Grpo => (TrainMethod::Grpo { grpo: grpo()? }, b"grpo"),
-        ResearchTier::Tier3SelfPlay => (
-            TrainMethod::SelfPlay {
-                grpo: grpo()?,
-                swap_every_steps: 25,
-                opponent_snapshots: 8,
-            },
-            b"self-play",
-        ),
-        // Tier 0 trains nothing; the record names the base it evolved prompts for.
-        _ => (TrainMethod::Rft, b"tier 0"),
+    let method = match tier {
+        ResearchTier::Tier2Grpo => TrainMethod::Grpo { grpo: grpo()? },
+        ResearchTier::Tier3SelfPlay => TrainMethod::SelfPlay {
+            grpo: grpo()?,
+            swap_every_steps: 25,
+            opponent_snapshots: 8,
+        },
+        // Tier 0 trains nothing; the launch names the tier.
+        _ => TrainMethod::Rft,
     };
     let online = !matches!(method, TrainMethod::Rft);
-    let start = init_adapter.as_ref().map(|adapter| adapter.adapter_hash);
-    Ok(TrainRequest {
+    let mut request = TrainRequest {
         schema_version: schema::TRAIN_REQUEST,
-        job_id: job_id(label, &descriptor.id, &launch.from_runs, app.seed, start),
+        job_id: TrainingJobId([0; 16]),
         method,
         base_model: descriptor.id.clone(),
         base_weights_hash,
@@ -553,7 +646,9 @@ fn request(
         seed: app.seed,
         memory_limit_bytes: plan.training_budget_bytes,
         max_spend: None,
-    })
+    };
+    request.job_id = job_id(launch, &request)?;
+    Ok(request)
 }
 
 /// A finished run opened again with the split it was sealed with, and refused when the source
@@ -779,6 +874,10 @@ impl ChatCodec for LlamaCodec {
 }
 
 #[cfg(test)]
+#[path = "train_tests.rs"]
+mod jobs;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -825,23 +924,8 @@ mod tests {
         }
     }
 
-    /// M-4: the starting adapter is part of the job, so a run from the base is another run.
-    #[test]
-    fn m4_the_starting_adapter_changes_the_job() {
-        let runs = ["r".to_owned()];
-        let base = job_id(b"grpo", "m", &runs, 7, None);
-        let from = job_id(b"grpo", "m", &runs, 7, Some(ContentHash([7; 32])));
-        assert_ne!(base, from);
-        assert_eq!(base, job_id(b"grpo", "m", &runs, 7, None));
-        assert_ne!(base, job_id(b"grpo", "m", &runs, 8, None));
-    }
-
-    /// M-4: the launch record round-trips, and an unknown tier is refused.
-    #[test]
-    fn m4_the_launch_of_a_training_run_is_kept_for_resume() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(TrainLaunch::read(dir.path()).unwrap(), None);
-        let launch = TrainLaunch {
+    fn launch() -> TrainLaunch {
+        TrainLaunch {
             schema_version: TRAIN_LAUNCH_SCHEMA,
             from_runs: vec!["run".to_owned()],
             tier: tier_number(ResearchTier::Tier2Grpo),
@@ -854,9 +938,97 @@ mod tests {
                 model: Some("m".to_owned()),
             },
             from_base: true,
+        }
+    }
+
+    /// M-4: the launch is kept once. It round-trips, and another one never replaces it.
+    #[test]
+    fn m4_the_launch_of_a_training_run_is_kept_once() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(TrainLaunch::read(dir.path()).unwrap(), None);
+        launch().keep(dir.path()).unwrap();
+        launch().keep(dir.path()).unwrap();
+        assert_eq!(TrainLaunch::read(dir.path()).unwrap(), Some(launch()));
+        let other = TrainLaunch {
+            from_runs: vec!["other".to_owned()],
+            ..launch()
         };
-        launch.write(dir.path()).unwrap();
-        assert_eq!(TrainLaunch::read(dir.path()).unwrap(), Some(launch));
+        let error = other.keep(dir.path()).unwrap_err();
+        assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+        assert_eq!(TrainLaunch::read(dir.path()).unwrap(), Some(launch()));
+    }
+
+    /// M-4: every part of the launch and of the request is part of the job.
+    #[test]
+    fn m4_everything_that_was_asked_for_changes_the_job() {
+        let request = TrainRequest {
+            schema_version: schema::TRAIN_REQUEST,
+            job_id: TrainingJobId([0; 16]),
+            method: TrainMethod::Rft,
+            base_model: "m".to_owned(),
+            base_weights_hash: ContentHash([1; 32]),
+            init_adapter: None,
+            lora: LoraSpec {
+                rank: 16,
+                alpha: finite(16.0).unwrap(),
+                target_modules: vec!["q_proj".to_owned()],
+            },
+            hyper: TrainHyper {
+                learning_rate: finite(1e-4).unwrap(),
+                batch_size: 4,
+                gradient_accumulation: 2,
+                max_sequence_tokens: 4_096,
+                max_steps: 0,
+                checkpoint_every_ms: 600_000,
+            },
+            dataset_hash: None,
+            seed: 7,
+            memory_limit_bytes: 1 << 30,
+            max_spend: None,
+        };
+        type Change<'a> = &'a dyn Fn(&mut TrainLaunch, &mut TrainRequest);
+        let id = |change: Change| {
+            let (mut launch, mut request) = (launch(), request.clone());
+            change(&mut launch, &mut request);
+            job_id(&launch, &request).unwrap()
+        };
+        let job = id(&|_, _| {});
+        let changes: [Change; 11] = [
+            &|l, _| l.from_runs.push("another".to_owned()),
+            &|l, _| l.tier = 1,
+            &|l, _| l.from_base = false,
+            &|l, _| l.backend.endpoint = None,
+            &|l, _| l.backend.model = Some("n".to_owned()),
+            &|_, r| r.seed = 8,
+            &|_, r| r.base_model = "n".to_owned(),
+            &|_, r| r.base_weights_hash = ContentHash([2; 32]),
+            &|_, r| r.init_adapter = Some(adapter(1)),
+            &|_, r| r.hyper.batch_size = 8,
+            &|_, r| r.lora.rank = 8,
+        ];
+        for (number, change) in changes.into_iter().enumerate() {
+            assert_ne!(id(change), job, "change {number}");
+        }
+        // The name itself, and how much memory this machine has, are not.
+        assert_eq!(id(&|_, r| r.job_id = TrainingJobId([9; 16])), job);
+        assert_eq!(id(&|_, r| r.memory_limit_bytes = 2 << 30), job);
+    }
+
+    /// TR-06: at most half of the databases are held out, and six planted ones are among them even
+    /// when every real one is. Six give 200 tasks.
+    #[test]
+    fn m4_enough_planted_databases_can_be_held_out() {
+        for real in 1..=13 {
+            let planted = planted_scenarios(real);
+            assert!((planted.len() + real) / 2 >= 6 + real, "{real}");
+            // A tier that starts from the adapter of a smaller job knows its databases.
+            assert!(planted.starts_with(planted_scenarios(real - 1)));
+        }
+        assert_eq!(planted_scenarios(100).len(), PLANTED.len());
+    }
+
+    #[test]
+    fn tiers_and_their_numbers_agree() {
         for tier in [
             ResearchTier::Tier0Gepa,
             ResearchTier::Tier1Rft,

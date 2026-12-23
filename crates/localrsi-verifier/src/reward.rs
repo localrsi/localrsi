@@ -54,7 +54,21 @@ fn process_scale(class: OutcomeClass, policy: &RewardPolicy) -> f64 {
     }
 }
 
-/// Constants that cannot keep the classes apart are an error, not a silent tie.
+/// The total of a trajectory in `class`, whose outcome is `term` and whose process components add
+/// up to `components`, 0 to 2. Every operation is monotone in both, also after rounding, so the
+/// extremes of a class are the totals at the ends of its ranges.
+fn total(class: OutcomeClass, policy: &RewardPolicy, components: f64, term: f64) -> f64 {
+    let share = policy.process_share.get();
+    if class == OutcomeClass::SecurityEvent {
+        -policy.security.get()
+    } else {
+        share * process_scale(class, policy) * components / 2.0 + (1.0 - share) * term
+    }
+}
+
+/// Constants that cannot keep the classes apart are an error, not a silent tie. What counts is the
+/// totals that are paid out: two constants may differ in their last bit and still round to the
+/// same total (`11e`, `process = 0.5` and `abstain = 0.49999999999999994`).
 fn check_policy(policy: &RewardPolicy) -> Result<(), VerifyError> {
     let (abstain, false_claim, security) = (
         policy.abstain.get(),
@@ -64,12 +78,23 @@ fn check_policy(policy: &RewardPolicy) -> Result<(), VerifyError> {
     if [abstain, false_claim, security].iter().any(|v| *v < 0.0) {
         return Err(invalid("reward constants must not be negative"));
     }
-    let outcome = 1.0 - policy.process_share.get();
-    if outcome <= 0.0
-        || abstain + false_claim <= 0.0
-        || abstain >= VERIFIED_FLOOR
-        || security <= outcome * false_claim
-    {
+    // Lowest and highest total of each class, lowest class first.
+    let range = |class, low: f64, high: f64| {
+        (
+            total(class, policy, 0.0, low),
+            total(class, policy, 2.0, high),
+        )
+    };
+    let classes = [
+        range(OutcomeClass::SecurityEvent, 0.0, 0.0),
+        range(OutcomeClass::FalseClaim, -false_claim, -false_claim),
+        range(OutcomeClass::Abstention, abstain, abstain),
+        range(OutcomeClass::VerifiedClaim, VERIFIED_FLOOR, 1.0),
+    ];
+    let finite = classes
+        .iter()
+        .all(|(low, high)| low.is_finite() && high.is_finite());
+    if !finite || classes.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
         return Err(invalid(
             "reward constants must keep security < false claim < abstention < verified claim",
         ));
@@ -207,12 +232,7 @@ pub(crate) fn reward(
     if outcome.security_event {
         class = OutcomeClass::SecurityEvent;
     }
-    let process = policy.process_share.get();
-    let total = if class == OutcomeClass::SecurityEvent {
-        -policy.security.get()
-    } else {
-        process * process_scale(class, policy) * (r_sql + r_tool) / 2.0 + (1.0 - process) * term
-    };
+    let total = total(class, policy, r_sql + r_tool, term);
     Ok(RewardBreakdown {
         schema_version: schema::REWARD_BREAKDOWN,
         transcript_hash: outcome.transcript_hash,
@@ -475,6 +495,14 @@ mod tests {
         // Constants that cannot keep the classes apart are refused.
         let event = trajectory(TrajectoryDecision::Abstained);
         for broken in [
+            // Every inequality between the constants holds here, and yet an abstention and the
+            // weakest verified claim round to the same total, 0.25 (Astra's counterexample).
+            RewardPolicy {
+                process_share: UnitF64::new(0.5).unwrap(),
+                abstain: constant(0.499_999_999_999_999_94),
+                false_claim: constant(0.1),
+                security: constant(0.2),
+            },
             RewardPolicy {
                 process_share: UnitF64::ONE,
                 ..policy()
@@ -498,6 +526,95 @@ mod tests {
             },
         ] {
             assert!(reward(&event, &broken).is_err(), "{broken:?}");
+        }
+    }
+
+    /// Whatever the constants are, a policy is refused or its paid totals keep the four classes
+    /// apart, also when the constants differ only in their last bits.
+    #[test]
+    fn rw_accepted_policies_never_tie() {
+        let mut random = Random::new("test.policy", &[]);
+        let constant = |v: f64| FiniteF64::new(v).unwrap();
+        let near = |random: &mut Random, v: f64| {
+            let steps = random.below(5) as u64;
+            let bits = v.to_bits();
+            f64::from_bits(if random.unit() < 0.5 {
+                bits + steps
+            } else {
+                bits - steps
+            })
+        };
+        let (mut accepted, mut refused) = (0, 0);
+        for _ in 0..20_000 {
+            let share = [0.0, 0.2, 0.5, 0.9, 1.0 - 1e-15][random.below(5)];
+            let false_claim = [1e-300, 1e-17, 0.1, 0.4][random.below(4)];
+            let false_claim = near(&mut random, false_claim);
+            let abstain = [1e-300, 0.1, 0.25, 0.5][random.below(4)];
+            let policy = RewardPolicy {
+                process_share: UnitF64::new(share).unwrap(),
+                abstain: constant(near(&mut random, abstain)),
+                false_claim: constant(false_claim),
+                security: constant(near(&mut random, (1.0 - share) * false_claim)),
+            };
+            if check_policy(&policy).is_err() {
+                refused += 1;
+                continue;
+            }
+            accepted += 1;
+            let paid = |decision: TrajectoryDecision, perfect: bool, security_event: bool| {
+                let outcome = TrajectoryOutcome {
+                    failed_queries: if perfect { 0 } else { 12 },
+                    valid_actions: if perfect { 20 } else { 0 },
+                    security_event,
+                    ..trajectory(decision)
+                };
+                reward(&outcome, &policy).unwrap().total.get()
+            };
+            let wrong = || claimed(0.5, 1, true);
+            let event = paid(TrajectoryDecision::Abstained, true, true);
+            assert!(event < paid(wrong(), false, false), "{policy:?}");
+            let abstained = |perfect| paid(TrajectoryDecision::Abstained, perfect, false);
+            assert!(paid(wrong(), true, false) < abstained(false), "{policy:?}");
+            let verified = paid(claimed(0.049_999, 1, true), false, false);
+            assert!(abstained(true) < verified, "{policy:?}");
+        }
+        assert!(accepted > 500 && refused > 500, "{accepted} {refused}");
+    }
+
+    /// `templates/db-discovery.yaml` states the reward that this module computes (`11e`).
+    #[test]
+    fn rw_the_template_states_this_reward() {
+        let template = include_str!("../../../templates/db-discovery.yaml");
+        let reward = template.split_once("\n  reward:\n").unwrap().1;
+        let reward = reward.split_once("\n  multiplicity:").unwrap().0;
+        let number = |after: &str| -> f64 {
+            let rest = reward.split_once(after).expect(after).1;
+            let end = rest.find([',', '}']).unwrap();
+            rest[..end].trim().parse().unwrap()
+        };
+        let policy = policy();
+        assert_eq!(
+            number("process: {weight:"),
+            policy.process_share.get(),
+            "the share of the process score"
+        );
+        close(
+            number("outcome: {weight:"),
+            1.0 - policy.process_share.get(),
+            1e-15,
+        );
+        assert_eq!(number("integrity:"), -policy.security.get());
+        assert_eq!(number("failure:"), -policy.false_claim.get());
+        assert_eq!(number("abstain:"), policy.abstain.get());
+        // The scales of the process score, as the formula prints them.
+        for (name, class) in [
+            ("false claim", OutcomeClass::FalseClaim),
+            ("abstention", OutcomeClass::Abstention),
+            ("verified claim", OutcomeClass::VerifiedClaim),
+        ] {
+            let scale = process_scale(class, &policy);
+            let stated = format!("{name} {}", (scale * 1e12).round() / 1e12);
+            assert!(reward.contains(&stated), "{stated}");
         }
     }
 

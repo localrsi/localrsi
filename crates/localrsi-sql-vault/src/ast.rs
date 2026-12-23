@@ -7,7 +7,7 @@
 
 use sqlparser::{
     ast::{
-        BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
+        BinaryOperator, CaseWhen, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
         FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, LimitClause, ObjectName,
         ObjectNamePart, Offset, OffsetRows, Query, Select, SelectFlavor, SelectItem, SetExpr,
         TableAlias, TableFactor, TableWithJoins, TypedString, Value, ValueWithSpan,
@@ -132,6 +132,20 @@ pub(crate) fn call(name: &str, args: Vec<Expr>) -> Expr {
         null_treatment: None,
         over: None,
     })
+}
+
+/// `CASE WHEN condition THEN value END`.
+pub(crate) fn when(condition: Expr, value: Expr) -> Expr {
+    Expr::Case {
+        case_token: AttachedToken::empty(),
+        end_token: AttachedToken::empty(),
+        operand: None,
+        conditions: vec![CaseWhen {
+            condition,
+            result: value,
+        }],
+        else_result: None,
+    }
 }
 
 pub(crate) fn exists(subquery: Query, negated: bool) -> Expr {

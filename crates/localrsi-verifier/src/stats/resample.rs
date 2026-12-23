@@ -1,4 +1,4 @@
-//! Permutation test (ST-18) and the paired block bootstrap for predictive skill (FB-4, ST-21).
+//! Permutation test (ST-18) and the sign-flip test over blocks for predictive skill (FB-4, ST-21).
 
 use std::collections::BTreeMap;
 
@@ -12,6 +12,13 @@ use crate::math::{Random, invalid, magnitude, mean_variance, sum};
 
 /// Above 10⁷ a test takes hours.
 pub(crate) const MAX_RESAMPLES: u32 = 10_000_000;
+/// Blocks in which the two losses differ. With fewer, even a prediction that wins in all of them
+/// proves little: seven of seven have `p = 1/128` at best.
+pub(crate) const MIN_BLOCKS: usize = 8;
+/// Up to this many blocks every pattern of signs is counted.
+const EXACT_BLOCKS: usize = 20;
+/// Draws for the interval of the skill, which describes and never decides.
+const MAX_INTERVAL_DRAWS: u32 = 10_000;
 
 fn check_resamples(resamples: u32) -> Result<(), VerifyError> {
     // Below 99 the smallest p-value is above 0.01.
@@ -138,8 +145,55 @@ impl Losses {
     }
 }
 
-/// `skill = 1 - Σ model / Σ baseline`. The null distribution of the mean loss difference is the
-/// bootstrap distribution moved to zero; blocks are drawn whole.
+/// `P(S >= s)` and `P(S <= s)` for the sum `S` of `differences` whose signs are drawn at random.
+///
+/// If neither forecast is better, the difference of a block is as likely to have the other sign.
+/// Nothing else is assumed: no variance is estimated, so blocks that agree by chance cannot look
+/// certain. Exact for few blocks, otherwise `(1 + hits) / (B + 1)`.
+fn sign_flip(differences: &[f64], resamples: u32, random: &mut Random) -> (f64, f64) {
+    let observed = sum(differences.iter().copied());
+    let slack = 1e-12 * sum(differences.iter().map(|d| d.abs()));
+    let (mut above, mut below, mut all) = (0u64, 0u64, 0u64);
+    let mut count = |value: f64| {
+        above += u64::from(value >= observed - slack);
+        below += u64::from(value <= observed + slack);
+        all += 1;
+    };
+    if differences.len() <= EXACT_BLOCKS {
+        let sums = |part: &[f64]| -> Vec<f64> {
+            (0..1u32 << part.len())
+                .map(|signs| {
+                    let signed = part.iter().enumerate();
+                    sum(signed.map(|(i, d)| if signs >> i & 1 == 1 { -d } else { *d }))
+                })
+                .collect()
+        };
+        let (left, right) = differences.split_at(differences.len() / 2);
+        let right = sums(right);
+        for a in sums(left) {
+            for b in &right {
+                count(a + b);
+            }
+        }
+        return (above as f64 / all as f64, below as f64 / all as f64);
+    }
+    // The pattern that was observed is one of the possible ones.
+    count(observed);
+    for _ in 0..resamples {
+        let mut total = 0.0;
+        for part in differences.chunks(64) {
+            let signs = random.bits();
+            for (i, d) in part.iter().enumerate() {
+                total += if signs >> i & 1 == 1 { -d } else { *d };
+            }
+        }
+        count(total);
+    }
+    (above as f64 / all as f64, below as f64 / all as f64)
+}
+
+/// `skill = 1 - Σ model / Σ baseline`. The p-value is that of a sign-flip test of the loss
+/// difference per block, and needs [`MIN_BLOCKS`]. The interval is a bootstrap over whole blocks.
 pub(crate) fn skill_test(
     losses: &Losses,
     direction: Direction,
@@ -149,57 +203,55 @@ pub(crate) fn skill_test(
 ) -> Result<Outcome, VerifyError> {
     check_resamples(resamples)?;
     let blocks = &losses.blocks;
-    if blocks.len() < 2 {
-        return Err(VerifyError::InsufficientData {
-            test: "paired_skill".to_owned(),
-            needed: 2,
-            found: blocks.len() as u64,
-        });
-    }
     let test = StatTest::PairedSkill { resamples, seed };
     let (rows, model, baseline) = (
         losses.rows as f64,
         sum(blocks.iter().map(|b| b.1)),
         losses.baseline_total(),
     );
-    if baseline == 0.0 {
+    if !blocks.is_empty() && baseline == 0.0 {
         // The baseline is already perfect: skill has no meaning.
         return Ok(Outcome::new(test, losses.rows, 0.0, 0.0));
     }
-    let observed = (baseline - model) / rows;
-    let slack = 1e-12 * (baseline + model) / rows;
-    let mut random = Random::new(
-        "localrsi.bootstrap.v1",
-        &[&seed.to_le_bytes(), &hypothesis.0],
-    );
-    let (mut above, mut below) = (0u32, 0u32);
-    let mut skills = Vec::with_capacity(resamples as usize);
-    for _ in 0..resamples {
-        let (mut n, mut m, mut b) = (0.0, 0.0, 0.0);
+    let differences: Vec<f64> = blocks
+        .iter()
+        .map(|(_, m, b)| b - m)
+        .filter(|d| *d != 0.0)
+        .collect();
+    if differences.len() < MIN_BLOCKS {
+        return Err(VerifyError::InsufficientData {
+            test: "paired_skill".to_owned(),
+            needed: MIN_BLOCKS as u64,
+            found: differences.len() as u64,
+        });
+    }
+    let parts: [&[u8]; 2] = [&seed.to_le_bytes(), &hypothesis.0];
+    let mut random = Random::new("localrsi.sign_flip.v1", &parts);
+    let (above, below) = sign_flip(&differences, resamples, &mut random);
+    let p = match direction {
+        Direction::Greater => above,
+        Direction::Less => below,
+        Direction::TwoSided => (2.0 * above.min(below)).min(1.0),
+    };
+    let mut random = Random::new("localrsi.bootstrap.v1", &parts);
+    let mut skills = Vec::new();
+    for _ in 0..resamples.min(MAX_INTERVAL_DRAWS) {
+        let (mut m, mut b) = (0.0, 0.0);
         for _ in 0..blocks.len() {
             let block = blocks[random.below(blocks.len())];
-            n += block.0;
             m += block.1;
             b += block.2;
         }
-        let shifted = (b - m) / n - observed;
-        above += u32::from(shifted >= observed - slack);
-        below += u32::from(shifted <= observed + slack);
         if b > 0.0 {
             skills.push(1.0 - m / b);
         }
     }
-    let p = |hits: u32| (1.0 + f64::from(hits)) / (f64::from(resamples) + 1.0);
-    let p = match direction {
-        Direction::Greater => p(above),
-        Direction::Less => p(below),
-        Direction::TwoSided => (2.0 * p(above.min(below))).min(1.0),
-    };
     skills.sort_unstable_by(f64::total_cmp);
     let at = |share: f64| {
         let index = (share * (skills.len() as f64 - 1.0)).round() as usize;
         skills.get(index).copied().unwrap_or(0.0)
     };
+    let observed = (baseline - model) / rows;
     let mut outcome = Outcome::new(test, losses.rows, observed * losses.scale, p.ln());
     outcome.effect = effect(
         EffectKind::Skill,

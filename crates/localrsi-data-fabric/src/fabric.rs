@@ -82,6 +82,8 @@ pub struct SplitPins {
 #[derive(Clone)]
 pub struct FabricDeps {
     pub redactor: Arc<dyn Redactor>,
+    /// For frozen transforms in the Vault Gate (SBX-13). The gate runs none today: a claim with a
+    /// transform is refused (`11e`, 1.7).
     pub sandbox: Arc<dyn SandboxExecutor>,
     pub clock: Arc<dyn Clock>,
     pub memo: Option<Arc<dyn MemoStore>>,
@@ -451,7 +453,6 @@ impl OpenSource {
             overrides,
             raw,
             config,
-            deps,
             lineage,
             ..
         } = self;
@@ -526,7 +527,7 @@ impl OpenSource {
                 holdout: holdout.ok_or_else(wrong_scope)?,
             });
         }
-        let (sandbox, closed) = (deps.sandbox, report.clone());
+        let closed = report.clone();
         let memory = Arc::clone(&plane.memory);
         let vault = GateTicket::new(report.clone(), move |_permit| async move {
             // The first moment at which anything can read a vault row.
@@ -534,7 +535,6 @@ impl OpenSource {
                 backend: place.vault(memory).await?,
                 report: closed,
                 policy,
-                sandbox,
             };
             Ok(Box::new(vault) as Box<dyn localrsi_sql_vault::SealedVault>)
         });

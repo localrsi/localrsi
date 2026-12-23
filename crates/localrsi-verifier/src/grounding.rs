@@ -339,8 +339,9 @@ pub(crate) fn ground(
     text: &str,
     finding: Option<HypothesisId>,
     values: &[GroundedValue],
+    names: &[String],
 ) -> Result<GroundingReport, VerifyError> {
-    let numbers = lexer::numbers(text);
+    let numbers = lexer::numbers(text, names);
     let matcher = Matcher {
         text,
         values: values

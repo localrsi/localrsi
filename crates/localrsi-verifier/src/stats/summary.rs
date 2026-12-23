@@ -3,9 +3,13 @@
 use localrsi_types::{
     error::{NumError, VerifyError},
     num::{FiniteF64, UnitF64},
+    verify::{Correction, Direction},
 };
 
-use crate::math::{Z95, finite, invalid, sum};
+use crate::{
+    math::{Z95, finite, invalid, sum},
+    multiplicity::first_rank_factor,
+};
 
 /// ST-14: 95% Wilson interval of `successes` in `n`, clamped so that `0` and `n` give exact ends.
 pub fn wilson_interval(successes: u64, n: u64) -> Result<(UnitF64, UnitF64), VerifyError> {
@@ -57,6 +61,9 @@ pub fn gini(values: &[FiniteF64]) -> Result<UnitF64, VerifyError> {
     Ok(UnitF64::new((weighted / n).clamp(0.0, 1.0))?)
 }
 
+/// Rows per entity above which rows are not independent.
+pub(crate) const MAX_ROWS_PER_ENTITY: f64 = 1.2;
+
 /// Refuses rows that repeat their entities: more than 1.2 rows each on average are not
 /// independent. Whoever builds a [`TestSample`] calls this first, because a sample holds no keys.
 ///
@@ -66,19 +73,32 @@ pub fn check_independence(rows: u64, entities: u64) -> Result<(), VerifyError> {
         return Err(invalid("no entities"));
     }
     let rows_per_entity = rows as f64 / entities as f64;
-    if rows_per_entity > 1.2 {
+    if rows_per_entity > MAX_ROWS_PER_ENTITY {
         return Err(VerifyError::PseudoReplication { rows_per_entity });
     }
     Ok(())
 }
 
-/// ST-18: the fewest resamples whose smallest p-value, `1 / (B + 1)`, can pass the correction at
-/// rank 1, `alpha_look / denominator`. Choose it before the Vault opens.
-pub fn required_resamples(alpha_look: UnitF64, denominator: u64) -> Result<u32, VerifyError> {
+/// ST-18: the fewest resamples whose smallest p-value can pass `correction` at rank 1. That
+/// p-value is `1 / (B + 1)`, or `2 / (B + 1)` for a two-sided claim, and the correction multiplies
+/// it by the denominator, with Benjamini-Yekutieli also by `1 + 1/2 + ... + 1/D` (P2-M4). Choose
+/// it before the Vault opens.
+pub fn required_resamples(
+    alpha_look: UnitF64,
+    denominator: u64,
+    correction: Correction,
+    direction: Direction,
+) -> Result<u32, VerifyError> {
     if alpha_look.get() == 0.0 {
         return Err(NumError::OutOfUnitRange.into());
     }
-    let needed = finite(denominator as f64 / alpha_look.get())?.get().ceil();
+    let tails = if direction == Direction::TwoSided {
+        2.0
+    } else {
+        1.0
+    };
+    let factor = first_rank_factor(denominator, correction);
+    let needed = finite(tails * factor / alpha_look.get())?.get().ceil();
     if needed > f64::from(u32::MAX) {
         return Err(VerifyError::TooLarge {
             reason: "more than 2^32 resamples".to_owned(),

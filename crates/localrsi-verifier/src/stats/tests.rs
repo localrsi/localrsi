@@ -2,7 +2,7 @@ use std::f64::consts::LN_10;
 
 use proptest::prelude::*;
 
-use localrsi_types::num::UnitF64;
+use localrsi_types::num::{PValue, UnitF64};
 
 use super::{rank::auc, regression::least_squares, *};
 use crate::math::{Random, close};
@@ -570,23 +570,18 @@ fn st_null_uniform() {
         (
             "skill",
             Box::new(|r, i| {
-                // Each outcome is the verifier's own baseline plus noise, and the prediction misses
-                // it by an independent draw of the same noise, so both losses are exchangeable.
-                let (mut outcome, mut prediction) = (Vec::new(), Vec::new());
-                for k in 0..60 {
-                    let base = if k < 5 {
-                        0.0
-                    } else {
-                        let history = finite_all(&outcome);
-                        crate::falsify::best_naive_forecast(&history, 1, 1)
-                            .map_or(0.0, |(_, p)| p.first().map_or(0.0, |v| v.get()))
-                    };
-                    let y = base + r.normal();
+                // The prediction misses each outcome by as much as the mean of the history would
+                // miss another draw of it, so the losses of the two are exchangeable. The baseline
+                // is the best simple rule, which is that mean or better.
+                let (mut outcome, mut prediction) = (Vec::<f64>::new(), Vec::new());
+                for _ in 0..60 {
+                    let mean = outcome.iter().sum::<f64>() / outcome.len().max(1) as f64;
+                    let y = r.normal();
+                    prediction.push(y - (r.normal() - mean));
                     outcome.push(y);
-                    prediction.push(y - r.normal());
                 }
                 let sample = TestSample::PairedLosses {
-                    block: (0..60).collect(),
+                    block: (0..60).map(|k| k.to_string()).collect(),
                     outcome: finite_all(&outcome),
                     prediction: finite_all(&prediction),
                 };
@@ -622,8 +617,165 @@ fn st_auc_is_the_share_of_ordered_pairs() {
 #[test]
 fn st_required_resamples_reach_the_first_rank() {
     let level = UnitF64::new(0.025).unwrap();
-    let b = required_resamples(level, 64).unwrap();
+    let one_sided = Direction::Greater;
+    let b = required_resamples(level, 64, Correction::BenjaminiHochberg, one_sided).unwrap();
     assert!(1.0 / (f64::from(b) + 1.0) <= 0.025 / 64.0);
+}
+
+/// P2-M4: the smallest p-value of a two-sided test is `2 / (B + 1)`, and Benjamini-Yekutieli
+/// multiplies by the harmonic sum as well. The count follows both, and is the smallest that does.
+#[test]
+fn st_required_resamples_follow_the_correction_and_the_tails() {
+    use Correction as C;
+    let level = UnitF64::new(0.0125).unwrap();
+    for d in [64u64, 500, 5_000] {
+        let mut counts = Vec::new();
+        for correction in [C::BenjaminiHochberg, C::Holm, C::BenjaminiYekutieli] {
+            for (direction, tails) in [
+                (Direction::Less, 1.0),
+                (Direction::Greater, 1.0),
+                (Direction::TwoSided, 2.0),
+            ] {
+                let b = required_resamples(level, d, correction, direction).unwrap();
+                let passes = |b: u32| {
+                    let smallest = PValue::new(tails / (f64::from(b) + 1.0)).unwrap();
+                    let adjusted = crate::multiplicity::adjust(&[smallest], d, correction);
+                    adjusted[0].p() <= level.get() * (1.0 + 1e-12)
+                };
+                assert!(passes(b), "{correction:?} {direction:?} {d}: {b}");
+                assert!(b == 9_999 || !passes(b - 2), "{correction:?} {direction:?}");
+                counts.push(b);
+            }
+        }
+        // Astra's gap: the old count was that of the first entry for all of them.
+        assert!(counts[2] > counts[0] && counts[6] > counts[0] && counts[8] > counts[6]);
+    }
+}
+
+fn paired(outcome: &[f64], prediction: &[f64]) -> TestSample {
+    TestSample::PairedLosses {
+        block: (0..outcome.len()).map(|k| k.to_string()).collect(),
+        outcome: finite_all(outcome),
+        prediction: finite_all(prediction),
+    }
+}
+
+/// `11e`: seven blocks left two scored ones, and equal gains in both gave a bootstrap without any
+/// spread, so `p = 1 / 10001` where two signs have a probability of a quarter.
+#[test]
+fn st_equal_gains_in_two_blocks_prove_nothing() {
+    let skill = StatTest::PairedSkill {
+        resamples: 10_000,
+        seed: 3,
+    };
+    let level = |n: usize| -> Vec<f64> { (0..n).map(|k| 10.0 + (k % 2) as f64).collect() };
+    let seven = level(7);
+    let refused = run(ID, skill, Direction::Greater, &paired(&seven, &seven));
+    assert!(
+        matches!(refused, Err(VerifyError::InsufficientData { found: 7, .. })),
+        "{refused:?}"
+    );
+    // The same at the level of the losses: two blocks, then seven, then eight, all equal.
+    for (blocks, wanted) in [(2u32, None), (7, None), (8, Some(1.0 / 256.0))] {
+        let block: Vec<u32> = (0..blocks).collect();
+        let (model, baseline) = (vec![1.0; blocks as usize], vec![2.0; blocks as usize]);
+        let losses = Losses::new(&block, &model, &baseline).unwrap();
+        let found = skill_test(&losses, Direction::Greater, 10_000, 0, ID);
+        match wanted {
+            None => assert!(
+                matches!(found, Err(VerifyError::InsufficientData { needed: 8, .. })),
+                "{blocks}: {found:?}"
+            ),
+            Some(p) => close(found.unwrap().ln_p.exp(), p, 1e-12),
+        }
+    }
+    // Blocks in which nothing differs carry no sign, however many there are.
+    let block: Vec<u32> = (0..100).collect();
+    let mut model = vec![1.0; 100];
+    model[..5].fill(0.5);
+    let losses = Losses::new(&block, &model, &[1.0; 100]).unwrap();
+    assert!(matches!(
+        skill_test(&losses, Direction::Greater, 10_000, 0, ID),
+        Err(VerifyError::InsufficientData { found: 5, .. })
+    ));
+}
+
+/// The exact count and the draws agree, and both follow the definition.
+#[test]
+fn st_sign_flip_reference() {
+    // Eight blocks; the baseline is worse in all but the smallest one. Of 256 patterns, those with
+    // a sum of at least 36 - 2 are the observed one and the one without the minus.
+    let block: Vec<u32> = (0..8).collect();
+    let gains = [-1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let baseline: Vec<f64> = gains.iter().map(|g| 10.0 + g).collect();
+    let losses = Losses::new(&block, &[10.0; 8], &baseline).unwrap();
+    let p = |direction| {
+        let found = skill_test(&losses, direction, 10_000, 0, ID).unwrap();
+        found.ln_p.exp()
+    };
+    close(p(Direction::Greater), 2.0 / 256.0, 1e-12);
+    close(p(Direction::TwoSided), 4.0 / 256.0, 1e-12);
+    close(p(Direction::Less), 255.0 / 256.0, 1e-12);
+    // 40 equal gains can only be drawn: no draw reaches the observed sum.
+    let block: Vec<u32> = (0..40).collect();
+    let losses = Losses::new(&block, &[1.0; 40], &[2.0; 40]).unwrap();
+    let drawn = skill_test(&losses, Direction::Greater, 9_999, 0, ID).unwrap();
+    close(drawn.ln_p.exp(), 1e-4, 1e-12);
+}
+
+/// `11e`, P2-M5: the residuals of these ten points all sit where the slope has no weight, so HC3
+/// finds no error at all, and an ordinary `R²` hides it.
+#[test]
+fn st_a_slope_without_an_error_is_not_significant() {
+    let points = [
+        (-1.0, -1.0),
+        (-1.0, -1.0),
+        (-1.0, -1.0),
+        (0.0, -0.125),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.0, 0.125),
+        (1.0, 1.0),
+        (1.0, 1.0),
+        (1.0, 1.0),
+    ];
+    let (x, y): (Vec<f64>, Vec<f64>) = points.into_iter().unzip();
+    let design = |x: &[f64], y: &[f64]| TestSample::Design {
+        y: finite_all(y),
+        regressors: vec![finite_all(x)],
+    };
+    for direction in [Direction::TwoSided, Direction::Greater] {
+        let found = run(ID, StatTest::OlsSlope, direction, &design(&x, &y));
+        assert!(
+            matches!(found, Err(VerifyError::DegenerateVariance)),
+            "{found:?}"
+        );
+    }
+    // Rounding must not turn "no error" into a tiny one.
+    let shifted: Vec<f64> = x.iter().map(|v| v * 0.3 + 7.1).collect();
+    let found = run(
+        ID,
+        StatTest::OlsSlope,
+        Direction::TwoSided,
+        &design(&shifted, &y),
+    );
+    assert!(
+        matches!(found, Err(VerifyError::DegenerateVariance)),
+        "{found:?}"
+    );
+    // The same points with residuals at the ends have an error and a p-value.
+    let noisy: Vec<f64> = y
+        .iter()
+        .zip([0.1, -0.1, 0.05, 0.0, 0.02, -0.02, 0.0, -0.1, 0.1, 0.05])
+        .map(|(y, e)| y + e)
+        .collect();
+    let found = run(
+        ID,
+        StatTest::OlsSlope,
+        Direction::TwoSided,
+        &design(&x, &noisy),
+    );
+    assert!(found.unwrap().p.p() < 1e-6);
 }
 
 #[test]

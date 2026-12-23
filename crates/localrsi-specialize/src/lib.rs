@@ -8,6 +8,7 @@
 mod adapter;
 mod audit;
 mod batch;
+mod budget;
 mod conformal;
 mod env;
 mod frame;
@@ -28,6 +29,7 @@ mod rollout;
 mod route;
 pub mod selfplay;
 mod sidecar;
+mod sketch;
 mod split;
 #[cfg(test)]
 mod testing;

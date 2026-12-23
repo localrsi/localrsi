@@ -149,8 +149,9 @@ struct RawClaim {
     #[serde(default)]
     window: Option<(Time, Time)>,
     sql: String,
+    /// Read to be refused with a reason.
     #[serde(default)]
-    transform: Option<RawTransform>,
+    transform: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     shape: Option<SampleShape>,
     test: Method,
@@ -228,9 +229,7 @@ pub(crate) fn parse(
     let transforms = archetype == Archetype::FeatureEngineer;
     let allowed = match &action {
         Action::Transform { .. } => transforms,
-        Action::Claim(claim) => {
-            archetype != Archetype::Skeptic && (transforms || claim.measurement.transform.is_none())
-        }
+        Action::Claim(_) => archetype != Archetype::Skeptic,
         Action::Check(_) => archetype == Archetype::Skeptic,
         Action::Query { .. } | Action::Answer => true,
     };
@@ -352,13 +351,30 @@ fn check_claim(
     visible: &VisibleSchema,
     redactor: &dyn Redactor,
 ) -> Result<Claim, Invalid> {
+    if raw.transform.is_some() {
+        // It could write the groups from the outcome, on Discovery and on the Vault alike.
+        return Err(Invalid::Claim(
+            "a claim takes no transform: compute the columns of its test in the SQL",
+        ));
+    }
     let table = find_table(visible, &raw.table)
         .ok_or_else(|| Invalid::Table(crate::frame::clean(&raw.table, NAME_CHARS)))?;
     if raw.key.len() > MAX_NAMES || raw.features.len() > MAX_NAMES {
         return Err(Invalid::Claim("a claim names too many columns"));
     }
     let own = |name: &String| has_column(table, name);
-    let anywhere = |name: &String| visible.tables.iter().any(|table| has_column(table, name));
+    // A bare name, or `table.column` for a column of another table.
+    let anywhere = |name: &String| {
+        visible.tables.iter().any(|table| {
+            let full = table.table.to_string();
+            let qualified = [full.as_str(), &table.table.name].iter().any(|prefix| {
+                let rest = name.strip_prefix(prefix);
+                let rest = rest.and_then(|rest| rest.strip_prefix('.'));
+                rest.is_some_and(|column| has_column(table, column))
+            });
+            qualified || has_column(table, name)
+        })
+    };
     known(raw.key.iter().chain(&raw.event_time), own)?;
     known(&raw.features, anywhere)?;
     if raw.measure != ROW_COUNT {
@@ -414,10 +430,7 @@ fn check_claim(
         },
         measurement: Measurement {
             sql: Redacted::text(redactor, &raw.sql),
-            transform: raw
-                .transform
-                .map(|transform| spec(transform, redactor))
-                .transpose()?,
+            transform: None,
             shape,
         },
         test,
@@ -537,13 +550,12 @@ pub(crate) fn json_schema(archetype: Archetype) -> String {
             json!({"unit": {"enum": ["relative", "standardized", "absolute"]}, "value": {"type": "number", "exclusiveMinimum": 0}}),
             json!(["unit", "value"]),
         );
-        let mut claim = json!({
+        let claim = json!({
             "statement": text, "table": text, "key": names, "measure": text, "features": names, "event_time": text,
             "window": window, "sql": text, "shape": {"enum": shapes}, "test": {"enum": methods},
             "direction": {"enum": ["less", "greater", "two_sided"]}, "min_effect": effect,
         });
         if archetype == Archetype::FeatureEngineer {
-            claim["transform"] = transform.clone();
             actions.push(named(
                 "transform",
                 json!({"sql": text, "transform": transform}),
@@ -635,7 +647,10 @@ mod tests {
         assert!(read(r#", "features": ["ssn"]"#).is_err());
         assert!(read(r#", "window": ["2024-03-02", "2024-03-01"]"#).is_err());
         assert!(read(r#", "min_effect": {"unit": "absolute", "value": -1}"#).is_err());
-        assert!(read(r#", "transform": {"source": "x", "inputs": [], "outputs": []}"#).is_err());
+        // Another table's column, with its table or without.
+        assert!(read(r#", "features": ["stores.m3", "m4"]"#).is_ok());
+        assert!(read(r#", "features": ["stores.ssn"]"#).is_err());
+        assert!(read(r#", "features": ["payroll.m3"]"#).is_err());
         // Every refusal has a reason, and the agent learns the code of an unknown name.
         for (extra, column) in [
             (r#", "features": ["ssn"]"#, "ssn"),
@@ -676,6 +691,34 @@ mod tests {
         ));
         assert_eq!(read(&text, Archetype::AnomalyHunter), Err(Invalid::Role));
         assert_eq!(read(&text, Archetype::Skeptic), Err(Invalid::Role));
+    }
+
+    /// `11e`: with a transform between its query and its test, a claim could set `grp` from `y` on
+    /// both sides of the split. No archetype may register one, and the schema does not offer it.
+    #[test]
+    fn a_claim_takes_no_transform() {
+        let columns = r#"[{"name": "grp", "type": "text"}, {"name": "value", "type": "float"}]"#;
+        let source = r#"def transform(c): return {'grp': ['a' if v > 0 else 'b' for v in c['value']], 'value': c['value']}"#;
+        let extra = format!(
+            r#", "transform": {{"source": "{source}", "inputs": {columns}, "outputs": {columns}}}"#
+        );
+        for archetype in [
+            Archetype::FeatureEngineer,
+            Archetype::HypothesisScout,
+            Archetype::CausalProber,
+        ] {
+            let refused = read(&claim(&extra), archetype).unwrap_err();
+            assert!(
+                matches!(refused, Invalid::Claim(reason) if reason.contains("takes no transform")),
+                "{refused:?}"
+            );
+            let schema: Value = serde_json::from_str(&json_schema(archetype)).unwrap();
+            let actions = schema["anyOf"].as_array().unwrap();
+            let claim = actions
+                .iter()
+                .find_map(|action| action["properties"].get("claim"));
+            assert!(claim.unwrap()["properties"].get("transform").is_none());
+        }
     }
 
     #[test]

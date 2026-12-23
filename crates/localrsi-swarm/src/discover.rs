@@ -71,6 +71,8 @@ pub(crate) struct RunContext {
     pub(crate) adapter: Option<ContentHash>,
     /// The columns agents could see, for the report.
     pub(crate) columns: String,
+    /// The tables and columns agents could see, which a statement may name in backticks.
+    pub(crate) names: Arc<Vec<String>>,
     cancel: CancellationToken,
 }
 
@@ -217,6 +219,7 @@ pub(crate) async fn drive(
             .and_then(|route| route.adapter.as_ref())
             .map(|adapter| adapter.adapter_hash),
         columns: report::columns(discovery.schema()),
+        names: Arc::new(report::names(discovery.schema())),
         vault: gate.report().clone(),
         stores,
         lease,
@@ -465,14 +468,22 @@ impl RunContext {
                 },
             });
         }
+        let mut sealed = Vec::with_capacity(finalists.len());
+        for finalist in &finalists {
+            let request = engines.request(&finalist.claim.measurement.sql);
+            sealed.push(engines.discovery.fingerprint(&request).await?);
+        }
         let engines = Arc::clone(engines);
         let planned = tokio::task::spawn_blocking(move || {
             let (schema, ontology) = (engines.discovery.schema(), engines.discovery.ontology());
-            for finalist in &mut finalists {
-                let mut plan =
-                    engines
-                        .verifier
-                        .plan_evidence(&finalist.claim, schema, ontology, &[])?;
+            for (finalist, sealed) in finalists.iter_mut().zip(&sealed) {
+                let mut plan = engines.verifier.plan_evidence(
+                    &finalist.claim,
+                    sealed,
+                    schema,
+                    ontology,
+                    &[],
+                )?;
                 plan.queries
                     .retain(|query| query.falsifier.reruns_on_vault());
                 finalist.vault_checks = plan;

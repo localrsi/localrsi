@@ -157,3 +157,126 @@ fn ordered_set_aggregates_measure_their_order() {
     assert_eq!(names(&found.aggregated), ["customers.score"]);
     assert!(found.ordering.is_empty());
 }
+
+/// P2-C1, 11e section 1: a derived column that is null on chosen rows is a filter on whatever
+/// chose them. Only a base column can say that a value is missing.
+#[test]
+fn a_null_test_of_a_derived_column_is_a_predicate_on_what_defines_it() {
+    let hidden = roles(
+        "WITH s AS (SELECT status AS x, amount AS y, CASE WHEN (status = 'a' AND amount < 0) \
+         OR (status = 'b' AND amount >= 0) THEN 1 END AS k FROM orders) \
+         SELECT x AS grp, y AS value FROM s WHERE k IS NOT NULL",
+    );
+    assert_eq!(
+        names(&hidden.predicates),
+        ["orders.amount", "orders.status"]
+    );
+    for exempt in [
+        "SELECT status AS grp, amount AS value FROM orders WHERE amount IS NOT NULL",
+        "SELECT status AS grp, y AS value FROM (SELECT status, amount AS y FROM orders) AS q \
+         WHERE q.y IS NOT NULL",
+    ] {
+        assert!(roles(exempt).predicates.is_empty(), "{exempt}");
+    }
+    for read in [
+        // Which rows lack a value is a fact about the value.
+        "SELECT status AS grp, amount AS value FROM orders WHERE amount IS NULL",
+        "SELECT status AS grp, amount AS value FROM orders WHERE (amount + 0) IS NOT NULL",
+        "SELECT status AS grp, amount AS value FROM orders WHERE nullif(amount, 0) IS NOT NULL",
+        // One branch passes the column on, the other replaces it.
+        "SELECT q.g AS grp, q.y AS value FROM (SELECT status AS g, amount AS y FROM orders \
+         UNION ALL SELECT status, NULL FROM orders) AS q WHERE q.y IS NOT NULL",
+    ] {
+        assert_eq!(names(&roles(read).predicates), ["orders.amount"], "{read}");
+    }
+}
+
+/// P2-H2, 11e section 1: extremes found by plain window aggregates in two steps.
+#[test]
+fn a_window_in_any_cte_is_selection_and_its_reads_reach_the_filter() {
+    let found = roles(
+        "WITH a AS (SELECT status AS x, amount AS y, avg(amount) OVER (PARTITION BY status) AS m \
+         FROM orders), b AS (SELECT x, y, CASE WHEN m = max(m) OVER () OR m = min(m) OVER () \
+         THEN 1 END AS k FROM a) SELECT x AS grp, y AS value FROM b WHERE k IS NOT NULL",
+    );
+    assert_eq!(found.selection, [Selection::Window]);
+    assert!(found.predicates.contains(&column("orders", "amount")));
+}
+
+/// P2-C1, 11e section 1: the order of a named window was read by nobody.
+#[test]
+fn a_named_window_is_read_where_it_is_used() {
+    let found = roles(
+        "SELECT CASE WHEN count(*) OVER w <= 100 THEN 'a' ELSE 'b' END AS grp, amount AS value \
+         FROM orders WHERE status = status WINDOW w AS (ORDER BY amount)",
+    );
+    assert_eq!(output(&found, "grp"), ["orders.amount"]);
+    assert_eq!(names(&found.ordering), ["orders.amount"]);
+    assert_eq!(found.selection, [Selection::Window]);
+    // Through two definitions that inherit from each other.
+    let inherited = roles(
+        "SELECT sum(id) OVER (w ORDER BY amount) AS s, sum(id) OVER v AS t FROM orders \
+         WINDOW w AS (PARTITION BY status), v AS (w ORDER BY event_ts)",
+    );
+    assert_eq!(
+        output(&inherited, "s"),
+        ["orders.amount", "orders.id", "orders.status"]
+    );
+    assert_eq!(
+        output(&inherited, "t"),
+        ["orders.event_ts", "orders.id", "orders.status"]
+    );
+}
+
+#[test]
+fn an_expanded_window_is_what_runs_and_a_bad_one_is_refused() {
+    let sealed = seal(
+        "SELECT sum(id) OVER v AS t FROM orders \
+         WINDOW w AS (PARTITION BY status), v AS (w ORDER BY event_ts)",
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+    let sql = sealed.as_sql();
+    assert!(
+        sql.contains("OVER (PARTITION BY \"t1\".\"status\" ORDER BY \"t1\".\"event_ts\")"),
+        "{sql}"
+    );
+    assert!(!sql.contains("WINDOW"), "{sql}");
+    for bad in [
+        "SELECT sum(id) OVER w FROM orders",
+        "SELECT sum(id) OVER w FROM orders WINDOW w AS (v), v AS (ORDER BY id)",
+        "SELECT sum(id) OVER w FROM orders WINDOW w AS (ORDER BY id), w AS (ORDER BY id)",
+        "SELECT sum(id) OVER (w ORDER BY id) FROM orders WINDOW w AS (ORDER BY id)",
+        "SELECT sum(id) OVER (w PARTITION BY id) FROM orders WINDOW w AS (ORDER BY id)",
+        // Checked although nothing uses it.
+        "SELECT id FROM orders WINDOW w AS (ORDER BY email)",
+        // A window belongs to its own select.
+        "SELECT (SELECT sum(o.id) OVER w FROM orders AS o) FROM orders WINDOW w AS (ORDER BY id)",
+    ] {
+        assert!(seal(bad).is_err(), "{bad}");
+    }
+}
+
+/// P2-H2, 11e section 1.
+#[test]
+fn distinct_on_is_selection_and_distinct_groups_by_its_values() {
+    let first = roles(
+        "SELECT DISTINCT ON (status) status AS grp, amount AS value FROM orders \
+         ORDER BY status, amount DESC",
+    );
+    assert!(first.selection.contains(&Selection::DistinctOn));
+    let plain = roles("SELECT DISTINCT status AS grp, amount AS value FROM orders");
+    assert_eq!(names(&plain.grouping), ["orders.amount", "orders.status"]);
+    let union = roles(
+        "SELECT status AS grp, amount AS value FROM orders UNION \
+         SELECT status, amount FROM orders",
+    );
+    assert_eq!(names(&union.grouping), ["orders.amount", "orders.status"]);
+    let except = roles(
+        "SELECT status AS grp, amount AS value FROM orders EXCEPT ALL \
+         SELECT status, amount FROM orders",
+    );
+    assert_eq!(
+        names(&except.predicates),
+        ["orders.amount", "orders.status"]
+    );
+}

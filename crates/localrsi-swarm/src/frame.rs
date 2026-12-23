@@ -530,7 +530,7 @@ impl Frame {
                 if dropped * 100 > self.rows as u64 * MAX_MISSING_LOSS_PERCENT {
                     return Err(insufficient(shape, self.rows, rows.len()));
                 }
-                // Blocks are numbered in the byte order of their labels, which is time order.
+                // The labels stay as they are: the verifier reads their order in time from them.
                 let mut blocks: BTreeMap<String, Vec<(FiniteF64, FiniteF64)>> = BTreeMap::new();
                 for row in &rows {
                     blocks
@@ -539,14 +539,14 @@ impl Frame {
                         .push((number(1, *row)?, number(2, *row)?));
                 }
                 let (mut block, mut outcome, mut prediction) = (vec![], vec![], vec![]);
-                for (index, mut pairs) in blocks.into_values().enumerate() {
+                for (name, mut pairs) in blocks {
                     pairs.sort_by(|a, b| {
                         a.0.get()
                             .total_cmp(&b.0.get())
                             .then(a.1.get().total_cmp(&b.1.get()))
                     });
                     for (y, p) in pairs {
-                        block.push(index as u32);
+                        block.push(name.clone());
                         outcome.push(y);
                         prediction.push(p);
                     }

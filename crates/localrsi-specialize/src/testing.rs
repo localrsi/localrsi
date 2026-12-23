@@ -239,6 +239,8 @@ pub(crate) struct MemoryRuns {
     pub checkpoints: Mutex<Vec<TrainingCheckpoint>>,
     pub batches: Mutex<BTreeMap<BatchId, bool>>,
     pub registered: Mutex<BTreeMap<HypothesisId, Registration>>,
+    /// The first claim of each hypothesis.
+    pub claims: Mutex<Vec<Claim>>,
     pub phases: Mutex<Vec<RunPhase>>,
 }
 
@@ -266,6 +268,7 @@ impl MemoryRuns {
             checkpoints: Mutex::default(),
             batches: Mutex::default(),
             registered: Mutex::default(),
+            claims: Mutex::default(),
             phases: Mutex::default(),
         }
     }
@@ -353,9 +356,13 @@ impl RunStore for MemoryRuns {
         _: &[HypothesisId],
     ) -> Result<Registration, StoreError> {
         let claim_hash = ContentHash::of_json("localrsi.claim.v1", claim)?;
-        Ok(*lock(&self.registered).entry(id).or_insert(Registration {
-            hypothesis_id: id,
-            claim_hash,
+        let mut registered = lock(&self.registered);
+        Ok(*registered.entry(id).or_insert_with(|| {
+            lock(&self.claims).push(claim.clone());
+            Registration {
+                hypothesis_id: id,
+                claim_hash,
+            }
         }))
     }
     async fn put_hypothesis(&self, _: &Lease, _: &HypothesisCandidate) -> Result<(), StoreError> {

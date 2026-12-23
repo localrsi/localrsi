@@ -236,10 +236,16 @@ fn claim_action(tag: &str, db: &Database, claim: &Claim) -> String {
             condition.table == calendar.name && calendar.columns.first() == Some(&condition.column)
         })
     };
-    let mut features: Vec<&str> = Vec::new();
+    // A column of another table is named with it: a bare name means the claim's own table.
+    let mut features: Vec<String> = Vec::new();
     for condition in claim.predicate.iter().filter(|c| !day(c)) {
-        if !features.contains(&condition.column.as_str()) {
-            features.push(&condition.column);
+        let name = if condition.table == db.outcome_table {
+            condition.column.clone()
+        } else {
+            format!("{}.{}", condition.table, condition.column)
+        };
+        if !features.contains(&name) {
+            features.push(name);
         }
     }
     // A window compares one range of days with those before it. A segment inside a window, or two

@@ -23,6 +23,7 @@ pub mod link_check;
 mod math;
 mod milp;
 mod multiplicity;
+mod names;
 mod reward;
 mod roles;
 mod stats;
@@ -84,17 +85,24 @@ fn registered(registration: &Registration, claim: &Claim) -> Result<(), VerifyEr
 }
 
 impl Verifier for StandardVerifier {
-    fn check_roles(&self, claim: &Claim, sealed: &QueryFingerprint) -> Result<(), VerifyError> {
-        roles::check(claim, sealed)
+    fn check_roles(
+        &self,
+        claim: &Claim,
+        sealed: &QueryFingerprint,
+        schema: &VisibleSchema,
+        ontology: &OntologyGraph,
+    ) -> Result<(), VerifyError> {
+        roles::check(claim, sealed, schema, ontology)
     }
 
     fn independence_query(
         &self,
         claim: &Claim,
+        sealed: &QueryFingerprint,
         schema: &VisibleSchema,
         ontology: &OntologyGraph,
     ) -> Result<Option<EvidenceQuery>, VerifyError> {
-        Ok(falsify::independence(claim, schema, ontology))
+        falsify::independence(claim, sealed, schema, ontology)
     }
 
     fn check_independence(&self, counts: &QueryResult) -> Result<(), VerifyError> {
@@ -119,11 +127,12 @@ impl Verifier for StandardVerifier {
     fn plan_evidence(
         &self,
         claim: &Claim,
+        sealed: &QueryFingerprint,
         schema: &VisibleSchema,
         ontology: &OntologyGraph,
         proposals: &[CheckSpec],
     ) -> Result<EvidencePlan, VerifyError> {
-        falsify::plan(claim, schema, ontology, proposals)
+        falsify::plan(claim, sealed, schema, ontology, proposals)
     }
 
     fn falsify(
@@ -141,8 +150,9 @@ impl Verifier for StandardVerifier {
         text: &str,
         finding: Option<HypothesisId>,
         values: &[GroundedValue],
+        names: &[String],
     ) -> Result<GroundingReport, VerifyError> {
-        grounding::ground(text, finding, values)
+        grounding::ground(text, finding, values, names)
     }
 
     fn reward(
@@ -155,6 +165,15 @@ impl Verifier for StandardVerifier {
 
     fn skeptic_reward(&self, outcome: &SkepticOutcome) -> Result<SkepticReward, VerifyError> {
         reward::skeptic_reward(outcome)
+    }
+
+    fn vault_tests(
+        &self,
+        frozen: &FrozenFinalists,
+        m_prior: u64,
+        uses_prior: u64,
+    ) -> Result<Vec<Option<StatTest>>, VerifyError> {
+        multiplicity::vault_tests(frozen, m_prior, uses_prior)
     }
 
     fn certify(&self, input: &CertificationInput<'_>) -> Result<Certification, VerifyError> {

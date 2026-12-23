@@ -18,12 +18,12 @@ use crate::policy::{Columns, Compiled, Origin, Reads, reads};
 pub(crate) struct Role {
     pub(crate) aggregate: bool,
     pub(crate) grouping: bool,
-    /// A row filter, other than a null test of a bare column.
+    /// A row filter, other than `IS NOT NULL` on a base column.
     pub(crate) predicate: bool,
     pub(crate) ordering: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct RoleFacts {
     /// Open captures, innermost last.
     captures: Vec<Vec<Origin>>,
@@ -109,6 +109,7 @@ impl RoleFacts {
                     OutputRole {
                         name: unescape(name),
                         reads,
+                        ..OutputRole::default()
                     }
                 })
                 .collect(),
@@ -118,6 +119,7 @@ impl RoleFacts {
             subqueries: list(&self.subqueries),
             ordering: list(&self.ordering),
             selection: self.selection.iter().copied().collect(),
+            filters_by_count: false,
         }
     }
 }
@@ -128,12 +130,16 @@ fn unescape(name: &str) -> String {
 }
 
 /// Positional union of the lineage of two branches of a set operation. The names are the left's.
+/// A column whose branches differ is no base column any more.
 pub(crate) fn merge(left: &Columns, right: &Columns) -> Columns {
     left.iter()
         .enumerate()
         .map(|(at, column)| {
             let mut column = column.clone();
             if let Some(other) = right.get(at) {
+                if column.origin != other.origin || column.reads != other.reads {
+                    column.origin = None;
+                }
                 column.reads = reads(column.reads.iter().chain(other.reads.iter()).copied());
             }
             column

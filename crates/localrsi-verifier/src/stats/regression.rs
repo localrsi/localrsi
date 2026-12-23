@@ -223,7 +223,12 @@ pub(super) fn least_squares(y: &[f64], columns: &[Vec<f64>]) -> Result<Fit, Veri
     })
 }
 
-/// Slope of the first regressor.
+/// A robust error this many times smaller than the classical one says that the rows that decide
+/// the slope have no scatter of their own.
+const NEGLIGIBLE_ERROR: f64 = 0.01;
+
+/// Slope of the first regressor. Without an error of the slope there is no test of it: HC3 is 0
+/// if every row that pulls on the slope lies on the line, however the others scatter (P2-M5).
 pub(super) fn ols_test(
     y: &[f64],
     regressors: &[Vec<FiniteF64>],
@@ -252,6 +257,10 @@ pub(super) fn ols_test(
     let slope = fit.slopes[0];
     let error = fit.hc3.as_ref().unwrap_or(&fit.classical)[0];
     let perfect = 1.0 - fit.r_squared <= PERFECT;
+    let scatter = fit.classical[0];
+    if !perfect && scatter > 0.0 && (!error.is_finite() || error <= NEGLIGIBLE_ERROR * scatter) {
+        return Err(VerifyError::DegenerateVariance);
+    }
     let (t, ln_two_sided) = if perfect || error == 0.0 {
         if slope == 0.0 {
             (0.0, 0.0)

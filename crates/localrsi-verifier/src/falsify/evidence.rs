@@ -102,19 +102,31 @@ impl<'a> Frame<'a> {
             .collect()
     }
 
-    pub(super) fn text(&self, column: &str) -> Result<Vec<String>, VerifyError> {
+    /// Labels, `None` where they are null. No text stands for a null, because any text can be a
+    /// label (P2-H4).
+    pub(super) fn labels(&self, column: &str) -> Result<Vec<Option<String>>, VerifyError> {
         let mut values = Vec::new();
         for array in self.arrays(column)? {
             for i in 0..array.len() {
                 values.push(if array.is_null(i) {
-                    "!".to_owned()
+                    None
                 } else {
-                    text(array, i)
-                        .ok_or_else(|| invalid(format!("evidence column `{column}` is not text")))?
+                    let value = text(array, i).ok_or_else(|| {
+                        invalid(format!("evidence column `{column}` is not text"))
+                    })?;
+                    Some(value)
                 });
             }
         }
         Ok(values)
+    }
+
+    /// Levels that the planner wrote, which spell a null of the data as `!` next to `=text`.
+    pub(super) fn text(&self, column: &str) -> Result<Vec<String>, VerifyError> {
+        self.labels(column)?
+            .into_iter()
+            .map(|v| v.ok_or_else(|| invalid(format!("evidence column `{column}` has a null"))))
+            .collect()
     }
 }
 

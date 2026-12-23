@@ -379,6 +379,15 @@ fn mt_vault_falsifiers_act_before_the_correction() {
         ("sum_y", real([81.0, 234.0, 192.0, 55.0])),
         ("sum_y2", real([81.0, 234.0, 192.0, 55.0])),
     ]);
+    // The same treatments, with the same gap for small and for large stones.
+    let steady = table(vec![
+        ("x1", text(["=A", "=B", "=A", "=B"])),
+        ("x2", text(["", "", "", ""])),
+        ("z", text(["=small", "=small", "=large", "=large"])),
+        ("n", whole([175, 175, 175, 175])),
+        ("sum_y", real([100.0, 144.0, 100.0, 145.0])),
+        ("sum_y2", real([100.0, 144.0, 100.0, 145.0])),
+    ]);
     let base = |ok: f64| {
         table(vec![
             ("x1", text(["=A", "=B"])),
@@ -392,6 +401,13 @@ fn mt_vault_falsifiers_act_before_the_correction() {
     assert_eq!(verdicts(&missing), [VaultVerdict::Falsified]);
     let checks = &mut case.evidence[0].checks;
     checks.insert("fb2.base".to_owned(), base(200.0));
+    // P2-L5: without a stratum that could be compared, the Vault has not excluded a confounder.
+    assert_eq!(
+        verdicts(&case.certify(0, 0).unwrap()),
+        [VaultVerdict::Falsified]
+    );
+    let checks = &mut case.evidence[0].checks;
+    checks.insert("fb2.z.00:size".to_owned(), steady);
     assert_eq!(
         verdicts(&case.certify(0, 0).unwrap()),
         [VaultVerdict::Certified]
@@ -714,4 +730,80 @@ fn mt_resampling_tests_get_the_count_of_their_look() {
     assert_eq!(verdicts(&refused), [VaultVerdict::InsufficientData]);
     assert!(refused.certificates[0].vault.is_none());
     assert_eq!(refused.certificates[0].p_used.p(), 1.0);
+}
+
+/// `11e`, P2-M4: the counts are fixed from the freeze and the ledger alone, before any Vault row is
+/// read. They follow the correction and the number of tails, and a finalist that would need too
+/// many is refused there, stays in `M` and in the ranks, and cannot fail the others.
+#[test]
+fn mt_vault_tests_are_chosen_before_the_vault_opens() {
+    let values = |offset: f64| -> Vec<FiniteF64> {
+        (0..30)
+            .map(|i| FiniteF64::new(offset + f64::from(i) * 0.01).unwrap())
+            .collect()
+    };
+    let separated = || TestSample::Values {
+        a: values(10.0),
+        b: values(0.0),
+    };
+    let case = |correction: Correction, direction: Direction| {
+        let mut case = Case::new(1000, vec![Some(separated()), Some(sample(9.0, 600))]);
+        case.frozen.correction = correction;
+        let finalist = &mut case.frozen.finalists[0];
+        finalist.claim.direction = direction;
+        finalist.claim.test = StatTest::Permutation {
+            resamples: 999,
+            seed: 7,
+        };
+        let hash = claim_hash(&finalist.claim).unwrap();
+        finalist.registration.claim_hash = hash;
+        finalist.vault_checks.claim_hash = hash;
+        case.evidence[0].claim_hash = hash;
+        case
+    };
+    let count = |correction, direction, m_prior, uses_prior| {
+        let frozen = case(correction, direction).frozen;
+        let tests = vault_tests(&frozen, m_prior, uses_prior).unwrap();
+        assert_eq!(tests.len(), 2);
+        assert_eq!(tests[1], Some(frozen.finalists[1].claim.test));
+        tests[0].map(|test| match test {
+            StatTest::Permutation { resamples, seed: 7 } => resamples,
+            other => panic!("{other:?}"),
+        })
+    };
+    use Correction::{BenjaminiHochberg as BH, BenjaminiYekutieli as BY};
+    use Direction::{Greater, TwoSided};
+    // Look 2 over M = 2,000: alpha / 4.
+    assert_eq!(count(BH, Greater, 1000, 1), Some(160_000));
+    assert_eq!(count(BH, TwoSided, 1000, 1), Some(320_000));
+    let harmonic: f64 = (1..=2000).map(|i| 1.0 / f64::from(i)).sum();
+    let by = count(BY, TwoSided, 1000, 1).unwrap();
+    assert_eq!(by, (320_000.0 * harmonic).ceil() as u32);
+    // With them, a perfect separation is certified. With the old count it could not be: its
+    // smallest p-value was twice, or nine times, the level of rank 1.
+    let harmonic: f64 = (1..=64).map(|i| 1.0 / f64::from(i)).sum();
+    let first_look = (2.0 * 64.0 * harmonic / 0.025).ceil() as u32;
+    for (correction, uses_prior, resamples) in [(BH, 1, 160_000), (BY, 0, first_look)] {
+        let found = case(correction, TwoSided).certify(0, uses_prior).unwrap();
+        assert_eq!(verdicts(&found)[0], VaultVerdict::Certified, "{found:?}");
+        assert_eq!(
+            found.certificates[0].vault.as_ref().unwrap().test,
+            StatTest::Permutation { resamples, seed: 7 }
+        );
+    }
+    // Over the limit: refused here, whatever the Vault would have said.
+    assert_eq!(count(BH, TwoSided, 10_000_000, 1), None);
+    let mut refused = case(BH, TwoSided);
+    refused.evidence[0].sample = None;
+    let refused = refused.certify(10_000_000, 1).unwrap();
+    assert_eq!(
+        verdicts(&refused),
+        [VaultVerdict::InsufficientData, VaultVerdict::Certified]
+    );
+    assert_eq!(refused.certificates[0].p_used.p(), 1.0);
+    assert_eq!(refused.certificates[0].rank, 2);
+    assert_eq!(
+        (refused.summary.denominator, refused.summary.finalists),
+        (10_001_000, 2)
+    );
 }

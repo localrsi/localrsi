@@ -35,7 +35,14 @@ fn money(v: f64, code: &str) -> GroundedValue {
 }
 
 fn report(text: &str, values: &[GroundedValue]) -> GroundingReport {
-    ground(text, Some(FINDING), values).unwrap()
+    let names = [
+        "public.orders",
+        "orders.amount_2023",
+        "table_7",
+        "fifty_plus",
+    ];
+    let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
+    ground(text, Some(FINDING), values, &names).unwrap()
 }
 
 fn passes(text: &str, values: &[GroundedValue]) -> bool {
@@ -232,7 +239,7 @@ fn gr_scope_labels_and_direction() {
     // GR-04.
     assert!(passes("5,000 hypotheses", std::slice::from_ref(&run_level)));
     assert!(!passes("1842 orders", std::slice::from_ref(&foreign)));
-    let run_text = ground("5,000 tests and 1842", None, &[run_level, foreign]).unwrap();
+    let run_text = ground("5,000 tests and 1842", None, &[run_level, foreign], &[]).unwrap();
     assert_eq!((run_text.grounded, run_text.total), (1, 2));
     // GR-05.
     let regions = [plain("n_regions", 3.0)];
@@ -335,6 +342,8 @@ fn gr_exempt_tokens() {
         "the second half of the year",
         "R² improved",
         "the info in infinite nanoseconds",
+        "see `public.orders`, `Orders` and `fifty_plus`",
+        "a non-zero effect in a zero-inflated count",
     ] {
         let found = report(text, nothing);
         assert_eq!(found.total, 0, "{text:?}: {found:#?}");
@@ -502,6 +511,47 @@ proptest! {
     #[test]
     fn gr_any_unicode_is_safe(text in "\\PC{0,60}") {
         report(&text, &[]);
+    }
+}
+
+/// `11e`, P2-M6: a word in backticks is a number unless the schema has a column of that name, and
+/// `zero` is a number.
+#[test]
+fn gr_number_words_cannot_hide() {
+    let nothing: &[GroundedValue] = &[];
+    let half = [plain("revenue_change", -0.5)];
+    let none = [plain("churned", 0.0), plain("churn_rate", 0.0)];
+    check(&[
+        // Astra's two sentences.
+        ("Revenue fell by `fifty` percent", nothing, false),
+        ("Revenue fell by zero percent", nothing, false),
+        ("Revenue fell by `fifty` percent", &half, false),
+        ("Revenue fell by fifty percent", &half, true),
+        ("``thirty-five`` percent of users", nothing, false),
+        ("`two hundred` users left", nothing, false),
+        ("`orders.fifty` users left", nothing, false),
+        ("Zero users churned", &none, true),
+        ("zero of the users churned", &[plain("churned", 3.0)], false),
+        ("a churn of zero percent", &none, true),
+        ("zero stores", &none, false),
+        // A p-value is never zero.
+        ("p = zero", &[value("p", 1e-9, NumberUnit::PValue)], false),
+    ]);
+    // The same word is a name where the schema has it.
+    let text = "users with `fifty` set";
+    let known = ground(text, None, nothing, &["flags.fifty".to_owned()]).unwrap();
+    assert_eq!(known.total, 0);
+    let unknown = ground(text, None, nothing, &[]).unwrap();
+    assert_eq!((unknown.total, unknown.grounded), (1, 0));
+}
+
+/// `11e`: a text without a number has not been checked against anything.
+#[test]
+fn gr_no_number_is_not_grounded() {
+    for text in ["", "Revenue fell a lot", "see `public.orders`"] {
+        let found = report(text, &[]);
+        assert_eq!((found.total, found.grounded), (0, 0));
+        assert!(!found.is_fully_grounded(), "{text:?}");
     }
 }
 

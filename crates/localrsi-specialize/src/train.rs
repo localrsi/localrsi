@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -30,12 +30,13 @@ use crate::{
     TrainDeps,
     adapter::{AdapterStore, blocking, promote, write_atomic},
     batch::{Row, row_id},
+    budget::HoldoutBudget,
     env::{
         Arena, ChatCodec, Game, PlantedTruth, Played, Prompts, Round, Seats, Task, default_policy,
         tasks,
     },
     math::{Random, config, finite, insufficient},
-    online::{Online, Player, Policies, Rollouts, Sampled, SelfPlay, rate, summary},
+    online::{Online, Player, Policies, Rollouts, STATE, Sampled, SelfPlay, rate, summary},
     preflight::{check_measured, check_tier, tier_of},
     promote::{MIN_TASKS, Pairing, PromotionReport, report},
     receipt::{Closing, Ledger},
@@ -51,6 +52,8 @@ const DPO_MIN_PAIRS: usize = 50;
 const VALIDATION_TASKS: usize = 40;
 /// TR-06 resamples databases: with fewer, the interval has no spread (`11b`, P2-M10).
 pub(crate) const MIN_HELD_OUT_DATABASES: usize = 5;
+/// What Tier 1 collected, in the run directory.
+const TRAJECTORIES: &str = "trajectories.jsonl";
 /// Games played side by side, so that a large round does not hold every conversation in memory.
 const CHUNK: usize = 256;
 
@@ -70,28 +73,37 @@ pub struct TrainContext {
     /// For self-play: the Skeptic's first adapter.
     pub skeptic_adapter: Option<LoraAdapterRef>,
     /// Stable identities of the databases that have no planted truth, by index into
-    /// `TrainDeps::environments`, such as the Vault fingerprint of the run they come from. They
-    /// are recorded as the ancestry of every adapter (`11b`, P2-M10). Missing entries fall back to
-    /// the index, which is stable only within one job.
+    /// `TrainDeps::environments`: the dataset fingerprint of the run they come from. Required, and
+    /// recorded as the ancestry of every adapter (`11b`, P2-M10). Two entries with one identity are
+    /// one database (`11e`, P2-M10).
     pub databases: BTreeMap<usize, ContentHash>,
 }
 
-/// The identity of a training database across jobs: its planted hash, the one the caller gave,
-/// or its index.
-pub(crate) fn identity(context: &TrainContext, environment: usize) -> ContentHash {
-    if let Some(planted) = context.planted.get(&environment) {
-        return planted.database_hash;
-    }
-    context
-        .databases
-        .get(&environment)
-        .copied()
-        .unwrap_or_else(|| {
-            ContentHash::of_parts(
-                "localrsi.environment.v1",
-                &[&(environment as u64).to_le_bytes()],
-            )
+/// The identity of a training database across jobs: its planted hash, or the one the caller gave.
+/// Its place in the job says nothing about it, so there is no other.
+pub(crate) fn identity(
+    context: &TrainContext,
+    environment: usize,
+) -> Result<ContentHash, SwarmError> {
+    let planted = context.planted.get(&environment).map(|p| p.database_hash);
+    planted
+        .or_else(|| context.databases.get(&environment).copied())
+        .ok_or_else(|| {
+            config(format!(
+                "training database {environment} has no stable identity"
+            ))
         })
+}
+
+/// Trajectories written before `11e` name a real database by its place in their job. Such a name
+/// can be any database here, a held-out one too.
+fn is_place(database: ContentHash) -> bool {
+    static PLACES: LazyLock<BTreeSet<ContentHash>> = LazyLock::new(|| {
+        (0..4_096u64)
+            .map(|at| ContentHash::of_parts("localrsi.environment.v1", &[&at.to_le_bytes()]))
+            .collect()
+    });
+    PLACES.contains(&database)
 }
 
 /// Which task is used for what. The three sets share no task, and `held_out` shares no database
@@ -110,6 +122,9 @@ impl Curriculum {
     /// At least `held_out` tasks on at least `databases` databases are held out. `excluded` are
     /// databases that a starting adapter was trained on: they may be trained on again, but never
     /// held out (`11b`, P2-M10).
+    ///
+    /// What is divided are databases, not entries of the job: the same database imported through
+    /// several runs is one, on one side only and counted once (`11e`, P2-M10).
     pub fn new(
         deps: &TrainDeps,
         seed: u64,
@@ -121,32 +136,46 @@ impl Curriculum {
         if deps.environments.iter().any(|folds| folds.len() != 4) {
             return Err(config("every training database needs its four folds"));
         }
-        let all: Vec<Vec<Task>> = deps
-            .environments
-            .iter()
-            .enumerate()
-            .map(|(i, folds)| {
-                let fit = &folds[0].fit;
-                tasks(i, fit.schema(), fit.ontology(), planted.get(&i))
+        let mut places: BTreeMap<ContentHash, usize> = BTreeMap::new();
+        for at in 0..deps.environments.len() {
+            let database = identity(&deps.context, at)?;
+            let place = places.entry(database).or_insert(at);
+            // Of two entries, the one whose truth is known says more.
+            if planted.contains_key(&at) && !planted.contains_key(place) {
+                *place = at;
+            }
+        }
+        if places.len() < deps.environments.len() {
+            tracing::info!(
+                imported = deps.environments.len(),
+                databases = places.len(),
+                "some runs are about the same database; each database is used once"
+            );
+        }
+        let all: Vec<(ContentHash, usize, Vec<Task>)> = places
+            .into_iter()
+            .map(|(database, at)| {
+                let fit = &deps.environments[at][0].fit;
+                let tasks = tasks(at, database, fit.schema(), fit.ontology(), planted.get(&at));
+                (database, at, tasks)
             })
             .collect();
         let mut order: Vec<usize> = (0..all.len()).collect();
         Random::new("localrsi.curriculum.v1", &[&seed.to_le_bytes()]).shuffle(&mut order);
         let mut out = Self::default();
         let mut held = 0;
-        for at in order {
-            let database = identity(&deps.context, at);
+        for (database, at, tasks) in order.iter().map(|i| &all[*i]) {
             let wanted = out.held_out.len() < held_out || held < databases;
-            if wanted && held < all.len() / 2 && !excluded.contains(&database) {
-                out.held_out.extend(all[at].iter().cloned());
+            if wanted && held < all.len() / 2 && !excluded.contains(database) {
+                out.held_out.extend(tasks.iter().cloned());
                 held += 1;
                 continue;
             }
-            out.trained.insert(database);
-            if planted.contains_key(&at) {
-                out.synthetic.extend(all[at].iter().cloned());
+            out.trained.insert(*database);
+            if planted.contains_key(at) {
+                out.synthetic.extend(tasks.iter().cloned());
             } else {
-                out.real.extend(all[at].iter().cloned());
+                out.real.extend(tasks.iter().cloned());
             }
         }
         if out.held_out.len() < held_out {
@@ -228,16 +257,21 @@ pub(crate) struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
-    pub fn new(
+    /// Reads the holdout claims that this run has made so far, or starts their count.
+    pub async fn new(
         deps: &'a TrainDeps,
         job: TrainingJobId,
         model: &str,
         seed: u64,
         curriculum: Curriculum,
         policy: RewardPolicy,
-    ) -> Self {
+    ) -> Result<Self, SwarmError> {
         let context = &deps.context;
-        Self {
+        let started = [STATE, TRAJECTORIES]
+            .iter()
+            .any(|file| context.run_dir.join(file).exists());
+        let budget = HoldoutBudget::open(&context.run_dir, started).await?;
+        Ok(Self {
             arena: Arena {
                 environments: &deps.environments,
                 planted: &context.planted,
@@ -252,7 +286,7 @@ impl<'a> Table<'a> {
                 policy,
                 seed,
                 false_share: Mutex::new(FalseShare::default()),
-                holdout_claims: Mutex::new(BTreeMap::new()),
+                budget,
             },
             curriculum,
             prompts: &context.prompts,
@@ -261,7 +295,7 @@ impl<'a> Table<'a> {
             groups: 1,
             temperature: FiniteF64::ZERO,
             synthetic_share: 0.2,
-        }
+        })
     }
 
     pub async fn play(
@@ -295,6 +329,12 @@ impl<'a> Table<'a> {
     fn fold(&self, step: u64) -> usize {
         let tasks = self.curriculum.training().count().max(1) as u64;
         ((step * self.groups as u64 / tasks) % 4) as usize
+    }
+
+    /// Whether every one of `tasks` can still be scored on the first inner holdout. A mean over
+    /// claims of which some were not scored cannot be compared with an earlier one.
+    async fn can_score(&self, tasks: &[Task]) -> bool {
+        self.arena.admit(tasks.to_vec(), 0, 1).await.len() == tasks.len()
     }
 
     /// Greedy rewards on fixed tasks, one per task.
@@ -343,10 +383,14 @@ impl Player for Table<'_> {
     ) -> Result<Rollouts, SwarmError> {
         let fold = self.fold(step);
         let share = role.synthetic_share(self.synthetic_share);
-        let mut picked = self.curriculum.step(self.seed, step, self.groups, share);
+        let picked = self.curriculum.step(self.seed, step, self.groups, share);
         let wanted = !picked.is_empty();
-        picked.retain(|t| self.arena.is_open(t.environment, fold));
-        // P2-M11: every database of the step has used up its holdout claims in this fold.
+        // P2-M11: a task is played only if its whole group still has claims on the holdout of this
+        // fold. With none left, every database of the step is used up.
+        let picked = self
+            .arena
+            .admit(picked, fold, u64::from(self.group_size))
+            .await;
         let games: Vec<Game> = picked
             .iter()
             .flat_map(|task| (0..self.group_size).map(move |copy| (task, copy)))
@@ -418,6 +462,9 @@ impl Player for Table<'_> {
     }
 
     async fn validate(&self, role: Role, policies: Policies) -> Result<Vec<f64>, SwarmError> {
+        if !self.can_score(&self.curriculum.validation).await {
+            return Ok(vec![]);
+        }
         let played = self
             .exam("validation", &self.curriculum.validation, policies)
             .await?;
@@ -432,6 +479,9 @@ impl Player for Table<'_> {
             .filter(|t| t.truth.is_some())
             .cloned()
             .collect();
+        if !self.can_score(&synthetic).await {
+            return Ok(None);
+        }
         let played = self.exam("skeptic", &synthetic, policies).await?;
         let answers: Vec<(bool, bool)> = played
             .iter()
@@ -601,7 +651,8 @@ async fn job(
         request.seed,
         curriculum,
         policy,
-    );
+    )
+    .await?;
     table.temperature = finite(0.9)?;
     if let Some(g) = grpo {
         table.group_size = g.group_size;
@@ -612,9 +663,9 @@ async fn job(
         table.temperature = g.temperature;
         table.synthetic_share = g.synthetic_share.get();
     }
-    let databases: Vec<ContentHash> = (0..deps.environments.len())
-        .map(|i| table.arena.database(i))
-        .collect();
+    let databases = (0..deps.environments.len())
+        .map(|at| identity(context, at))
+        .collect::<Result<BTreeSet<ContentHash>, _>>()?;
     let parts: Vec<&[u8]> = databases.iter().map(|d| d.0.as_slice()).collect();
     let split = [b"four folds".as_slice(), &request.seed.to_le_bytes()].concat();
     ledger
@@ -631,7 +682,10 @@ async fn job(
     ledger.enter(RunPhase::Scout).await?;
     let candidates = match &request.method {
         TrainMethod::Rft | TrainMethod::Dpo { .. } | TrainMethod::Distill { .. } => {
-            offline(request, deps, ledger, &table, &store, cancel).await?
+            let (candidates, seen) = offline(request, deps, ledger, &table, &store, cancel).await?;
+            // Trajectories of other runs may be about databases that this job does not have.
+            excluded.extend(seen);
+            candidates
         }
         TrainMethod::Grpo { grpo } | TrainMethod::SelfPlay { grpo, .. } => {
             let self_play = match &request.method {
@@ -702,7 +756,7 @@ async fn trajectories(
     if let Some(hash) = request.dataset_hash {
         return decode(&deps.runs.blob(hash).await?);
     }
-    let file = deps.context.run_dir.join("trajectories.jsonl");
+    let file = deps.context.run_dir.join(TRAJECTORIES);
     let saved = file.clone();
     if let Some(bytes) = blocking(move || Ok(std::fs::read(saved).ok())).await? {
         return decode(&bytes);
@@ -710,13 +764,17 @@ async fn trajectories(
     let mut all = vec![];
     for fold in 0..4u32 {
         // Each fold sees every task, with a quarter of the copies.
+        let tasks = table.curriculum.training().cloned().collect();
+        let copies = COLLECT / 4;
         let games = table
-            .curriculum
-            .training()
+            .arena
+            .admit(tasks, fold as usize, u64::from(copies))
+            .await
+            .iter()
             .flat_map(|task| {
-                (0..COLLECT / 4).map(move |copy| Game {
+                (0..copies).map(move |copy| Game {
                     task: task.clone(),
-                    copy: fold * COLLECT / 4 + copy,
+                    copy: fold * copies + copy,
                     seats: Seats {
                         investigator: version,
                         skeptic: None,
@@ -765,6 +823,8 @@ pub(crate) async fn serve(
     Ok(version)
 }
 
+/// Tier 1. Also returns the databases of the trajectories it trained on: they are ancestry of the
+/// result like those of the job itself (P2-M10).
 async fn offline(
     request: &TrainRequest,
     deps: &TrainDeps,
@@ -772,7 +832,7 @@ async fn offline(
     table: &Table<'_>,
     store: &AdapterStore,
     cancel: &CancellationToken,
-) -> Result<Candidates, SwarmError> {
+) -> Result<(Candidates, BTreeSet<ContentHash>), SwarmError> {
     let parent = serve(
         &*deps.rollouts,
         request.job_id,
@@ -781,18 +841,25 @@ async fn offline(
     )
     .await?;
     let all = trajectories(request, deps, table, parent).await?;
+    if all.iter().any(|t| is_place(t.database)) {
+        return Err(config(
+            "the trajectories name their databases by position, so none can be shown to be held \
+             out from them; collect them again with this version",
+        ));
+    }
     // Held-out and validation tasks must not come back in through trajectories of other runs.
     let reserved: BTreeSet<ContentHash> = table
         .curriculum
         .held_out
         .iter()
-        .map(|t| table.arena.database(t.environment))
+        .map(|t| t.database)
         .collect();
     let validation: BTreeSet<String> = table.curriculum.validation.iter().map(Task::key).collect();
     let all: Vec<VerifiedTrajectory> = all
         .into_iter()
         .filter(|t| !reserved.contains(&t.database) && !validation.contains(&t.task))
         .collect();
+    let seen = all.iter().map(|t| t.database).collect();
     let (rows, passes) = if matches!(request.method, TrainMethod::Dpo { .. }) {
         let pairs = dpo_pairs(&all);
         if pairs.len() < DPO_MIN_PAIRS {
@@ -838,7 +905,7 @@ async fn offline(
         last: AtomicU64::new(1),
     };
     let trained = passes.run(&rows, &exam, cancel).await?;
-    Ok(BTreeMap::from([(Role::Investigator, trained.best)]))
+    Ok((BTreeMap::from([(Role::Investigator, trained.best)]), seen))
 }
 
 /// Validation rewards of one adapter after another.
@@ -938,7 +1005,9 @@ async fn decide(
                 (seat(new), seat(old), parent)
             }
         };
-        let tasks = &table.curriculum.held_out;
+        // Both sides need every claim scored, so a task takes part only if there are two left.
+        let held_out = table.curriculum.held_out.clone();
+        let tasks = &table.arena.admit(held_out, 0, 2).await;
         // The name keys the sampling, so both sides of a pair share everything but the adapter.
         let ours = table.exam("promotion candidate", tasks, new).await?;
         let theirs = table.exam("promotion active", tasks, old).await?;

@@ -104,8 +104,10 @@ pub(crate) struct Sealer<'p> {
     aggregate: u32,
     grouping: u32,
     ordering: u32,
-    /// The operand of `IS [NOT] NULL` is a bare column.
+    /// The operand of `IS NOT NULL` is a base column, unchanged (P2-C1).
     null_test: bool,
+    /// The `WINDOW` clause of the select being walked, inherited parts written out.
+    windows: Vec<(String, WindowSpec)>,
     pub(crate) facts: Facts,
 }
 
@@ -125,6 +127,7 @@ impl<'p> Sealer<'p> {
             grouping: 0,
             ordering: 0,
             null_test: false,
+            windows: Vec::new(),
             facts: Facts::default(),
         }
     }
@@ -380,9 +383,21 @@ impl<'p> Sealer<'p> {
                 if self.expr_depth > MAX_EXPR_DEPTH {
                     return Err(reject(R::Depth));
                 }
+                let distinct = *set_quantifier != SetQuantifier::All;
+                let removes = !matches!(op, SetOperator::Union);
                 let columns = self.set_expr(left, outer)?;
                 let other = self.set_expr(right, outer)?;
                 self.expr_depth -= 1;
+                // Equal rows become one, or rows go because an equal one exists. Either way the
+                // values of every column decide which rows are left (P2-H2).
+                let values = columns.iter().chain(other.iter());
+                let values = reads(values.flat_map(|column| column.reads.iter().copied()));
+                let role = Role {
+                    grouping: distinct,
+                    predicate: removes,
+                    ..Role::default()
+                };
+                self.facts.roles.read(&values, role);
                 Ok(roles::merge(&columns, &other))
             }
             SetExpr::Values(values) => self.values(values, outer),
@@ -451,8 +466,8 @@ impl<'p> Sealer<'p> {
             having,
             named_window,
             qualify,
-            // Order of two clauses, of which `QUALIFY` is refused below.
-            window_before_qualify: _,
+            // Order of two clauses. `QUALIFY` is refused below, and `WINDOW` is written out.
+            window_before_qualify,
             value_table_mode,
             flavor,
         } = select;
@@ -492,12 +507,30 @@ impl<'p> Sealer<'p> {
         };
         let inner = Some(&chain);
 
+        // Written out where they are used, so what a window reads belongs to the output or the
+        // filter that uses it (P2-C1).
+        let outer_windows = std::mem::take(&mut self.windows);
+        for definition in named_window.drain(..) {
+            self.define_window(definition, inner)?;
+        }
+        *window_before_qualify = false;
         let (columns, spans) = self.projection(projection, &chain)?;
         match distinct {
             Some(Distinct::All) => *distinct = None,
-            Some(Distinct::Distinct) => self.facts.token(TokenKind::Clause, "distinct"),
+            Some(Distinct::Distinct) => {
+                self.facts.token(TokenKind::Clause, "distinct");
+                let values = columns.iter();
+                let values = reads(values.flat_map(|column| column.reads.iter().copied()));
+                let role = Role {
+                    grouping: true,
+                    ..Role::default()
+                };
+                self.facts.roles.read(&values, role);
+            }
             Some(Distinct::On(exprs)) => {
                 self.facts.token(TokenKind::Clause, "distinct on");
+                // Keeps one row of each group, by an order that the data decides (P2-H2).
+                self.facts.roles.select(Selection::DistinctOn);
                 self.grouping += 1;
                 for expr in exprs {
                     self.expr(expr, inner)?;
@@ -522,17 +555,61 @@ impl<'p> Sealer<'p> {
         if let Some(having) = having {
             self.predicate(having, inner)?;
         }
-        for NamedWindowDefinition(name, definition) in named_window {
-            quote(name)?;
-            match definition {
-                NamedWindowExpr::NamedWindow(other) => quote(other)?,
-                NamedWindowExpr::WindowSpec(spec) => self.window(spec, inner)?,
-            }
-        }
         if let Some(order_by) = order_by {
             self.order_by(order_by, &columns, inner)?;
         }
+        self.windows = outer_windows;
         Ok(columns)
+    }
+
+    /// Checks one definition of a `WINDOW` clause and keeps it for [`Self::function`]. It is
+    /// walked here too, because the select may never use it.
+    fn define_window(
+        &mut self,
+        NamedWindowDefinition(name, definition): NamedWindowDefinition,
+        chain: Outer<'_>,
+    ) -> Sealed<()> {
+        let folded = scope::fold(&name)?.into_owned();
+        if self.windows.iter().any(|(known, _)| *known == folded) {
+            return Err(reject_name(R::DuplicateAlias, &name));
+        }
+        let spec = match definition {
+            NamedWindowExpr::NamedWindow(other) => self.named_window(&other)?,
+            NamedWindowExpr::WindowSpec(spec) => self.inherit(spec)?,
+        };
+        self.window(&mut spec.clone(), chain)?;
+        self.windows.push((folded, spec));
+        Ok(())
+    }
+
+    /// An earlier definition of this select, as the author wrote it.
+    fn named_window(&self, name: &Ident) -> Sealed<WindowSpec> {
+        let folded = scope::fold(name)?;
+        self.windows
+            .iter()
+            .find(|(known, _)| **known == *folded)
+            .map(|(_, spec)| spec.clone())
+            .ok_or_else(|| reject_name(R::SelectClause, name))
+    }
+
+    /// `(w ORDER BY y)` with the parts of `w` written out. As in PostgreSQL, the base keeps its
+    /// partitions, an order comes from one of the two, and a base with a frame cannot be extended.
+    fn inherit(&self, mut spec: WindowSpec) -> Sealed<WindowSpec> {
+        let Some(name) = spec.window_name.take() else {
+            return Ok(spec);
+        };
+        let base = self.named_window(&name)?;
+        if !spec.partition_by.is_empty()
+            || base.window_frame.is_some()
+            || !(base.order_by.is_empty() || spec.order_by.is_empty())
+        {
+            return Err(reject_name(R::SelectClause, &name));
+        }
+        spec.partition_by = base.partition_by;
+        if spec.order_by.is_empty() {
+            spec.order_by = base.order_by;
+        }
+        Ok(spec)
     }
 
     /// Expands wildcards (SQL-33), names every output, and returns the outputs with the range of
@@ -1191,11 +1268,16 @@ impl<'p> Sealer<'p> {
                 self.atom(lead, "is");
                 Ok(lead)
             }
-            // A null test of a bare column removes rows without reading their values.
-            Expr::IsNull(inner) | Expr::IsNotNull(inner) => {
-                let bare = matches!(**inner, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
-                let before = self.null_test;
-                self.null_test |= bare;
+            Expr::IsNull(inner) => {
+                let lead = self.expr(inner, chain)?;
+                self.atom(lead, "is");
+                Ok(lead)
+            }
+            // Leaves out rows without a value, and reads no value. Only a base column can say so:
+            // whether a derived column is null may depend on anything (P2-C1).
+            Expr::IsNotNull(inner) => {
+                let missing = is_source(inner, chain);
+                let before = std::mem::replace(&mut self.null_test, missing);
                 let lead = self.expr(inner, chain);
                 self.null_test = before;
                 let lead = lead?;
@@ -1594,6 +1676,9 @@ impl<'p> Sealer<'p> {
             self.facts.token(TokenKind::Clause, "distinct");
         }
         self.facts.token(TokenKind::Function, &folded);
+        if over.is_some() {
+            self.facts.roles.select(Selection::Window);
+        }
         if over.is_some() && RANKING.contains(&folded.as_str()) {
             self.facts.roles.select(Selection::RankingWindow);
         }
@@ -1629,25 +1714,26 @@ impl<'p> Sealer<'p> {
         if let Some(filter) = filter {
             self.predicate(filter, chain)?;
         }
-        match over {
-            Some(WindowType::WindowSpec(spec)) => self.window(spec, chain)?,
-            Some(WindowType::NamedWindow(name)) => quote(name)?,
-            None => {}
+        if let Some(over) = over {
+            let mut spec = match over {
+                WindowType::WindowSpec(spec) => self.inherit(spec.clone())?,
+                WindowType::NamedWindow(name) => self.named_window(name)?,
+            };
+            self.window(&mut spec, chain)?;
+            *over = WindowType::WindowSpec(spec);
         }
         Ok(lead)
     }
 
     fn window(&mut self, spec: &mut WindowSpec, chain: Outer<'_>) -> Sealed<()> {
+        // `inherit` has written the base window out.
         let WindowSpec {
-            window_name,
+            window_name: _,
             partition_by,
             order_by,
             window_frame,
         } = spec;
         self.facts.token(TokenKind::Clause, "window");
-        if let Some(name) = window_name {
-            quote(name)?;
-        }
         self.grouping += 1;
         self.exprs(partition_by, chain)?;
         self.grouping -= 1;
@@ -1676,6 +1762,39 @@ impl<'p> Sealer<'p> {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether `expr` names a base column and its value is that column, unchanged, wherever it is
+/// read. A name that a set operation or `USING` merged from different columns is not.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "anything else is not a name, and gets no exemption"
+)]
+fn is_source(expr: &Expr, chain: Outer<'_>) -> bool {
+    let source = |column: &Column| {
+        column
+            .origin
+            .is_some_and(|origin| *column.reads == [origin])
+    };
+    match expr {
+        Expr::Identifier(ident) => scope::fold(ident).is_ok_and(|name| {
+            matches!(
+                scope::resolve_bare(chain, &name, ident),
+                Ok(Resolved::Column(_, column)) if source(column)
+            )
+        }),
+        Expr::CompoundIdentifier(parts) => {
+            let [relation, column] = parts.as_slice() else {
+                return false;
+            };
+            let (Ok(relation), Ok(column)) = (scope::fold(relation), scope::fold(column)) else {
+                return false;
+            };
+            scope::resolve_qualified(chain, &relation, &column)
+                .is_ok_and(|(_, column)| source(column))
+        }
+        _ => false,
     }
 }
 

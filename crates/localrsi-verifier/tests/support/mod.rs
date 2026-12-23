@@ -235,6 +235,38 @@ impl Data {
         }
     }
 
+    /// What the guard says about a claim's query: here it reads every table and loses no column.
+    pub fn sealed(&self) -> QueryFingerprint {
+        let tables = self.schema().tables;
+        let names: Vec<TableRef> = tables.iter().map(|t| t.table.clone()).collect();
+        let hash = ContentHash::of_parts("test", &[]);
+        let body = Redacted::literal("SELECT * FROM b0 AS t1");
+        QueryFingerprint {
+            schema_version: schema::QUERY_FINGERPRINT,
+            sealed_hash: hash,
+            memo_key: hash,
+            tables: names.clone(),
+            canonical_sql: Redacted::literal("SELECT 1"),
+            predicate_shape: 0,
+            grouping: 0,
+            sketch: 0,
+            complexity: 0,
+            roles: QueryRoles::default(),
+            parts: Some(QueryParts {
+                tables: names,
+                body: body.clone(),
+                measured: tables
+                    .into_iter()
+                    .map(|table| MeasuredRows {
+                        table: table.table,
+                        columns: table.columns.into_iter().map(|c| c.name).collect(),
+                        sql: body.clone(),
+                    })
+                    .collect(),
+            }),
+        }
+    }
+
     pub fn ontology(&self) -> OntologyGraph {
         let inference = |evidence: Vec<String>| Inference {
             confidence: localrsi_types::num::UnitF64::ONE,
@@ -257,6 +289,15 @@ impl Data {
                 })
                 .collect(),
         };
+        // A link to a table that this run may not see. It makes `user_id` a key to cluster by.
+        graph.relations.push(OntologyRelation {
+            from: table_ref(EVENTS),
+            from_columns: vec!["user_id".to_owned()],
+            to: table_ref("users"),
+            to_columns: vec!["user_id".to_owned()],
+            cardinality: Cardinality::ManyToOne,
+            inference: inference(Vec::new()),
+        });
         if self.sibling.is_some() {
             graph.entities.push(OntologyEntity {
                 name: "pageview".to_owned(),
@@ -863,9 +904,28 @@ impl Engine<'_> {
                 };
                 rows.retain(|i| !incident(self.ts(*i).div_euclid(DAY)));
             }
-            "scaled" => {
+            "scaled_low" | "scaled_high" => {
                 let sizes = self.sizes();
-                rows.retain(|i| sizes[*i].is_none_or(|s| s.abs() <= 1.5));
+                let off = |i: usize| {
+                    let size = sizes[i].unwrap_or(0.0);
+                    if repair == "scaled_low" {
+                        size < -1.5
+                    } else {
+                        size > 1.5
+                    }
+                };
+                // Days with more of them than their share, and at least two.
+                let mut days: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+                for i in (0..self.data.rows()).filter(|i| sizes[*i].is_some()) {
+                    let day = days.entry(self.ts(i).div_euclid(DAY)).or_default();
+                    day.0 += f64::from(u8::from(off(i)));
+                    day.1 += 1.0;
+                }
+                let (all, rows_all) = days
+                    .values()
+                    .fold((0.0, 0.0), |s, d| (s.0 + d.0, s.1 + d.1));
+                days.retain(|_, (n, rows)| *n >= 2.0 && *n * rows_all > 1.25 * all * *rows);
+                rows.retain(|i| !(off(*i) && days.contains_key(&self.ts(*i).div_euclid(DAY))));
             }
             _ => {}
         }
@@ -945,6 +1005,32 @@ impl Engine<'_> {
         result(vec![
             ("n", whole([late.len() as f64])),
             ("late", whole([late.iter().filter(|l| **l).count() as f64])),
+            // An event has its own key, so no later event shares its contacts.
+            ("mixed", whole([0.0])),
+        ])
+    }
+
+    /// Every row counts for itself: `event_id` is the key of the table.
+    fn independence(&self) -> QueryResult {
+        let n = (0..self.data.rows()).filter(|i| self.y(*i).is_some());
+        let n = n.count() as f64;
+        result(vec![
+            ("n", whole([n])),
+            ("entities", whole([n])),
+            ("crowded", real([1.0])),
+            ("claimed", whole([n])),
+            ("other", whole([0.0])),
+        ])
+    }
+
+    /// The block `i` of a forecast happened on day `i`.
+    fn blocks(&self) -> QueryResult {
+        let losses = self.data.losses.as_ref().unwrap();
+        let day = |l: &(String, f64, f64)| l.0.parse::<f64>().unwrap() * 86_400.0;
+        result(vec![
+            ("block", text(losses.iter().map(|l| l.0.clone()))),
+            ("first", real(losses.iter().map(day))),
+            ("last", real(losses.iter().map(|l| day(l) + 3_600.0))),
         ])
     }
 
@@ -983,6 +1069,8 @@ pub fn evidence(plan: &EvidencePlan, claim: &Claim, data: &Data) -> EvidenceSet 
                 ["fb1", "manifest", unit] => engine.manifest(unit),
                 ["fb1" | "fb3", "claim", repair, ..] => engine.repeated(repair)?,
                 ["fb1", "scale", _] => engine.scale(),
+                ["fb1", "independence"] => engine.independence(),
+                ["fb1", "blocks"] => engine.blocks(),
                 ["fb2", "base"] => engine.base(),
                 ["fb2", "z", _] => engine.grouped(&[&own(name)]),
                 ["fb2", "pair", _, _] => {

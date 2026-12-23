@@ -69,7 +69,10 @@ impl Mock {
                     .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
                     .route("/props", get(props))
                     .route("/lora-adapters", get(|| async { Json(json!([])) }))
-                    .route("/v1/chat/completions", post(chat));
+                    .route("/v1/chat/completions", post(chat))
+                    .route("/apply-template", post(template))
+                    .route("/tokenize", post(tokenize))
+                    .route("/detokenize", post(detokenize));
                 axum::serve(listener, app)
                     .with_graceful_shutdown(async {
                         let _ = stopped.await;
@@ -111,7 +114,27 @@ async fn props() -> Json<Value> {
     Json(json!({"total_slots": 4, "default_generation_settings": {"n_ctx": 8192}}))
 }
 
-/// Non-streaming answers only: the commands here never ask for a stream they cannot take.
+/// One token per character, in every endpoint and in the log-probabilities.
+fn tokens(text: &str) -> Vec<u32> {
+    text.chars().map(u32::from).collect()
+}
+
+async fn template(Json(body): Json<Value>) -> Json<Value> {
+    Json(json!({"prompt": body["messages"].to_string()}))
+}
+
+async fn tokenize(Json(body): Json<Value>) -> Json<Value> {
+    Json(json!({"tokens": tokens(body["content"].as_str().unwrap_or_default())}))
+}
+
+async fn detokenize(Json(body): Json<Value>) -> Json<Value> {
+    let ids = body["tokens"].as_array().into_iter().flatten();
+    let text: String = ids
+        .filter_map(|id| char::from_u32(u32::try_from(id.as_u64()?).ok()?))
+        .collect();
+    Json(json!({"content": text}))
+}
+
 async fn chat(Json(body): Json<Value>) -> axum::response::Response {
     use axum::response::IntoResponse;
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
@@ -130,16 +153,22 @@ async fn chat(Json(body): Json<Value>) -> axum::response::Response {
         } else {
             json!({"action": "answer", "summary": "done"}).to_string()
         }
+    } else if system.contains(r#"{"action":"abstain"}"#) {
+        json!({"action": "abstain"}).to_string()
     } else if body.get("response_format").is_some() {
         r#"{"probe_ok": true}"#.to_owned()
     } else {
         "one two three four five six seven eight nine ten".to_owned()
     };
     let usage = json!({"prompt_tokens": 100, "completion_tokens": (text.len() / 4).max(1)});
+    let logprobs = (body["logprobs"].as_bool() == Some(true)).then(|| {
+        let entry = |id: u32| json!({"id": id, "token": "x", "logprob": -0.25, "top_logprobs": []});
+        json!({"content": tokens(&text).into_iter().map(entry).collect::<Vec<_>>()})
+    });
     if body["stream"].as_bool() == Some(true) {
         let mut out = format!(
             "data: {}\n\n",
-            json!({"choices": [{"index": 0, "delta": {"content": text}}]})
+            json!({"choices": [{"index": 0, "delta": {"content": text}, "logprobs": logprobs}]})
         );
         out.push_str(&format!(
             "data: {}\n\n",
@@ -156,9 +185,6 @@ async fn chat(Json(body): Json<Value>) -> axum::response::Response {
         )
             .into_response()
     } else {
-        let logprobs = (body["logprobs"].as_bool() == Some(true)).then(|| {
-            json!({"content": (0..10).map(|i| json!({"id": i, "token": "x", "logprob": -0.25, "top_logprobs": []})).collect::<Vec<_>>()})
-        });
         Json(json!({
             "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": text}, "logprobs": logprobs}],
             "usage": usage,
@@ -280,10 +306,10 @@ fn c1_a_changed_source_is_refused_by_train_and_compile() {
     assert_eq!(stored["schema_version"], 1);
     let partitions = files_of(&run_dir.join("partitions"));
 
-    // The same data: the split check passes, and train goes on until it needs local weights.
+    // The same data: the split check passes and prompt evolution, which needs no weights, ends.
     let same = train_from(&project, &run_id, &mock);
-    assert_eq!(code(&same), 5, "{}", said(&same));
-    assert!(said(&same).contains("weights"), "{}", said(&same));
+    assert_eq!(code(&same), 0, "{}", said(&same));
+    assert_eq!(files_of(&run_dir.join("partitions")), partitions);
 
     // One more order: another dataset, so another entity salt and another 60/40 assignment.
     let orders = data.join("orders.csv");
@@ -352,6 +378,36 @@ fn m4_resume_needs_a_stored_training_run() {
         "{}",
         said(&output)
     );
+}
+
+/// M-4: prompt evolution changes no weights, so it needs none on this machine. The command
+/// trains from a finished discovery to its receipt, `--resume` finds the job complete, and
+/// continues it when the receipt was not written yet.
+#[test]
+fn m4_tier_0_trains_and_resumes_without_local_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let (project, _, run_id) = discovered(dir.path(), &mock);
+    let trained = train_from(&project, &run_id, &mock);
+    assert_eq!(code(&trained), 0, "{}", said(&trained));
+    assert!(!project.join("models").exists());
+    let text = said(&trained);
+    let job = text
+        .split("train --resume ")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .unwrap_or_else(|| panic!("no training run in: {text}"));
+    let receipt = project.join("runs").join(job).join("receipt.json");
+    let first = std::fs::read(&receipt).unwrap();
+
+    let again = run(localrsi(&project).args(["train", "--resume", job]));
+    assert_eq!(code(&again), 0, "{}", said(&again));
+    assert!(said(&again).contains("is complete"), "{}", said(&again));
+
+    std::fs::remove_file(&receipt).unwrap();
+    let resumed = run(localrsi(&project).args(["train", "--resume", job]));
+    assert_eq!(code(&resumed), 0, "{}", said(&resumed));
+    assert_eq!(std::fs::read(&receipt).unwrap(), first, "the same prompts");
 }
 
 /// Patients with several visits over 200 days, and no leak.

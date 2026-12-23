@@ -12,14 +12,21 @@
 //! | Its children: any number of rows that point at it, like the touches of an order | Folded to one value per key **before** the join, see [`Planner::folded`] |
 //! | The calendar row of its day | The same way, by day |
 //!
-//! A join never repeats a row of the entity table, so no sum counts one twice.
+//! A join never repeats a row of the entity table, so no sum counts one twice. For a parent that
+//! takes proof: its link must compare a key that the survey found unique ([`unique_target`]).
+//!
+//! # The claim's own query
+//!
+//! Some checks run the claim again over a repaired table, or count what it measured. The guard
+//! took the query apart for that ([`QueryParts`]): every base table in it has the name `b<i>`,
+//! which these queries define ([`definitions`]).
 
 use std::{borrow::Cow, collections::BTreeSet};
 
 use localrsi_types::{
     data::{
-        Cardinality, LogicalType, OntologyGraph, TableRef, VisibleColumn, VisibleSchema,
-        VisibleTable,
+        BaseColumn, Cardinality, LogicalType, OntologyGraph, OntologyRelation, OutputForm,
+        QueryFingerprint, QueryParts, TableRef, VisibleColumn, VisibleSchema, VisibleTable,
     },
     error::{LocalRsiError, RedactError, VerifyError},
     redact::{Redacted, RedactionReport, RedactionStream, Redactor},
@@ -27,7 +34,7 @@ use localrsi_types::{
 };
 
 use super::{is_predictive, is_volume};
-use crate::{math::invalid, multiplicity::claim_hash};
+use crate::{math::invalid, multiplicity::claim_hash, names};
 
 const DAY_MS: i64 = 86_400_000;
 /// Baseline of FB-1.
@@ -47,6 +54,14 @@ const MAX_INCIDENT_GAP_DAYS: u32 = 4;
 /// Off the usual scale: a factor of 10^1.5 from the median. The factor 100 of a unit break is as
 /// far beyond it as it is beyond the usual values.
 const OFF_SCALE: f64 = 1.5;
+/// A day belongs to a unit break if its share of values off the scale is this many times the share
+/// over all days, and if it has [`INCIDENT_ROWS`] of them.
+pub(super) const INCIDENT_SHARE: f64 = 1.25;
+pub(super) const INCIDENT_ROWS: f64 = 2.0;
+/// Bins of a number that is folded together with other columns of its table.
+const JOINT_BINS: u32 = 5;
+/// Levels of an identifier. One with fewer is a group like any other.
+const MAX_LEVELS: u64 = 50;
 
 /// Wraps SQL that this module wrote. Its parts are fixed text, integers, and identifiers of the
 /// visible schema, which holds no secrets and no data values. The only text of an agent is the
@@ -115,27 +130,71 @@ struct Joined<'a> {
     reach: Reach,
 }
 
+/// What the rows of a child table become.
+#[derive(Debug, Clone, PartialEq)]
+enum Fold<'a> {
+    /// The set of the levels, or the largest number.
+    Levels,
+    /// The set of the combinations with these other columns of the same table. A condition on two
+    /// columns of a child means one child row that satisfies both.
+    Jointly(Vec<&'a VisibleColumn>),
+    /// 1 if any row has a 1, for an outcome.
+    Any,
+}
+
 #[derive(Clone)]
 struct Column<'a> {
     source: usize,
     column: &'a VisibleColumn,
+    fold: Fold<'a>,
+}
+
+impl<'a> Column<'a> {
+    const fn new(source: usize, column: &'a VisibleColumn) -> Self {
+        Self {
+            source,
+            column,
+            fold: Fold::Levels,
+        }
+    }
 }
 
 struct Planner<'a> {
     claim: &'a Claim,
+    sealed: &'a QueryFingerprint,
+    schema: &'a VisibleSchema,
     ontology: &'a OntologyGraph,
     sources: Vec<Joined<'a>>,
     queries: Vec<EvidenceQuery>,
 }
 
+/// Evidence of a relation whose target columns the survey found unique, although they are not the
+/// primary key.
+const UNIQUE_TARGET: &str = "unique_target";
+
+/// Whether a join on this relation finds at most one row. A declared cardinality is not enough:
+/// two rows with one key would count a row of the entity table twice.
+fn unique_target(relation: &OntologyRelation, target: &VisibleTable) -> bool {
+    let key = &target.primary_key;
+    let covered = !key.is_empty() && key.iter().all(|c| relation.to_columns.contains(c));
+    covered
+        || relation
+            .inference
+            .evidence
+            .iter()
+            .any(|e| e == UNIQUE_TARGET)
+}
+
 /// Queries for all five batteries plus the Skeptics' proposals, sorted by key.
 pub(crate) fn plan(
     claim: &Claim,
+    sealed: &QueryFingerprint,
     schema: &VisibleSchema,
     ontology: &OntologyGraph,
     proposals: &[CheckSpec],
 ) -> Result<EvidencePlan, VerifyError> {
-    let find = |table: &TableRef| schema.tables.iter().find(|t| t.table == *table);
+    names::check_key(&claim.lineage, schema, ontology)?;
+    let find = |table: &TableRef| names::table(schema, table);
     let entity = find(&claim.lineage.entity)
         .ok_or_else(|| invalid("the claim's table is not in the visible schema"))?;
     let mut sources = vec![Joined {
@@ -163,6 +222,9 @@ pub(crate) fn plan(
                 ) else {
                     continue;
                 };
+                if !unique_target(relation, table) {
+                    continue;
+                }
                 let alias = format!("p{}", sources.len());
                 let on: Vec<String> = relation
                     .from_columns
@@ -203,14 +265,16 @@ pub(crate) fn plan(
     }
     let mut planner = Planner {
         claim,
+        sealed,
+        schema,
         ontology,
         sources,
         queries: Vec::new(),
     };
-    planner.write(schema, proposals)?;
+    planner.write(proposals)?;
     let mut queries = planner.queries;
     // Frozen with the FB-1 queries, so the Vault Gate counts the same thing on the Vault.
-    queries.extend(independence(claim, schema, ontology));
+    queries.extend(independence(claim, sealed, schema, ontology)?);
     queries.sort_by(|a, b| a.key.cmp(&b.key));
     queries.dedup_by(|a, b| a.key == b.key);
     Ok(EvidencePlan {
@@ -219,14 +283,16 @@ pub(crate) fn plan(
     })
 }
 
-/// Tables whose rows point at the entity table. A table that is also a parent stays one.
+/// Tables with any number of rows per row of the entity table: those that point at it, and those
+/// whose key it holds without the key being unique. A table that is also a parent stays one.
 fn many<'a>(schema: &'a VisibleSchema, ontology: &OntologyGraph, sources: &mut Vec<Joined<'a>>) {
     let entity = &sources[0].table.table.clone();
     for relation in &ontology.relations {
         let (child, foreign, own) = if relation.to == *entity {
             (&relation.from, &relation.from_columns, &relation.to_columns)
-        } else if relation.from == *entity {
-            // The same link, written from the other side.
+        } else if relation.from == *entity && relation.cardinality == Cardinality::ManyToMany {
+            // A key that several rows of the other table share. A link that only claims to lead
+            // to one row, without proof, is no link at all.
             (&relation.to, &relation.to_columns, &relation.from_columns)
         } else {
             continue;
@@ -295,39 +361,77 @@ impl<'a> Planner<'a> {
         });
     }
 
-    /// `name` or `table.name`. The entity table wins, then the nearest joined table.
-    fn resolve(&self, name: &str) -> Option<Column<'a>> {
+    /// The column of a source that reaches the entity table.
+    fn reached(&self, base: &BaseColumn) -> Option<Column<'a>> {
         self.sources.iter().enumerate().find_map(|(source, s)| {
-            let bare = name
-                .strip_prefix(s.table.table.name.as_str())
-                .and_then(|rest| rest.strip_prefix('.'));
-            s.table
-                .columns
-                .iter()
-                .find(|c| c.name == name || bare == Some(c.name.as_str()))
-                .map(|column| Column { source, column })
+            let mut columns = s.table.columns.iter();
+            let column = columns.find(|c| s.table.table == base.table && c.name == base.column)?;
+            Some(Column::new(source, column))
         })
     }
 
+    /// A name of the lineage: the column that the role check found for it in the claim's SQL.
     fn required(&self, name: &str) -> Result<Column<'a>, VerifyError> {
-        self.resolve(name)
-            .ok_or_else(|| invalid(format!("column `{name}` is not reachable from the entity")))
+        let entity = &self.claim.lineage.entity;
+        let base = names::resolve(name, entity, self.schema, &self.sealed.tables)?;
+        self.reached(&base).ok_or_else(|| {
+            invalid(format!(
+                "column `{name}` is not reachable from the claim's table: no link of the \
+                 ontology leads to `{}` by a key that is known to be unique",
+                base.table
+            ))
+        })
+    }
+
+    /// A name in a proposal: any reachable column, if there is only one it can mean.
+    fn proposed(&self, name: &str) -> Option<Column<'a>> {
+        let entity = &self.claim.lineage.entity;
+        let tables: Vec<TableRef> = self
+            .sources
+            .iter()
+            .map(|source| source.table.table.clone())
+            .collect();
+        self.reached(&names::resolve(name, entity, self.schema, &tables).ok()?)
     }
 
     /// An outcome has one value per row of the entity table. Of several rows it is only defined as
-    /// "at least one of them", which is what folding a yes-or-no column gives.
+    /// "at least one of them", which is what folding a yes-or-no column gives. That it holds
+    /// nothing but 0 and 1 is counted as well ([`Planner::domain`]).
     fn required_outcome(&self, name: &str) -> Result<Column<'a>, VerifyError> {
-        let column = self.required(name)?;
+        let mut column = self.required(name)?;
         let binary = column.column.logical_type == LogicalType::Bool
             || is_numeric(&column.column.logical_type)
                 && column.column.distinct_estimate.is_some_and(|n| n <= 2);
-        if self.is_single(&column) || (binary && self.is_child(&column)) {
-            Ok(column)
-        } else {
-            Err(invalid(format!(
-                "outcome `{name}` has several values per row of the entity table"
-            )))
+        if self.is_single(&column) {
+            return Ok(column);
         }
+        if binary && self.is_child(&column) {
+            column.fold = Fold::Any;
+            return Ok(column);
+        }
+        Err(invalid(format!(
+            "outcome `{name}` has several values per row of the entity table"
+        )))
+    }
+
+    /// The columns that conditions apply to, at most two. Columns of one child table become one.
+    fn exposures(&self, features: &[Column<'a>]) -> Vec<Column<'a>> {
+        let mut found: Vec<Column<'a>> = Vec::new();
+        for feature in features {
+            let known = found
+                .iter_mut()
+                .find(|known| known.source == feature.source && self.is_child(feature));
+            let Some(known) = known else {
+                found.push(feature.clone());
+                continue;
+            };
+            match &mut known.fold {
+                Fold::Jointly(others) => others.push(feature.column),
+                _ => known.fold = Fold::Jointly(vec![feature.column]),
+            }
+        }
+        found.truncate(2);
+        found
     }
 
     fn is_single(&self, column: &Column<'_>) -> bool {
@@ -340,7 +444,15 @@ impl<'a> Planner<'a> {
 
     /// Cut by rank. A time of a child row is, because its latest value is one number.
     fn ordered(&self, column: &Column<'_>) -> bool {
-        is_ordered(column.column) || (self.is_child(column) && is_time(&column.column.logical_type))
+        match column.fold {
+            Fold::Levels => self.ranked(column.source, column.column),
+            Fold::Jointly(_) | Fold::Any => false,
+        }
+    }
+
+    fn ranked(&self, source: usize, column: &VisibleColumn) -> bool {
+        let child = matches!(self.sources[source].reach, Reach::Many { .. });
+        is_ordered(column) || (child && is_time(&column.logical_type))
     }
 
     /// Levels of the column in one exposure or stratum, at most.
@@ -349,7 +461,14 @@ impl<'a> Planner<'a> {
             // A day has one set of calendar levels.
             Reach::Day { .. } => 1,
             Reach::Many { .. } if !self.ordered(column) => {
-                let levels = column.column.distinct_estimate.unwrap_or(20).clamp(1, 60);
+                let levels = self.parts_of(column).into_iter().map(|part| {
+                    if self.ranked(column.source, part) {
+                        u64::from(JOINT_BINS)
+                    } else {
+                        part.distinct_estimate.unwrap_or(20)
+                    }
+                });
+                let levels = levels.fold(1, u64::saturating_mul).clamp(1, 60);
                 // Every set of them, or in practice none, one or two of many.
                 if levels <= 6 {
                     1 << levels
@@ -362,16 +481,28 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Alias of a column that is folded before the join.
+    /// The column, and those that are folded with it.
+    fn parts_of<'c>(&self, column: &Column<'c>) -> Vec<&'c VisibleColumn> {
+        let mut parts = vec![column.column];
+        if let Fold::Jointly(others) = &column.fold {
+            parts.extend(others);
+        }
+        parts
+    }
+
+    /// Alias of a column that is folded before the join. Each way to fold it has its own.
     fn folded_alias(&self, column: &Column<'_>) -> String {
         let source = &self.sources[column.source];
-        let place = source
-            .table
-            .columns
-            .iter()
-            .position(|c| c.name == column.column.name)
-            .unwrap_or(0);
-        format!("{}_{place}", source.alias)
+        let mut alias = source.alias.clone();
+        for part in self.parts_of(column) {
+            let mut columns = source.table.columns.iter();
+            let place = columns.position(|c| c.name == part.name).unwrap_or(0);
+            alias.push_str(&format!("_{place}"));
+        }
+        if column.fold == Fold::Any {
+            alias.push_str("_any");
+        }
+        alias
     }
 
     fn sql(&self, column: &Column<'_>) -> String {
@@ -424,6 +555,9 @@ impl<'a> Planner<'a> {
     /// - A number is folded to its maximum: one of them is at least `c` if the largest is.
     /// - Any other column becomes the set of its levels, as a sum of powers of two. Bit `r` is the
     ///   level with rank `r`, and everything after the first 50 levels shares the last bit.
+    /// - Several columns become the set of their combinations, so that a condition on two of them
+    ///   holds only where one child row satisfies both. Numbers are cut into bins for that.
+    /// - An outcome is 1 if any of its rows is.
     fn folded(&self, column: &Column<'_>, foreign: &[String]) -> String {
         let source = &self.sources[column.source];
         let c = format!("g.{}", quoted(&column.column.name));
@@ -445,6 +579,18 @@ impl<'a> Planner<'a> {
             known.join(" AND ")
         );
         let named = keys(&|i, key| format!("g.{} AS k{i}", quoted(key)));
+        if column.fold == Fold::Any {
+            let plain = keys(&|_, key| format!("g.{}", quoted(key)));
+            let yes = if column.column.logical_type == LogicalType::Bool {
+                c.clone()
+            } else {
+                format!("{c} = 1")
+            };
+            return format!(
+                "SELECT {named}, max(CASE WHEN {yes} THEN 1.0 ELSE 0.0 END) AS v {from} \
+                 GROUP BY {plain}"
+            );
+        }
         if self.ordered(column) {
             let value = if is_time(&column.column.logical_type) {
                 format!("date_part('epoch', {c})")
@@ -459,12 +605,48 @@ impl<'a> Planner<'a> {
             keys(&|i, _| format!("s.k{i} AS k{i}")),
         );
         let grouped = keys(&|i, _| format!("s.k{i}"));
+        let ranked = match &column.fold {
+            Fold::Jointly(_) => self.combined(column, foreign, &known),
+            _ => format!("SELECT {named}, dense_rank() OVER (ORDER BY {c}) AS r {from}"),
+        };
         format!(
             "SELECT {s}, CAST(sum(s.b) AS bigint) AS v \
-             FROM (SELECT DISTINCT {d}, {} AS b \
-             FROM (SELECT {named}, dense_rank() OVER (ORDER BY {c}) AS r {from}) AS d) AS s \
-             GROUP BY {grouped}",
+             FROM (SELECT DISTINCT {d}, {} AS b FROM ({ranked}) AS d) AS s GROUP BY {grouped}",
             power_of_two(&format!("least(d.r, {}) - 1", MAX_SET))
+        )
+    }
+
+    /// Child rows with the rank of their combination of levels.
+    fn combined(&self, column: &Column<'_>, foreign: &[String], known: &[String]) -> String {
+        let (mut inner, mut order, mut filter) = (Vec::new(), Vec::new(), known.to_vec());
+        for (i, key) in foreign.iter().enumerate() {
+            inner.push(format!("g.{} AS k{i}", quoted(key)));
+        }
+        for (i, part) in self.parts_of(column).into_iter().enumerate() {
+            let c = format!("g.{}", quoted(&part.name));
+            let level = if self.ranked(column.source, part) {
+                format!(
+                    "floor(least(percent_rank() OVER (ORDER BY {c}) * {JOINT_BINS}, {}))",
+                    JOINT_BINS - 1
+                )
+            } else {
+                c.clone()
+            };
+            inner.push(format!("{level} AS l{i}"));
+            order.push(format!("l.l{i}"));
+            filter.push(format!("{c} IS NOT NULL"));
+        }
+        let keys: Vec<String> = (0..foreign.len())
+            .map(|i| format!("l.k{i} AS k{i}"))
+            .collect();
+        format!(
+            "SELECT {}, dense_rank() OVER (ORDER BY {}) AS r FROM (SELECT {} FROM {} AS g \
+             WHERE {}) AS l",
+            keys.join(", "),
+            order.join(", "),
+            inner.join(", "),
+            table_name(&self.sources[column.source].table.table),
+            filter.join(" AND ")
         )
     }
 
@@ -523,7 +705,7 @@ impl<'a> Planner<'a> {
     /// `y` as a double. A boolean becomes 0 or 1.
     fn outcome(&self, column: &Column<'_>) -> String {
         let y = self.sql(column);
-        if column.column.logical_type == LogicalType::Bool {
+        if column.column.logical_type == LogicalType::Bool && column.fold != Fold::Any {
             format!("CASE WHEN {y} THEN 1.0 WHEN NOT {y} THEN 0.0 END")
         } else {
             format!("CAST({y} AS double precision)")
@@ -579,10 +761,10 @@ impl<'a> Planner<'a> {
     ///
     /// The battery otherwise rebuilds a claim's comparison from its lineage, and a lineage cannot
     /// say "region two on these thirty days". The query can. `body` selects the repaired rows, and
-    /// as a common table expression it takes the table's place wherever the claim names it.
+    /// takes the table's place wherever the claim reads it.
     ///
     /// `None` if the claim has a transform or a sample that is not one row per group, or if the
-    /// table has a schema, because then no CTE can stand in for it.
+    /// guard could not take its query apart.
     fn remeasured(&self, repair: Option<(&TableRef, &str)>) -> Option<String> {
         let measurement = &self.claim.measurement;
         let columns = match measurement.shape {
@@ -590,21 +772,18 @@ impl<'a> Planner<'a> {
             SampleShape::GroupedMoments => "claim.mean, claim.variance",
             _ => return None,
         };
-        let with = match repair {
-            Some((table, _)) if table.schema.is_some() => return None,
-            Some((table, body)) => format!("WITH {} AS ({body}) ", quoted(&table.name)),
-            None => String::new(),
-        };
+        let parts = self.sealed.parts.as_ref()?;
         if measurement.transform.is_some() {
             return None;
         }
-        // The claim's text is already redacted, and sealed again like any other query. A line of
-        // its own keeps a comment at its end from hiding the bracket. An order inside a subquery is
-        // lost, and the hash of an answer, which the freeze and a replay compare, depends on it.
-        let sql = measurement.sql.get().trim().trim_end_matches(';');
+        // The text is redacted already, and sealed again like any other query. An order inside a
+        // subquery is lost, and the hash of an answer, which the freeze and a replay compare,
+        // depends on it.
         Some(format!(
-            "{with}SELECT CAST(claim.grp AS text) AS grp, claim.n, {columns} FROM (\n{sql}\n) \
-             AS claim ORDER BY grp"
+            "WITH {} SELECT CAST(claim.grp AS text) AS grp, claim.n, {columns} FROM ({}) AS claim \
+             ORDER BY grp",
+            definitions(parts, self.schema, repair)?,
+            parts.body.get()
         ))
     }
 
@@ -623,21 +802,7 @@ impl<'a> Planner<'a> {
         self.add(falsifier, format!("{family}.claim.raw"), &raw);
     }
 
-    /// Visible columns of a table, as `alias."name"` and with their own names.
-    fn all_columns(table: &VisibleTable, alias: &str) -> String {
-        let columns: Vec<String> = table
-            .columns
-            .iter()
-            .map(|c| format!("{alias}.{0} AS {0}", quoted(&c.name)))
-            .collect();
-        columns.join(", ")
-    }
-
-    fn write(
-        &mut self,
-        schema: &VisibleSchema,
-        proposals: &[CheckSpec],
-    ) -> Result<(), VerifyError> {
+    fn write(&mut self, proposals: &[CheckSpec]) -> Result<(), VerifyError> {
         let lineage = &self.claim.lineage;
         let features = lineage
             .features
@@ -654,20 +819,25 @@ impl<'a> Planner<'a> {
         } else {
             Some(self.required_outcome(&lineage.measure)?)
         };
+        let exposures = self.exposures(&features);
+        if let Some(outcome) = &outcome {
+            self.domain(outcome);
+        }
         if let Some(time) = &time {
-            self.series(schema, time, outcome.as_ref(), &features);
+            self.series(time, outcome.as_ref(), &features, &exposures);
             if let Some(outcome) = &outcome {
-                self.repairs(schema, time, outcome);
+                self.repairs(time, outcome);
             }
         }
         if let Some(outcome) = &outcome {
-            if let Some(rows) = self.exposed_rows(outcome, &features, time.as_ref()) {
+            if let Some(rows) = self.exposed_rows(outcome, &exposures, time.as_ref()) {
                 self.strata(&rows, outcome, &features, time.as_ref(), proposals);
                 self.entities(&rows);
             }
             self.leakage(outcome, &features, time.as_ref());
         }
         if is_predictive(self.claim) {
+            self.blocks(time.as_ref());
             // Already redacted, and sealed again like any other query.
             self.queries.push(EvidenceQuery {
                 key: "fb4.losses".to_owned(),
@@ -678,14 +848,56 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    /// When the rows of each block happened, for the order that the labels claim (P2-H4). Under
+    /// FB-1, so that it is asked again on the Vault, where the same labels are used.
+    fn blocks(&mut self, time: Option<&Column<'a>>) {
+        let entity = &self.claim.lineage.entity;
+        let (Some(time), Some(parts)) = (time.filter(|t| t.source == 0), &self.sealed.parts) else {
+            return;
+        };
+        let mut measured = parts.measured.iter();
+        let Some(rows) = measured.find(|rows| rows.table == *entity) else {
+            return;
+        };
+        let place = rows.columns.iter().position(|c| *c == time.column.name);
+        let (Some(at), Some(definitions)) = (place, definitions(parts, self.schema, None)) else {
+            return;
+        };
+        let sql = format!(
+            "WITH {definitions} SELECT u.b AS block, CAST(min(u.t) AS double precision) AS first, \
+             CAST(max(u.t) AS double precision) AS last FROM (SELECT CAST(m.\"block\" AS text) \
+             AS b, date_part('epoch', m.unit_key_{at}) AS t FROM ({}) AS m \
+             WHERE m.\"block\" IS NOT NULL AND m.unit_key_{at} IS NOT NULL) AS u \
+             GROUP BY u.b ORDER BY u.b",
+            rows.sql.get()
+        );
+        self.add(FalsifierKind::EtlOutage, BLOCKS_KEY, &sql);
+    }
+
+    /// The values of an outcome that is folded, as far as they are not 0 or 1. The catalog's
+    /// estimate says how many values there are, not which.
+    fn domain(&mut self, outcome: &Column<'a>) {
+        if outcome.fold != Fold::Any || outcome.column.logical_type == LogicalType::Bool {
+            return;
+        }
+        let y = format!("g.{}", quoted(&outcome.column.name));
+        let sql = format!(
+            "SELECT CAST(count({y}) AS bigint) AS n, \
+             CAST(sum(CASE WHEN {y} = 0 OR {y} = 1 THEN 0 ELSE 1 END) AS bigint) AS other \
+             FROM {} AS g WHERE {y} IS NOT NULL",
+            table_name(&self.sources[outcome.source].table.table)
+        );
+        self.add(FalsifierKind::EtlOutage, DOMAIN_KEY, &sql);
+    }
+
     // ------------------------------------------------------------ FB-1
 
     fn series(
         &mut self,
-        schema: &VisibleSchema,
         time: &Column<'a>,
         outcome: Option<&Column<'a>>,
         features: &[Column<'a>],
+        exposures: &[Column<'a>],
     ) {
         const FB: FalsifierKind = FalsifierKind::EtlOutage;
         let window = self.claim.lineage.window.map(|(a, b)| (a.0, b.0));
@@ -694,7 +906,7 @@ impl<'a> Planner<'a> {
             b.saturating_sub(a).saturating_add(BASELINE_MS) / DAY_MS + 2
         });
         let days = u64::try_from(days).unwrap_or(1).max(1);
-        let mut used: Vec<&Column<'a>> = features.iter().take(2).collect();
+        let mut used: Vec<&Column<'a>> = exposures.iter().collect();
         let groups = |used: &[&Column<'a>]| {
             used.iter()
                 .map(|c| self.level_count(c))
@@ -748,7 +960,9 @@ impl<'a> Planner<'a> {
         } else {
             "count(*)"
         };
-        let mut columns: Vec<&Column<'_>> = features.iter().collect();
+        // A feature that is not a single value is only read as an exposure.
+        let single = features.iter().filter(|c| self.is_single(c));
+        let mut columns: Vec<&Column<'_>> = used.iter().copied().chain(single).collect();
         columns.push(time);
         columns.extend(outcome);
         let seconds_of_row = self.seconds(time);
@@ -770,16 +984,16 @@ impl<'a> Planner<'a> {
             filter(&seconds_of_row),
         );
         self.add(FB, format!("fb1.series.{unit}"), &sql);
-        if let Some(sql) = self.sibling(schema, &bucket, &filter) {
+        if let Some(sql) = self.sibling(&bucket, &filter) {
             self.add(FB, format!("fb1.sibling.{unit}"), &sql);
         }
-        if let Some(sql) = self.manifest(schema, &bucket, &filter) {
+        if let Some(sql) = self.manifest(&bucket, &filter) {
             self.add(FB, format!("fb1.manifest.{unit}"), &sql);
         }
     }
 
     /// The claim without the rows of each kind of load defect.
-    fn repairs(&mut self, schema: &VisibleSchema, time: &Column<'a>, outcome: &Column<'a>) {
+    fn repairs(&mut self, time: &Column<'a>, outcome: &Column<'a>) {
         const FB: FalsifierKind = FalsifierKind::EtlOutage;
         // Defects of the entity table's own rows. A joined time or outcome has other partitions.
         if time.source != 0 || outcome.source != 0 {
@@ -787,7 +1001,7 @@ impl<'a> Planner<'a> {
         }
         let entity = self.sources[0].table;
         let (table, name) = (&entity.table, table_name(&entity.table));
-        let columns = Self::all_columns(entity, "f");
+        let columns = all_columns(entity, "f");
         let day = day_of(&self.sql(time));
         // Rows that are equal in every column, the identifier too, were loaded twice.
         if !identity(entity).is_empty() {
@@ -800,7 +1014,7 @@ impl<'a> Planner<'a> {
                  WHERE bad.k0 IS NULL"
             )
         };
-        if let Some(audit) = self.audit(schema) {
+        if let Some(audit) = self.audit() {
             let loads = |also: &str| {
                 format!(
                     "SELECT {} AS k0, CAST(sum(g.\"expected_rows\") AS double precision) AS e, \
@@ -884,11 +1098,29 @@ impl<'a> Planner<'a> {
                     self.sql(time)
                 ),
             );
-            let body = format!(
-                "SELECT {columns} FROM {name} AS f JOIN ({median}) AS m \
-                 ON {y} = 0 OR {y} IS NULL OR abs({size} - m.s) <= {OFF_SCALE}"
-            );
-            self.repair(FB, "scaled", table, &body);
+            // Only values on the side of the break, and only on its days: a real price a hundred
+            // times the usual one stays where no other row is off the scale.
+            for (side, limit) in [
+                ("low", format!("< -{OFF_SCALE}")),
+                ("high", format!("> {OFF_SCALE}")),
+            ] {
+                let off = format!("CASE WHEN {size} - m.s {limit} THEN 1 ELSE 0 END");
+                let days = format!(
+                    "SELECT w.k0 AS k0 FROM (SELECT d.k0 AS k0, d.c AS c, d.n AS n, \
+                     sum(d.c) OVER () AS cs, sum(d.n) OVER () AS ns FROM (SELECT {day} AS k0, \
+                     CAST(sum({off}) AS double precision) AS c, \
+                     CAST(count(*) AS double precision) AS n FROM {name} AS f JOIN ({median}) AS m \
+                     ON {y} <> 0 WHERE {} IS NOT NULL GROUP BY {day}) AS d) AS w \
+                     WHERE w.c >= {INCIDENT_ROWS:.1} AND w.c * w.ns > {INCIDENT_SHARE} * w.cs * w.n",
+                    self.sql(time)
+                );
+                let body = format!(
+                    "SELECT {columns} FROM {name} AS f JOIN ({median}) AS m ON 1 = 1 \
+                     LEFT JOIN ({days}) AS bad ON bad.k0 = {day} \
+                     WHERE bad.k0 IS NULL OR {off} = 0"
+                );
+                self.repair(FB, &format!("scaled_{side}"), table, &body);
+            }
         }
     }
 
@@ -911,7 +1143,6 @@ impl<'a> Planner<'a> {
     /// Row counts of another event table that shares a key with the claim's table.
     fn sibling(
         &self,
-        schema: &VisibleSchema,
         bucket: &dyn Fn(&str) -> String,
         filter: &dyn Fn(&str) -> String,
     ) -> Option<String> {
@@ -934,7 +1165,7 @@ impl<'a> Planner<'a> {
             .entities
             .iter()
             .filter(|e| e.table != *own && related(&e.table))
-            .filter(|e| schema.tables.iter().any(|t| t.table == e.table))
+            .filter(|e| names::table(self.schema, &e.table).is_some())
             .filter(|e| e.event_time.is_some())
             .min_by(|a, b| a.table.cmp(&b.table))?;
         let time = format!(
@@ -954,11 +1185,10 @@ impl<'a> Planner<'a> {
     /// A load audit: a table with expected and loaded row counts per partition.
     fn manifest(
         &self,
-        schema: &VisibleSchema,
         bucket: &dyn Fn(&str) -> String,
         filter: &dyn Fn(&str) -> String,
     ) -> Option<String> {
-        let Audit { table, day, .. } = self.audit(schema)?;
+        let Audit { table, day, .. } = self.audit()?;
         let name = &self.claim.lineage.entity.name;
         let time = format!("date_part('epoch', g.{})", quoted(&day));
         Some(format!(
@@ -973,8 +1203,8 @@ impl<'a> Planner<'a> {
         ))
     }
 
-    fn audit<'s>(&self, schema: &'s VisibleSchema) -> Option<Audit<'s>> {
-        let table = schema.tables.iter().find(|t| {
+    fn audit(&self) -> Option<Audit<'a>> {
+        let table = self.schema.tables.iter().find(|t| {
             ["expected_rows", "loaded_rows", "table_name"]
                 .iter()
                 .all(|name| t.columns.iter().any(|c| c.name == *name))
@@ -1004,14 +1234,14 @@ impl<'a> Planner<'a> {
     fn exposed_rows(
         &self,
         outcome: &Column<'a>,
-        features: &[Column<'a>],
+        exposures: &[Column<'a>],
         time: Option<&Column<'a>>,
     ) -> Option<Rows<'a>> {
         let window = self.claim.lineage.window.map(|(a, b)| (a.0, b.0));
         let mut filter = vec![format!("{} IS NOT NULL", self.sql(outcome))];
         let mut needs = vec![outcome.clone()];
         needs.extend(time.cloned());
-        let (x1, x2) = if features.is_empty() {
+        let (x1, x2) = if exposures.is_empty() {
             let ((a, b), time) = (window?, time?);
             filter.push(self.between(time, a.saturating_sub(BASELINE_MS), b));
             let inside = self.between(time, a, b);
@@ -1023,15 +1253,15 @@ impl<'a> Planner<'a> {
             if let (Some((a, b)), Some(time)) = (window, time) {
                 filter.push(self.between(time, a, b));
             }
-            for feature in features.iter().take(2) {
-                if self.is_single(feature) {
-                    filter.push(format!("{} IS NOT NULL", self.sql(feature)));
+            for exposure in exposures {
+                if self.is_single(exposure) {
+                    filter.push(format!("{} IS NOT NULL", self.sql(exposure)));
                 }
-                needs.push(feature.clone());
+                needs.push(exposure.clone());
             }
             (
-                self.level(&features[0], 10),
-                features
+                self.level(&exposures[0], 10),
+                exposures
                     .get(1)
                     .map_or("''".to_owned(), |c| self.level(c, 10)),
             )
@@ -1057,15 +1287,21 @@ impl<'a> Planner<'a> {
         let same =
             |a: &Column<'_>, b: &Column<'_>| a.source == b.source && a.column.name == b.column.name;
         let excluded = |planner: &Self, c: &Column<'a>| {
-            let keys = &planner.sources[c.source].table.primary_key;
+            let own = planner.sources[c.source].table;
+            let (name, levels) = (&c.column.name, c.column.distinct_estimate);
+            // What the claim calls its key hides nothing but a real identifier: a column with few
+            // levels is a group, and may be the confounder (P2-C1).
+            let clusters = c.source == 0
+                && planner.claim.lineage.entity_key.contains(name)
+                && levels.is_none_or(|levels| levels > MAX_LEVELS);
             features
                 .iter()
                 .chain([outcome])
                 .chain(time)
                 .any(|used| same(used, c))
                 || planner.tagged(c, "determined_after_exposure")
-                || keys.contains(&c.column.name)
-                || planner.claim.lineage.entity_key.contains(&c.column.name)
+                || names::is_own_key(name, own, planner.schema, planner.ontology)
+                || clusters
         };
         // Proposals first, so that the limit never drops them.
         let mut candidates: Vec<Column<'a>> = Vec::new();
@@ -1074,7 +1310,7 @@ impl<'a> Planner<'a> {
             let found: Vec<Column<'a>> = proposal
                 .strata
                 .iter()
-                .filter_map(|name| self.resolve(name))
+                .filter_map(|name| self.proposed(name))
                 .filter(|c| !excluded(self, c))
                 .collect();
             if found.len() != proposal.strata.len() || found.len() > 2 {
@@ -1099,7 +1335,7 @@ impl<'a> Planner<'a> {
         let parents = self.sources.iter().enumerate();
         for (source, joined) in parents.filter(|(_, s)| s.reach == Reach::One) {
             for column in &joined.table.columns {
-                let column = Column { source, column };
+                let column = Column::new(source, column);
                 if is_stratum(column.column)
                     && !excluded(self, &column)
                     && !candidates.iter().any(|c| same(c, &column))
@@ -1318,8 +1554,9 @@ impl<'a> Planner<'a> {
         entity.event_time.clone()
     }
 
-    /// Children that happened after the row they belong to, like a coupon that was sent because of
-    /// a refund. A claim may already leave them out, so it is measured again without them.
+    /// Children that happened after a row they belong to, like a coupon that was sent because of
+    /// a refund. A claim may already leave them out, so it is measured again without them. `mixed`
+    /// counts those that a later row with the same key did know.
     fn late_children(
         &mut self,
         when: Option<&str>,
@@ -1354,11 +1591,14 @@ impl<'a> Planner<'a> {
             .map(|(i, key)| format!("o.k{i} = g.{}", quoted(key)))
             .collect();
         let child = source.table;
+        // Rows of the entity table may share a key, like the orders of one customer. A child row
+        // was known to all of them only if it came before the first.
+        let t = self.seconds(time);
         let from = format!(
-            "{} AS g LEFT JOIN (SELECT {}, max({}) AS t FROM {} AS f GROUP BY {}) AS o ON {}",
+            "{} AS g LEFT JOIN (SELECT {}, min({t}) AS a, max({t}) AS b FROM {} AS f GROUP BY {}) \
+             AS o ON {}",
             table_name(&child.table),
             keys("f", own, true),
-            self.seconds(time),
             table_name(&self.sources[0].table.table),
             keys("f", own, false),
             on.join(" AND ")
@@ -1366,13 +1606,14 @@ impl<'a> Planner<'a> {
         let when = format!("date_part('epoch', g.{})", quoted(when));
         let counts = format!(
             "SELECT CAST(count(*) AS bigint) AS n, \
-             CAST(sum(CASE WHEN {when} > o.t THEN 1 ELSE 0 END) AS bigint) AS late \
-             FROM {from} WHERE o.t IS NOT NULL AND g.{} IS NOT NULL",
+             CAST(sum(CASE WHEN {when} > o.a THEN 1 ELSE 0 END) AS bigint) AS late, \
+             CAST(sum(CASE WHEN {when} > o.a AND {when} <= o.b THEN 1 ELSE 0 END) AS bigint) \
+             AS mixed FROM {from} WHERE o.a IS NOT NULL AND g.{} IS NOT NULL",
             quoted(&feature.column.name)
         );
         let body = format!(
-            "SELECT {} FROM {from} WHERE o.t IS NULL OR {when} <= o.t",
-            Self::all_columns(child, "g")
+            "SELECT {} FROM {from} WHERE o.a IS NULL OR {when} <= o.a",
+            all_columns(child, "g")
         );
         self.add(FB, format!("fb3.children.{name}"), &counts);
         self.repair(FB, &format!("known.{name}"), &child.table, &body);
@@ -1477,7 +1718,7 @@ impl<'a> Planner<'a> {
             let table = self.sources[source].table;
             let names = identity(table);
             for column in &table.columns {
-                let column = Column { source, column };
+                let column = Column::new(source, column);
                 let name = &column.column.name;
                 if names.contains(name) || (source == 0 && keys.contains(name)) {
                     continue;
@@ -1499,15 +1740,12 @@ impl<'a> Planner<'a> {
             return;
         }
         let entity = self.sources[0].table;
-        let any = Column {
-            source: owner,
-            column: &self.sources[owner].table.columns[0],
-        };
+        let any = Column::new(owner, &self.sources[owner].table.columns[0]);
         let body = format!(
             "SELECT {} FROM (SELECT {}, row_number() OVER (PARTITION BY {} ORDER BY {order}) \
              AS place_of_copy FROM {}) AS f WHERE f.place_of_copy = 1",
-            Self::all_columns(entity, "f"),
-            Self::all_columns(entity, "f"),
+            all_columns(entity, "f"),
+            all_columns(entity, "f"),
             same.join(", "),
             self.from(&[&any])
         );
@@ -1539,10 +1777,7 @@ impl<'a> Planner<'a> {
             let Some(column) = stamp else {
                 continue;
             };
-            let stamp = Column {
-                source: feature.source,
-                column,
-            };
+            let stamp = Column::new(feature.source, column);
             let sql = format!(
                 "SELECT CAST(count(*) AS bigint) AS n, \
                  CAST(sum(CASE WHEN {} > {t} THEN 1 ELSE 0 END) AS bigint) AS late \
@@ -1640,64 +1875,209 @@ struct Rows<'a> {
     needs: Vec<Column<'a>>,
 }
 
-/// One text value for a possibly composite key.
+/// Visible columns of a table, as `alias."name"` and with their own names.
+fn all_columns(table: &VisibleTable, alias: &str) -> String {
+    let columns: Vec<String> = table
+        .columns
+        .iter()
+        .map(|c| format!("{alias}.{0} AS {0}", quoted(&c.name)))
+        .collect();
+    columns.join(", ")
+}
+
+/// The body of a `WITH` clause that defines the names of [`QueryParts`]: each table as it is, or
+/// `repaired`. `None` if a table is not visible or not read, or if the name of a table could be
+/// taken for one of those names.
+fn definitions(
+    parts: &QueryParts,
+    schema: &VisibleSchema,
+    repaired: Option<(&TableRef, &str)>,
+) -> Option<String> {
+    if repaired.is_some_and(|(table, _)| !parts.tables.contains(table)) {
+        return None;
+    }
+    let mut definitions = Vec::with_capacity(parts.tables.len());
+    for (i, reference) in parts.tables.iter().enumerate() {
+        let shadowed = reference.schema.is_none()
+            && (reference.name.strip_prefix(['b', 'B']))
+                .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()));
+        if shadowed {
+            return None;
+        }
+        let table = names::table(schema, reference)?;
+        let body = match repaired {
+            Some((repaired, body)) if repaired == reference => body.to_owned(),
+            _ => format!(
+                "SELECT {} FROM {} AS f",
+                all_columns(table, "f"),
+                table_name(reference)
+            ),
+        };
+        definitions.push(format!("\"b{i}\" AS ({body})"));
+    }
+    Some(definitions.join(", "))
+}
+
+/// Key of the times of [`Planner::blocks`].
+pub(super) const BLOCKS_KEY: &str = "fb1.blocks";
+
+/// Key of the counts of [`Planner::domain`].
+pub(super) const DOMAIN_KEY: &str = "fb1.domain";
+
 /// Key of the rows and distinct entities of [`independence`].
 pub(crate) const INDEPENDENCE_KEY: &str = "fb1.independence";
 
-/// ST-21 (`05` section 2.9, P2-H3): rows of the claim's table inside its window, and the distinct
-/// entities among them, by the entity key of the ontology. Rows without a key are left out of
-/// both. `None` when the ontology gives the table no key that the schema shows.
+/// ST-21 (`05` section 2.9, P2-H3): the rows that the claim's own SQL measures, after its
+/// filters, joins, inner aggregation and missing values, and the distinct entities among them by
+/// the entity key of the ontology.
+///
+/// | Column | What it holds |
+/// | :--- | :--- |
+/// | `n` | Rows with a label and a value |
+/// | `entities` | Their distinct keys. All rows without a key count as one entity |
+/// | `crowded` | The largest number of rows per entity in one group |
+/// | `claimed` | The sum of the `n` that the claim reports |
+/// | `other` | Successes that are not 0 or 1 |
+///
+/// `None` if there is nothing to compare: no key and no `n`.
 pub(crate) fn independence(
     claim: &Claim,
+    sealed: &QueryFingerprint,
     schema: &VisibleSchema,
     ontology: &OntologyGraph,
-) -> Option<EvidenceQuery> {
-    let lineage = &claim.lineage;
-    let table = schema.tables.iter().find(|t| t.table == lineage.entity)?;
-    let visible = |name: &String| table.columns.iter().any(|c| c.name == *name);
-    let keys = ontology
-        .entities
-        .iter()
-        .filter(|entity| entity.table == lineage.entity)
-        .map(|entity| &entity.key)
-        .find(|key| !key.is_empty() && key.iter().all(visible))?;
-    let entity = match keys.as_slice() {
-        [key] => format!("f.{}", quoted(key)),
-        _ => row_key(keys)?,
+) -> Result<Option<EvidenceQuery>, VerifyError> {
+    let lost = || VerifyError::ClaimRoles {
+        reason: "the rows that the SQL measures cannot be followed back to the claim's table"
+            .to_owned(),
     };
-    let mut filter: Vec<String> = keys
-        .iter()
-        .map(|key| format!("f.{} IS NOT NULL", quoted(key)))
-        .collect();
-    if let (Some((from, until)), Some(time)) = (lineage.window, &lineage.event_time)
-        && visible(time)
-    {
-        let t = format!("date_part('epoch', f.{})", quoted(time));
-        filter.push(format!(
-            "{t} >= {} AND {t} < {}",
-            decimal_seconds(from.0),
-            decimal_seconds(until.0)
-        ));
+    let entity = &claim.lineage.entity;
+    let parts = sealed.parts.as_ref().ok_or_else(lost)?;
+    let mut measured = parts.measured.iter();
+    let rows = measured
+        .find(|rows| rows.table == *entity)
+        .ok_or_else(lost)?;
+    let volume = is_volume(claim);
+    let shape = claim.measurement.shape;
+    // A key that an inner aggregation lost is one that every row of the table has for itself
+    // (the role check refuses any other), so there is one entity per row.
+    let key = names::unit_key(entity, schema, ontology).and_then(|key| {
+        let places: Option<Vec<String>> = key
+            .iter()
+            .map(|column| {
+                let at = rows.columns.iter().position(|kept| kept == column)?;
+                Some(format!("m.unit_key_{at}"))
+            })
+            .collect();
+        composite(&places?)
+    });
+    // A row count has no value that could be missing, and its `n` counts buckets.
+    let (present, label, counted): (&[&str], &str, bool) = match shape {
+        SampleShape::GroupedMoments if volume => (&["grp"], "grp", false),
+        SampleShape::GroupedMoments => (&["grp", "n", "mean"], "grp", true),
+        SampleShape::GroupedCounts => (&["grp", "n"], "grp", true),
+        SampleShape::Contingency => (&["row_label", "col_label"], "row_label", true),
+        SampleShape::GroupedValues => (&["grp", "value"], "grp", false),
+        SampleShape::Pairs => (&["x", "y"], "", false),
+        SampleShape::Design => (&["y"], "", false),
+        SampleShape::PairedLosses => (&["outcome", "prediction"], "block", false),
+    };
+    if key.is_none() && !counted {
+        return Ok(None);
     }
+    let summed = shape == SampleShape::GroupedCounts
+        && sealed
+            .roles
+            .outputs
+            .iter()
+            .any(|output| output.name == "successes" && output.form == OutputForm::Sum);
+    let mut filter: Vec<String> = present
+        .iter()
+        .map(|column| format!("m.{} IS NOT NULL", quoted(column)))
+        .collect();
+    if summed {
+        filter.push("m.\"successes\" IS NOT NULL".to_owned());
+    }
+    let label = match label {
+        "" => "0".to_owned(),
+        label => format!("m.{}", quoted(label)),
+    };
+    let other = if summed {
+        "CASE WHEN m.\"successes\" = 0 OR m.\"successes\" = 1 THEN 0 ELSE 1 END"
+    } else {
+        "0"
+    };
+    let entities = |alias: &str| {
+        if key.is_some() {
+            format!(
+                "count(DISTINCT {alias}.k) + coalesce(max(CASE WHEN {alias}.k IS NULL THEN 1 \
+                 ELSE 0 END), 0)"
+            )
+        } else {
+            "count(*)".to_owned()
+        }
+    };
+    let claimed = if counted {
+        format!(
+            "SELECT CAST(coalesce(sum(c.\"n\"), 0) AS bigint) AS n FROM ({}) AS c WHERE {}",
+            parts.body.get(),
+            match shape {
+                SampleShape::Contingency =>
+                    "c.\"row_label\" IS NOT NULL AND c.\"col_label\" IS NOT NULL",
+                _ => "c.\"grp\" IS NOT NULL",
+            }
+        )
+    } else {
+        "SELECT CAST(0 AS bigint) AS n".to_owned()
+    };
     let sql = format!(
-        "SELECT CAST(count(*) AS bigint) AS n, CAST(count(DISTINCT {entity}) AS bigint) AS \
-         entities FROM {} AS f WHERE {}",
-        table_name(&table.table),
-        filter.join(" AND ")
+        "WITH {}, \"units\" AS (SELECT {} AS k, {label} AS g, {other} AS o FROM ({}) AS m \
+         WHERE {}) \
+         SELECT a.n AS n, a.entities AS entities, b.crowded AS crowded, c.n AS claimed, \
+         a.other AS other \
+         FROM (SELECT CAST(count(*) AS bigint) AS n, CAST({} AS bigint) AS entities, \
+         CAST(coalesce(sum(u.o), 0) AS bigint) AS other FROM \"units\" AS u) AS a \
+         JOIN (SELECT coalesce(max(CAST(w.n AS double precision) / w.entities), 0.0) AS crowded \
+         FROM (SELECT count(*) AS n, {} AS entities FROM \"units\" AS u GROUP BY u.g) AS w) AS b \
+         ON 1 = 1 JOIN ({claimed}) AS c ON 1 = 1",
+        definitions(parts, schema, None).ok_or_else(lost)?,
+        key.as_deref().unwrap_or("0"),
+        rows.sql.get(),
+        filter.join(" AND "),
+        entities("u"),
+        entities("u"),
     );
-    Some(EvidenceQuery {
+    Ok(Some(EvidenceQuery {
         key: INDEPENDENCE_KEY.to_owned(),
         falsifier: FalsifierKind::EtlOutage,
         sql: Redacted::text(&Template, &sql),
-    })
+    }))
 }
 
+/// One text value for the key of a row `f`.
 fn row_key(keys: &[String]) -> Option<String> {
-    let parts: Vec<String> = keys
+    let columns: Vec<String> = keys
         .iter()
-        .map(|key| format!("CAST(f.{} AS text)", quoted(key)))
+        .map(|key| format!("f.{}", quoted(key)))
         .collect();
-    (!parts.is_empty()).then(|| parts.join(" || '|' || "))
+    composite(&columns)
+}
+
+/// One text value for several, null if one of them is. Each part has its length in front, because
+/// with a separator alone `(a|b, c)` and `(a, b|c)` are the same text.
+fn composite(columns: &[String]) -> Option<String> {
+    let text = |column: &String| format!("CAST({column} AS text)");
+    match columns {
+        [] => None,
+        [one] => Some(text(one)),
+        several => {
+            let parts: Vec<String> = several
+                .iter()
+                .map(text)
+                .map(|part| format!("CAST(char_length({part}) AS text) || ':' || {part}"))
+                .collect();
+            Some(parts.join(" || "))
+        }
+    }
 }
 
 /// Columns that name a row: the declared key, or the one that would be unique if no row had been
@@ -1778,7 +2158,7 @@ fn is_stratum(column: &VisibleColumn) -> bool {
     categorical
         && column
             .distinct_estimate
-            .is_none_or(|distinct| (2..=50).contains(&distinct))
+            .is_none_or(|distinct| (2..=MAX_LEVELS).contains(&distinct))
 }
 
 /// The name says that the column holds the latest state. `tier`, `segment` and `level` are left to

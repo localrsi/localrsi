@@ -53,6 +53,8 @@ pub(crate) struct Link {
     pub(crate) to_columns: Vec<String>,
     pub(crate) declared: bool,
     pub(crate) name_score: f64,
+    /// Whether one row of the child finds at most one row of the parent, counted and not declared.
+    pub(crate) unique: bool,
 }
 
 /// Rows per day of the table that places the cutoff.
@@ -184,6 +186,7 @@ impl Survey {
                 to_columns: link.to_columns.clone(),
                 declared: true,
                 name_score: 1.0,
+                unique: false,
             });
         }
         let candidates = self.candidates();
@@ -215,7 +218,44 @@ impl Survey {
             let key = |link: &Link| (link.from, !link.declared, link.from_columns.clone());
             key(a).cmp(&key(b))
         });
+        let unique = self.links.iter().map(|link| self.unique(source, link));
+        let unique = futures_util::stream::iter(unique)
+            .buffered(source.parallelism())
+            .try_collect::<Vec<_>>()
+            .await?;
+        for (link, unique) in self.links.iter_mut().zip(unique) {
+            link.unique = unique;
+        }
         Ok(())
+    }
+
+    /// `11d`, P5-A: a link that the operator declares may name columns that repeat in the parent.
+    /// A join on them counts a child row once per copy. The primary key is counted already.
+    async fn unique(&self, source: &Backend, link: &Link) -> Result<bool, DataError> {
+        let parent = &self.tables[link.to].schema;
+        let key = &parent.primary_key;
+        if !key.is_empty() && key.iter().all(|column| link.to_columns.contains(column)) {
+            return Ok(true);
+        }
+        let columns = link.to_columns.iter().map(|column| sql::identifier(column));
+        let columns = columns.collect::<Vec<_>>();
+        if columns.is_empty() {
+            return Ok(false);
+        }
+        // A null matches nothing, so it cannot repeat.
+        let filled = columns.iter().map(|column| format!("{column} IS NOT NULL"));
+        let filled = filled.collect::<Vec<_>>().join(" AND ");
+        let relation = sql::relation(&parent.table);
+        let statement = format!(
+            "SELECT a.n AS n, b.m AS m FROM \
+             (SELECT COUNT(*) AS n FROM {relation} WHERE {filled}) AS a CROSS JOIN \
+             (SELECT COUNT(*) AS m FROM (SELECT DISTINCT {} FROM {relation} WHERE {filled}) AS d) \
+             AS b",
+            columns.join(", ")
+        );
+        // Without an answer nothing is proven.
+        let answer = ask(source, &statement).await?;
+        Ok(answer.is_some_and(|batch| sql::count(&batch, 0, 0) == sql::count(&batch, 0, 1)))
     }
 
     /// Column pairs whose names and types fit, without those that are declared.
@@ -244,6 +284,7 @@ impl Survey {
                         to_columns: vec![key.to_owned()],
                         declared: false,
                         name_score: score,
+                        unique: false,
                     });
                 }
             }

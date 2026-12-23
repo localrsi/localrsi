@@ -116,6 +116,53 @@ async fn the_planner_finds_keys_links_and_classes() {
     assert_eq!(cutoff.0, (FIRST_DAY + 60) * 86_400_000);
 }
 
+/// `11d`, P5-A: a declared link is a promise. Whether its target columns repeat is counted, so that
+/// no join on them counts an order once per price.
+#[tokio::test]
+async fn d1_a_link_to_columns_that_repeat_leads_to_many_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    fs::create_dir_all(&data).unwrap();
+    let rows = |n: i64, row: &dyn Fn(i64) -> String| (0..n).map(row).collect::<String>();
+    let orders = rows(400, &|n| {
+        let (month, day) = (1 + n / 2 / 28, 1 + n / 2 % 28);
+        format!(
+            "{n},s{},2026-{month:02}-{day:02}T08:00:00Z,{}\n",
+            n % 40,
+            n * 7 % 90
+        )
+    });
+    // Two prices per article, and one article per code although the code is not its key.
+    let prices = rows(80, &|n| format!("{n},s{},{}\n", n % 40, 5 + n % 9));
+    let articles = rows(40, &|n| format!("{n},s{n},{}\n", n % 4));
+    for (name, head, rows) in [
+        ("orders", "order_id,sku,event_ts,amount", orders),
+        ("prices", "price_id,sku,list_price", prices),
+        ("articles", "article_id,sku,shelf", articles),
+    ] {
+        fs::write(data.join(format!("{name}.csv")), format!("{head}\n{rows}")).unwrap();
+    }
+    let ontology = "version: 1\ntables:\n  - {name: prices, class: static}\n  \
+                    - {name: articles, class: static}\nrelations:\n  \
+                    - {from: orders, columns: [sku], to: prices, to_columns: [sku]}\n  \
+                    - {from: prices, columns: [sku], to: articles, to_columns: [sku]}\n";
+    let source = opened(&data, &run, Some(ontology)).await;
+    let split = source.propose_split(7, SplitPreference::Temporal).unwrap();
+    let sealed = source.seal(split, false).await.unwrap();
+    let relations = &sealed.discovery.ontology().relations;
+    let to = |name: &str| relations.iter().find(|r| r.to == table(name)).unwrap();
+    let proven = |name: &str| {
+        to(name)
+            .inference
+            .evidence
+            .contains(&"unique_target".to_owned())
+    };
+    assert_eq!(to("prices").cardinality, Cardinality::ManyToMany);
+    assert!(!proven("prices"));
+    assert_eq!(to("articles").cardinality, Cardinality::ManyToOne);
+    assert!(proven("articles"));
+}
+
 /// All tests of an entity split with inner folds, over one sealed source.
 #[tokio::test]
 async fn an_entity_split_never_divides_an_entity() {
@@ -756,14 +803,26 @@ async fn the_vault_opens_once_for_frozen_finalists() {
     let failing =
         "SELECT 'a' AS grp, CAST(CAST(status AS INT) AS DOUBLE PRECISION) AS value FROM orders";
     let checks = [("rows", "SELECT COUNT(*) FROM orders"), ("bad", failing)];
+    // `11e`, 1.7: code that would write the groups from the outcomes, on both partitions.
+    let mut rewritten = gate::finalist(3, values, SampleShape::GroupedValues, &checks);
+    rewritten.claim.measurement.transform = Some(gate::transform(
+        "df['grp'] = ['a' if v > 5 else 'b' for v in df['value']]",
+    ));
     let finalists = vec![
         gate::finalist(1, values, SampleShape::GroupedValues, &checks),
         gate::finalist(2, failing, SampleShape::GroupedValues, &[]),
+        rewritten,
+        // P2-M4: no test could be chosen for it before the Vault opened.
+        gate::finalist(4, values, SampleShape::GroupedValues, &checks),
     ];
     let frozen = gate::frozen(&sealed.report, finalists);
     let disk = gate::Disk::ready(frozen.clone());
     let vault = sealed.vault.open(gate::RUN, &disk, &disk).await.unwrap();
-    let evidence = vault.evaluate(&frozen).await.unwrap();
+    let test = Some(StatTest::WelchT);
+    let evidence = vault
+        .evaluate(&frozen, &[test, test, test, None])
+        .await
+        .unwrap();
 
     let SplitRule::Temporal { cutoff, .. } = split.rule else {
         panic!("a temporal split was expected");
@@ -788,6 +847,12 @@ async fn the_vault_opens_once_for_frozen_finalists() {
         evidence[1].sample.is_none(),
         "a failed measurement has no sample"
     );
+    // Neither the code nor the query of the last two ran. They stay in the answer, for `M`.
+    for refused in &evidence[2..] {
+        assert!(refused.sample.is_none() && refused.checks.is_empty());
+        assert_eq!(refused.receipt.rows, 0);
+    }
+    assert_eq!(evidence.len(), 4);
 }
 
 #[tokio::test]

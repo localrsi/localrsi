@@ -15,7 +15,7 @@ use support::{
 fn falsify(claim: &Claim, data: &Data) -> FalsificationReport {
     let verifier = StandardVerifier;
     let plan = verifier
-        .plan_evidence(claim, &data.schema(), &data.ontology(), &[])
+        .plan_evidence(claim, &data.sealed(), &data.schema(), &data.ontology(), &[])
         .unwrap();
     let evidence = evidence(&plan, claim, data);
     verifier
@@ -168,7 +168,13 @@ fn fb_incomplete_evidence() {
     let (claim, data) = HONEST[1].1(&mut Dice::new(1));
     let verifier = StandardVerifier;
     let plan = verifier
-        .plan_evidence(&claim, &data.schema(), &data.ontology(), &[])
+        .plan_evidence(
+            &claim,
+            &data.sealed(),
+            &data.schema(),
+            &data.ontology(),
+            &[],
+        )
         .unwrap();
     let full = evidence(&plan, &claim, &data);
     let id = registration(&claim);
@@ -215,7 +221,13 @@ fn fb_is_deterministic() {
     let (claim, data) = TRAPS[7].2(&mut Dice::new(3));
     let plan = |proposals: &[CheckSpec]| {
         StandardVerifier
-            .plan_evidence(&claim, &data.schema(), &data.ontology(), proposals)
+            .plan_evidence(
+                &claim,
+                &data.sealed(),
+                &data.schema(),
+                &data.ontology(),
+                proposals,
+            )
             .unwrap()
     };
     assert_eq!(plan(&[]), plan(&[]));

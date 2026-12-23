@@ -166,8 +166,9 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
     Ok(passed)
 }
 
-/// Child rows that came after the row they belong to are a consequence of it at best. The claim
-/// may have left them out by itself, so what counts is whether it needs them.
+/// Child rows that came after a row they belong to are a consequence of it at best. The claim may
+/// have left them out by itself, so what counts is whether it needs them. The repeated claim has
+/// only children that every row with their key could know.
 fn late_children(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError> {
     for (name, frame) in Frame::all(evidence, "fb3.children.") {
         let (n, late) = (frame.sum("n")?, frame.sum("late")?);
@@ -175,6 +176,32 @@ fn late_children(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError>
             continue;
         }
         let answer = repeat(evidence, "fb3", &format!("known.{name}"), false)?;
+        if answer == Answer::Weak {
+            return Ok(Some(
+                Finding::unresolved(
+                    "Some related rows came after the row they belong to, and the claim is too \
+                     weak to tell whether it needs them.",
+                )
+                .with(format!("late_share[{name}]"), late / n),
+            ));
+        }
+        // Some of the removed children were known to a later row with the same key, so an effect
+        // that goes with them may have been an honest one of those rows.
+        let mixed = if frame.has("mixed") {
+            frame.sum("mixed")?
+        } else {
+            0.0
+        };
+        if mixed > 0.0 && matches!(answer, Answer::Fails(_)) {
+            return Ok(Some(
+                Finding::unresolved(
+                    "The effect needs related rows that came after the first of several rows with \
+                     their key, and the claim does not say which of them each row knew.",
+                )
+                .with(format!("late_share[{name}]"), late / n)
+                .changed(answer.change()),
+            ));
+        }
         if matches!(answer, Answer::Unknown | Answer::Fails(_)) {
             return Ok(Some(
                 Finding::reject(

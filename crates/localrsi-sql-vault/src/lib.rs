@@ -51,10 +51,14 @@
 //!
 //! ```compile_fail,E0382
 //! # use localrsi_sql_vault::SealedVault;
-//! # use localrsi_types::verify::FrozenFinalists;
-//! async fn twice(vault: Box<dyn SealedVault>, frozen: &FrozenFinalists) {
-//!     let _ = vault.evaluate(frozen).await;
-//!     let _ = vault.evaluate(frozen).await;
+//! # use localrsi_types::verify::{FrozenFinalists, StatTest};
+//! async fn twice(
+//!     vault: Box<dyn SealedVault>,
+//!     frozen: &FrozenFinalists,
+//!     tests: &[Option<StatTest>],
+//! ) {
+//!     let _ = vault.evaluate(frozen, tests).await;
+//!     let _ = vault.evaluate(frozen, tests).await;
 //! }
 //! ```
 //!
@@ -102,6 +106,7 @@ use sha2::{Digest, Sha256};
 use sqlparser::ast::Query;
 
 mod allow;
+mod anatomy;
 mod ast;
 pub mod failure;
 mod fingerprint;
@@ -230,6 +235,22 @@ impl SealPolicy {
         let draft = self.rewrite(sql, partition, max_rows)?;
         draft.verify()?;
         self.finish(draft)
+    }
+
+    /// The fingerprint of a claim's query, with its parts (P2-C1, P2-H3). It costs more than the
+    /// one that every sealed query has, and only the check of a claim needs it.
+    pub fn describe(
+        &self,
+        sql: &str,
+        partition: Partition,
+        max_rows: u32,
+    ) -> Result<QueryFingerprint, SqlGuardError> {
+        let draft = self.rewrite(sql, partition, max_rows)?;
+        draft.verify()?;
+        let (query, facts) = (draft.query.clone(), draft.facts.clone());
+        let mut fingerprint = self.finish(draft)?.fingerprint;
+        anatomy::describe(&self.compiled, &facts, &query, &mut fingerprint);
+        Ok(fingerprint)
     }
 
     /// Everything before the round-trip check: parse, validate, rewrite, render.

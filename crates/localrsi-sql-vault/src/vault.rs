@@ -9,7 +9,7 @@ use localrsi_types::{
     id::{ContentHash, RunId},
     store::{RunStore, VaultCharge, VaultLedger},
     swarm::RunPhase,
-    verify::{FrozenComparison, FrozenFinalists},
+    verify::{FrozenComparison, FrozenFinalists, StatTest},
 };
 
 /// The Sealed Vault, as a capability that can be used once.
@@ -21,10 +21,13 @@ use localrsi_types::{
 pub trait SealedVault: Send + Sync {
     fn report(&self) -> &VaultSplitReport;
 
-    /// Runs each frozen measurement and its vault checks once, in finalist order.
+    /// Runs each frozen measurement and its vault checks once, in finalist order. `tests` is
+    /// `Verifier::vault_tests` for the charge: a finalist without a test gets an entry without a
+    /// sample or checks, and none of its queries runs (P2-M4).
     async fn evaluate(
         self: Box<Self>,
         frozen: &FrozenFinalists,
+        tests: &[Option<StatTest>],
     ) -> Result<Vec<VaultEvidence>, DataError>;
 
     async fn open_comparison(
@@ -186,11 +189,15 @@ impl SealedVault for BoundVault {
     async fn evaluate(
         self: Box<Self>,
         frozen: &FrozenFinalists,
+        tests: &[Option<StatTest>],
     ) -> Result<Vec<VaultEvidence>, DataError> {
         if hash_freeze(frozen)? != self.freeze_hash {
             return Err(refuse("these finalists were not frozen"));
         }
-        self.vault.evaluate(frozen).await
+        if tests.len() != frozen.finalists.len() {
+            return Err(refuse("one test per finalist is chosen before it opens"));
+        }
+        self.vault.evaluate(frozen, tests).await
     }
 
     /// Refused. The checks above cover a freeze of finalists, and `RunStore` stores no frozen

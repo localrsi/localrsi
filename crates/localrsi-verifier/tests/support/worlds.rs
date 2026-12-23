@@ -1,10 +1,6 @@
 //! Planted traps, and honest findings that look like them.
 
-use localrsi_types::{
-    num::FiniteF64,
-    verify::{CheckId, Claim, StatTest},
-};
-use localrsi_verifier::best_naive_forecast;
+use localrsi_types::verify::{CheckId, Claim, StatTest};
 
 use super::{Arm, Contact, DAY, DAYS, Data, Dice, Values, WINDOW, claim};
 
@@ -723,23 +719,16 @@ fn sum_of_parts(dice: &mut Dice) -> (Claim, Data) {
 
 fn predictive(events: &[Event], dice: &mut Dice, model_error: f64) -> (Claim, Data) {
     let mut made = data(events);
-    // Each block's outcome is the verifier's own rolling-origin baseline plus noise, and the
-    // prediction misses it by `model_error` times an independent draw of that noise. Blocks are
-    // zero-padded so that byte order is time order (P2-H4).
-    let mut outcomes: Vec<FiniteF64> = Vec::new();
-    let mut losses = Vec::new();
-    for i in 0..300 {
-        let base = if outcomes.len() < 5 {
-            0.0
-        } else {
-            best_naive_forecast(&outcomes, 1, 1).unwrap().1[0].get()
-        };
-        let level = 1.0 + 0.2 * dice.normal().abs();
-        let outcome = base + level * dice.normal();
-        let prediction = outcome - model_error * level * dice.normal();
-        outcomes.push(FiniteF64::new(outcome).unwrap());
-        losses.push((format!("b{i:03}"), outcome, prediction));
-    }
+    // Outcomes are noise around a level, so the mean of the history is the best simple rule and
+    // misses by that noise. The prediction misses by `model_error` times another draw of it.
+    let losses = (0..300)
+        .map(|block| {
+            let level = 1.0 + 0.2 * dice.normal().abs();
+            let outcome = 100.0 + level * dice.normal();
+            let prediction = outcome - model_error * level * dice.normal();
+            (block.to_string(), outcome, prediction)
+        })
+        .collect();
     made.losses = Some(losses);
     let mut claim = claim("amount", &["device"], None);
     claim.test = StatTest::PairedSkill {

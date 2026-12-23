@@ -9,6 +9,7 @@ use super::{
     Finding,
     evidence::{Cell, Exposure, Frame, Levels, cells, contrast},
     is_volume,
+    plan::{INCIDENT_ROWS, INCIDENT_SHARE},
     repeat::{Answer, repeat},
 };
 use crate::math::ln_normal_sf;
@@ -490,17 +491,6 @@ fn repaired(
         }
     }
     let mut finding = finding;
-    if let Some(unit) = UnitBreak::find(evidence)? {
-        let answer = repeat(evidence, "fb1", "scaled", false)?;
-        if let Answer::Fails(change) = answer {
-            finding = Finding::reject(
-                CheckId::RowCountCliff,
-                "The effect goes away without a block of values that are in another unit.",
-            )
-            .changed(Some(change));
-        }
-        finding = unit.describe(finding);
-    }
     // The partitions are suspicious and the lineage could not answer. The claim itself did, if
     // every one of them has a defect with a repair.
     let answered = flagged.iter().all(|b| {
@@ -511,12 +501,42 @@ fn repaired(
                     .iter()
                     .any(|other| other.contains(b)))
     });
-    if matches!(finding.verdict, Verdict::Unresolved { .. }) && answered {
+    if matches!(finding.verdict, Verdict::Unresolved { .. }) && !flagged.is_empty() && answered {
         let metrics = finding.metrics;
         finding = Finding::pass(
             "Some partitions have a load defect, and the claim holds without their rows.",
         );
         finding.metrics = metrics;
+    }
+    // Last, because no other repair says anything about these values.
+    if let Some(unit) = UnitBreak::find(evidence)? {
+        let answer = repeat(evidence, "fb1", &format!("scaled_{}", unit.side), false)?;
+        // Taking rows out only answers something if the shifted ones are out.
+        let removed = unit.covered >= UnitBreak::MIN_COVERED;
+        let found = match answer {
+            Answer::Fails(change) if unit.corroborated => Some(
+                Finding::reject(
+                    CheckId::RowCountCliff,
+                    "The effect goes away without a block of values that are in another unit.",
+                )
+                .changed(Some(change)),
+            ),
+            Answer::Fails(change) => Some(
+                Finding::unresolved(
+                    "The effect needs a few values that are a power of ten off on some days, and \
+                     the data does not say whether they are real or in another unit.",
+                )
+                .changed(Some(change)),
+            ),
+            Answer::Same | Answer::Holds(_) if removed => None,
+            _ => Some(Finding::unresolved(
+                "A block of values is in another unit, and the claim could not be repeated \
+                 without it.",
+            )),
+        };
+        // What is refuted already stays refuted.
+        let found = found.filter(|_| !matches!(finding.verdict, Verdict::Reject { .. }));
+        finding = unit.describe(found.unwrap_or(finding));
     }
     Ok(finding)
 }
@@ -531,10 +551,23 @@ struct UnitBreak {
     /// Powers of ten: 2 for cents among dollars.
     factor: f64,
     rows: f64,
+    /// `low` or `high`: the side of the usual values that the shifted ones are on.
+    side: &'static str,
+    /// Days with more of them than chance puts there. The repair removes them on these days.
+    days: f64,
+    /// Share of the shifted rows that are on those days.
+    covered: f64,
+    /// The block looks like usual values in another unit: it went on for days, has enough rows to
+    /// have a spread, and the spread is that of the usual values. Ten expensive orders on one day
+    /// have none of that, and a query cannot tell them from an error.
+    corroborated: bool,
 }
 
 impl UnitBreak {
     const MIN_ROWS: f64 = 10.0;
+    const MIN_COVERED: f64 = 0.8;
+    const SUSTAINED_ROWS: f64 = 30.0;
+    const SUSTAINED_DAYS: f64 = 3.0;
 
     fn find(evidence: &EvidenceSet) -> Result<Option<Self>, VerifyError> {
         let Ok(frame) = Frame::get(evidence, "fb1.scale.day") else {
@@ -572,9 +605,26 @@ impl UnitBreak {
             let error = (2.0 * expected * (1.0 - pair)).sqrt();
             let block = pairs > 1.5 * expected && pairs - expected > 6.0 * error;
             if unit && block {
+                // The same rule as in the repair ([`super::plan`]).
+                let incident = |(n, all): (&f64, &f64)| {
+                    *n >= INCIDENT_ROWS && n * total > INCIDENT_SHARE * rows * all
+                };
+                let on: Vec<f64> = side
+                    .iter()
+                    .zip(&all)
+                    .filter(|day| incident(*day))
+                    .map(|(n, _)| *n)
+                    .collect();
+                let (days, inside) = (on.len() as f64, on.iter().sum::<f64>());
                 return Ok(Some(Self {
                     factor: factor.copysign(mean),
                     rows,
+                    side: name,
+                    days,
+                    covered: inside / rows,
+                    corroborated: days >= Self::SUSTAINED_DAYS
+                        && inside >= Self::SUSTAINED_ROWS
+                        && deviation >= 0.5 * usually,
                 }));
             }
         }
@@ -584,6 +634,8 @@ impl UnitBreak {
     fn describe(self, finding: Finding) -> Finding {
         finding
             .with("unit_break_rows", self.rows)
+            .with("unit_break_days", self.days)
+            .with("unit_break_covered", self.covered)
             .with("unit_factor", 10f64.powf(self.factor))
     }
 }

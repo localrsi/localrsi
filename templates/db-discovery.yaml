@@ -73,14 +73,16 @@ verifier:
   reward:
     form: composite
     partition: inner_holdout
-    formula: "05 section 9.1: R = 0.2 (r_sql + r_tool)/2 + 0.8 outcome; outcome = q = r_grounding r_skeptic r_vault for a claim with q > 0, -0.10 for a claim with q = 0, +0.10 for an abstention; R = -0.2 after a security event; training mode only"
+    # The four classes never overlap: security event < false claim < abstention < verified claim.
+    # Process quality orders trajectories inside a class only; s keeps it below the next class.
+    formula: "05 section 9.1: R = 0.2 s (r_sql + r_tool)/2 + 0.8 outcome, and R = -0.2 after a security event. A claim is verified only if every number in it is grounded, it has at least one, all five checks return Pass and r_vault > 0. outcome = r_vault = r_grounding r_skeptic r_vault for a verified claim, -0.10 for every other claim, also one that is only partly grounded or unresolved, and +0.10 for an abstention or a repeated finding. s by class: false claim 0.4, abstention 0.8, verified claim 1. Training mode only."
     process: {weight: 0.2, combine: mean, components: [r_sql, r_tool]}
     outcome: {weight: 0.8, combine: product, components: [r_grounding, r_skeptic, r_vault]}
     components:
       - {name: r_sql, range: [0, 1], definition: "1 - (rejected + failed) / distinct queries, 0 without a query (05 section 9.2)"}
       - {name: r_tool, range: [0, 1], definition: "valid actions / all actions, times 0.5 without a final answer"}
-      - {name: r_grounding, range: [0, 1], definition: "(matched / total)^3"}
-      - {name: r_skeptic, range: [0, 1], definition: "1 pass, 0.5 unresolved, 0 reject"}
+      - {name: r_grounding, range: [0, 1], definition: "(matched / total)^3, 0 without a number; reported, and a verified claim needs 1"}
+      - {name: r_skeptic, range: [0, 1], definition: "1 if every check passes, 0.5 if one is unresolved, 0 if one rejects; a verified claim needs 1"}
       - {name: r_vault, range: [0, 1], definition: "05 section 9.3 on the inner holdout, never the Sealed Vault"}
     penalties: {integrity: -0.2, failure: -0.1, abstain: 0.1}
   multiplicity:
