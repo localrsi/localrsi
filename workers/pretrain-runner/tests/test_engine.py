@@ -10,8 +10,9 @@ import unittest
 from _support import HAVE_NUMPY, backend, parts, small
 
 from localrsi_pretrain_runner import engine as E
+from localrsi_pretrain_runner import eval_gate as V
 from localrsi_pretrain_runner import genome as G
-from localrsi_pretrain_runner._util import FakeClock
+from localrsi_pretrain_runner._util import FakeClock, SplitMix64
 
 
 class ScheduleTest(unittest.TestCase):
@@ -49,8 +50,34 @@ class SamplerTest(unittest.TestCase):
         self.assertEqual(xs[0][1:], ys[0][:-1])
         records = E.Sampler(fit, {"records": 1.0}, 32, 64, seed=1).batch()[1]
         self.assertTrue(all(b"=" in bytes(y) or bytes(y).isdigit() for y in records))
+
+    def test_rows_never_cross_a_document(self):
+        # 11c High: two 32-byte Fit documents were concatenated into a 64-byte evaluation document.
+        a, b = bytes(range(32)), bytes(range(100, 132))
+        fit = [V.Document("a", a), V.Document("b", b)]
+        for seq_len in (16, 32):
+            sampler = E.Sampler(fit, {"default": 1.0}, seq_len, 64, seed=seq_len)
+            for _ in range(20):
+                for y in sampler.batch()[1]:
+                    row = bytes(y)
+                    self.assertTrue(row in a or row in b, row)
+        # The evaluation document a + b is a training row of neither length.
+        sampler = E.Sampler(fit, {"default": 1.0}, 32, 256, seed=1)
+        self.assertTrue(all(bytes(y) in (a, b) for y in sampler.batch()[1]))
+        short = E.Sampler([*fit, V.Document("c", b"tiny")], {"default": 1.0}, 32, 4, seed=1)
+        self.assertEqual((short.short_documents, short.short_bytes), (1, 4))
+
+    def test_an_unnamed_domain_falls_back_to_every_fit_document(self):
+        # 11c Medium: root-level files have domain `default`, genomes name `prose` and `records`.
+        docs = [V.Document(f"file-{i}.txt", parts()["fit"][i].data) for i in range(20)]
+        sampler = E.Sampler(docs, {"prose": 2.0, "records": 1.0}, 32, 4, seed=1)
+        self.assertTrue(sampler.fallback)
+        self.assertEqual(sampler.skipped, ["prose", "records"])
+        self.assertEqual(len(sampler.batch()[1]), 4)
+        named = E.Sampler(parts()["fit"], {"prose": 1.0}, 32, 4, seed=1)
+        self.assertFalse(named.fallback)
         with self.assertRaises(E.PreflightError):
-            E.Sampler(fit, {"missing": 1.0}, 32, 4, seed=1)
+            E.Sampler([V.Document("x", b"short")], {"default": 1.0}, 32, 4, seed=1)
 
 
 @unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
@@ -114,12 +141,12 @@ class TrainingTest(unittest.TestCase):
         self.assertTrue(
             all(b < a for a, b in zip(curve, curve[1:], strict=False)), curve
         )  # strictly decreasing
-        first, last = result.losses[:5], result.losses[-5:]
+        first, last = result.first_losses, list(result.recent_losses)
         self.assertLess(sum(last) / 5, sum(first) / 5)
         again = self.run_backend(name, steps, every)
-        self.assertEqual(again.losses, result.losses)  # bit-for-bit with one seed
+        self.assertEqual(again.loss_digest, result.loss_digest)  # bit-for-bit with one seed
         self.assertEqual(again.eval_curve, result.eval_curve)
-        self.assertNotEqual(self.run_backend(name, steps, every, seed=2).losses, result.losses)
+        self.assertNotEqual(self.run_backend(name, steps, every, seed=2).loss_digest, result.loss_digest)
         return result
 
     @unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
@@ -134,11 +161,15 @@ class TrainingTest(unittest.TestCase):
         self.assertIn("arch.n_head", result.ignored_fields)
 
     def test_python_distribution_sums_to_one(self):
+        # 11c Medium: with all 256 bytes seen, the unused escape class kept 0.5% of the mass.
         from localrsi_pretrain_runner.python_backend import PythonMlp
 
-        model = PythonMlp(small(), 3, b"abcdef")
-        total = math.fsum(2.0 ** model.log2_probs([b"ab" + bytes([b])])[-1] for b in range(256))
-        self.assertAlmostEqual(total, 1.0, places=9)
+        for alphabet in (b"a", b"abcdef", bytes(range(255)), bytes(range(256))):
+            model = PythonMlp(small(), 3, alphabet)
+            self.assertEqual(model.vout, len(alphabet) + (len(alphabet) < 256))
+            for prefix in (b"", b"ab", bytes([alphabet[0]])):
+                total = math.fsum(2.0 ** model.log2_probs([prefix + bytes([b])])[-1] for b in range(256))
+                self.assertAlmostEqual(total, 1.0, places=12, msg=(len(alphabet), prefix))
 
     @unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
     def test_muon_and_every_schedule_train(self):
@@ -147,14 +178,15 @@ class TrainingTest(unittest.TestCase):
                      {"schedule": {"name": "linear"}}, {"schedule": {"name": "constant"}}):  # fmt: skip
             result = E.train(small(**over), p["fit"], E.Budget(max_steps=30), 1, "numpy")
             self.assertEqual(result.status, "ok", over)
-            self.assertLess(sum(result.losses[-5:]), sum(result.losses[:5]), over)
+            self.assertLess(sum(result.recent_losses), sum(result.first_losses), over)
 
 
 class BudgetTest(unittest.TestCase):
     def test_time_mode_never_starts_a_step_it_cannot_finish(self):
         # Every clock read advances 0.1 s, so each step measures 0.1 s.
         clock = FakeClock(tick=0.1)
-        result = E.train(small(), parts()["fit"], E.Budget(wall_seconds=3.0), 1, backend(), clock)
+        budget = E.Budget(wall_seconds=3.0, schedule_steps=20)
+        result = E.train(small(), parts()["fit"], budget, 1, backend(), clock)
         self.assertEqual(result.status, "ok")
         self.assertLessEqual(result.wall_seconds, 3.0 + 1e-9)
         self.assertGreater(result.steps, 5)
@@ -186,7 +218,106 @@ class BudgetTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             E.Budget()
         with self.assertRaises(ValueError):
-            E.Budget(wall_seconds=math.inf)
+            E.Budget(wall_seconds=math.inf, schedule_steps=10)
+        with self.assertRaises(ValueError):
+            E.Budget(wall_seconds=10.0)  # a time budget must name its schedule horizon
+        with self.assertRaises(ValueError):
+            E.Budget(max_steps=E.MAX_STEPS + 1)
+
+    def test_pinned_steps_replay_a_time_based_run_bit_for_bit(self):
+        # 11c Medium: a fake-clock run and its nine-step replay had different second losses.
+        fit = parts()["fit"]
+        g = small(schedule={"name": "cosine", "warmup_frac": 0.2})
+        timed = E.train(
+            g, fit, E.Budget(wall_seconds=1.0, schedule_steps=12), 1, backend(), FakeClock(tick=0.03)
+        )
+        self.assertEqual(timed.status, "ok")
+        self.assertGreater(timed.steps, 3)
+        replay = E.train(g, fit, E.Budget(max_steps=timed.steps, schedule_steps=12), 1, backend())
+        self.assertEqual((replay.steps, replay.loss_digest), (timed.steps, timed.loss_digest))
+        other = E.train(g, fit, E.Budget(max_steps=timed.steps), 1, backend())  # another horizon
+        self.assertNotEqual(other.loss_digest, timed.loss_digest)
+
+    def test_the_wall_ceiling_stops_a_step_run_at_once(self):
+        # 11c High: a three-step run with a one-second ceiling ran five seconds before rejection.
+        clock = FakeClock(tick=0.5)  # every clock read advances 0.5 s, a step about 1.5 s
+        budget = E.Budget(max_steps=3, wall_ceiling_seconds=1.0, step_seconds_ceiling=100.0)
+        result = E.train(small(), parts()["fit"], budget, 1, backend(), clock)
+        self.assertEqual(result.status, "wall_clock")
+        self.assertLess(result.steps, 3)
+        self.assertLessEqual(result.wall_seconds, 2.5)  # at most one step past the ceiling
+        long = E.Budget(max_steps=3, wall_ceiling_seconds=1000.0, step_seconds_ceiling=100.0)
+        self.assertEqual(E.train(small(), parts()["fit"], long, 1, backend(), FakeClock(0.5)).status, "ok")
+
+    def test_a_non_finite_gradient_stops_the_run(self):
+        from localrsi_pretrain_runner.python_backend import PythonMlp
+
+        original = PythonMlp.step
+        calls = {"n": 0}
+
+        def poisoned(self, xs, ys, lr):
+            calls["n"] += 1
+            loss, norm = original(self, xs, ys, lr)
+            return (loss, math.nan) if calls["n"] == 3 else (loss, norm)
+
+        PythonMlp.step = poisoned
+        try:
+            result = E.train(small(), parts()["fit"], E.Budget(max_steps=10), 1, "python")
+        finally:
+            PythonMlp.step = original
+        self.assertEqual((result.status, result.steps, result.non_finite_grads), ("non_finite_grad", 3, 1))
+        self.assertIn(
+            "non_finite_grad", V.assess(result.facts(), None, V.Policy(math.inf, 10.0, 2**31), 8.0).failures
+        )
+
+    def test_training_summaries_are_bounded(self):
+        # 11c Medium: histories grew with every step. 100,000 losses keep a bounded summary.
+        result = E.TrainResult(status="ok", backend="python")
+        rng = SplitMix64(1)
+        losses = [5.0 - rng.random() for _ in range(100_000)]
+        for loss in losses:
+            result.record_loss(loss)
+            result.record_grad(1.0)
+        self.assertLessEqual(len(result.loss_curve), 2 * E.CURVE_POINTS)
+        self.assertEqual(result.loss_curve[0], (0, losses[0]))
+        self.assertEqual(result.first_losses, losses[:5])
+        self.assertEqual(list(result.recent_losses), losses[-5:])
+        import hashlib
+        import struct
+
+        self.assertEqual(
+            result.loss_digest, hashlib.sha256(b"".join(struct.pack("<d", v) for v in losses)).hexdigest()
+        )
+        for step in range(1, 1000):
+            result.record_eval(step, 1.0)
+        self.assertLessEqual(len(result.eval_curve), 2 * E.CURVE_POINTS)
+
+
+class EvalWindowTest(unittest.TestCase):
+    def test_the_gate_fixes_the_window_not_the_genome(self):
+        # 11c Medium: changing seq_len from 32 to 64 changed how the evaluation reset its context.
+        class Recorder:
+            def __init__(self):
+                self.lengths = []
+
+            def log2_probs(self, windows):
+                self.lengths += [len(w) for w in windows]
+                return [-8.0] * sum(len(w) for w in windows)
+
+        docs = parts()["inner_holdout"]
+        for window in (32, 64):
+            model = Recorder()
+            result = E.evaluate(model, docs, window)
+            self.assertTrue(result.valid)
+            self.assertEqual(max(model.lengths), window)
+            self.assertEqual(sum(model.lengths), sum(len(d.data) for d in docs))
+
+    def test_a_backend_that_skips_bytes_fails_coverage(self):
+        class Short:
+            def log2_probs(self, windows):
+                return [-8.0] * (sum(len(w) for w in windows) - 1)
+
+        self.assertIn("coverage", E.evaluate(Short(), parts()["inner_holdout"], 32).problems)
 
 
 class BackendRegistryTest(unittest.TestCase):
@@ -207,7 +338,7 @@ class BackendRegistryTest(unittest.TestCase):
         p = parts()
         result = E.train(small(), p["fit"], E.Budget(max_steps=30), 1, "mlx")
         self.assertEqual(result.status, "ok")
-        self.assertLess(sum(result.losses[-5:]), sum(result.losses[:5]))
+        self.assertLess(sum(result.recent_losses), sum(result.first_losses))
         self.assertEqual(result.memory_source, "mlx")
         self.assertTrue(E.evaluate(result.model, p["inner_holdout"], 32).valid)
 
@@ -216,7 +347,7 @@ class BackendRegistryTest(unittest.TestCase):
         p = parts()
         result = E.train(small(), p["fit"], E.Budget(max_steps=30), 1, "torch")
         self.assertEqual(result.status, "ok")
-        self.assertLess(sum(result.losses[-5:]), sum(result.losses[:5]))
+        self.assertLess(sum(result.recent_losses), sum(result.first_losses))
         self.assertTrue(E.evaluate(result.model, p["inner_holdout"], 32).valid)
 
 

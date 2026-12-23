@@ -128,7 +128,9 @@ class TorchEngine:
             model.train()
             self.model, self.decoder = model, decoder
             self.head = model.get_output_embeddings()
-            self.vocabulary = self.head.weight.shape[0]
+            # IDs index the embedding, and as targets the rows of the head (P2-L12).
+            rows = model.get_input_embeddings().weight.shape[0]
+            self.vocabulary = min(rows, self.head.weight.shape[0])
             self.config = {
                 "peft_type": "LORA",
                 "task_type": "CAUSAL_LM",

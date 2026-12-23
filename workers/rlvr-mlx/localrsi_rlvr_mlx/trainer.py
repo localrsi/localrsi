@@ -11,7 +11,6 @@ import math
 import os
 import re
 import shutil
-import sys
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -21,13 +20,17 @@ from typing import Any, Protocol
 import numpy as np
 import pyarrow as pa
 
-from .protocol import Job, WorkerError, hash_parts
+from .protocol import Job, WorkerError, hash_files, hash_parts
 from .reference import scales
 
 # Checkpoints kept per job. The core may be one step behind, and imports what it wants to keep.
 KEEP = 3
 # TR-41: a trajectory that the current policy finds this much likelier is no longer on-policy.
 RATIO_MAX = 3.0
+LOG_RATIO_MAX = math.log(RATIO_MAX)
+# P2-L11: what the engines read from a base folder, and so what `base_weights_hash` covers.
+BASE_FILES = (".json", ".safetensors")
+BASE_DOMAIN = "localrsi.base_weights.v1"
 WARMUP = 0.05
 GRAD_NORM = 1.0
 # DPO stops when the chosen answers lose this share of their log-probability.
@@ -74,8 +77,9 @@ def _cells(column: pa.ListArray) -> Callable[[int], np.ndarray]:
     return lambda i: flat[offsets[i] : offsets[i + 1]]
 
 
-def read_rows(batches: Sequence[pa.RecordBatch], schema: pa.Schema) -> list[Row]:
-    """Rows of a request, checked against the contract (`localrsi_types::columns`)."""
+def read_rows(batches: Sequence[pa.RecordBatch], schema: pa.Schema, vocabulary: int) -> list[Row]:
+    """Rows of a request, checked against the contract (`localrsi_types::columns`) and against
+    the vocabulary of the loaded model."""
     if not batches:
         raise WorkerError("trainer.no_data", "the request has no rows")
     rows = []
@@ -90,6 +94,10 @@ def read_rows(batches: Sequence[pa.RecordBatch], schema: pa.Schema) -> list[Row]
             row_tokens, row_mask = tokens(i), mask(i)
             if len(row_tokens) != len(row_mask) or len(row_tokens) < 2:
                 raise WorkerError("trainer.schema", "tokens and mask have different lengths")
+            # P2-L12: before an ID indexes an embedding. MLX does not check bounds, and on CUDA
+            # a bad index is a device assertion that ends the process.
+            if row_tokens.min() < 0 or row_tokens.max() >= vocabulary:
+                raise WorkerError("trainer.token_range", "a token ID is outside the vocabulary")
             own = np.flatnonzero(row_mask)
             row = Row(b"", 0, row_tokens, own[own > 0])
             if full:
@@ -181,6 +189,21 @@ def finite(value: float | None) -> float | None:
     return value if value is not None and math.isfinite(value) else None
 
 
+def on_policy(logp: np.ndarray, old: np.ndarray) -> bool:
+    """TR-41: `sum log rho <= ln 3`. NaN is off-policy too, as in the core's `grpo::admit`."""
+    return bool(np.sum(logp.astype(np.float64) - old) <= LOG_RATIO_MAX)
+
+
+def base_files(folder: Path) -> list[str]:
+    """The config and weight files of a base folder, sorted by name, so that the order of the
+    directory listing never changes the hash."""
+    return sorted(
+        p.name
+        for p in folder.iterdir()
+        if p.suffix in BASE_FILES and not p.name.startswith(".") and p.is_file()
+    )
+
+
 class Trainer:
     """Handles the training requests of one worker process."""
 
@@ -200,6 +223,10 @@ class Trainer:
         self.step = 0
         self.cursor = 0
         self.pass_start = 0
+        self.base_hash = ""
+        # The last base hashed, by folder and the size and time of each file. A folder of many
+        # GB is hashed again only when a file has changed.
+        self.hashes: dict[tuple, str] = {}
 
     def __call__(self, request: dict, batches: list, job: Job) -> Iterator[Any]:
         op = request["op"]
@@ -222,6 +249,7 @@ class Trainer:
         self.engine.set_limits(limit)
         self.request, self.limit = request, limit
         base = self.resolve(self.project, request["base_model"])
+        self.base_hash = self._hash_base(base)
         self.engine.load(base, lora, request["seed"])
         if request["init_adapter"]:
             self.engine.load_adapter(self._adapter_file(request["init_adapter"]))
@@ -231,6 +259,15 @@ class Trainer:
         self.step = self.cursor = self.pass_start = 0
         if resume:
             self._resume(resume)
+
+    def _hash_base(self, base: Path) -> str:
+        """P2-L11: the hash of the files that the engine loads, never the one in the request."""
+        names = base_files(base)
+        state = tuple((n, (s := (base / n).stat()).st_size, s.st_mtime_ns) for n in names)
+        key = (str(base.resolve()), state)
+        if key not in self.hashes:
+            self.hashes = {key: hash_files(BASE_DOMAIN, base, names)}
+        return self.hashes[key]
 
     def _adapter_file(self, adapter: dict) -> Path:
         root = self.project.resolve()
@@ -305,7 +342,7 @@ class Trainer:
                 "adapter_hash": hash_parts("localrsi.adapter.v1", [adapter]),
                 "version": self.step,
                 "base_model": request["base_model"],
-                "base_weights_hash": request["base_weights_hash"],
+                "base_weights_hash": self.base_hash,
                 "rank": request["lora"]["rank"],
                 "target_modules": request["lora"]["target_modules"],
                 "size_bytes": len(adapter),
@@ -360,6 +397,8 @@ class Trainer:
             "zero_variance_groups": None,
             "invalid_action_rate": None,
             "abstention_rate": None,
+            # TR-41: trajectories of a GRPO step left out for their sequence ratio (P2-L9).
+            "off_policy": None,
             **{k: finite(v) for k, v in metrics.items()},
             "tokens_per_second": finite(tokens / seconds),
             "active_memory_bytes": self.engine.memory(),
@@ -437,8 +476,10 @@ class Trainer:
         self._reference(rows)
         self.engine.reset_peak()
         loss = entropy = kl = 0.0
-        tokens = dropped = 0
+        trained = dropped = 0
+        tokens = sum(len(r.own) for r in rows)
         # Dr. GRPO: one constant for all, so an answer cannot dilute its penalty by growing.
+        # `B` counts the dropped rows too: which they are is known only after the forward pass.
         scale = {
             r.id: s
             for r, s in zip(
@@ -449,37 +490,35 @@ class Trainer:
         }
 
         def slopes(logps: list[np.ndarray]) -> list[np.ndarray]:
-            nonlocal loss, kl, tokens, dropped
+            nonlocal loss, kl, trained, dropped
             olds = [r.old[r.own] for r in batch]
-            advantage = []
-            for row, logp, old in zip(batch, logps, olds, strict=True):
-                ratio = float(np.sum(logp.astype(np.float64) - old))
-                off_policy = ratio > math.log(RATIO_MAX)  # TR-41
-                dropped += off_policy
-                advantage.append(0.0 if off_policy else row.advantage)
-            lengths = [len(p) for p in logps]
+            # TR-41, before any `exp`: a dropped row never reaches the loss. With advantage 0
+            # instead, a log-ratio above 88.7 made `inf * 0 = NaN` and stopped the job (P2-L12).
+            kept = [i for i, (p, o) in enumerate(zip(logps, olds, strict=True)) if on_policy(p, o)]
+            dropped += len(batch) - len(kept)
+            out = [np.zeros(len(p), dtype=np.float32) for p in logps]
+            if not kept:
+                return out
+            lengths = [len(logps[i]) for i in kept]
             value, slope, token_kl = self.engine.grpo(
-                np.concatenate(logps),
-                np.concatenate(olds),
-                np.concatenate([self.references[r.id] for r in batch]),
-                np.repeat(advantage, lengths),
-                np.repeat([scale[r.id] for r in batch], lengths),
+                np.concatenate([logps[i] for i in kept]),
+                np.concatenate([olds[i] for i in kept]),
+                np.concatenate([self.references[batch[i].id] for i in kept]),
+                np.repeat([batch[i].advantage for i in kept], lengths),
+                np.repeat([scale[batch[i].id] for i in kept], lengths),
                 spec["clip_ratio"],
                 beta,
             )
             loss += value
             kl += float(np.sum(token_kl, dtype=np.float64))
-            tokens += len(slope)
-            return np.split(slope, np.cumsum(lengths)[:-1])
+            trained += len(slope)
+            for i, part in zip(kept, np.split(slope, np.cumsum(lengths)[:-1]), strict=True):
+                out[i] = part
+            return out
 
         for batch in micro_batches(rows, self.request["hyper"]["batch_size"]):
             self.job.check()
             entropy += self.engine.accumulate(batch, slopes)
-        if dropped:
-            print(
-                f"step {self.step}: {dropped} off-policy trajectories dropped",
-                file=sys.stderr,
-            )
         self._apply(loss, self.request["hyper"]["learning_rate"])
         rewards = np.array([r.reward for r in rows], dtype=np.float64)
         return self._after(
@@ -489,9 +528,10 @@ class Trainer:
                 "loss": loss,
                 "reward_mean": float(rewards.mean()),
                 "reward_std": float(rewards.std()),
-                "kl": kl / max(tokens, 1),
+                "kl": kl / max(trained, 1),
                 "kl_beta": beta,
                 "token_entropy": entropy / max(tokens, 1),
+                "off_policy": dropped,  # P2-L9: into the step's receipt
             },
         )
 
@@ -515,7 +555,7 @@ class Trainer:
         self._open(request, resume)
         if "grpo" in request["method"]:  # self-play too: the core alternates two such jobs
             return
-        rows = read_rows(batches, TRAIN_SCHEMA)
+        rows = read_rows(batches, TRAIN_SCHEMA, self.engine.vocabulary)
         longest = request["hyper"]["max_sequence_tokens"]
         usable = [r for r in rows if len(r.own) and len(r.tokens) <= longest]
         if method == "dpo":
@@ -564,7 +604,7 @@ class Trainer:
             raise WorkerError("trainer.no_job", "a step came before its job")
         if step != self.step:
             raise WorkerError("trainer.checkpoint", "the step does not follow the last one")
-        rows = [r for r in read_rows(batches, TRAIN_SCHEMA) if len(r.own)]
+        rows = [r for r in read_rows(batches, TRAIN_SCHEMA, self.engine.vocabulary) if len(r.own)]
         if not rows:
             raise WorkerError("trainer.no_data", "no row has a token of the model")
         metrics = self.grpo_step(rows, beta)
@@ -578,7 +618,7 @@ class Trainer:
             raise WorkerError("trainer.no_job", "no model is loaded")
         names = ("tokens", "loss_mask")
         schema = pa.schema([TRAIN_SCHEMA.field(n) for n in names])
-        rows = read_rows(batches, schema)
+        rows = read_rows(batches, schema, self.engine.vocabulary)
         out: list = [None] * len(rows)
         places = {id(row): i for i, row in enumerate(rows)}
         for batch in micro_batches(rows, self.request["hyper"]["batch_size"]):
@@ -601,7 +641,8 @@ class Trainer:
         for i in range(size):
             tokens = random.integers(0, self.engine.vocabulary, length, dtype=np.uint32)
             own = np.arange(max(1, length - half), length)
-            old = np.full(length, -5.0, dtype=np.float32)
+            # No log-probability is above 0, so no row is off-policy: GRPO runs its whole loss.
+            old = np.zeros(length, dtype=np.float32)
             rows.append(
                 Row(i.to_bytes(16, "little"), i // 2, tokens, own, i % 2 == 0, old, 0.5, 0.5)
             )  # fmt: skip

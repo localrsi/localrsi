@@ -8,6 +8,7 @@ use only values up to it, and predict what comes after.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 
 import numpy as np
 
@@ -29,6 +30,9 @@ NAMES = (
     "month",
 )
 RECENT = 28
+# Above this share of rows without a forecast of their own, a comparison of forecasts says little
+# (`docs/sdlc/11b`, P2-M7). The core refuses it; the worker reports the share.
+FALLBACK_LIMIT = Fraction(1, 5)
 
 
 @dataclass(frozen=True)
@@ -86,7 +90,8 @@ def calendar(times: np.ndarray) -> list[np.ndarray]:
 class Series:
     """The history: one row per group and one column per step, NaN where nothing is known.
 
-    The last row is the mean over all groups. It answers for a group that is not in the history.
+    The last row is the mean over all groups. It answers for a group that is not in the history,
+    and `features` reports every row for which it, or the overall mean, answered.
     """
 
     def __init__(self, clock: Clock, keys: list[str], values: np.ndarray, season: int):
@@ -133,8 +138,15 @@ class Series:
         rows = np.array([self.index.get(k, len(self.keys)) for k in _keys(table)], dtype=np.int64)
         return rows, self.clock.steps(self._times(table))
 
-    def features(self, table: Table, origin: int) -> tuple[np.ndarray, np.ndarray]:
-        """Features from values before the step `origin`, and the seasonal forecast itself."""
+    def unseen(self, rows: np.ndarray) -> np.ndarray:
+        """Which rows from `place` have a group that is not in the history."""
+        return rows == len(self.keys)
+
+    def features(self, table: Table, origin: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Features from values before the step `origin`, the seasonal forecast itself, and which
+        rows fell back: their forecast is not from their own group, but from the mean over all
+        groups (a group not in the history) or over everything (a group with no value in the
+        windows read here)."""
         rows, steps = self.place(table)
         history = self.values[:, :origin]
         season = self.season
@@ -143,13 +155,16 @@ class Series:
         seasons = np.stack([_at(history, rows, steps - (back + i) * season) for i in range(4)])
         recent = history[:, -max(RECENT, season) :]
         level, spread = _quiet(np.nanmean, recent), _quiet(np.nanstd, recent)
+        empty = ~np.isfinite(level)
         overall = np.nanmean(history) if np.isfinite(history).any() else 0.0
-        level = np.where(np.isfinite(level), level, overall)
+        level = np.where(empty, overall, level)
         mean = _quiet(np.nanmean, seasons, axis=0)
-        base = np.where(np.isfinite(mean), mean, level[rows])
+        own = np.isfinite(mean)
+        base = np.where(own, mean, level[rows])
+        fallback = self.unseen(rows) | (~own & empty[rows])
         columns = [seasons[0], mean, level[rows], spread[rows], steps - origin]
         columns += calendar(self._times(table))
-        return np.column_stack(columns).astype(np.float64), base
+        return np.column_stack(columns).astype(np.float64), base, fallback
 
     def simulate(self, table: Table) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Row numbers, features and seasonal forecasts for several origins in the past."""
@@ -160,7 +175,7 @@ class Series:
             later = np.flatnonzero(steps >= origin)
             if origin < 2 or not len(later):
                 continue
-            made, base = self.features(table.take(later), origin)
+            made, base, _ = self.features(table.take(later), origin)
             rows.append(later)
             features.append(made)
             bases.append(base)
@@ -175,6 +190,21 @@ class Series:
     @classmethod
     def from_parts(cls, header: dict, arrays: dict[str, np.ndarray]) -> Series:
         return cls(Clock(*header["clock"]), header["keys"], arrays["series"], header["season"])
+
+
+def fallback_metadata(fallback: np.ndarray) -> dict[str, str]:
+    """Schema metadata of a forecast's predictions, for the core to refuse a comparison (P2-M7).
+
+    The values describe the whole response, not each batch: the count of rows that fell back, its
+    exact share of the rows (0 for no rows), and whether that share is above `FALLBACK_LIMIT`."""
+    rows, fell = len(fallback), int(np.count_nonzero(fallback))
+    # Compared as a fraction: 0.2 has no exact binary form.
+    share = Fraction(fell, rows) if rows else Fraction(0)
+    return {
+        "localrsi.fallback_rows": str(fell),
+        "localrsi.fallback_fraction": repr(float(share)),
+        "localrsi.fallback_above_limit": str(share > FALLBACK_LIMIT).lower(),
+    }
 
 
 def _keys(table: Table) -> list[str]:

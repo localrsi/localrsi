@@ -86,7 +86,10 @@ class MlxEngine:
             }
             linear_to_lora_layers(model, len(layers), self.config["lora_parameters"])
             self.model, self.text, self.layers = model, text, layers
-            self.vocabulary = self._embedding().weight.shape[0]
+            # IDs index the embedding, and as targets the rows of the head (P2-L12).
+            rows = self._embedding().weight.shape[0]
+            head = getattr(text, "lm_head", None)
+            self.vocabulary = rows if head is None else min(rows, head.weight.shape[0])
             self.loaded = key
         self._fresh(seed)
 

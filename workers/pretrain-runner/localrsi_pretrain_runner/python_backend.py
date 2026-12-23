@@ -1,10 +1,10 @@
 """Pure-Python byte MLP language model: the backend that is always there.
 
 A Bengio-style model: the embeddings of the previous `CONTEXT` bytes go through one hidden layer
-to a softmax. The vocabulary is the set of bytes seen in training plus an escape class, whose
-probability is shared evenly by the unseen byte values. That keeps the output an exact
-distribution over all 256 bytes, so bits-per-byte stays honest, while the softmax stays small
-enough for plain Python.
+to a softmax. The vocabulary is the set of bytes seen in training plus, when some byte value was
+never seen, an escape class whose probability is shared evenly by the unseen values. That keeps
+the output an exact distribution over all 256 bytes (also with 1, 255 or 256 seen values), so
+bits-per-byte stays honest, while the softmax stays small enough for plain Python.
 
 It honors `d_model` (embedding width, capped), `mlp_ratio`, `activation`, `weight_tying`, every
 optimizer and schedule field and the batch size. Attention fields do not apply; they are listed in
@@ -83,11 +83,14 @@ class PythonMlp:
         if not self.alpha:
             raise ValueError("the training corpus is empty")
         self.index = {byte: i for i, byte in enumerate(self.alpha)}
+        self.unseen = 256 - len(self.alpha)
+        # Input rows: the seen bytes, one row for any unseen byte, then BOS. Output classes: the seen
+        # bytes, plus an escape class only if some byte value was never seen. With all 256 seen, an
+        # escape output would hold probability mass that no byte receives (finding 11c, Medium).
         self.esc = len(self.alpha)
         self.bos = self.esc + 1
-        self.vout = self.esc + 1
+        self.vout = len(self.alpha) + (1 if self.unseen else 0)
         self.vin = self.esc + 2
-        self.unseen = 256 - len(self.alpha)
         self.e = min(MAX_EMBED, a["d_model"])
         self.h = min(MAX_HIDDEN, mlp_hidden(genome))
         self.activation = "silu" if a["activation"] == "swiglu" else a["activation"]
@@ -206,7 +209,11 @@ class PythonMlp:
         for x, y in rows:
             for ctx, target in zip(self._contexts(x), y, strict=True):
                 u, a, z, r, _, probs, _ = self._forward(ctx)
-                t = self.index.get(target, self.esc)
+                t = self.index.get(target)
+                if t is None:  # a target outside the training alphabet: only the escape class
+                    if not self.unseen:
+                        raise ValueError("target byte outside the alphabet")
+                    t = self.esc
                 p_t = probs[t]
                 if p_t <= 0.0:
                     return math.inf, math.inf
@@ -308,7 +315,7 @@ class PythonMlp:
                     cache[ctx] = (logits, logz)
                 logits, logz = cache[ctx]
                 t = self.index.get(byte)
-                if t is None:
+                if t is None:  # only reachable when unseen > 0, so the escape class exists
                     out.append((logits[self.esc] - logz) * inv_ln2 - esc_penalty)
                 else:
                     out.append((logits[t] - logz) * inv_ln2)

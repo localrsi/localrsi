@@ -31,4 +31,11 @@ macOS the two crash or hang in one process.
 schema: `localrsi.positive_class`, `localrsi.time`, and `localrsi.groups` (a JSON list).
 
 **Forecasts.** Training rows are made from several origins inside the training period, with features
-from before the origin only. So the model learns from what a real forecast can know.
+from before the origin only. So the model learns from what a real forecast can know. A row whose
+group is not in the history, or has no recent value, gets the mean over all groups. The schema
+metadata of every forecast response counts these rows: `localrsi.fallback_rows`,
+`localrsi.fallback_fraction` (exact share, `0.0` for no rows) and `localrsi.fallback_above_limit`
+(`true` above 20%). The core refuses a comparison above the limit (`docs/sdlc/11b`, P2-M7).
+
+**Weights.** TabPFN v2 files are fetched at a pinned commit, and checked against their SHA-256
+before loading; a different file in TabPFN's cache answers `zoo.weights`. TimesFM is pinned too.

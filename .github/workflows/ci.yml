@@ -1,0 +1,362 @@
+# CI for the checks that the specifications name (`docs/sdlc/11b-V01-AUDIT-PART2.md`, P2-M18):
+#   fmt, clippy             CLAUDE.md, "Authoritative Commands"
+#   invariants              ARC-04 crate graph and ARC-03 forbidden paths, ST-22 `statrs::stats_tests`
+#                           ban, TR-32 banned trainer (`scripts/check_workspace_invariants.py`), and
+#                           the template registry (`templates/validate.py`, `09` section A.6)
+#   rust-tests              NFR-031: `cargo test --workspace`, no downloads while testing
+#   postgres-integration    `04` sections 3.6, 3.10 and 4.5 against PostgreSQL 16
+#   python-workers          ruff and pytest for every sidecar in `workers/`
+#   release-binary-size     NFR-035 and ARC-27: stripped release binary at most 40 MB (target 35),
+#                           and no path of the build machine inside it
+#   nightly-soak            `bench systems --profile dev` (model-free part of B4), receipts kept
+#
+# Not covered here: the 30-minute nightly and 8-hour release soaks of NFR-003 (`01` line 782).
+# `bench systems` has no SYS-7/SYS-8 yet (P2-H6) and its dev soak lasts 10 seconds.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Nightly, 03:17 UTC: off the hour, when scheduled runs are least delayed.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # The event is part of the group, so a push to `main` never cancels the nightly run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  # Superseded pull-request runs stop; every commit on `main` is checked to the end.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  # The workspace MSRV (`rust-version` in Cargo.toml). Pinned, so a new stable lint cannot turn
+  # `-D warnings` red without a commit. Bump together with `rust-version`.
+  RUST_TOOLCHAIN: "1.97"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # Debug info would double the size of `target/` and the cache, and no test reads it.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    # `-eo pipefail`, also on macOS, so `cmd | tee log` fails when `cmd` fails.
+    shell: bash
+
+jobs:
+  fmt:
+    name: fmt
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: clippy
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  invariants:
+    name: workspace invariants
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # The graph check runs `cargo metadata --no-deps --locked`; no build, no cache needed.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Both scripts use the standard library only and run their own self-test first.
+      - name: Crate graph, banned imports and banned trainer (ARC-03, ARC-04, ST-22, TR-32)
+        run: python3 scripts/check_workspace_invariants.py
+      - name: Research template registry (09, A.6)
+        run: python3 templates/validate.py
+
+  rust-tests:
+    name: tests (${{ matrix.os }})
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        # `macos-latest` is Apple Silicon (arm64), R-MAC's architecture.
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Fetch every crate first
+        run: cargo fetch --locked
+      # NFR-031: the tests themselves must not need the network. `--offline` makes any download
+      # attempt by Cargo an error. Without `LOCALRSI_TEST_PG` the PostgreSQL tests say that they
+      # did nothing; the next job runs them.
+      - name: cargo test --workspace
+        run: cargo test --workspace --locked --offline
+
+  postgres-integration:
+    name: postgres 16 integration
+    if: github.event_name != 'schedule'
+    # Fixed image: PostgreSQL 16 server programs are under /usr/lib/postgresql/16/bin.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      # `localrsi-sql-vault` (`src/tests/postgres.rs`) drives `psql` against this server. It
+      # appends ` dbname=...`, so the value is a libpq keyword string, not a URI. The role must
+      # create databases. `psql` takes the password from PGPASSWORD. A throwaway CI password.
+      LOCALRSI_TEST_PG: host=127.0.0.1 port=5432 user=postgres
+      PGPASSWORD: postgres
+      # `localrsi-data-fabric` (`tests/postgres.rs`) starts its own throwaway server on a free
+      # loopback port with these programs (`initdb`, `pg_ctl`, `psql`), so it needs no DSN.
+      LOCALRSI_TEST_PG_BIN: /usr/lib/postgresql/16/bin
+    steps:
+      - uses: actions/checkout@v4
+      - name: PostgreSQL 16 client and server programs
+        run: |
+          if [ ! -x "$LOCALRSI_TEST_PG_BIN/initdb" ] || ! command -v psql > /dev/null; then
+            # No `16/main` cluster: it would try to take port 5432 from the service container.
+            sudo mkdir -p /etc/postgresql-common/createcluster.d
+            echo "create_main_cluster = false" \
+              | sudo tee /etc/postgresql-common/createcluster.d/ci.conf > /dev/null
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-16 postgresql-client-16
+          fi
+          "$LOCALRSI_TEST_PG_BIN/initdb" --version
+          "$LOCALRSI_TEST_PG_BIN/pg_ctl" --version
+          psql --version
+          pg_isready -h 127.0.0.1 -p 5432 -U postgres
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: postgres
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Both suites pass without doing anything when they find no server. That must not happen
+      # here, so their notice fails the step.
+      - name: sql-vault non-interference on the service container
+        run: |
+          cargo test -p localrsi-sql-vault --locked --lib tests::postgres -- --nocapture 2>&1 \
+            | tee "$RUNNER_TEMP/sql-vault-pg.log"
+          if grep -q "PostgreSQL was not tested" "$RUNNER_TEMP/sql-vault-pg.log"; then
+            echo "::error::the sql-vault PostgreSQL tests did not reach the server"
+            exit 1
+          fi
+      - name: data-fabric PostgreSQL sources on a throwaway server
+        run: |
+          cargo test -p localrsi-data-fabric --locked --test postgres -- --nocapture 2>&1 \
+            | tee "$RUNNER_TEMP/data-fabric-pg.log"
+          if grep -q "PostgreSQL was not tested" "$RUNNER_TEMP/data-fabric-pg.log"; then
+            echo "::error::the data-fabric PostgreSQL tests found no server programs"
+            exit 1
+          fi
+
+  python-workers:
+    name: worker ${{ matrix.worker }}
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # MLX has wheels for Apple Silicon only.
+          - worker: rlvr-mlx
+            os: macos-latest
+          # The locked `torch` for Linux is the CUDA build. Its tests run on the CPU and check
+          # the refusal without a GPU. Linux, because `accelerate` and `bitsandbytes` are
+          # Linux-only dependencies of this worker.
+          - worker: rlvr-cuda
+            os: ubuntu-latest
+          - worker: ml-zoo
+            os: ubuntu-latest
+          - worker: pretrain-runner
+            os: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: workers/${{ matrix.worker }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space for the CUDA wheels
+        if: matrix.worker == 'rlvr-cuda'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+      - uses: astral-sh/setup-uv@v6
+        with:
+          # Inside every worker's `requires-python`; the version the lock files were made with.
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: workers/${{ matrix.worker }}/uv.lock
+      - name: uv sync --locked
+        run: uv sync --locked
+      # CLAUDE.md: `ruff check .` and `pytest -q` in the worker directory. `--no-sync` runs
+      # in exactly the environment that the locked sync made.
+      - name: ruff check
+        run: uv run --no-sync ruff check .
+      - name: pytest
+        run: uv run --no-sync pytest -q
+
+  release-binary-size:
+    name: release binary (${{ matrix.os }})
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        # ARC-28 measures R-MAC and R-LINUX.
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # Panic locations, debug info and C `__FILE__` strings carry absolute source paths: the
+      # registry under CARGO_HOME, the std sources under RUSTUP_HOME, and `OUT_DIR` in the
+      # checkout. They are rewritten to fixed prefixes, and the check below fails on any left.
+      - name: Remap build paths
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          rust="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$rustup_home=/rustup"
+          rust="$rust --remap-path-prefix=$GITHUB_WORKSPACE=/localrsi"
+          c="-ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$GITHUB_WORKSPACE=/localrsi"
+          {
+            echo "RUSTFLAGS=$rust"
+            echo "CFLAGS=$c"
+            echo "CXXFLAGS=$c"
+          } >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The release profile (Cargo.toml, repeated in .cargo/config.toml) already strips symbols
+      # and optimizes for size; the binary is measured as Cargo writes it, as
+      # `scripts/measure_scaffold.py` did at the Phase 3B gate.
+      - name: cargo build --release -p localrsi-cli
+        run: cargo build --release --locked -p localrsi-cli
+      - name: Stripped
+        if: runner.os == 'Linux'
+        run: |
+          file target/release/localrsi
+          file target/release/localrsi | grep -q ", stripped"
+      # NFR-035: fails above 40 MB (decimal, 40,000,000 bytes, the unit of the Phase 3B gate).
+      - name: Size at most 40 MB, target 35 MB
+        env:
+          LOCALRSI_BIN: target/release/localrsi
+        run: |
+          python3 scripts/measure_scaffold.py size | tee "$RUNNER_TEMP/size.json"
+          bytes=$(wc -c < target/release/localrsi | tr -d ' ')
+          if [ "$bytes" -gt 35000000 ]; then
+            echo "::warning::localrsi has $bytes bytes, above the 35 MB target (limit 40 MB)"
+          fi
+          echo "localrsi on ${{ matrix.os }}: $bytes bytes" >> "$GITHUB_STEP_SUMMARY"
+      - name: No path of the build machine in the binary
+        run: |
+          leaks=$(strings -a target/release/localrsi \
+            | grep -F -e "$HOME" -e "$GITHUB_WORKSPACE" -e "/home/runner" -e "/Users/" || true)
+          if [ -n "$leaks" ]; then
+            count=$(printf '%s\n' "$leaks" | wc -l | tr -d ' ')
+            echo "::error::the release binary contains $count strings with a build path"
+            printf '%s\n' "$leaks" | cut -c1-160 | sort -u | head -n 40
+            exit 1
+          fi
+
+  nightly-soak:
+    name: nightly bench systems (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      # The same flags as `release-binary-size`, so both share one cache.
+      - name: Remap build paths
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
+          rust="--remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$rustup_home=/rustup"
+          rust="$rust --remap-path-prefix=$GITHUB_WORKSPACE=/localrsi"
+          c="-ffile-prefix-map=$cargo_home=/cargo -ffile-prefix-map=$GITHUB_WORKSPACE=/localrsi"
+          {
+            echo "RUSTFLAGS=$rust"
+            echo "CFLAGS=$c"
+            echo "CXXFLAGS=$c"
+          } >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          save-if: false
+      - name: cargo build --release -p localrsi-cli
+        run: cargo build --release --locked -p localrsi-cli
+      # SYS-1 to SYS-6. Exit 0 when every gate evaluated here passed, 7 when one failed. The
+      # receipt goes to `<project>/bench/receipts/b4/`. The project lives outside the checkout,
+      # so the receipt's `git_dirty` stays false; it runs from the root, where `Cargo.lock` is
+      # hashed into the receipt.
+      - name: localrsi bench systems --profile dev
+        run: |
+          project="$RUNNER_TEMP/localrsi"
+          mkdir -p "$project"
+          ./target/release/localrsi --seed 0 --project "$project" bench systems --profile dev \
+            2>&1 | tee "$project/bench-systems.log"
+      - name: Keep the receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-systems-${{ matrix.os }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/localrsi/bench/receipts/
+            ${{ runner.temp }}/localrsi/bench-systems.log
+          if-no-files-found: warn
+          retention-days: 30

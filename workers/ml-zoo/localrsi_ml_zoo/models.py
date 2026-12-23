@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 import numpy as np
@@ -30,6 +33,84 @@ class Learner(Protocol):
 
 def missing(name: str) -> WorkerError:
     return WorkerError("zoo.missing_library", f"{name} is not installed")
+
+
+def inside(folder: Path, name: str) -> Path:
+    """`folder / name`, if `name` is relative, has no `..` and, links followed, stays in `folder`.
+
+    A model name must not reach a file outside the models directory (`docs/sdlc/11b`, P2-L11)."""
+    path = Path(name)
+    root = folder.resolve()
+    if not name or "\x00" in name or path.is_absolute() or ".." in path.parts:
+        raise WorkerError("zoo.model_path", "a model name must stay inside the models directory")
+    out = (root / path).resolve()
+    if out == root or not out.is_relative_to(root):
+        raise WorkerError("zoo.model_path", "a model name must stay inside the models directory")
+    return out
+
+
+@dataclass(frozen=True)
+class Weights:
+    """One file of weights at a fixed revision, with the SHA-256 that Hugging Face lists for it.
+
+    A download names the revision, never a branch, and the file is checked before it is loaded:
+    a `.ckpt` is a pickle."""
+
+    repository: str
+    revision: str
+    file: str
+    sha256: str
+
+
+# The two checkpoints that TabPFN's `create_default_for_version(ModelVersion.V2)` loads.
+TABPFN_V2 = {
+    "classifier": Weights(
+        "Prior-Labs/TabPFN-v2-clf",
+        "275f19d2add9c2c0de38f9ebaded3856599fa2e7",
+        "tabpfn-v2-classifier-finetuned-zk73skhh.ckpt",
+        "cf8c519c01eaf1613ee91239006d57b1c806ff5f23ac1aeb1315ba1015210e49",
+    ),
+    "regressor": Weights(
+        "Prior-Labs/TabPFN-v2-reg",
+        "02a44705ff7790b50cded404bc59adb94da456a1",
+        "tabpfn-v2-regressor.ckpt",
+        "2ab5a07d5c41dfe6db9aa7ae106fc6de898326c2765be66505a07e2868c10736",
+    ),
+}
+# Files already checked, by path, size and change time: a checkpoint has tens of MB.
+_CHECKED: set[tuple[str, int, int]] = set()
+
+
+def fetch(weights: Weights, folder: Path) -> Path:
+    """The file in `folder`, downloaded at the pinned revision if it is missing, and checked."""
+    path = inside(folder, weights.file)
+    if not path.is_file():
+        try:
+            from huggingface_hub import hf_hub_download
+        except ImportError as error:
+            raise missing("huggingface_hub") from error
+        try:
+            got = hf_hub_download(
+                weights.repository,
+                weights.file,
+                revision=weights.revision,
+                local_dir=path.parent,
+            )
+        except Exception as error:
+            raise WorkerError("zoo.download", "the weights could not be fetched") from error
+        if Path(got).resolve() != path:
+            raise WorkerError("zoo.download", "the weights were saved in another place")
+    stat = path.stat()
+    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    if key not in _CHECKED:
+        digest = hashlib.sha256()
+        with open(path, "rb") as source:
+            for block in iter(lambda: source.read(1 << 20), b""):
+                digest.update(block)
+        if digest.hexdigest() != weights.sha256:
+            raise WorkerError("zoo.weights", "the weights on disk are not the pinned ones")
+        _CHECKED.add(key)
+    return path
 
 
 class LightGbm:
@@ -91,14 +172,19 @@ class TabPfn:
         try:
             from tabpfn import TabPFNClassifier, TabPFNRegressor
             from tabpfn.constants import ModelVersion
+            from tabpfn.model_loading import get_cache_dir
         except ImportError as error:
             raise missing("tabpfn") from error
         self.x, self.y = x.astype(np.float32), y
         self.header = {"classes": classes, "categorical": categorical, "seed": seed}
         self.check = check
         kind = TabPFNClassifier if classes else TabPFNRegressor
+        # TabPFN itself would download from `main`, or else from a mirror. An existing file at
+        # `model_path` is loaded and nothing is fetched.
+        weights = fetch(TABPFN_V2["classifier" if classes else "regressor"], get_cache_dir())
         self.model = kind.create_default_for_version(
             ModelVersion.V2,
+            model_path=str(weights),
             random_state=seed % 2**31,
             categorical_features_indices=categorical or None,
         )

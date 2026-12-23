@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -83,6 +84,23 @@ def shops(days: range) -> tuple[dict, np.ndarray]:
 
 
 FORECAST = {"time": "day", "groups": '["shop"]'}
+
+
+def closed_shop(days: range) -> tuple[dict, np.ndarray]:
+    """`shops`, and a third shop that has values in the first 20 days only."""
+    columns, target = shops(days)
+    for d in range(20):
+        columns["day"].append(1_700_000_000_000.0 + d * DAY)
+        columns["shop"].append("closed")
+        columns["promotion"].append(0.0)
+    return columns, np.concatenate([target, np.full(20, 50.0)])
+
+
+def fallback(out: pa.RecordBatch) -> tuple[int, float, str]:
+    """P2-M7: the rows that fell back, their share, and whether it is above the limit."""
+    about = {k.decode(): v.decode() for k, v in out.schema.metadata.items()}
+    share = float(about["localrsi.fallback_fraction"])
+    return int(about["localrsi.fallback_rows"]), share, about["localrsi.fallback_above_limit"]
 
 
 class Case(unittest.TestCase):
@@ -251,6 +269,9 @@ class Rules(Case):
             ("naive", "extraction", "zoo.unsupported"),
             ("times_fm", "regression", "zoo.unsupported"),
             ("tab_pfn_v3", "regression", "zoo.unsupported"),
+            # P2-L11: a model is a name from the list, never a path.
+            ("/abs/light_gbm", "regression", "zoo.unsupported"),
+            ("../ridge", "regression", "zoo.unsupported"),
             ("naive", "binary", "zoo.data"),
             ("naive", "forecasting", "zoo.schema"),
         ]:
@@ -400,6 +421,56 @@ class Time(Case):
         out = self.predict(reply, batch({"day": [day], "shop": ["new"], "promotion": [0.0]}))
         self.assertAlmostEqual(out["point"][0].as_py(), 200 + 10 * (105 % 7), delta=12)
 
+    def at(self, names: list[str], day: int = 105) -> pa.RecordBatch:
+        """One row per shop in `names`, all on `day`."""
+        when = 1_700_000_000_000.0 + day * DAY
+        return batch({"day": [when] * len(names), "shop": names, "promotion": [0.0] * len(names)})
+
+    def test_p2m7_the_share_of_rows_that_fell_back_is_reported(self):
+        columns, target = shops(range(100))
+        reply = self.fit(
+            "naive", "forecasting", batch(columns | {"label": target.tolist()}, **FORECAST)
+        )
+        for names, want in [
+            (["a", "b", "a", "b"], (0, 0.0, "false")),
+            (["a", "b", "new", "a"], (1, 0.25, "true")),
+            (["new", "other", "new", "x"], (4, 1.0, "true")),
+            # Exactly the limit is not above it; one more row is.
+            (["a", "b", "a", "b", "new"], (1, 0.2, "false")),
+            (["a", "b", "a", "new", "x"], (2, 0.4, "true")),
+            (["a", "b"] * 2 + ["new"] + ["a"] * 6, (1, 1 / 11, "false")),
+        ]:
+            out = self.predict(reply, self.at(names))
+            self.assertEqual(fallback(out), want, names)
+            self.assertTrue(np.isfinite(np.array(out["point"])).all())
+        # The same model, read again from its file, reports the same.
+        out = self.predict(reply, self.at(["a", "new", "b", "a"]), self.fresh())
+        self.assertEqual(fallback(out), (1, 0.25, "true"))
+
+    def test_p2m7_a_group_with_no_recent_value_also_fell_back(self):
+        """Its forecast is the mean over everything, a constant like that of a new group."""
+        columns, target = closed_shop(range(100))
+        data = table.read([batch(columns, **FORECAST)])
+        history = series.Series.fit(data, target)
+        later = table.read([self.at(["a", "closed", "b", "new"])])
+        later.time, later.groups = "day", ("shop",)
+        _, base, fell = history.features(later, history.values.shape[1])
+        np.testing.assert_array_equal(fell, [False, True, False, True])
+        self.assertTrue(np.isfinite(base).all())
+
+    def test_p2m7_only_forecasts_carry_the_share(self):
+        self.assertEqual(
+            series.fallback_metadata(np.zeros(0, dtype=bool)),
+            {
+                "localrsi.fallback_rows": "0",
+                "localrsi.fallback_fraction": "0.0",
+                "localrsi.fallback_above_limit": "false",
+            },
+        )
+        columns, _, number = people(50)
+        reply = self.fit("ridge", "regression", batch(columns | {"label": number.tolist()}))
+        self.assertIsNone(self.predict(reply, batch(columns)).schema.metadata)
+
     def test_times_fm_reads_the_history(self):
         calls = []
 
@@ -428,6 +499,19 @@ class Time(Case):
             again = self.predict(reply, batch(later), self.fresh())
         self.assertEqual(out, again)
         self.assertLess(np.abs(np.array(out["point"]) - truth).mean(), 8)
+        self.assertEqual(fallback(out), (0, 0.0, "false"))
+        with mock.patch.dict(sys.modules, {"timesfm": fake}):
+            out = self.predict(reply, self.at(["a", "new"], day=100))
+            self.assertEqual(fallback(out), (1, 0.5, "true"))
+            # After the history, TimesFM continues even a group without recent values.
+            columns, target = closed_shop(range(98))
+            data = batch(columns | {"label": target.tolist()}, **FORECAST)
+            reply = self.fit("times_fm", "forecasting", data)
+            out = self.predict(reply, self.at(["closed", "a"], day=100))
+            self.assertEqual(fallback(out), (0, 0.0, "false"))
+            # Inside the history its seasonal forecast is used, which fell back.
+            out = self.predict(reply, self.at(["closed", "a"], day=90))
+            self.assertEqual(fallback(out), (1, 0.5, "true"))
         # Version 2.5 at a fixed revision: later weights are non-commercial.
         self.assertEqual(calls[0], ("google/timesfm-2.5-200m-pytorch", models.TimesFm.REVISION))
         self.assertEqual(calls[1], (22, [98, 98]))
@@ -435,6 +519,119 @@ class Time(Case):
     def test_gaps_are_bridged(self):
         values = np.array([np.nan, np.nan, 1, np.nan, 3])
         np.testing.assert_array_equal(models._filled(values), [1, 2, 3])
+
+
+class Pinned(Case):
+    """P2-L11: weights come from inside the models directory, at a pinned revision, checked."""
+
+    def test_names_must_stay_in_the_models_directory(self):
+        folder = self.run_dir / "models"
+        folder.mkdir()
+        for name in ("model.ckpt", "sub/model.ckpt", "tabpfn-v2-regressor.ckpt"):
+            self.assertEqual(models.inside(folder, name), folder.resolve() / name)
+        outside = self.run_dir / "outside"
+        outside.mkdir()
+        (folder / "link").symlink_to(outside)
+        for name in (
+            "/etc/passwd",
+            str(folder.resolve() / "model.ckpt"),
+            "../x",
+            "a/../../x",
+            "a/../model.ckpt",
+            "..",
+            "",
+            ".",
+            "link/x",
+            "nul\x00.ckpt",
+        ):
+            with self.refused("zoo.model_path"):
+                models.inside(folder, name)
+
+    def test_the_tabpfn_weights_are_pinned(self):
+        """D-10 and P2-L11: the v2 files, each at a commit and with its SHA-256."""
+        for kind, weights in models.TABPFN_V2.items():
+            self.assertRegex(weights.repository, r"^Prior-Labs/TabPFN-v2-(clf|reg)$")
+            self.assertRegex(weights.revision, r"^[0-9a-f]{40}$")
+            self.assertRegex(weights.sha256, r"^[0-9a-f]{64}$")
+            self.assertTrue(weights.file.startswith(f"tabpfn-v2-{kind}"), weights.file)
+
+    def hub(self, content: bytes, calls: list, fail: bool = False) -> types.SimpleNamespace:
+        def hf_hub_download(repository, file, *, revision, local_dir):
+            calls.append((repository, file, revision))
+            if fail:
+                raise OSError("offline")
+            out = Path(local_dir) / file
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(content)
+            return str(out)
+
+        return types.SimpleNamespace(hf_hub_download=hf_hub_download)
+
+    def test_a_download_names_the_revision_and_is_checked(self):
+        content = b"weights"
+        weights = models.Weights(
+            "org/repo", "a" * 40, "w.ckpt", hashlib.sha256(content).hexdigest()
+        )
+        folder, calls = self.run_dir / "cache", []
+        with mock.patch.dict(sys.modules, {"huggingface_hub": self.hub(content, calls)}):
+            path = models.fetch(weights, folder)
+            self.assertEqual(path, folder.resolve() / "w.ckpt")
+            # Present and checked: no second download.
+            self.assertEqual(models.fetch(weights, folder), path)
+        self.assertEqual(calls, [("org/repo", "w.ckpt", "a" * 40)])
+        path.write_bytes(b"other weights")
+        with self.refused("zoo.weights"):
+            models.fetch(weights, folder)
+        calls.clear()
+        with mock.patch.dict(sys.modules, {"huggingface_hub": self.hub(content, calls, True)}):
+            with self.refused("zoo.download"):
+                models.fetch(models.Weights("org/repo", "a" * 40, "x.ckpt", "0" * 64), folder)
+            with self.refused("zoo.model_path"):
+                models.fetch(models.Weights("org/repo", "a" * 40, "../x.ckpt", "0" * 64), folder)
+        self.assertEqual(len(calls), 1)
+        hidden = {"huggingface_hub": None}
+        with mock.patch.dict(sys.modules, hidden), self.refused("zoo.missing_library"):
+            models.fetch(models.Weights("org/repo", "a" * 40, "y.ckpt", "0" * 64), folder)
+
+    def test_tabpfn_loads_the_checked_file(self):
+        folder, made = self.run_dir / "tabpfn", []
+
+        class Model:
+            @classmethod
+            def create_default_for_version(cls, version, **settings):
+                made.append((version, settings["model_path"]))
+                return cls()
+
+            def fit(self, x, y):
+                self.rows = len(y)
+
+        fake = {
+            "tabpfn": types.SimpleNamespace(TabPFNClassifier=Model, TabPFNRegressor=Model),
+            "tabpfn.constants": types.SimpleNamespace(ModelVersion=types.SimpleNamespace(V2="v2")),
+            "tabpfn.model_loading": types.SimpleNamespace(get_cache_dir=lambda: folder),
+        }
+        pins = {}
+        for kind, content in (("classifier", b"c"), ("regressor", b"r")):
+            file = f"tabpfn-v2-{kind}.ckpt"
+            pins[kind] = models.Weights(
+                "org/repo", "b" * 40, file, hashlib.sha256(content).hexdigest()
+            )
+            folder.mkdir(exist_ok=True)
+            (folder / file).write_bytes(content)
+        x, y = np.zeros((4, 2)), np.array([0.0, 1.0, 0.0, 1.0])
+        with mock.patch.dict(sys.modules, fake), mock.patch.dict(models.TABPFN_V2, pins):
+            models.TabPfn.fit(x, y, 2, [], 0, lambda: None)
+            models.TabPfn.fit(x, y, 0, [], 0, lambda: None)
+            (folder / "tabpfn-v2-regressor.ckpt").write_bytes(b"later weights")
+            with self.refused("zoo.weights"):
+                models.TabPfn.fit(x, y, 0, [], 0, lambda: None)
+        self.assertEqual(
+            made,
+            [
+                ("v2", str(folder.resolve() / "tabpfn-v2-classifier.ckpt")),
+                ("v2", str(folder.resolve() / "tabpfn-v2-regressor.ckpt")),
+            ],
+        )
 
 
 class EndToEnd(unittest.TestCase):
@@ -463,6 +660,29 @@ class EndToEnd(unittest.TestCase):
             replies, _ = core.call({"op": "predict_tabular", "artifact": "0" * 64}, [data])
             self.assertEqual(replies[-1]["error"]["code"], "zoo.artifact")
             self.assertTrue(any(b["busy"] for b in core.beats))
+            self.assertEqual(core.close(), 0)
+
+    def test_p2m7_the_share_reaches_the_core(self):
+        with tempfile.TemporaryDirectory() as folder:
+            core = Core(protocol, "localrsi_ml_zoo", Path(folder).resolve())
+            self.addCleanup(core.process.kill)
+            columns, target = shops(range(100))
+            data = batch(columns | {"label": target.tolist()}, **FORECAST)
+            request = {"op": "fit_tabular", "task": "forecasting", "metric": "mae", "seed": 1}
+            replies, _ = core.call(request | {"model": "naive"}, [data])
+            self.assertEqual([r["type"] for r in replies], ["fitted", "done"], json.dumps(replies))
+            later = batch(
+                {
+                    "day": [1_700_000_000_000.0 + 105 * DAY] * 4,
+                    "shop": ["a", "b", "new", "a"],
+                    "promotion": [0.0] * 4,
+                }
+            )
+            call = {"op": "predict_tabular", "artifact": replies[0]["artifact"]}
+            replies, (out,) = core.call(call, [later])
+            self.assertEqual(replies, [{"type": "done"}])
+            self.assertEqual([(f.name, f.type) for f in out.schema], SCHEMA)
+            self.assertEqual(fallback(out), (1, 0.25, "true"))
             self.assertEqual(core.close(), 0)
 
 
