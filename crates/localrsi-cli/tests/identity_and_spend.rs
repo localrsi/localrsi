@@ -1,5 +1,5 @@
 //! Regressions of the independent audit (`11`) on run identity, the vault ledger, spending and
-//! file modes: H-1, H-2, H-3, M-1 and M-3. Offline: the model is a loopback mock of a llama.cpp
+//! file modes: H-1, H-2, H-3, H-4, M-1 and M-3. Offline: the model is a loopback mock of a llama.cpp
 //! server.
 
 use std::{
@@ -50,6 +50,9 @@ fn said(output: &Output) -> String {
 }
 
 const CLAIM: &str = r#"{"action": "claim", "claim": {"statement": "Orders placed in the app are refunded more often than web orders", "table": "orders", "measure": "refunded", "features": ["channel"], "sql": "SELECT CASE WHEN channel = 'app' THEN 'a' ELSE 'b' END AS grp, count(*) AS n, sum(refunded) AS successes FROM orders GROUP BY 1", "test": "two_proportion_z", "direction": "two_sided"}}"#;
+
+/// Dollars per answer, as the server reports them.
+const COST: f64 = 0.0123;
 
 /// Answers every Scout with one claim and every Skeptic with no objection. Counts its answers.
 struct Mock {
@@ -118,7 +121,8 @@ async fn chat(State(turns): State<Arc<AtomicU64>>, Json(body): Json<Value>) -> R
     } else {
         "one two three four five six seven eight nine ten".to_owned()
     };
-    let usage = json!({"prompt_tokens": 500, "completion_tokens": 50});
+    // Only a priced run reads the cost. It is not what the tokens cost at any price in here.
+    let usage = json!({"prompt_tokens": 500, "completion_tokens": 50, "cost": COST});
     if body["stream"] != true {
         return Json(json!({
             "choices": [{"index": 0, "finish_reason": "stop",
@@ -365,4 +369,76 @@ fn h2_a_renamed_directory_keeps_m_and_the_looks() {
         "{}",
         said(&output)
     );
+}
+
+/// H-3: a remote model without a known price is refused before a key is read or a file is opened,
+/// with and without a cap.
+#[test]
+fn h3_an_unpriced_remote_model_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, data) = (dir.path().join("p"), dir.path().join("data"));
+    write_data(&data, 1);
+    let start = |flags: &str| {
+        let output = run(localrsi(&project)
+            .args(["--allow-egress", "transcripts", "discover"])
+            .arg(&data)
+            .args(["--model", "some/unlisted-model"])
+            .args(flags.split(' ')));
+        (code(&output), said(&output))
+    };
+    let custom = "--provider custom --endpoint http://127.0.0.1:9";
+    for provider in ["--provider together", "--provider openai", custom] {
+        for cap in ["", " --max-dollars 5"] {
+            let (exit, text) = start(&format!("{provider}{cap}"));
+            assert_eq!(exit, 2, "{provider}{cap}: {text}");
+            assert!(text.contains("is not known"), "{provider}{cap}: {text}");
+        }
+        // With a price, the cap is the next thing that is missing.
+        let priced = format!("{provider} --price-in 0.5 --price-out 1.5");
+        let (exit, text) = start(&priced);
+        assert_eq!(exit, 2, "{text}");
+        assert!(text.contains("needs `--max-dollars`"), "{text}");
+    }
+    let (exit, text) = start("--provider together --max-dollars 5 --price-in 0.5");
+    assert_eq!(exit, 2, "one price is half a price: {text}");
+    assert!(!project.join("runs").exists(), "nothing was started");
+}
+
+/// H-4: the run store and the receipt hold what the provider billed, and a replay, which calls
+/// nobody, comes to the same amount.
+#[test]
+fn h4_the_receipt_has_what_the_provider_billed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let (project, data) = (dir.path().join("p"), dir.path().join("data"));
+    write_data(&data, 1);
+    let output = run(localrsi(&project)
+        .args(["--allow-egress", "transcripts", "discover"])
+        .arg(&data)
+        .args([
+            "--model",
+            "mock-model",
+            "--provider",
+            "custom",
+            "--endpoint",
+        ])
+        .arg(format!("http://{}", mock.addr))
+        .args("--price-in 0.5 --price-out 1.5 --max-dollars 5".split(' '))
+        .args("--trajectories 4 --split entity --accept-split --max-hours 0.05".split(' ')));
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    let run_dir = std::fs::read_dir(project.join("runs")).unwrap().next();
+    let run_dir = run_dir.unwrap().unwrap().path();
+    let receipt = |dir: &Path| -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join("receipt.json")).unwrap()).unwrap()
+    };
+    let billed = (mock.turns() as f64 * COST * 1e6).round() as u64;
+    assert!(billed > 0);
+    let spend = receipt(&run_dir)["spend"].as_u64().unwrap();
+    assert_eq!(spend, billed, "{} answers", mock.turns());
+
+    let id = run_dir.file_name().unwrap();
+    let replay = run(localrsi(&project).args(["discover", "--replay"]).arg(id));
+    assert_eq!(code(&replay), 0, "{}", said(&replay));
+    let scratch = project.join("replays").join(id).join("runs").join(id);
+    assert_eq!(receipt(&scratch)["spend"].as_u64(), Some(billed));
 }

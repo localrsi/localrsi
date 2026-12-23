@@ -423,24 +423,33 @@ impl HybridRouter {
     /// A backend for one kind of work, for callers that know only [`InferenceBackend`].
     #[must_use]
     pub fn lane(self: &Arc<Self>, work: Work) -> Arc<dyn InferenceBackend> {
+        let mut descriptor = self.cheap.descriptor().clone();
+        if work.is_high_value() {
+            let (price, frontier) = (&mut descriptor.price, self.frontier.descriptor().price);
+            price.prompt = price.prompt.max(frontier.prompt);
+            price.completion = price.completion.max(frontier.completion);
+        }
         Arc::new(Lane {
             router: self.clone(),
             work,
+            descriptor,
         })
     }
 }
 
 /// Describes itself as the cheap model: that one takes every request in the end, and it is the
-/// one that adapters are trained for.
+/// one that adapters are trained for. Only the price is that of the dearer arm that `work` may
+/// get, because whoever reserves dollars for a turn does so before an arm is chosen (`11`, H-4).
 struct Lane {
     router: Arc<HybridRouter>,
     work: Work,
+    descriptor: ModelDescriptor,
 }
 
 #[async_trait]
 impl InferenceBackend for Lane {
     fn descriptor(&self) -> &ModelDescriptor {
-        self.router.cheap.descriptor()
+        &self.descriptor
     }
 
     fn slots(&self) -> u32 {

@@ -24,7 +24,7 @@ use crate::{
     capability::{self, LlamaAdapter, Logprobs, llama_adapters},
     config::RouterConfig,
     connection::Connection,
-    endpoint::{Endpoint, is_ollama_cloud_model},
+    endpoint::{Endpoint, is_ollama_cloud_model, is_remote_model},
     failure::{Failure, millis},
     providers::{Provider, ProviderConfig, ProviderPreset},
     retry,
@@ -114,7 +114,10 @@ impl Router {
         if let (Some(name), None) = (provider.preset.api_key_env(), &options.api_key) {
             return Err(unsupported(format!("this provider without a key ({name})")));
         }
-        let billing = Billing::new(&config.cost, provider.preset, &model)?;
+        let remote = is_remote_model(&model) || !endpoint.is_loopback();
+        let billing = Billing::new(&config.cost, provider.preset, &model, remote)?;
+        // Whoever plans with this model has to plan with the price it is billed at.
+        model.price = billing.pricing.token_price();
         let provider = Provider::new(&provider, &billing)?;
         let scrubber = Arc::new(Scrubber {
             redactor: options.redactor,

@@ -102,6 +102,11 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
     }
     let config = config(app, &args)?;
     let (hardware, plan) = crate::probe::detect().await?;
+    let named = args.model.as_ref().or(plan.swarm_model.as_ref());
+    let priced = match named.filter(|_| needs_model(&args)) {
+        Some(model) => model::check_spend(&args.backend, model)?,
+        None => false,
+    };
     let data = std::path::absolute(&args.data)?;
     let launch = Launch {
         schema_version: 1,
@@ -161,6 +166,10 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
             "run {run_id} is complete; its receipt is unchanged"
         ));
         return finish(app, &receipt, &config);
+    }
+    // From `Profile` on a model may have been asked.
+    if priced && record.phase >= RunPhase::Profile {
+        return Err(model::refuse_restart(run_id));
     }
     launch.write(&run_dir)?;
     let lease = stores.runs.acquire_lease(run_id, "cli", 15_000).await?;

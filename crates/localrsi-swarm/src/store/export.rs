@@ -46,6 +46,9 @@ enum Line<'a> {
         error: Option<serde_json::Value>,
         tool_deadline: bool,
         usage: localrsi_types::inference::TokenUsage,
+        /// Micro-dollars. Left out when the step cost nothing.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        spend: Option<u64>,
     },
     Stop {
         agent_id: AgentId,
@@ -166,7 +169,7 @@ async fn steps(
 ) -> Result<(), StoreError> {
     // The rows of one turn share its index.
     let sql = "SELECT step_id, agent_id, step_index, visible_epoch, output_hash, error_json, prompt_tokens, cached_tokens, \
-                      completion_tokens, (SELECT MAX(tool.tool_deadline) FROM steps AS tool \
+                      completion_tokens, spend, (SELECT MAX(tool.tool_deadline) FROM steps AS tool \
                           WHERE tool.agent_id = steps.agent_id AND tool.step_index = steps.step_index) AS deadline \
                FROM steps WHERE run_id = ?1 AND applied_epoch = ?2 ORDER BY step_id";
     let rows = sqlx::query(sql)
@@ -202,6 +205,7 @@ async fn steps(
                     cached_prompt_tokens: unsigned(row, "cached_tokens")? as u32,
                     completion_tokens: unsigned(row, "completion_tokens")? as u32,
                 },
+                spend: Some(unsigned(row, "spend")?).filter(|spend| *spend > 0),
             },
         )?;
     }

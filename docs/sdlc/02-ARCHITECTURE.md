@@ -470,7 +470,10 @@ interrupted:  reserved -= reservation;  settled += reservation
 | :--- | :--- |
 | ARC-39 | The check and the reservation are one conditional `UPDATE`. 128 concurrent steps cannot overshoot together |
 | ARC-40 | A priced backend without `max_spend` is a configuration error. A local model has price 0 and needs no limit |
+| ARC-40a | A model that is not on this machine has a price only if the built-in table or the operator (`--price-in`, `--price-out`) says so. Without one the run is refused, with and without a limit: unknown is not zero. `localrsi_swarm::discover` refuses a `RemoteApi` route with price 0 unless `Route::price` states it |
+| ARC-40b | A route is reserved at the price of the dearest model that may serve it, so Skeptics of a hybrid run are reserved at the frontier price. A step is settled at what the governor counted for it: the cost the provider reports, else its tokens at the price of the model that answered, else, for a turn that broke off, the whole reservation |
 | ARC-41 | Provider usage above the reservation is recorded as reported, and the run pauses if that crosses the limit. `max_tokens` is always sent, so this happens only if a provider ignores it |
+| ARC-41a | The spend of a run is in `state.db`. Before the first call of a resumed run, the dollar governor of the new process is given what is settled, what was reserved for steps whose end nobody saw, and the failed tries of open steps. `specialize` and `train` record no spend per call, so with a priced model they refuse to go on after an interruption (exit 3) |
 
 ### 6.10 Replay
 

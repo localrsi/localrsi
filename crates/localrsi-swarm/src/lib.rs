@@ -13,8 +13,8 @@ use localrsi_types::{
     data::*,
     error::*,
     hardware::HostPort,
-    id::{ContentHash, RunId},
-    inference::{InferenceBackend, LoraAdapterRef},
+    id::{ContentHash, RunId, StepId},
+    inference::{BackendKind, InferenceBackend, LoraAdapterRef, TokenPrice},
     num::MicroUsd,
     program::*,
     redact::Redactor,
@@ -109,6 +109,32 @@ pub struct Route {
     pub cost_milli: u32,
     /// `false` keeps Skeptics off this route.
     pub falsify: bool,
+    /// What a turn is reserved at. `None` takes the price of the descriptor, where 0 on a
+    /// `RemoteApi` means that nobody knows it: such a route is refused (`11`, H-3).
+    pub price: Option<TokenPrice>,
+}
+
+impl Route {
+    pub(crate) fn known_price(&self) -> Option<TokenPrice> {
+        let model = self.backend.descriptor();
+        let stated = model.backend != BackendKind::RemoteApi || !is_free(model.price);
+        self.price.or_else(|| stated.then_some(model.price))
+    }
+}
+
+pub(crate) const fn is_free(price: TokenPrice) -> bool {
+    price.prompt.0 == 0 && price.completion.0 == 0
+}
+
+/// Counts the real dollars of a run, over all of its routes (ARC-40). The run store records what
+/// the meter says, and tells it on a resume.
+pub trait SpendMeter: Send + Sync {
+    /// Called once, before the first turn: what the run has spent, and what it had reserved for
+    /// turns whose end nobody saw.
+    fn carry_over(&self, spent: MicroUsd);
+    /// What `step` has cost in this process, over all tries and models. A turn that broke off
+    /// counts with all that was reserved for it.
+    fn step_cost(&self, step: StepId) -> MicroUsd;
 }
 
 pub struct SwarmDeps {
@@ -117,6 +143,9 @@ pub struct SwarmDeps {
     pub discovery: DiscoveryHandle,
     /// 1 to 8, in a fixed order.
     pub routes: Vec<Route>,
+    /// `None` prices the tokens that the server reports, and a turn that broke off with all that
+    /// was reserved for it.
+    pub meter: Option<Arc<dyn SpendMeter>>,
     pub sandbox: Arc<dyn SandboxExecutor>,
     pub verifier: Arc<dyn Verifier>,
     pub redactor: Arc<dyn Redactor>,

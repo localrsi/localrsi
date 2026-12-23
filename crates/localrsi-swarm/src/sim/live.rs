@@ -38,8 +38,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::content::Dice;
 use crate::{
-    Gate, Route, Stores, command_channel, compile_program,
-    discover::{Deps, drive},
+    Gate, Route, SpendMeter, Stores, command_channel, compile_program,
+    discover::{Deps, check, drive},
     frame::{
         Batches, Cell, Frame,
         tests::{frame, words},
@@ -794,12 +794,14 @@ impl Site {
             max_lanes: 8,
             cost_milli: 1_000,
             falsify: true,
+            price: None,
         };
         let deps = Deps {
             stores: stores.clone(),
             lease,
             discovery: DiscoveryHandle::new(FakeData::new()).unwrap(),
             routes: vec![route],
+            meter: None,
             batches: Arc::new(FakeBatches),
             verifier: self.verifier.clone(),
             redactor: Arc::new(localrsi_redact::ByteRedactor),
@@ -1273,6 +1275,7 @@ async fn cp_102_no_second_execution() {
         levels: Levels::new(&data.schema, &data.ontology, &header.space, None),
         header: Arc::new(header),
         served: vec![],
+        meter: None,
         discovery: DiscoveryHandle::new(data.clone()).unwrap(),
         batches: deps.batches,
         verifier: deps.verifier,
@@ -1333,6 +1336,92 @@ fn cp_115_reader_never_blocks() {
         !writer.is_watched(),
         "and nobody builds snapshots for no one"
     );
+}
+
+/// 0.7 cents per call, whatever the price of the route says.
+struct FakeMeter {
+    model: Arc<FakeModel>,
+    carried: Mutex<Vec<MicroUsd>>,
+}
+
+const CALL: u64 = 7_000;
+
+impl SpendMeter for FakeMeter {
+    fn carry_over(&self, spent: MicroUsd) {
+        self.carried.lock().unwrap().push(spent);
+    }
+
+    fn step_cost(&self, step: localrsi_types::id::StepId) -> MicroUsd {
+        let tries = self.model.seen.lock().unwrap().get(&step).copied();
+        MicroUsd(u64::from(tries.unwrap_or(0)) * CALL)
+    }
+}
+
+/// Audit H-4: the store records what the meter counted, and a run that is resumed tells the meter
+/// of the new process what it has spent, before the first call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h4_dollars_are_durable_and_go_on_after_a_resume() {
+    let mut site = Site::new(24);
+    site.config.budget.max_spend = Some(MicroUsd(1_000_000_000));
+    let mut priced = descriptor();
+    priced.price.completion = MicroUsd(1);
+    let mut start = async |stop_at: Option<u32>| {
+        site.model = Arc::new(FakeModel::new(priced.clone(), true));
+        let meter = Arc::new(FakeMeter {
+            model: site.model.clone(),
+            carried: Mutex::default(),
+        });
+        let Started {
+            mut deps,
+            gate,
+            stores,
+            run,
+            view,
+            ..
+        } = site.start().await;
+        deps.meter = Some(meter.clone());
+        let cancel = CancellationToken::new();
+        let watcher = {
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                while stop_at.is_none_or(|epoch| view.latest().epoch < epoch) {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                cancel.cancel();
+            })
+        };
+        let ended = drive(site.config.clone(), deps, gate, cancel).await;
+        watcher.abort();
+        let carried = std::mem::take(&mut *meter.carried.lock().unwrap());
+        let calls = u64::from(site.model.calls.load(Ordering::Relaxed));
+        (ended, carried, calls, stores.runs.run(run).await.unwrap())
+    };
+
+    let (stopped, carried, calls, paused) = start(Some(6)).await;
+    assert!(matches!(stopped, Err(SwarmError::Cancelled)), "{stopped:?}");
+    assert_eq!(carried, [], "a new run has spent nothing");
+    let spent = paused.spend.settled.0 + paused.spend.reserved.0;
+    assert!(calls > 0 && spent > 0, "{calls} calls, {paused:?}");
+
+    let (receipt, carried, calls, record) = start(None).await;
+    let receipt = receipt.unwrap();
+    let [MicroUsd(carried)] = carried[..] else {
+        panic!("the meter was told {carried:?}");
+    };
+    // More only by the failed tries of steps that were open.
+    assert!(
+        carried >= spent && (carried - spent) % CALL == 0,
+        "{carried} {spent}"
+    );
+    assert_eq!(record.spend.reserved, MicroUsd(0));
+    // Nothing is missing. A step that waited for its next try may have been counted with its
+    // reservation and with that try.
+    let (counted, settled) = (carried + calls * CALL, record.spend.settled.0);
+    assert!(
+        settled <= counted && counted <= settled + paused.spend.reserved.0,
+        "{settled} {counted} {paused:?}"
+    );
+    assert_eq!(receipt.spend, record.spend.settled);
 }
 
 /// Steering, a drain, a cancelled process and a crash inside the gate, one after the other.
@@ -1506,6 +1595,28 @@ async fn a_bad_configuration_is_refused_before_anything_starts() {
             "{refused:?}"
         );
     }
+    // `11`, H-3: a remote model that costs nothing as far as anybody knows.
+    let unknown = {
+        let mut descriptor = descriptor();
+        descriptor.backend = BackendKind::RemoteApi;
+        Arc::new(FakeModel::new(descriptor, true))
+    };
+    let mut start = site.start().await;
+    start.deps.routes[0].backend = unknown.clone();
+    drop(start.stores);
+    let mut capped = site.config.clone();
+    capped.budget.max_spend = Some(MicroUsd(1_000_000));
+    for config in [&site.config, &capped] {
+        let refused = check(config, &start.deps.routes);
+        assert!(
+            matches!(&refused, Err(SwarmError::Config { reason }) if reason.contains("not known")),
+            "{refused:?}"
+        );
+    }
+    start.deps.routes[0].price = Some(TokenPrice::default());
+    assert!(check(&site.config, &start.deps.routes).is_ok());
+    // Both hold the store, which has one owner at a time.
+    drop((start.deps, start.gate));
     // ARC-40.
     let mut start = site.start().await;
     start.deps.routes[0].backend = priced.clone();

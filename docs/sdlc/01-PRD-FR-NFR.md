@@ -245,8 +245,9 @@ localrsi discover --replay <run_id>                 # no model calls
 | `--provider local\|openrouter\|sarvam\|openai\|together\|fireworks\|custom` | `local` | Model preset. Every preset but `local` needs `--allow-egress transcripts` and is refused before any name is resolved (FR-038) |
 | `--endpoint <url>` | from `probe` | OpenAI-compatible server of the model |
 | `--api-key-env <var>` | the preset's | Environment variable that holds the key. Keys are never flags or files |
-| `--max-dollars <usd>` | none | Spend cap of priced routes; required when a route is priced (ARC-40) |
-| `--hybrid-frontier <model>` | none | Route hard steps to this frontier model, within `--max-dollars` |
+| `--max-dollars <usd>` | none | Spend cap of priced routes; required when a route is priced (ARC-40). It holds for the whole run: `--resume` goes on with what is already spent (ARC-41a) |
+| `--price-in <usd>`, `--price-out <usd>` | the built-in price table | Price of `--model` per million prompt and completion tokens. Only together. Required for a model that is not on this machine and not in the table: a cloud model that is not listed, `--provider custom`, a `:cloud` model of Ollama, or a `local` server whose `--endpoint` is not on loopback. An unknown price is refused with exit 2, with and without `--max-dollars`, before the source is opened. `0` is accepted only for a server of your own |
+| `--hybrid-frontier <model>` | none | Route hard steps to this frontier model, within `--max-dollars`, at its own price. It must be in the built-in price table |
 | `--allow-private-net` | off | Accept a Postgres host on a private network (FR-026) |
 | `--template db-discovery\|classical-ml\|pretrain-research\|lora-research\|rl-env` | `db-discovery` | Research template (`09`). `lora-research` and `rl-env` are v0.2 contracts and are refused |
 | `--target <column>` | none | Label column of `--template classical-ml` |
@@ -342,7 +343,7 @@ localrsi train --resume <train_id>
 localrsi train --rollback                              # reactivate the previous adapter (FR-077)
 ```
 
-`--tier` takes `auto`, `0`, `1`, `2` or `3`. `--from-base` lets Tier 2 start without a certified Tier 1 adapter. `train` takes the backend flags of `discover` (`--provider`, `--endpoint`, `--api-key-env`, `--max-dollars`, `--hybrid-frontier`); Tiers 1 to 3 need a local server with `/tokenize` and the model's weights on the machine.
+`--tier` takes `auto`, `0`, `1`, `2` or `3`. `--from-base` lets Tier 2 start without a certified Tier 1 adapter. `train` takes the backend flags of `discover` (`--provider`, `--endpoint`, `--api-key-env`, `--max-dollars`, `--price-in`, `--price-out`, `--hybrid-frontier`); Tiers 1 to 3 need a local server with `/tokenize` and the model's weights on the machine.
 
 | Tier | Method | Changes weights | Training signal | Entry condition |
 | :--- | :--- | :--- | :--- | :--- |

@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use localrsi_inference::{ApiKey, ConnectOptions, Router, connect};
+use localrsi_inference::{ApiKey, ConnectOptions, ModelPricing, Router, connect};
 use localrsi_types::{
     error::{Classify, ErrorClass, InferenceError},
     inference::*,
@@ -78,7 +78,9 @@ async fn fr_038_loopback_is_not_enough_for_a_remote_model() {
     assert!(model.seen.lock().unwrap().is_empty(), "nothing was sent");
 
     // With consent it works, and no test request is charged to the user.
-    let router = Router::connect(proxied, keyed(EgressClass::Transcripts), config());
+    let mut priced = config();
+    priced.cost.pricing = Some(ModelPricing::FREE);
+    let router = Router::connect(proxied, keyed(EgressClass::Transcripts), priced);
     let router = router.await.unwrap();
     assert!(model.take_chats().is_empty());
     run(&router, request(1)).await.unwrap();

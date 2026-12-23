@@ -501,10 +501,12 @@ async fn run_unit(
             max_lanes: 16,
             cost_milli: 1_000,
             falsify: true,
+            price: None,
         };
         (
             Mode::Given {
                 routes: vec![route],
+                meter: None,
                 nonce_key: None,
             },
             "trapbench-scripted".to_owned(),
@@ -662,6 +664,9 @@ pub async fn run(app: &App, suite: &SuiteArgs) -> anyhow::Result<Exit> {
     }
     if live(suite) {
         model::check_egress(app, &suite.backend)?;
+        if let Some(model) = &suite.model {
+            model::check_spend(&suite.backend, model)?;
+        }
     }
     let plan = plan(suite.suite.profile, app.seed);
     let mut envelope = Envelope::new("b1", suite.suite.profile);

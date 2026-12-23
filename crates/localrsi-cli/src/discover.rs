@@ -1,6 +1,7 @@
 //! `discover`, from `Connect` to `Report`, with `--resume` and `--replay` (PRD section 2.4).
 
 use std::{
+    collections::HashMap,
     io::IsTerminal,
     num::NonZeroUsize,
     path::{Path, PathBuf},
@@ -10,13 +11,13 @@ use std::{
 use anyhow::Context;
 use localrsi_data_fabric as fabric;
 use localrsi_sandbox::WorkerSandbox;
-use localrsi_swarm::Route;
+use localrsi_swarm::{Route, SpendMeter};
 use localrsi_types::{
     data::{SchemaCatalog, VaultIsolation, VaultSplitSpec, VisibleSchema},
     hardware::{HardwareProfile, HostPort, HostSample, TierPlan},
-    id::{ContentHash, RunId},
-    inference::{EgressClass, ModelDescriptor},
-    num::UnitF64,
+    id::{ContentHash, RunId, StepId},
+    inference::{EgressClass, ModelDescriptor, TokenPrice},
+    num::{MicroUsd, UnitF64},
     redact::Redacted,
     sandbox::{SandboxExecutor, SandboxLimits},
     schema,
@@ -35,7 +36,7 @@ use crate::{
     app::{App, executable, write_atomic},
     cli::{DiscoverArgs, Exit, FdrMethodArg, IsolationArg, SplitArg, TemplateArg},
     exit::refuse,
-    model::{self, BackendChoice, Recorded},
+    model::{self, BackendChoice, Recorded, RecordedSpend},
     opening::{self, Opened, Slot},
 };
 
@@ -98,6 +99,9 @@ pub struct RouteRecord {
     pub max_lanes: u32,
     pub cost_milli: u32,
     pub falsify: bool,
+    /// Without it, the price of the model in the receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<TokenPrice>,
 }
 
 /// What the command line said that the run configuration does not hold. `runs/<id>/launch.json`.
@@ -272,6 +276,7 @@ async fn fresh(app: &App, args: DiscoverArgs) -> anyhow::Result<Exit> {
         .clone()
         .or_else(|| plan.swarm_model.clone())
         .unwrap_or_else(|| "unnamed".to_owned());
+    model::check_spend(&args.backend, &model_key)?;
     let config = swarm_config(app, &args, model_key.clone())?;
     let record = if is_postgres(&source) {
         SourceRecord::Postgres
@@ -334,6 +339,9 @@ async fn resume(app: &App, run: &str) -> anyhow::Result<Exit> {
             Exit::Policy,
             "the run was started with more egress than this command allows",
         ));
+    }
+    if let Some(model) = &launch.backend.model {
+        model::check_spend(&launch.backend.args()?, model)?;
     }
     let (hardware, plan) = crate::probe::detect().await?;
     let dsn = dsn_for(&launch)?;
@@ -522,6 +530,7 @@ pub enum Mode {
     /// so every prompt and step ID is the recorded one (CP-21).
     Given {
         routes: Vec<Route>,
+        meter: Option<Arc<dyn SpendMeter>>,
         nonce_key: Option<[u8; 32]>,
     },
 }
@@ -715,16 +724,17 @@ pub async fn execute(
     }
 
     let mut nonce_key = [0u8; 32];
-    let (routes, fleet) = match mode {
+    let (routes, meter, fleet) = match mode {
         Mode::Given {
             routes,
+            meter,
             nonce_key: recorded,
         } => {
             match recorded {
                 Some(recorded) => nonce_key = recorded,
                 None => getrandom::fill(&mut nonce_key)?,
             }
-            (routes, localrsi_tui::FleetContext::default())
+            (routes, meter, localrsi_tui::FleetContext::default())
         }
         Mode::Live { hardware, plan } => {
             getrandom::fill(&mut nonce_key)?;
@@ -738,7 +748,7 @@ pub async fn execute(
                 plan: Some(*plan),
                 project: Some(stores.project.clone()),
             };
-            (backends.routes, fleet)
+            (backends.routes, Some(backends.meter), fleet)
         }
     };
     launch.routes = routes
@@ -747,6 +757,7 @@ pub async fn execute(
             max_lanes: route.max_lanes,
             cost_milli: route.cost_milli,
             falsify: route.falsify,
+            price: route.price,
         })
         .collect();
     launch.write(&run_dir)?;
@@ -782,6 +793,7 @@ pub async fn execute(
             lease,
             discovery: sealed.discovery,
             routes,
+            meter,
             sandbox: scouts,
             verifier,
             redactor,
@@ -936,6 +948,31 @@ fn recorded_nonce(transcripts: &Path) -> anyhow::Result<[u8; 32]> {
     }
 }
 
+/// A `step` record of `transcripts.jsonl`, or what other kinds have of it.
+#[derive(Deserialize)]
+struct TranscriptStep {
+    step_id: Option<StepId>,
+    spend: Option<MicroUsd>,
+}
+
+/// What each step cost. Empty for a run without a priced model, and for one that was recorded
+/// before the transcript had it.
+fn recorded_spend(transcripts: &Path) -> anyhow::Result<HashMap<StepId, MicroUsd>> {
+    use std::io::BufRead as _;
+    let mut steps = HashMap::new();
+    for line in std::io::BufReader::new(std::fs::File::open(transcripts)?).lines() {
+        // The backend of the replay checks every line and says which one is wrong.
+        if let Ok(TranscriptStep {
+            step_id: Some(step),
+            spend: Some(spend),
+        }) = serde_json::from_str(&line?)
+        {
+            steps.insert(step, spend);
+        }
+    }
+    Ok(steps)
+}
+
 /// FR-096: the whole run again from `transcripts.jsonl`, with no model call. It runs in a
 /// scratch project with a copy of the Vault ledger, so it is the same look and charges nothing.
 async fn replay(app: &App, run: &str) -> anyhow::Result<Exit> {
@@ -999,13 +1036,22 @@ pub async fn replay_run(
         .model
         .clone()
         .ok_or_else(|| refuse(Exit::Usage, "the receipt names no model"))?;
-    let backend: Arc<dyn localrsi_types::inference::InferenceBackend> =
-        Arc::new(Recorded::new(descriptor, recorded, app.redactor.clone()));
+    let known = descriptor.price;
+    let spend = recorded_spend(&transcripts)?;
+    let metered = !spend.is_empty();
+    let spend = Arc::new(RecordedSpend::new(spend));
+    let backend: Arc<dyn localrsi_types::inference::InferenceBackend> = Arc::new(Recorded::new(
+        descriptor,
+        recorded,
+        app.redactor.clone(),
+        spend.clone(),
+    ));
     let routes = if launch.routes.is_empty() {
         vec![RouteRecord {
             max_lanes: 16,
             cost_milli: 1_000,
             falsify: true,
+            price: None,
         }]
     } else {
         launch.routes.clone()
@@ -1018,6 +1064,8 @@ pub async fn replay_run(
             max_lanes: route.max_lanes,
             cost_milli: route.cost_milli,
             falsify: route.falsify,
+            // The run went through with it, so it was known.
+            price: route.price.or(Some(known)),
         })
         .collect();
     let scratch_app = App {
@@ -1040,6 +1088,7 @@ pub async fn replay_run(
         replay_launch,
         Mode::Given {
             routes,
+            meter: metered.then_some(spend as Arc<dyn SpendMeter>),
             nonce_key: Some(nonce_key),
         },
         Source::Launch(dsn),
