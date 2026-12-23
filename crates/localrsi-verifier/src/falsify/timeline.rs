@@ -253,19 +253,20 @@ impl Timeline {
         let calendar: Vec<i64> = match scale {
             Scale::Seconds => calendar(step).collect(),
             Scale::Months => months(step).collect(),
-            // P5-C2a-fix3 #7: a whole number may count hours, and then a day is 24 of them. What
-            // it counts is not written anywhere, so every calendar of every usual step is a
-            // season. A rule more can only help the baseline. The event times may say more.
-            Scale::Count => CADENCES
-                .iter()
-                .flat_map(|seconds| calendar(seconds.saturating_mul(step)))
-                .chain(months(step))
-                .chain(
-                    cadence
-                        .into_iter()
-                        .flat_map(|s| calendar(s.saturating_mul(step))),
-                )
-                .collect(),
+            // P5-C2a-fix3/4 #7: when verified event times establish the block cadence (`Some(c)`),
+            // use only the seasons of that verified cadence (so daily integer blocks do not inherit
+            // 5-minute `288`-step seasons that would consume 96% of a 300-day series). When no
+            // event-time cadence is available (`None`), fall back to every usual cadence.
+            Scale::Count => match cadence {
+                Some(seconds) => calendar(seconds.saturating_mul(step))
+                    .chain(months(step))
+                    .collect(),
+                None => CADENCES
+                    .iter()
+                    .flat_map(|seconds| calendar(seconds.saturating_mul(step)))
+                    .chain(months(step))
+                    .collect(),
+            },
         };
         let seasons: BTreeSet<i64> = (2..=7).chain(calendar).collect();
         Ok(Self {

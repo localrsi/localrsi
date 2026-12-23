@@ -569,6 +569,33 @@ fn fix4_7_a_daily_season_of_34_hourly_blocks_is_a_baseline() {
     assert!(found.metrics["skill_p"].get() > 0.025, "{found:?}");
 }
 
+/// P5-C2a-fix4 #7 (shared suffix): every candidate rule must be scored on the same shared suffix
+/// (`common_start..`). When `y = t^2` during the first 24 hours and then `y = (22 + t % 2)^2` for
+/// the final 10 hours with prediction `y + 1`, the 2-hour seasonal baseline is exact on the shared
+/// final 10 blocks and must win over drift instead of being penalized by warmup hours 5..23.
+#[test]
+fn fix4_7_all_rules_are_scored_on_the_same_shared_suffix() {
+    let hours: Vec<String> = (0..34).map(|t| t.to_string()).collect();
+    let labels: Vec<&str> = hours.iter().map(String::as_str).collect();
+    let outcome: Vec<f64> = (0..34)
+        .map(|t| {
+            let base = if t < 24 { t } else { 22 + (t % 2) };
+            (base * base) as f64
+        })
+        .collect();
+    let prediction: Vec<f64> = outcome.iter().map(|y| y + 1.0).collect();
+    let losses = super::forecast_losses(&hours, &outcome, &prediction).unwrap();
+    assert_eq!(losses.baseline_total(), 0.0);
+    let found = forecast(&labels, &outcome, &prediction);
+    assert_eq!(
+        found.verdict,
+        Verdict::Reject {
+            check: CheckId::TrivialTask
+        },
+        "{found:?}"
+    );
+}
+
 /// P5-C2a-fix3 #7: a missing block was looked up one season at a time back to the first one, so
 /// the valid labels `0..20` and `1000000000000..` took about 1.4e11 lookups for one forecast. The
 /// blocks seen are indexed by their remainder, and each forecast is one lookup per rule.

@@ -96,10 +96,11 @@ impl History {
 ///
 /// The order of the blocks, the distance between them and the seasons come from what their labels
 /// say about time ([`Timeline`]). A block is forecast from the mean outcomes of the blocks before
-/// it alone (rolling origin); the first [`MIN_HISTORY`] have no forecast, and a seasonal rule
-/// has none in its first season. Each rule is compared with the prediction on the blocks it
-/// forecasts, and the one that the prediction beats least is the baseline. That choice sees the
-/// outcomes, which can only favour the baseline. Losses are absolute errors.
+/// it alone (rolling origin). All eligible rules (simple and seasonal with at least
+/// [`MIN_SEASONAL_PAIRS`] blocks after their first season) are scored on the same shared suffix
+/// starting once every eligible rule has a full warmup window, and the rule with the smallest
+/// error on that shared suffix is the baseline. That choice sees the outcomes, which can only
+/// favour the baseline. Losses are absolute errors.
 pub(crate) fn forecast_losses(
     block: &[String],
     outcome: &[f64],
@@ -133,10 +134,10 @@ fn forecast_losses_at(
             found: rows.len() as u64,
         });
     }
-    // P5-C2a-fix4 #7: a seasonal rule has nothing to say in its first season, so it is scored
-    // from there on, and it takes part if that leaves [`MIN_SEASONAL_PAIRS`] blocks. A daily
-    // season of 34 hourly blocks has 10. Requiring half of the history kept it out, and a
-    // prediction that only knew the hour of the day beat every rule that was left.
+    // P5-C2a-fix4 #7: a seasonal rule has nothing to say in its first season, and takes part if
+    // at least [`MIN_SEASONAL_PAIRS`] blocks remain after it. Every eligible rule (simple and
+    // seasonal) is then scored on the same shared suffix starting at `common_start` so a regime
+    // shift during warmup cannot penalize a shorter-lag rule relative to a longer-lag one.
     let periods: Vec<i64> = rows.keys().copied().collect();
     let origin = periods.first().copied().unwrap_or(0);
     let after = |season: i64| periods.partition_point(|p| p.saturating_sub(origin) < season);
@@ -146,22 +147,23 @@ fn forecast_losses_at(
         .copied()
         .filter(|season| periods.len().saturating_sub(after(*season)) >= MIN_SEASONAL_PAIRS)
         .collect();
-    let rules: Vec<(Rule, usize)> = [Rule::Mean, Rule::Median, Rule::Last, Rule::Drift]
+    let common_start = seasons
+        .iter()
+        .map(|season| after(*season))
+        .max()
+        .unwrap_or(0)
+        .max(MIN_HISTORY);
+    let rules: Vec<Rule> = [Rule::Mean, Rule::Median, Rule::Last, Rule::Drift]
         .into_iter()
-        .map(|rule| (rule, MIN_HISTORY))
-        .chain(
-            seasons
-                .iter()
-                .map(|season| (Rule::Seasonal(*season), after(*season).max(MIN_HISTORY))),
-        )
+        .chain(seasons.iter().copied().map(Rule::Seasonal))
         .collect();
     let mut history = History::new(&seasons);
-    // The forecast of every rule for each block from its first scored one on.
+    // The forecast of every rule for each block on the common shared suffix.
     let mut forecasts: Vec<Vec<Option<f64>>> = Vec::with_capacity(rows.len());
     for (index, (period, members)) in rows.iter().enumerate() {
         let mut values = Vec::with_capacity(rules.len());
-        for (rule, start) in &rules {
-            values.push(if index >= *start {
+        for rule in &rules {
+            values.push(if index >= common_start {
                 let value = history.predict(*rule, *period);
                 Some(value.ok_or_else(|| invalid("no simple rule fits this history"))?)
             } else {
@@ -172,9 +174,9 @@ fn forecast_losses_at(
         let mean = sum(members.iter().map(|row| outcome[*row])) / members.len() as f64;
         history.add(*period, crate::math::finite(mean)?.get());
     }
-    // Each rule against the prediction on the blocks that the rule scores. The baseline is the
-    // rule that the prediction beats least, `1 - L_model / L_rule`, which on equal blocks is the
-    // rule with the smallest loss. A rule without any error is beaten by nothing.
+    // Every rule is evaluated on the identical shared suffix (`common_start..`), so comparing
+    // skill `1 - L_model / L_rule` is identical to picking the rule with the smallest total error.
+    // A rule without any error is beaten by nothing.
     let skill = |r: usize| {
         let (mut rule, mut own) = (crate::math::Sum::default(), crate::math::Sum::default());
         for (members, values) in rows.values().zip(&forecasts) {
