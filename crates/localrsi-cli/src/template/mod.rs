@@ -782,15 +782,29 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
             .await?;
         gate.shutdown().await;
         let sealed_hash = raw.get("receipt_hash").cloned().unwrap_or(Value::Null);
-        let result = receipts::sealed(
-            raw,
-            manifest,
-            &freeze_hex,
-            &frozen_baseline,
-            &frozen,
-            &code_hash,
-            corpus::source_clusters(&parts.sealed),
-        )?;
+        // P5-C2a-fix3 #10: the core replays every sign-flip test of the receipt, which is CPU
+        // work, so it runs off the async workers.
+        let clusters = corpus::source_clusters(&parts.sealed);
+        let held = (
+            manifest.clone(),
+            freeze_hex.clone(),
+            frozen_baseline.clone(),
+            frozen.clone(),
+            code_hash.clone(),
+        );
+        let result = tokio::task::spawn_blocking(move || {
+            let (manifest, freeze_hex, baseline, frozen, code_hash) = held;
+            receipts::sealed(
+                raw,
+                &manifest,
+                &freeze_hex,
+                &baseline,
+                &frozen,
+                &code_hash,
+                clusters,
+            )
+        })
+        .await??;
         let p_values: Vec<f64> = result.rows.iter().map(|row| row.p_test).collect();
         let keep = receipts::certify(&p_values, alpha_look, denominator, correction)?;
         certified = keep.iter().filter(|kept| **kept).count();

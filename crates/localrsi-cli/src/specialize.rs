@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use localrsi_data_fabric as fabric;
 use localrsi_sandbox::WorkerSandbox;
+use localrsi_specialize::ChatCodec;
 use localrsi_types::{
+    hardware::{HardwareProfile, TierPlan},
     id::{ContentHash, RunId},
     inference::InferenceBackend,
     sandbox::SandboxExecutor,
@@ -212,16 +214,8 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
         localrsi_specialize::describe_vault_overlap(&config.group, &overlap)
     ));
 
-    let backend: Option<Arc<dyn InferenceBackend>> = if needs_model(&args) {
-        let backends = model::connect(
-            app,
-            &args.backend,
-            args.model.as_deref(),
-            Some(&hardware),
-            Some(&plan),
-        )
-        .await?;
-        Some(backends.primary)
+    let text = if needs_model(&args) {
+        Some(text_backend(app, &args, &hardware, &plan).await?)
     } else {
         None
     };
@@ -243,14 +237,15 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
             runs: stores.runs.clone(),
             lease,
             discovery: sealed.discovery,
-            backend,
+            backend: text.as_ref().map(|text| text.backend.clone()),
             sidecars,
             trainer,
             verifier,
             tiers: plan,
             context: localrsi_specialize::SpecializeContext {
                 redactor: app.redactor.clone(),
-                codec: None,
+                codec: text.as_ref().and_then(|text| text.codec.clone()),
+                base_weights: text.as_ref().and_then(|text| text.base_weights),
                 hardware,
                 split: sealed.report,
                 vault_overlap: overlap,
@@ -267,6 +262,72 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
         &serde_json::to_vec_pretty(&receipt)?,
     )?;
     finish(app, &receipt, &config)
+}
+
+/// The model of the text routes, bound as `train` binds it.
+pub(crate) struct TextBackend {
+    pub(crate) backend: Arc<dyn InferenceBackend>,
+    /// The hash of the base weights on this machine, from their files.
+    pub(crate) base_weights: Option<ContentHash>,
+    /// The model server's own chat template and tokenizer.
+    pub(crate) codec: Option<Arc<dyn ChatCodec>>,
+}
+
+/// Connects the model of the text routes (P5-C2a-fix3 #9). A route that may fine-tune hashes the
+/// base weights on this machine, the hash that the trainer will name, and connects the server
+/// bound to it, so that the router refuses adapters of another base (`11e`, M-4). The tokenizer is
+/// the server's. Without the weights the run stays at prompts; `--route rft` or `--route grpo`
+/// is refused before the run starts, as `train` refuses a tier that needs them.
+pub(crate) async fn text_backend(
+    app: &App,
+    args: &SpecializeArgs,
+    hardware: &HardwareProfile,
+    plan: &TierPlan,
+) -> anyhow::Result<TextBackend> {
+    let trains = matches!(args.route, RouteArg::Rft | RouteArg::Grpo);
+    let tunes = trains || args.route == RouteArg::Auto;
+    let name = args.model.clone().or_else(|| plan.swarm_model.clone());
+    let base_weights = match (&name, tunes) {
+        (Some(name), true) => crate::weights::base_weights(&app.project, name).await?,
+        _ => None,
+    };
+    if trains && base_weights.is_none() {
+        let name = name.as_deref().unwrap_or("the model");
+        return Err(refuse(
+            Exit::Preflight,
+            format!(
+                "the weights of `{name}` are not on this machine, and this route trains them: put \
+                 the model's `config.json` and safetensors files in `models/{name}` of the project \
+                 (`--route gepa` needs no weights)"
+            ),
+        ));
+    }
+    let backends = model::connect_base(
+        app,
+        &args.backend,
+        args.model.as_deref(),
+        Some(hardware),
+        Some(plan),
+        base_weights,
+    )
+    .await?;
+    let backend = backends.primary;
+    let endpoint = backend.descriptor().endpoint.clone();
+    let codec: Option<Arc<dyn ChatCodec>> = match (base_weights, endpoint) {
+        (Some(_), Some(endpoint)) => Some(Arc::new(crate::train::LlamaCodec::new(&endpoint)?)),
+        (Some(_), None) if trains => {
+            return Err(refuse(
+                Exit::Preflight,
+                "training needs a local llama.cpp endpoint",
+            ));
+        }
+        _ => None,
+    };
+    Ok(TextBackend {
+        backend,
+        base_weights,
+        codec,
+    })
 }
 
 fn finish(app: &App, receipt: &RunReceipt, config: &SpecializeConfig) -> anyhow::Result<Exit> {

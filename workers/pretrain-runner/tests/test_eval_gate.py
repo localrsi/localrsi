@@ -9,9 +9,10 @@ import math
 import threading
 import time
 import unittest
+from dataclasses import replace
 from fractions import Fraction
 
-from _support import parts  # noqa: F401  (adds the package to sys.path)
+from _support import parts, sign_flip_p  # noqa: F401  (adds the package to sys.path)
 
 from localrsi_pretrain_runner import eval_gate as V
 from localrsi_pretrain_runner._util import SplitMix64, canonical_json
@@ -81,6 +82,53 @@ class SplitTest(unittest.TestCase):
         got = V.split(docs, seed=3)
         placed = [d for part in got.values() for d in part]
         self.assertEqual(sorted(d.doc_id for d in placed), ["copy-0", "other"])
+
+    def test_fix3_12_one_component_that_split_into_twelve_stays_one_cluster_on_one_side(self):
+        # P5-C2a-fix3 #12: twelve sources, each with its own text and one copy of a shared
+        # paragraph, are one connected component. Dedupe ran first and dropped eleven copies, the
+        # only links, so the Sealed test saw 12 clusters, and the split by ID spread them over all
+        # three partitions. The same values are pinned in `corpus.rs`.
+        docs = [
+            Doc(f"text-{i:02d}", f"text of source {i}".encode(), group=f"source-{i:02d}") for i in range(12)
+        ]
+        docs += [Doc(f"copy-{i:02d}", b"one shared paragraph", group=f"source-{i:02d}") for i in range(12)]
+        docs += [Doc(f"other-{i:02d}", f"an unrelated document {i}".encode()) for i in range(40)]
+        component = {d.doc_id for d in docs if d.group}
+        # The old order: drop the copies, then find clusters among what is left.
+        old = [d for d in docs if d.doc_id in component - {f"copy-{i:02d}" for i in range(1, 12)}]
+        self.assertEqual(V.source_clusters(old), 12)
+        self.assertEqual({V.partition_of(d.doc_id, 1) for d in old}, set(V.PARTITIONS))
+
+        kept, dropped = V.dedupe(docs)
+        self.assertEqual(dropped, [f"copy-{i:02d}" for i in range(1, 12)])
+        key = "c:09dfa1eb406568a519414ac2766b425062fac52f985e3a734cb32e37942107e7"
+        self.assertEqual({d.group for d in kept if d.doc_id in component}, {key})
+        self.assertEqual({d.group for d in kept if d.doc_id not in component}, {None})
+        self.assertEqual(V.cluster_index(docs)["text-07"], key)
+        self.assertEqual(V.source_clusters([d for d in kept if d.doc_id in component]), 1)
+
+        for fold in range(4):
+            got = V.split(docs, 1, fold)
+            sides = {p for p, part in got.items() for d in part if d.doc_id in component}
+            self.assertEqual(sides, {V.SEALED})
+        got = V.split(docs, 1)
+        self.assertEqual(V.source_clusters(got[V.SEALED]), 16)  # the component and 15 others
+        self.assertEqual(len({V.cluster_index(got[V.SEALED])[i] for i in component - set(dropped)}), 1)
+        locks = {p: V.lock(p, got[p]) for p in V.PARTITIONS}
+        self.assertEqual(
+            {p: (lk.documents, lk.bytes, lk.hash) for p, lk in locks.items()},
+            {
+                V.FIT: (14, 329, "1d3d37b54b3a1e0d95bbc55d454db1d00e3eb951d24b28d7d5a769515f5bd9fc"),
+                V.INNER: (11, 263, "863396bb602ee8337f17df26389fd6bab5f961a1811ba75575b77eb020b83296"),
+                V.SEALED: (28, 572, "0b25eb2c1f40f023bc855dbf9be94d28efd6415f27f31d804426ca8577b5a99f"),
+            },
+        )
+        # The lock binds the membership: the Sealed documents with their sources' own group names,
+        # which no longer join them, do not verify.
+        named = {d.doc_id: d.group for d in docs}
+        renamed = [replace(d, group=named[d.doc_id]) for d in got[V.SEALED]]
+        self.assertEqual(V.verify_lock(locks[V.SEALED], renamed, V.SEALED), ["hash"])
+        self.assertEqual(V.source_clusters(renamed), 15 + 12)
 
 
 class LockTest(unittest.TestCase):
@@ -583,6 +631,37 @@ class ClusterTest(unittest.TestCase):
         cand, base = paired([1.0] * 40)
         with self.assertRaises(V.Cancelled):
             V.paired_cluster_test(cand, base, seed=1, cancel=cancel)
+
+    def test_fix3_10_the_comparison_carries_bounded_deltas_that_reproduce_p(self):
+        # P5-C2a-fix3 #10: the core took the sign-flip p-value on trust. The comparison now carries
+        # its merged per-cluster differences, at most `max_clusters` finite floats in the order the
+        # test used them, and its counts, effect and p-value follow from those alone.
+        rng = SplitMix64(23)
+        settings = V.TestSettings(replicates=999, ci_replicates=99)
+        methods = set()
+        for g, seed in ((5, 1), (9, 2), (12, 3), (40, 4), (600, 5)):
+            diffs = [[0.0, 2.5, -2.5, (rng.random() - 0.4) * 10][i % 4] for i in range(g)]
+            sizes = [50 + rng.below(400) for _ in range(g)]
+            cand, base = paired(diffs, sizes)
+            result = V.paired_cluster_test(cand, base, seed=seed, settings=settings)
+            out = json.loads(canonical_json(result.as_dict()))  # the bytes the receipt hashes
+            deltas = out["cluster_deltas"]
+            self.assertEqual(len(deltas), out["clusters"])
+            self.assertEqual(len(deltas), min(g, V.MAX_CLUSTERS))
+            self.assertTrue(all(isinstance(d, float) and math.isfinite(d) for d in deltas))
+            self.assertEqual(out["positive_clusters"], sum(d > 0 for d in deltas))
+            self.assertEqual(out["nonzero_clusters"], sum(d != 0 for d in deltas))
+            self.assertLess(out["nonzero_clusters"], len(deltas))  # the zero clusters are kept
+            self.assertEqual(out["delta_bpb"], math.fsum(deltas) / sum(sizes))
+            methods.add(out["method"])
+            if out["status"] != "tested":
+                self.assertEqual(out["p_value"], 1.0)
+                continue
+            want = sign_flip_p(deltas, out["method"], out["replicates"], seed)
+            self.assertEqual(out["p_value"], want, g)
+            if out["method"] == "sign_flip_exact":
+                self.assertEqual(Fraction(out["p_value"]), brute_force_p(deltas), g)
+        self.assertEqual(methods, {None, "sign_flip_exact", "sign_flip_monte_carlo"})
 
 
 # ---- the freeze manifest --------------------------------------------------------------------

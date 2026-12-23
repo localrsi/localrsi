@@ -772,13 +772,13 @@ async fn rollback(app: &App, args: &TrainArgs) -> anyhow::Result<Exit> {
 
 /// The model server's own chat template and tokenizer: `/apply-template`, `/tokenize` and
 /// `/detokenize` of llama.cpp. The tokens are the ones the server samples from.
-struct LlamaCodec {
+pub(crate) struct LlamaCodec {
     client: reqwest::Client,
     base: String,
 }
 
 impl LlamaCodec {
-    fn new(endpoint: &str) -> anyhow::Result<Self> {
+    pub(crate) fn new(endpoint: &str) -> anyhow::Result<Self> {
         let base = base_of(endpoint);
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))

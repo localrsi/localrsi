@@ -226,6 +226,10 @@ pub(super) fn contrast(a: Cell, b: Cell) -> Option<Welch> {
 /// Levels of the one or two exposure columns of a row.
 pub(super) type Levels = (String, String);
 
+/// The level of a row whose child rows have more levels than a set can hold. It tells no rows
+/// apart exactly, so a column that has it gives no condition and no stratum (P5-C2a-fix3 #4).
+pub(super) const TOO_MANY_LEVELS: &str = "&-1";
+
 /// A condition on one exposure column. Levels are written by the planner: `=text` for a category,
 /// `#10` to `#19` for a decile, `!` for null. Of the child rows of a row, `&5` says that the levels
 /// 0 and 2 are among them, and `#00` that there are none.
@@ -253,6 +257,9 @@ impl Condition {
     /// Two categories give one condition, so that the contrast is the first minus the second.
     fn candidates<'a>(levels: impl Iterator<Item = &'a String>) -> Vec<Self> {
         let mut levels: Vec<&String> = levels.filter(|level| *level != "!").collect();
+        if levels.iter().any(|level| *level == TOO_MANY_LEVELS) {
+            return vec![Self::Any];
+        }
         levels.sort_unstable();
         levels.dedup();
         if levels.len() < 2 {
@@ -317,6 +324,20 @@ impl Exposure {
             }
         }
         (exposed, rest)
+    }
+
+    /// The claim's own contrast, where the levels are its groups ([`super::plan`], FB-2): the
+    /// first of exactly two against the other. `None` for any other number of groups, or for
+    /// levels that are not groups of the claim (P5-C2a-fix3 #4).
+    pub(super) fn of_claim(cells: &BTreeMap<Levels, Cell>) -> Option<Self> {
+        let mut groups = cells.keys();
+        let (Some(first), Some(second), None) = (groups.next(), groups.next(), groups.next())
+        else {
+            return None;
+        };
+        let group = |level: &Levels| level.0.starts_with('=') && level.1.is_empty();
+        (group(first) && group(second) && first.0 != second.0)
+            .then(|| Self(Condition::Is(first.0.clone()), Condition::Any))
     }
 
     /// The condition with the largest `|t|` against all other rows.

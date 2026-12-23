@@ -417,6 +417,86 @@ fn text(values: impl IntoIterator<Item = String>) -> ArrayRef {
 /// Sums by group: `n`, `Σy`, `Σy²`, and up to three more.
 type Sums = [f64; 6];
 
+/// `t` of Welch for `[n, Σy, Σy²]` of two groups, `None` with fewer than two rows on a side.
+fn welch_t(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    let moments = |[n, sum, squares]: [f64; 3]| {
+        let mean = sum / n;
+        (n, mean, ((squares - sum * mean) / (n - 1.0)).max(0.0))
+    };
+    if a[0] < 2.0 || b[0] < 2.0 {
+        return None;
+    }
+    let ((na, ma, va), (nb, mb, vb)) = (moments(a), moments(b));
+    let error = (va / na + vb / nb).sqrt();
+    Some(if error > 0.0 {
+        (ma - mb) / error
+    } else {
+        f64::MAX.copysign(ma - mb)
+    })
+}
+
+/// A condition on a level of the planner, as a claim's SQL would state it.
+#[derive(Debug, Clone, PartialEq)]
+enum Cut {
+    Any,
+    Is(String),
+    AtLeast(String),
+    Below(String),
+    Has(u32),
+}
+
+impl Cut {
+    fn holds(&self, level: &str) -> bool {
+        let set = |level: &str| level.strip_prefix('&')?.parse::<u64>().ok();
+        match self {
+            Self::Any => true,
+            Self::Is(wanted) => level == wanted,
+            Self::AtLeast(cut) => level.starts_with('#') && level >= cut.as_str(),
+            Self::Below(cut) => level.starts_with('#') && level < cut.as_str(),
+            Self::Has(bit) => set(level).is_some_and(|set| set >> bit & 1 == 1),
+        }
+    }
+
+    fn candidates<'a>(levels: impl Iterator<Item = &'a String>) -> Vec<Self> {
+        let mut levels: Vec<&String> = levels.filter(|level| *level != "!").collect();
+        levels.sort_unstable();
+        levels.dedup();
+        if levels.len() < 2 {
+            return vec![Self::Any];
+        }
+        let sets: Option<Vec<u64>> = levels
+            .iter()
+            .map(|l| l.strip_prefix('&')?.parse().ok())
+            .collect();
+        if let Some(sets) = sets {
+            let any = sets.iter().fold(0, |all, set| all | set);
+            let all = sets.iter().fold(u64::MAX, |all, set| all & set);
+            let bits = (0..u64::BITS).filter(|bit| (any & !all) >> bit & 1 == 1);
+            return bits.map(Self::Has).collect();
+        }
+        if levels.iter().all(|level| level.starts_with('#')) {
+            return levels[1..]
+                .iter()
+                .flat_map(|cut| [Self::AtLeast((*cut).clone()), Self::Below((*cut).clone())])
+                .collect();
+        }
+        if levels.len() == 2 {
+            levels.truncate(1);
+        }
+        levels.into_iter().cloned().map(Self::Is).collect()
+    }
+
+    fn pairs(rows: &[(usize, String, String)]) -> Vec<(Self, Self)> {
+        let first = Self::candidates(rows.iter().map(|r| &r.1));
+        let second = Self::candidates(rows.iter().map(|r| &r.2));
+        first
+            .iter()
+            .flat_map(|a| second.iter().map(|b| (a.clone(), b.clone())))
+            .filter(|pair| *pair != (Self::Any, Self::Any))
+            .collect()
+    }
+}
+
 fn add<K: Ord>(groups: &mut BTreeMap<K, Sums>, key: K, values: Sums) {
     let sums = groups.entry(key).or_default();
     sums.iter_mut().zip(values).for_each(|(s, v)| *s += v);
@@ -545,6 +625,51 @@ impl Engine<'_> {
             .collect()
     }
 
+    /// FB-2's rows: the claim's own two groups, `=a` and `=b`, as its SQL would write them
+    /// (P5-C2a-fix3 #4). A planted claim is the one an analyst reports: of the conditions on the
+    /// levels of its lineage, the one with the largest `|t|`. The verifier gets the groups and no
+    /// longer chooses.
+    fn cohort(&self) -> Vec<(usize, String, String)> {
+        let rows = self.exposed();
+        let best = Cut::pairs(&rows)
+            .into_iter()
+            .filter_map(|(first, second)| {
+                let (mut a, mut b) = ([0.0; 3], [0.0; 3]);
+                for (i, x1, x2) in &rows {
+                    let y = self.y(*i).unwrap();
+                    let side = if first.holds(x1) && second.holds(x2) {
+                        &mut a
+                    } else {
+                        &mut b
+                    };
+                    side.iter_mut()
+                        .zip([1.0, y, y * y])
+                        .for_each(|(s, v)| *s += v);
+                }
+                Some((welch_t(a, b)?, first, second))
+            })
+            .reduce(|best, next| {
+                if next.0.abs() > best.0.abs() {
+                    next
+                } else {
+                    best
+                }
+            });
+        let Some((_, first, second)) = best else {
+            return rows;
+        };
+        rows.into_iter()
+            .map(|(i, x1, x2)| {
+                let group = if first.holds(&x1) && second.holds(&x2) {
+                    "=a"
+                } else {
+                    "=b"
+                };
+                (i, group.to_owned(), String::new())
+            })
+            .collect()
+    }
+
     fn series(&self, unit: &str, sql: &str) -> QueryResult {
         let step = step(unit);
         let rows: Vec<usize> = (0..self.data.rows())
@@ -607,7 +732,7 @@ impl Engine<'_> {
     }
 
     fn grouped(&self, strata: &[&str]) -> QueryResult {
-        let rows = self.exposed();
+        let rows = self.cohort();
         let positions: Vec<usize> = rows.iter().map(|r| r.0).collect();
         let levels: Vec<Vec<String>> = strata
             .iter()
@@ -634,9 +759,12 @@ impl Engine<'_> {
     }
 
     /// Sums per exposure level and entity.
-    fn by_entity(&self) -> BTreeMap<(String, String, String), Sums> {
+    fn by_entity(
+        &self,
+        rows: Vec<(usize, String, String)>,
+    ) -> BTreeMap<(String, String, String), Sums> {
         let mut groups = BTreeMap::new();
-        for (i, a, b) in self.exposed() {
+        for (i, a, b) in rows {
             let y = self.y(i).unwrap();
             let user = self.data.text("user_id", i).unwrap();
             add(&mut groups, (a, b, user), [1.0, y, y * y, 0.0, 0.0, 0.0]);
@@ -646,7 +774,7 @@ impl Engine<'_> {
 
     fn base(&self) -> QueryResult {
         let mut groups: BTreeMap<(String, String), Sums> = BTreeMap::new();
-        for ((a, b, _), s) in self.by_entity() {
+        for ((a, b, _), s) in self.by_entity(self.cohort()) {
             let rate = s[1] / s[0];
             add(
                 &mut groups,
@@ -659,6 +787,7 @@ impl Engine<'_> {
             ("x1", text(groups.keys().map(|k| k.0.clone()))),
             ("x2", text(groups.keys().map(|k| k.1.clone()))),
             ("n", whole(groups.values().map(|s| s[0]))),
+            ("cohort", whole(groups.values().map(|_| 1.0))),
             ("sum_y", sums(1)),
             ("sum_y2", sums(2)),
             ("entities", whole(groups.values().map(|s| s[3]))),
@@ -668,7 +797,7 @@ impl Engine<'_> {
     }
 
     fn entities(&self) -> QueryResult {
-        let entities = self.by_entity();
+        let entities = self.by_entity(self.exposed());
         let mut means: BTreeMap<(String, String), Sums> = BTreeMap::new();
         for ((a, b, _), s) in &entities {
             add(&mut means, (a.clone(), b.clone()), *s);

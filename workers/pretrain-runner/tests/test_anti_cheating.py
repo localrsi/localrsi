@@ -12,7 +12,7 @@ import unittest
 from collections import deque
 from unittest import mock
 
-from _support import WEAK, backend, parts, small
+from _support import WEAK, backend, parts, sign_flip_p, small
 
 from localrsi_pretrain_runner import engine as E
 from localrsi_pretrain_runner import eval_gate as V
@@ -521,6 +521,28 @@ class SealedHashMismatchRejected(unittest.TestCase):
         self.assertTrue(rows[0]["certifiable"])
         again = op_evaluate_sealed(req, docs)
         self.assertEqual(again["finalists"], rows)  # pinned steps make the Sealed look reproducible
+
+    def test_fix3_10_the_sealed_receipt_carries_deltas_that_reproduce_p(self):
+        # P5-C2a-fix3 #10: every compared row of the Sealed receipt carries its per-cluster
+        # differences, bounded by the frozen `max_clusters`, and the counts, the effect and the
+        # p-value of finalist `i`, drawn with seed `manifest seed + i`, follow from them alone.
+        p = parts()
+        req, docs = frozen(p, [(small(), 15), (small(optim={"lr": 0.003}), 15)])
+        receipt = op_evaluate_sealed(req, docs)
+        sealed_bytes = sum(len(d.data) for d in p[V.SEALED])
+        test = req["manifest"]["test"]
+        for index, row in enumerate(receipt["finalists"]):
+            c = row["comparison"]
+            deltas = c["cluster_deltas"]
+            self.assertEqual(len(deltas), c["clusters"])
+            self.assertEqual(c["clusters"], min(receipt["source_clusters"], test["max_clusters"]))
+            self.assertTrue(all(isinstance(d, float) and math.isfinite(d) for d in deltas))
+            self.assertEqual(c["positive_clusters"], sum(d > 0 for d in deltas))
+            self.assertEqual(c["nonzero_clusters"], sum(d != 0 for d in deltas))
+            self.assertEqual(c["delta_bpb"], math.fsum(deltas) / sealed_bytes)
+            self.assertEqual(c["replicates"], test["replicates"])
+            want = sign_flip_p(deltas, c["method"], c["replicates"], receipt["seed"] + index)
+            self.assertEqual((c["p_value"], row["p_value"]), (want, want))
 
 
 if __name__ == "__main__":

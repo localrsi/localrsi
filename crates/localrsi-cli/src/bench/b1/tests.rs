@@ -313,10 +313,12 @@ async fn every_scripted_claim_is_registered() {
 }
 
 /// `11e`, P2-L5: at smoke scale the smaller arm of S3-2 has 36 rows, too few for two strata of 30.
-/// Nothing speaks against the signal, and it is still not one that survived FB-2. The same signal in
-/// the tables of the published benchmark does.
+/// P5-C2a-fix3 #4: FB-2 compares the claim's own two groups, as its sealed SQL forms them. In the
+/// smoke tables these are 239 and 3,328 subscriptions, enough to compare within strata, and the
+/// signal holds in each, as it does in the tables of the published benchmark. Before, FB-2
+/// compared a contrast rebuilt from the lineage, whose smaller arm was too small for two strata.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_signal_in_a_small_arm_is_unresolved_until_there_is_more_data() {
+async fn a_signal_in_a_small_arm_survives_fb2_on_the_claims_own_groups() {
     let [smoke, full] = [Scale::Smoke, Scale::Full].map(|scale| async move {
         let db = trapbench::generate(0, "S3-2", scale).expect("the scenario qualifies");
         let scratch = tempfile::tempdir().expect("a directory");
@@ -325,12 +327,19 @@ async fn a_signal_in_a_small_arm_is_unresolved_until_there_is_more_data() {
     });
     let (smoke, full) = futures_util::future::join(smoke, full).await;
     assert_eq!((smoke.rejections(), full.rejections()), (vec![], vec![]));
-    let open = smoke.unresolved();
-    assert!(
-        matches!(open.as_slice(), [one] if one.starts_with("SimpsonParadox: The smaller arm")),
-        "{open:?}"
-    );
-    assert_eq!(full.unresolved(), [""; 0]);
+    for examined in [&smoke, &full] {
+        assert_eq!(examined.unresolved(), [""; 0]);
+        let simpson = examined
+            .report
+            .results
+            .iter()
+            .find(|r| r.falsifier == localrsi_types::verify::FalsifierKind::SimpsonParadox);
+        let simpson = simpson.expect("FB-2 ran");
+        assert!(
+            simpson.applicable && simpson.verdict == Finding::Pass,
+            "{simpson:?}"
+        );
+    }
 }
 
 /// A fact with three touches is one row of the claim, before and after a repair.

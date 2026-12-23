@@ -12,6 +12,69 @@ use localrsi_types::error::VerifyError;
 use crate::math::invalid;
 
 const DAY: i64 = 86_400;
+/// Lengths of the calendar, in seconds, after which a series may repeat.
+const CALENDAR: [i64; 6] = [DAY, 7 * DAY, 28 * DAY, 91 * DAY, 364 * DAY, 365 * DAY];
+/// Lengths in seconds that a step of whole-number labels may have: minutes, hours, days, weeks.
+const CADENCES: [i64; 12] = [
+    60,
+    300,
+    600,
+    900,
+    1_800,
+    3_600,
+    7_200,
+    10_800,
+    21_600,
+    43_200,
+    DAY,
+    7 * DAY,
+];
+
+/// Seconds that one unit of whole-number labels stands for, from the first event time in each
+/// block (P5-C2a-fix3 #7): the length of a week divided by a whole number, within 2% of the mean
+/// distance. `None` for labels that are no whole numbers, or times that say nothing.
+pub(crate) fn cadence(labels: &[String], first: &[f64]) -> Option<i64> {
+    let units: Vec<i64> = labels
+        .iter()
+        .map(|label| digits(label))
+        .collect::<Option<_>>()?;
+    let at = |pick: fn(&(usize, &i64), &(usize, &i64)) -> std::cmp::Ordering| {
+        units
+            .iter()
+            .enumerate()
+            .min_by(pick)
+            .map(|(i, unit)| (i, *unit))
+    };
+    let (start, low) = at(|a, b| a.1.cmp(b.1))?;
+    let (end, high) = at(|a, b| b.1.cmp(a.1))?;
+    let (from, to) = (*first.get(start)?, *first.get(end)?);
+    if high <= low {
+        return None;
+    }
+    let length = (to - from) / (high - low) as f64;
+    if !length.is_finite() || length < 1.0 {
+        return None;
+    }
+    let week = 7 * DAY;
+    let nearest = (1..=week)
+        .take_while(|parts| parts * parts <= week)
+        .filter(|parts| week % parts == 0)
+        .flat_map(|parts| [parts, week / parts])
+        .min_by(|a, b| {
+            (*a as f64 - length)
+                .abs()
+                .total_cmp(&(*b as f64 - length).abs())
+        })?;
+    ((nearest as f64 - length).abs() <= 0.02 * length).then_some(nearest)
+}
+
+/// Steps of `seconds` each after which the calendar repeats.
+fn calendar(seconds: i64) -> impl Iterator<Item = i64> {
+    CALENDAR
+        .into_iter()
+        .filter(move |length| seconds > 0 && length % seconds == 0)
+        .map(move |length| length / seconds)
+}
 
 /// The scale that a label is on. Labels of one claim share it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +205,12 @@ fn first_of_month(seconds: i64) -> Option<i64> {
 
 impl Timeline {
     pub(crate) fn read(labels: &[String]) -> Result<Self, VerifyError> {
+        Self::read_at(labels, None)
+    }
+
+    /// [`Self::read`], with the seconds per unit of whole-number labels where the event times of
+    /// their rows say what they are ([`cadence`]).
+    pub(crate) fn read_at(labels: &[String], cadence: Option<i64>) -> Result<Self, VerifyError> {
         let unreadable = || {
             invalid(
                 "a block label must be a date, a timestamp, a month like 2024-01 or a whole \
@@ -175,15 +244,29 @@ impl Timeline {
             .max(1);
         let periods: Vec<i64> = at.iter().map(|value| (value - first) / step).collect();
         let last = periods.iter().copied().max().unwrap_or(0);
-        let calendar: &[i64] = match scale {
-            Scale::Seconds => &[DAY, 7 * DAY, 28 * DAY, 91 * DAY, 364 * DAY, 365 * DAY],
-            Scale::Months => &[3, 12],
-            Scale::Count => &[],
+        let months = |step: i64| {
+            [3, 12]
+                .into_iter()
+                .filter(move |length| length % step == 0)
+                .map(move |length| length / step)
         };
-        let calendar = calendar
-            .iter()
-            .filter(|length| *length % step == 0)
-            .map(|length| length / step);
+        let calendar: Vec<i64> = match scale {
+            Scale::Seconds => calendar(step).collect(),
+            Scale::Months => months(step).collect(),
+            // P5-C2a-fix3 #7: a whole number may count hours, and then a day is 24 of them. What
+            // it counts is not written anywhere, so every calendar of every usual step is a
+            // season. A rule more can only help the baseline. The event times may say more.
+            Scale::Count => CADENCES
+                .iter()
+                .flat_map(|seconds| calendar(seconds.saturating_mul(step)))
+                .chain(months(step))
+                .chain(
+                    cadence
+                        .into_iter()
+                        .flat_map(|s| calendar(s.saturating_mul(step))),
+                )
+                .collect(),
+        };
         let seasons: BTreeSet<i64> = (2..=7).chain(calendar).collect();
         Ok(Self {
             periods,
@@ -248,6 +331,40 @@ mod tests {
         };
         assert_eq!(days_from(1, 60), [2, 3, 4, 5, 6, 7, 28]);
         assert_eq!(days_from(7, 80), [2, 3, 4, 5, 6, 7, 13, 52]);
+    }
+
+    /// P5-C2a-fix3 #7: whole numbers that count hours have the season of a day and of a week,
+    /// whatever else they might count; the event times can add the seasons of their own step.
+    #[test]
+    fn whole_numbers_have_the_seasons_of_every_usual_step() {
+        let hours: Vec<String> = (0..400).map(|hour| hour.to_string()).collect();
+        let seasons = Timeline::read(&hours).unwrap().seasons;
+        for season in [2, 7, 24, 28, 52, 91, 168, 288, 364, 365] {
+            assert!(seasons.contains(&season), "{season}: {seasons:?}");
+        }
+        // Every second label: a step of two hours is twelve to a day.
+        let every_other: Vec<String> = (0..400).map(|hour| (2 * hour).to_string()).collect();
+        assert!(Timeline::read(&every_other).unwrap().seasons.contains(&12));
+        // Steps of 40 minutes are on no usual cadence, and the event times say what they are:
+        // the first row of a block may come up to a block late.
+        let late = |unit: usize| (unit * 2_400 + (unit * 7) % 2_000) as f64;
+        let first: Vec<f64> = (0..400).map(late).collect();
+        assert_eq!(super::cadence(&hours, &first), Some(2_400));
+        let odd = Timeline::read_at(&hours, Some(2_400)).unwrap().seasons;
+        assert!(odd.contains(&36) && odd.contains(&252), "{odd:?}");
+        // Every second label of the same series: still 2,400 seconds a unit, 18 steps a day.
+        let halves: Vec<String> = (0..200).map(|unit| (2 * unit).to_string()).collect();
+        let at_halves: Vec<f64> = (0..200).map(|unit| late(2 * unit)).collect();
+        assert_eq!(super::cadence(&halves, &at_halves), Some(2_400));
+        assert!(
+            Timeline::read_at(&halves, Some(2_400))
+                .unwrap()
+                .seasons
+                .contains(&18)
+        );
+        // Dates, and times that do not move, have no cadence.
+        assert_eq!(super::cadence(&["2026-01-01".to_owned()], &[0.0]), None);
+        assert_eq!(super::cadence(&hours, &vec![5.0; 400]), None);
     }
 
     #[test]

@@ -54,20 +54,18 @@ class MlxEngine:
 
     # ------------------------------------------------------------ model
 
-    def load(
-        self, base: Path, lora: dict, seed: int, digest: str, verify: Callable[[], None]
-    ) -> None:
+    def load(self, lora: dict, seed: int, digest: str, verified: Callable[[], Path]) -> None:
         # `11d`, High: by the digest the files were verified under, never by their path. A folder
         # whose files changed has another digest and is read again.
         key = (digest, json.dumps(lora, sort_keys=True))
         if self.loaded != key:
             self.loaded = self.model = None
             mx.clear_cache()
+            # `11e`, High (P5-C2a-fix3 #14): only from the private copy whose bytes hash to
+            # `digest`, never from the base folder, which others can write while it is read. If
+            # the copy is refused, nothing is read and the next load copies again.
             # Not lazy: every weight is in memory when this returns.
-            model, _ = load_model(base)
-            # The files must still hash to `digest`. If not, nothing of this read is kept, and
-            # the next load reads again.
-            verify()
+            model, _ = load_model(verified())
             model.freeze()
             text, layers = _parts(model)
             self._check(model, text, layers)

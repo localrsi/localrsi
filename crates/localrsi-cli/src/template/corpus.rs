@@ -1,16 +1,17 @@
 //! Documents, the split and the locks of `pretrain-research`, in the version-2 shapes of
 //! `workers/pretrain-runner/README.md` (`11c`, sections 1 and 2).
 //!
-//! The order is fixed: load, drop duplicate content, fingerprint the corpus, derive the split
-//! seed from that fingerprint, split, lock. The training seed appears nowhere in it, so a new
-//! training seed can never move a document into or out of the Sealed Vault.
+//! The order is fixed: load, join documents into clusters and drop duplicate content, fingerprint
+//! the corpus, derive the split seed from that fingerprint, split whole clusters, lock. The
+//! training seed appears nowhere in it, so a new training seed can never move a document into or
+//! out of the Sealed Vault.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsString,
     fs::{self, DirBuilder, OpenOptions, Permissions},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, DirEntryExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -44,7 +45,8 @@ const MAX_DIRECTORY_ENTRIES: usize = 2 * MAX_DOCUMENTS;
 const MAX_ROOT_LINKS: usize = 16;
 
 /// Open flags, spelled out because this crate links no `libc` and the workspace's `rustix` has no
-/// `fs` feature (`Cargo.toml` is frozen for this change). `std` adds `O_CLOEXEC` itself.
+/// `fs` feature (`Cargo.toml` is frozen for this change). `std` adds `O_CLOEXEC` itself. Checked
+/// against the macOS SDK's `sys/fcntl.h` and `libc` 0.2.192 (P5-C2a-fix3 #13).
 mod flags {
     #[cfg(target_os = "macos")]
     mod os {
@@ -70,8 +72,22 @@ mod flags {
         pub const DIRECTORY: i32 = 0o40_000;
         pub const NO_LINKS: i32 = NOFOLLOW;
     }
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+    mod os {
+        pub const NOFOLLOW: i32 = 0x0100;
+        pub const NONBLOCK: i32 = 0x0004;
+        #[cfg(not(target_os = "netbsd"))]
+        pub const DIRECTORY: i32 = 0x0002_0000;
+        #[cfg(target_os = "netbsd")]
+        pub const DIRECTORY: i32 = 0x0020_0000;
+        /// The last component; the others come from a path of checked components (`open_root`).
+        pub const NO_LINKS: i32 = NOFOLLOW;
+    }
     #[cfg(not(any(
         target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
         all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -250,21 +266,41 @@ pub(super) fn source_clusters(docs: &[Doc]) -> u64 {
 /// Identical content counts once: the smallest ID of every digest is kept (`eval_gate.dedupe`).
 /// Runs before the split, so two copies of one text can never land on both sides of the Vault.
 /// Returns the kept documents sorted by ID and the number dropped. A repeated ID is refused.
+///
+/// The clusters are found on every document BEFORE any is dropped (P5-C2a-fix3 #12): a dropped
+/// copy can be the only link between two sources. Every kept document of a cluster with a source
+/// group then carries the cluster key as its group, so the locks, the fingerprint and the wire
+/// bind the whole cluster and [`cluster_index`] of any partition finds it again. A cluster without
+/// a group gets none, so a corpus without groups keeps its locks and its split.
 pub(super) fn dedupe(docs: Vec<Doc>) -> anyhow::Result<(Vec<Doc>, usize)> {
     let total = docs.len();
     let mut ids = BTreeSet::new();
-    let mut best: BTreeMap<[u8; 32], Doc> = BTreeMap::new();
-    for doc in docs {
-        check_group(&doc)?;
-        if !ids.insert(doc.id.clone()) {
+    for doc in &docs {
+        check_group(doc)?;
+        if !ids.insert(doc.id.as_str()) {
             return Err(refuse(
                 Exit::Usage,
                 format!("duplicate document `{}`", doc.id),
             ));
         }
+    }
+    let keys: BTreeMap<String, String> = cluster_index(&docs)
+        .into_iter()
+        .map(|(id, key)| (id.to_owned(), key))
+        .collect();
+    let grouped: BTreeSet<&String> = docs
+        .iter()
+        .filter(|doc| doc.group.is_some())
+        .filter_map(|doc| keys.get(&doc.id))
+        .collect();
+    let mut best: BTreeMap<[u8; 32], Doc> = BTreeMap::new();
+    for mut doc in docs {
         let digest = doc.digest();
         let keep = best.get(&digest).is_none_or(|held| doc.id < held.id);
         if keep {
+            if let Some(key) = keys.get(&doc.id).filter(|key| grouped.contains(key)) {
+                doc.group = Some(key.clone());
+            }
             best.insert(digest, doc);
         }
     }
@@ -312,15 +348,40 @@ pub(super) struct Split {
 }
 
 /// `[0, 60)` Discovery, `[60, 100)` Sealed; inner fold 0 is `[0, 15)` (`eval_gate.partition_of`).
-/// `docs` must already be deduplicated.
+/// `docs` must already be deduplicated ([`dedupe`]).
+///
+/// Whole clusters (`eval_gate.split`, P5-C2a-fix3 #12): every document goes where the smallest ID
+/// of its cluster goes, so one cluster never straddles the Vault. A document alone in its cluster
+/// is placed by its own ID, as before.
 pub(super) fn split(docs: Vec<Doc>, split_seed: u64) -> anyhow::Result<Split> {
+    let buckets: Vec<u64> = {
+        let keys = cluster_index(&docs);
+        let mut anchor: BTreeMap<&str, &str> = BTreeMap::new();
+        for doc in &docs {
+            let key = keys
+                .get(doc.id.as_str())
+                .map_or(doc.id.as_str(), String::as_str);
+            let held = anchor.entry(key).or_insert(doc.id.as_str());
+            if doc.id.as_str() < *held {
+                *held = doc.id.as_str();
+            }
+        }
+        docs.iter()
+            .map(|doc| {
+                let key = keys
+                    .get(doc.id.as_str())
+                    .map_or(doc.id.as_str(), String::as_str);
+                bucket(anchor.get(key).copied().unwrap_or(&doc.id), split_seed)
+            })
+            .collect()
+    };
     let mut out = Split {
         fit: Vec::new(),
         inner: Vec::new(),
         sealed: Vec::new(),
     };
-    for doc in docs {
-        match bucket(&doc.id, split_seed) {
+    for (doc, place) in docs.into_iter().zip(buckets) {
+        match place {
             b if b >= 100 - VAULT_PERCENT => out.sealed.push(doc),
             b if b < INNER_BUCKETS => out.inner.push(doc),
             _ => out.fit.push(doc),
@@ -481,22 +542,40 @@ fn identity(meta: &fs::Metadata) -> (u64, u64) {
     (meta.dev(), meta.ino())
 }
 
+/// Names are looked up by path, not through the held descriptor ([`Dir`]): everywhere but Linux.
+const BY_PATH: bool = !cfg!(target_os = "linux");
+
+/// On a path lookup, the `lstat` of a listed name must be the inode that the listing of the held
+/// directory reported for it, so a directory replaced after the listing is refused (P5-C2a-fix3
+/// #13). A mount point below the corpus root fails this too, and is refused.
+fn listed(seen: &fs::Metadata, ino: u64) -> anyhow::Result<()> {
+    if BY_PATH && seen.ino() != ino {
+        return Err(changed());
+    }
+    Ok(())
+}
+
 /// An open directory of the corpus walk, with the link-free absolute path it was opened at.
 ///
-/// Every name below it is looked up relative to the descriptor, never through a path an attacker
-/// can redirect while the walk runs (`11e`, 11c corpus confinement). `std` has no `openat` and
-/// the workspace's `rustix` has no `fs` feature, so this uses what the kernel offers without
-/// `unsafe` or a new dependency:
+/// Names below it are looked up relative to the descriptor where safe Rust can do that, so a path
+/// an attacker redirects while the walk runs is never followed (`11e`, 11c corpus confinement).
+/// `std` has no stable `openat` (`std::fs::Dir` is unstable), this crate links no `libc`, and the
+/// workspace's `rustix` has no `fs` feature, so this uses what the kernel offers:
 ///
 /// - Linux: `/proc/self/fd/<fd>/<name>`. The kernel resolves the descriptor itself, so the lookup
 ///   happens in the directory we hold whatever is renamed or replaced by a link meanwhile.
-/// - macOS: the path, opened with `O_NOFOLLOW_ANY`, which refuses a link in ANY component, so a
-///   directory swapped for a link fails instead of being followed. The path was built from
-///   components that were each checked not to be links (`open_root`). A directory renamed and
-///   replaced by another real directory of the same file system is not detected by the open;
-///   the identity of the parent path is compared with the held descriptor after every listing and
-///   every file, which catches a replacement that is still in place.
-/// - Elsewhere: the path with `O_NOFOLLOW` on its last component, and the same identity checks.
+/// - macOS: `/dev/fd/<fd>` only duplicates the descriptor. A name below it does not exist and it
+///   cannot be listed (`fix3_13_dev_fd_resolves_children_only_on_linux`, P5-C2a-fix3 #13), so a
+///   name is looked up by its path ([`BY_PATH`]) and opened with `O_NOFOLLOW_ANY`, which refuses a
+///   link in ANY component: a directory swapped for a link fails instead of being followed. The
+///   path was built from components each checked not to be a link (`open_root`). What a path
+///   lookup alone cannot exclude, a directory renamed and replaced by another real directory, is
+///   bound by identity: the parent path must name the held descriptor before and after every
+///   listing and every open, the `lstat` of a listed name must be the inode the listing reported,
+///   and the opened descriptor must be the `(dev, ino)` of that `lstat` ([`listed`]). A
+///   replacement swapped in and back between two of these checks is the one race left; it can
+///   reach only a real directory, never a link.
+/// - Other unix systems: the same, with `O_NOFOLLOW` on the last component only.
 struct Dir {
     file: fs::File,
     path: PathBuf,
@@ -549,8 +628,12 @@ impl Dir {
         fs::symlink_metadata(self.child(name)).map_err(unreadable)
     }
 
-    /// Opens `name` without following a link, then confirms it is what `seen` described.
+    /// Opens `name` without following a link, then confirms it is what `seen` described. A path
+    /// lookup also needs the parent path to name this directory before and after the open.
     fn open(&self, name: &std::ffi::OsStr, seen: &fs::Metadata) -> anyhow::Result<fs::File> {
+        if BY_PATH {
+            self.unmoved()?;
+        }
         let mut custom = flags::NO_LINKS | flags::NONBLOCK;
         if seen.is_dir() {
             custom |= flags::DIRECTORY;
@@ -563,6 +646,9 @@ impl Dir {
         let opened = file.metadata().map_err(unreadable)?;
         if identity(&opened) != identity(seen) || opened.is_dir() != seen.is_dir() {
             return Err(changed());
+        }
+        if BY_PATH {
+            self.unmoved()?;
         }
         Ok(file)
     }
@@ -586,22 +672,27 @@ impl Dir {
         }
     }
 
-    /// Sorted names, every one charged to the cumulative entry budget before it is kept.
-    fn list(&self, budget: &mut Budget) -> anyhow::Result<Vec<String>> {
+    /// Sorted names with the inode the listing reported for each ([`listed`]), every one charged
+    /// to the cumulative entry budget before it is kept.
+    fn list(&self, budget: &mut Budget) -> anyhow::Result<Vec<(String, u64)>> {
+        if BY_PATH {
+            self.unmoved()?;
+        }
         let mut names = Vec::new();
         for entry in fs::read_dir(self.listing()).map_err(unreadable)? {
             budget.entries += 1;
             if budget.entries > budget.max_entries {
                 return Err(over_budget());
             }
-            let name = entry.map_err(unreadable)?.file_name();
-            let name = name
+            let entry = entry.map_err(unreadable)?;
+            let name = entry
+                .file_name()
                 .into_string()
                 .map_err(|_| refuse(Exit::Usage, "a corpus file name is not valid UTF-8"))?;
-            names.push(name);
+            names.push((name, entry.ino()));
         }
         self.unmoved()?;
-        names.sort();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(names)
     }
 }
@@ -729,7 +820,7 @@ fn read_open(file: &fs::File, seen: &fs::Metadata) -> anyhow::Result<Vec<u8>> {
 struct Frame {
     dir: Dir,
     prefix: Vec<String>,
-    names: Vec<String>,
+    names: Vec<(String, u64)>,
     next: usize,
 }
 
@@ -739,8 +830,9 @@ struct Frame {
 /// A symbolic link (the root, a user's link on the way to it, or anything below it) or a special
 /// file is a policy refusal (exit 3), never followed; a corpus over the per-file, total, count or
 /// directory-entry budget is a resource refusal (exit 5). Every name is examined and opened
-/// relative to the descriptor of its directory ([`Dir`]) and compared by device and inode with
-/// what `lstat` saw, so a swap during the walk is refused instead of read.
+/// relative to the descriptor of its directory, or by a path bound to that descriptor by identity
+/// where the kernel offers no such lookup ([`Dir`]), and compared by device and inode with what
+/// `lstat` saw, so a swap during the walk is refused instead of read.
 pub(super) fn directory(root: &Path) -> anyhow::Result<Vec<Doc>> {
     directory_within(root, MAX_DIRECTORY_ENTRIES)
 }
@@ -762,7 +854,7 @@ fn directory_within(root: &Path, max_entries: usize) -> anyhow::Result<Vec<Doc>>
         next: 0,
     }];
     while let Some(frame) = stack.last_mut() {
-        let Some(name) = frame.names.get(frame.next).cloned() else {
+        let Some((name, ino)) = frame.names.get(frame.next).cloned() else {
             stack.pop();
             continue;
         };
@@ -776,6 +868,7 @@ fn directory_within(root: &Path, max_entries: usize) -> anyhow::Result<Vec<Doc>>
         if kind.is_symlink() {
             return Err(linked());
         }
+        listed(&seen, ino)?;
         let mut parts = frame.prefix.clone();
         parts.push(name.clone());
         if kind.is_dir() {
@@ -1031,6 +1124,124 @@ mod tests {
         assert_eq!(source_clusters(&chain), 2);
     }
 
+    /// P5-C2a-fix3 #12: twelve sources, each with its own text and one copy of a shared paragraph,
+    /// are one connected component. Dedupe ran first and dropped eleven copies, the only links, so
+    /// the Sealed test saw 12 clusters, and the split by ID spread them over all three partitions.
+    /// The values match `eval_gate` of the worker (its test of the same name).
+    #[test]
+    fn fix3_12_one_component_that_split_into_twelve_stays_one_cluster_on_one_side() {
+        let mut docs = Vec::new();
+        for i in 0..12 {
+            let source = format!("source-{i:02}");
+            let text = format!("text of source {i}");
+            docs.push(grouped(
+                doc(&format!("text-{i:02}"), "default", text.as_bytes()),
+                &source,
+            ));
+            docs.push(grouped(
+                doc(&format!("copy-{i:02}"), "default", b"one shared paragraph"),
+                &source,
+            ));
+        }
+        for i in 0..40 {
+            let text = format!("an unrelated document {i}");
+            docs.push(doc(&format!("other-{i:02}"), "default", text.as_bytes()));
+        }
+        let component: BTreeSet<String> = docs
+            .iter()
+            .filter(|d| d.group.is_some())
+            .map(|d| d.id.clone())
+            .collect();
+        let side = |b: u64| match b {
+            b if b >= 100 - VAULT_PERCENT => SEALED,
+            b if b < INNER_BUCKETS => INNER,
+            _ => FIT,
+        };
+        // The old order: drop the copies, then find clusters among what is left.
+        let old: Vec<Doc> = docs
+            .iter()
+            .filter(|d| component.contains(&d.id))
+            .filter(|d| !d.id.starts_with("copy-") || d.id == "copy-00")
+            .cloned()
+            .collect();
+        assert_eq!(source_clusters(&old), 12);
+        let sides: BTreeSet<&str> = old.iter().map(|d| side(bucket(&d.id, 1))).collect();
+        assert_eq!(sides.len(), 3);
+
+        let (kept, dropped) = dedupe(docs.clone()).unwrap();
+        assert_eq!(dropped, 11);
+        let key = "c:09dfa1eb406568a519414ac2766b425062fac52f985e3a734cb32e37942107e7";
+        for d in &kept {
+            let expected = component.contains(&d.id).then_some(key);
+            assert_eq!(d.group.as_deref(), expected, "{}", d.id);
+        }
+        assert_eq!(cluster_index(&docs)["text-07"], key);
+
+        let parts = split(kept.clone(), 1).unwrap();
+        assert!(
+            parts
+                .fit
+                .iter()
+                .chain(&parts.inner)
+                .all(|d| !component.contains(&d.id))
+        );
+        let sealed: Vec<&Doc> = parts
+            .sealed
+            .iter()
+            .filter(|d| component.contains(&d.id))
+            .collect();
+        assert_eq!(sealed.len(), 13);
+        assert_eq!(source_clusters(&parts.sealed), 16); // the component and 15 others
+        let pinned = [
+            (
+                lock(FIT, &parts.fit),
+                (14, 329),
+                "1d3d37b54b3a1e0d95bbc55d454db1d00e3eb951d24b28d7d5a769515f5bd9fc",
+            ),
+            (
+                lock(INNER, &parts.inner),
+                (11, 263),
+                "863396bb602ee8337f17df26389fd6bab5f961a1811ba75575b77eb020b83296",
+            ),
+            (
+                lock(SEALED, &parts.sealed),
+                (28, 572),
+                "0b25eb2c1f40f023bc855dbf9be94d28efd6415f27f31d804426ca8577b5a99f",
+            ),
+        ];
+        for (lock, counts, hash) in pinned {
+            assert_eq!((lock.documents, lock.bytes), counts, "{}", lock.partition);
+            assert_eq!(lock.hash, hash, "{}", lock.partition);
+        }
+        // The lock binds the membership: with their sources' own group names, which no longer
+        // join them, the Sealed documents are 27 clusters and another lock.
+        let named: BTreeMap<&str, Option<String>> = docs
+            .iter()
+            .map(|d| (d.id.as_str(), d.group.clone()))
+            .collect();
+        let renamed: Vec<Doc> = parts
+            .sealed
+            .iter()
+            .map(|d| Doc {
+                group: named[d.id.as_str()].clone(),
+                ..d.clone()
+            })
+            .collect();
+        assert_eq!(source_clusters(&renamed), 27);
+        assert_ne!(
+            lock(SEALED, &renamed).hash,
+            lock(SEALED, &parts.sealed).hash
+        );
+
+        // The pipeline's own split seed keeps the component on one side too.
+        let parts = split(kept.clone(), split_seed(&fingerprint(&kept))).unwrap();
+        let holding = [&parts.fit, &parts.inner, &parts.sealed]
+            .iter()
+            .filter(|part| part.iter().any(|d| component.contains(&d.id)))
+            .count();
+        assert_eq!(holding, 1);
+    }
+
     /// The domain is bound (`11c`: domain changes left the v1 lock unchanged).
     #[test]
     fn a_lock_binds_the_domain_and_the_partition() {
@@ -1155,6 +1366,210 @@ mod tests {
         assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
         let error = directory(&root).unwrap_err();
         assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+    }
+
+    fn budget() -> Budget {
+        Budget {
+            documents: 0,
+            bytes: 0,
+            entries: 0,
+            max_entries: 100,
+        }
+    }
+
+    /// P5-C2a-fix3 #13, measured on the machine that runs it: does `<fd>/<name>` under the
+    /// descriptor directory resolve `name` inside the held directory, and does `O_NOFOLLOW` then
+    /// refuse a link? On Linux (`/proc/self/fd`) both hold. On macOS `/dev/fd/<fd>` only
+    /// duplicates the descriptor: a name below it does not exist and it cannot be listed. So
+    /// `Dir` looks names up by path there, and `O_NOFOLLOW_ANY` refuses a link anywhere in it.
+    #[test]
+    fn fix3_13_dev_fd_resolves_children_only_on_linux() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), b"alpha").unwrap();
+        std::os::unix::fs::symlink(root.join("a.txt"), root.join("link")).unwrap();
+        let held = open_root(&root).unwrap();
+        let base = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        let via = PathBuf::from(format!("{base}/{}", held.file.as_raw_fd()));
+        let open = |name: &str| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(flags::NOFOLLOW)
+                .open(via.join(name))
+        };
+        match std::env::consts::OS {
+            "linux" => {
+                let mut bytes = Vec::new();
+                open("a.txt").unwrap().read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, b"alpha");
+                assert!(open("link").is_err());
+                assert_eq!(fs::read_dir(&via).unwrap().count(), 2);
+            }
+            "macos" => {
+                assert_eq!(open("a.txt").unwrap_err().kind(), io::ErrorKind::NotFound);
+                assert_eq!(open("link").unwrap_err().kind(), io::ErrorKind::NotFound);
+                assert!(fs::read_dir(&via).is_err());
+                // `/dev/fd/<fd>` itself is the held directory again, not a lookup below it.
+                let again = fs::File::open(&via).unwrap().metadata().unwrap();
+                assert_eq!(identity(&again), held.identity);
+                // The path lookup: a plain file opens; a link as the last component or as a
+                // directory on the way is refused; the two flags together are `EINVAL`.
+                let any = |path: &Path| {
+                    OpenOptions::new()
+                        .read(true)
+                        .custom_flags(flags::NO_LINKS)
+                        .open(path)
+                };
+                assert!(any(&held.path.join("a.txt")).is_ok());
+                assert!(any(&held.path.join("link")).is_err());
+                std::os::unix::fs::symlink(&held.path, held.path.join("loop")).unwrap();
+                assert!(fs::File::open(held.path.join("loop/a.txt")).is_ok());
+                assert!(any(&held.path.join("loop/a.txt")).is_err());
+                let both = OpenOptions::new()
+                    .read(true)
+                    .custom_flags(flags::NO_LINKS | flags::NOFOLLOW)
+                    .open(held.path.join("a.txt"))
+                    .unwrap_err();
+                assert_eq!(both.kind(), io::ErrorKind::InvalidInput);
+            }
+            _ => {}
+        }
+    }
+
+    /// P5-C2a-fix3 #13: a link to a file outside the corpus is refused, never read.
+    #[test]
+    fn fix3_13_a_symlinked_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(root.join("prose")).unwrap();
+        fs::write(root.join("prose/a.txt"), b"alpha").unwrap();
+        fs::write(dir.path().join("secret.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), root.join("prose/b.txt"))
+            .unwrap();
+        let error = directory(&root).unwrap_err();
+        assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+    }
+
+    /// P5-C2a-fix3 #13: a link to a directory outside the corpus is refused, never walked.
+    #[test]
+    fn fix3_13_a_symlinked_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(root.join("prose")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("prose/a.txt"), b"alpha").unwrap();
+        fs::write(outside.join("b.txt"), b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("records")).unwrap();
+        let error = directory(&root).unwrap_err();
+        assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+    }
+
+    /// P5-C2a-fix3 #13: `sub` is listed and examined as a directory, then swapped for a link to
+    /// a directory outside before it is opened. The open refuses it on every platform, a later
+    /// `lstat` sees the link, and the walk never reads the outside file.
+    #[test]
+    fn fix3_13_a_directory_swapped_for_a_link_between_listing_and_opening_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("sub/a.txt"), b"alpha").unwrap();
+        fs::write(outside.join("a.txt"), b"secret").unwrap();
+        let top = open_root(&root).unwrap();
+        let names = top.list(&mut budget()).unwrap();
+        let [(name, ino)] = names.as_slice() else {
+            panic!("{names:?}")
+        };
+        let seen = top.examine(name.as_ref()).unwrap();
+        listed(&seen, *ino).unwrap();
+        assert!(seen.is_dir());
+        fs::rename(root.join("sub"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        let Err(error) = top.enter(name.as_ref(), &seen) else {
+            panic!("entered the swapped link")
+        };
+        assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+        assert!(top.examine(name.as_ref()).unwrap().file_type().is_symlink());
+        let error = directory(&root).unwrap_err();
+        assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+    }
+
+    /// P5-C2a-fix3 #13: the directory being walked is renamed and replaced by another real
+    /// directory holding a file of the same name and size. Linux still reads the held directory's
+    /// file through its descriptor. A path lookup (macOS) reaches the replacement, and is refused:
+    /// the `lstat` is not the listed inode, and the parent path no longer names the held
+    /// descriptor before the open. After the read, every platform refuses the moved directory.
+    #[test]
+    fn fix3_13_a_walked_directory_replaced_by_another_directory_is_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/a.txt"), b"alpha").unwrap();
+        let top = open_root(&root).unwrap();
+        let sub = top
+            .enter("sub".as_ref(), &top.examine("sub".as_ref()).unwrap())
+            .unwrap();
+        let names = sub.list(&mut budget()).unwrap();
+        let [(name, ino)] = names.as_slice() else {
+            panic!("{names:?}")
+        };
+        fs::rename(root.join("sub"), root.join("moved")).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("sub/a.txt"), b"other").unwrap();
+        let seen = sub.examine(name.as_ref()).unwrap();
+        if BY_PATH {
+            assert_ne!(seen.ino(), *ino);
+            let error = listed(&seen, *ino).unwrap_err();
+            assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+            let error = sub.open(name.as_ref(), &seen).unwrap_err();
+            assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+        } else {
+            listed(&seen, *ino).unwrap();
+            let file = sub.open(name.as_ref(), &seen).unwrap();
+            assert_eq!(read_open(&file, &seen).unwrap(), b"alpha");
+        }
+        let error = read_file(&sub, name, &seen, &mut budget()).unwrap_err();
+        assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+    }
+
+    /// P5-C2a-fix3 #13: ordinary nested files load with their bytes, IDs and domains, a dot name
+    /// below the top level included, through the root-owned links of the temporary directory.
+    #[test]
+    fn fix3_13_ordinary_nested_files_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(root.join("prose/deep/er")).unwrap();
+        fs::create_dir_all(root.join("records")).unwrap();
+        fs::create_dir_all(root.join("empty")).unwrap();
+        fs::write(root.join("prose/a.txt"), b"alpha").unwrap();
+        fs::write(root.join("prose/.kept"), b"dot below the top").unwrap();
+        fs::write(root.join("prose/deep/er/b.txt"), b"beta").unwrap();
+        fs::write(root.join("records/c.csv"), b"x,y\n1,2\n").unwrap();
+        fs::write(root.join("top.txt"), b"top").unwrap();
+        fs::write(root.join(".hidden"), b"skip").unwrap();
+        let docs = directory(&root).unwrap();
+        let got: Vec<(&str, &str, &[u8])> = docs
+            .iter()
+            .map(|d| (d.id.as_str(), d.domain.as_str(), d.data.as_slice()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("prose/.kept", "prose", b"dot below the top".as_slice()),
+                ("prose/a.txt", "prose", b"alpha".as_slice()),
+                ("prose/deep/er/b.txt", "prose", b"beta".as_slice()),
+                ("records/c.csv", "records", b"x,y\n1,2\n".as_slice()),
+                ("top.txt", "default", b"top".as_slice()),
+            ]
+        );
     }
 
     /// A user's link on the way to the root is refused; root-owned system links (`/var` on macOS,

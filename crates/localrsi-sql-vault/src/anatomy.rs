@@ -55,6 +55,9 @@ struct Fact {
     argument: u64,
     population: u64,
     counts: bool,
+    /// Nonzero if an aggregate summarizes only some of the rows of its query: it has a `FILTER`,
+    /// or it counts something other than a column (P5-C2a-fix3 #1). Its identity.
+    subset: u64,
 }
 
 /// [`Form`] and one step on the way to a variance.
@@ -728,7 +731,12 @@ impl Analysis<'_> {
                 let (name, expr) = output(item)?;
                 let mut fact = self.expr(expr)?;
                 if !aggregates(expr).is_empty() {
-                    fact.population = population;
+                    // `count(*) FILTER (WHERE y = 0)` does not count the rows that `sum(y)` sums.
+                    fact.population = if fact.subset == 0 {
+                        population
+                    } else {
+                        hash_text(&["subset", &population.to_string(), &fact.subset.to_string()])
+                    };
                 }
                 Some((name.to_owned(), fact))
             })
@@ -1019,6 +1027,13 @@ impl Analysis<'_> {
             let child = self.expr(child)?;
             fact.contrast.extend(child.contrast);
             fact.counts |= child.counts;
+            if child.subset != 0 {
+                fact.subset = hash_text(&[
+                    "subsets",
+                    &fact.subset.to_string(),
+                    &child.subset.to_string(),
+                ]);
+            }
             fact.form = match (fact.form, child.form) {
                 (Known::Is(Form::Constant | Form::Value), Known::Is(Form::Value)) => {
                     Known::Is(Form::Value)
@@ -1092,10 +1107,18 @@ impl Analysis<'_> {
         let mut counts = false;
         let mut definitions = Vec::new();
         let mut plain = list.duplicate_treatment.is_none() && function.within_group.is_empty();
+        // `count(x)` of a column, or of a number, counts rows of its query without choosing them.
+        // `count(CASE WHEN y = 0 THEN 1 END)` chooses them by the value (P5-C2a-fix3 #1).
+        let mut unconditional = function.filter.is_none();
+        let mut literal = false;
         for arg in &args {
             let fact = self.expr(arg)?;
+            if name == "count" {
+                literal = number(arg).is_some();
+                unconditional &= literal || is_column(&fact);
+            }
             // An aggregate of an aggregate of the same level is no valid SQL.
-            plain &= fact.form != Known::Is(Form::Constant);
+            plain &= fact.form != Known::Is(Form::Constant) || literal;
             contrast.extend(fact.contrast);
             counts |= fact.counts;
             definitions.push(fact.definition.to_string());
@@ -1111,25 +1134,43 @@ impl Analysis<'_> {
         }
         let form = match (name, args.len()) {
             _ if !plain => Known::default(),
+            // A count that chooses its rows is no `n`: neither `count(*) FILTER (WHERE y = 0)`
+            // nor `count(CASE WHEN y = 0 THEN 1 END)` (P5-C2a-fix3 #1).
+            ("count", _) if !unconditional => Known::default(),
             ("count", 0) => Known::Is(Form::Rows),
+            // `count(1)` is `count(*)`.
+            ("count", 1) if literal => Known::Is(Form::Rows),
             ("count", 1) => Known::Is(Form::Count),
             ("sum", 1) => Known::Is(Form::Sum),
             ("avg", 1) => Known::Is(Form::Mean),
-            ("var_samp" | "var_pop", 1) => Known::Is(Form::Variance),
-            ("stddev_samp" | "stddev_pop", 1) => Known::Deviation,
+            // Welch takes the unbiased variance. `var_pop` divides by `n` and makes every
+            // difference look surer than it is (P5-C2a-fix3 #2).
+            ("var_samp", 1) => Known::Is(Form::Variance),
+            ("stddev_samp", 1) => Known::Deviation,
             _ => Known::default(),
         };
         definitions.sort_unstable();
         let argument = hash_text(&["argument", &definitions.join(",")]);
+        let definition = hash_text(&[name, &format!("{form:?}"), &argument.to_string()]);
         Some(Some(Fact {
             contrast,
-            definition: hash_text(&[name, &format!("{form:?}"), &argument.to_string()]),
+            definition,
             form,
             argument,
             population: 0,
             counts: counts || name == "count" || name == "regr_count",
+            subset: if unconditional { 0 } else { definition },
         }))
     }
+}
+
+/// The value of one base column, passed on unchanged.
+fn is_column(fact: &Fact) -> bool {
+    fact.form == Known::Is(Form::Value)
+        && fact
+            .contrast
+            .iter()
+            .any(|part| matches!(part, Part::Column(one) if fact.definition == identity(*one)))
 }
 
 fn squared(fact: Fact) -> Fact {
@@ -1198,6 +1239,11 @@ fn merged(left: Summary, right: Summary) -> Summary {
                 },
                 population,
                 counts: a.counts || b.counts,
+                subset: if a.subset == b.subset {
+                    a.subset
+                } else {
+                    hash_text(&["one of", &a.subset.to_string(), &b.subset.to_string()])
+                },
             };
             (name, fact)
         })

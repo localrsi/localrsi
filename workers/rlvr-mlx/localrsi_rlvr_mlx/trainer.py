@@ -22,6 +22,7 @@ import pyarrow as pa
 
 from .protocol import Job, WorkerError, hash_files, hash_parts
 from .reference import scales
+from .snapshot import Snapshots
 
 # Checkpoints kept per job. The core may be one step behind, and imports what it wants to keep.
 KEEP = 3
@@ -125,14 +126,13 @@ Slopes = Callable[[list[np.ndarray]], list[np.ndarray]]
 class Engine(Protocol):
     """A frozen base model with one trainable LoRA adapter."""
 
-    def load(
-        self, base: Path, lora: dict, seed: int, digest: str, verify: Callable[[], None]
-    ) -> None:
+    def load(self, lora: dict, seed: int, digest: str, verified: Callable[[], Path]) -> None:
         """Starts a new adapter on the base whose files hash to `digest`.
 
         The base in memory is reused only if it was read under the same `digest`, never for its
-        path (`11d`, High). After reading the files the engine calls `verify`, which raises if
-        they no longer hash to `digest`, and then keeps nothing of what it read."""
+        path (`11d`, High). Otherwise the engine reads the folder that `verified` returns, and no
+        other: a private copy whose bytes hash to `digest`. `verified` raises when they do not,
+        and the engine then keeps nothing (`11e`, High (P5-C2a-fix3 #14))."""
 
     def snapshot(self) -> Any: ...
     def restore(self, adapter: Any) -> None: ...
@@ -230,6 +230,8 @@ class Trainer:
         self.cursor = 0
         self.pass_start = 0
         self.base_hash = ""
+        # The one private copy of a base that the engine reads (`11e`, High (P5-C2a-fix3 #14)).
+        self.snapshots = Snapshots()
 
     def __call__(self, request: dict, batches: list, job: Job) -> Iterator[Any]:
         op = request["op"]
@@ -261,14 +263,14 @@ class Trainer:
         if expected is not None and digest != expected:
             raise WorkerError("trainer.base_weights", "the base weights are not those of the job")
 
-        def unchanged() -> None:
-            # Called by the engine once it has read the files. A file replaced between the hash
-            # and the read leaves weights in memory that `digest` does not describe.
-            if self._hash_base(base) != digest:
-                message = "the base weights changed while they were loaded"
-                raise WorkerError("trainer.base_weights", message)
+        def verified() -> Path:
+            # Called by the engine only when it holds no base under `digest`. `11e`, High
+            # (P5-C2a-fix3 #14): reading `base` and hashing it again afterwards left a window, as
+            # others can write it. The engine reads this copy instead, which only this process
+            # can write and whose bytes were hashed as they were written.
+            return self.snapshots.take(BASE_DOMAIN, base, base_files(base), digest)
 
-        self.engine.load(base, lora, request["seed"], digest, unchanged)
+        self.engine.load(lora, request["seed"], digest, verified)
         self.request, self.base_hash = request, digest
         if request["init_adapter"]:
             self.engine.load_adapter(self._adapter_file(request["init_adapter"]))

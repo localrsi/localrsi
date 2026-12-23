@@ -778,6 +778,83 @@ fn st_a_slope_without_an_error_is_not_significant() {
     assert!(found.unwrap().p.p() < 1e-6);
 }
 
+/// P5-C2a-fix3 #8: the errors of a slope were scaled back to the units of the data before they
+/// were checked. At `x * 2^530` and `y * 2^-540` both round to `0.0` while the slope stays a
+/// subnormal number, the check of a zero robust error was skipped because the classical one was
+/// also zero, and the noisy fit came out "perfect", `p = 1e-301`.
+#[test]
+fn fix3_8_an_extreme_scale_cannot_round_an_error_to_zero() {
+    let design = |x: &[f64], y: &[f64]| TestSample::Design {
+        y: finite_all(y),
+        regressors: vec![finite_all(x)],
+    };
+    let scaled = |values: &[f64], power: i32| -> Vec<f64> {
+        values.iter().map(|v| v * 2f64.powi(power)).collect()
+    };
+    let mut random = Random::new("test.fix3.8", &[]);
+    let x: Vec<f64> = (0..200).map(f64::from).collect();
+    let y: Vec<f64> = x.iter().map(|v| v + 3.0 * random.normal()).collect();
+    let ols =
+        |x: &[f64], y: &[f64]| run(ID, StatTest::OlsSlope, Direction::TwoSided, &design(x, y));
+    let plain = ols(&x, &y).unwrap();
+    // Far from the floor of a "perfect" fit, `1e-301`.
+    assert!(
+        plain.p.log10_p() > -260.0 && plain.p.p() < 1e-20,
+        "{plain:?}"
+    );
+    // The errors underflow in the units of the data, and the slope is a subnormal number.
+    let fit = least_squares(&scaled(&y, -540), &[scaled(&x, 530)]).unwrap();
+    assert!(fit.slopes[0] > 0.0 && !fit.slopes[0].is_normal());
+    assert_eq!((fit.classical[0], fit.hc3.as_ref().unwrap()[0]), (0.0, 0.0));
+    let standard = &fit.standard;
+    assert!(standard.classical[0] > 0.0 && standard.hc3.as_ref().unwrap()[0] > 0.0);
+    // Such a slope cannot be stated, so it is not tested, and never "perfect".
+    let tiny = ols(&scaled(&x, 530), &scaled(&y, -540));
+    assert!(
+        matches!(&tiny, Err(VerifyError::Arrow(e)) if e.to_string().contains("too small or too large")),
+        "{tiny:?}"
+    );
+    // Large and small scales that can be stated give the same statistic and p-value.
+    for (from, to) in [(500, -500), (-500, 500), (0, 900), (-900, 0)] {
+        let found = ols(&scaled(&x, from), &scaled(&y, to)).unwrap();
+        assert_eq!(found.p.log10_p(), plain.p.log10_p(), "{from} {to}");
+        assert_eq!(found.statistic, plain.statistic, "{from} {to}");
+        let slope = found.effect.unwrap().value.get();
+        close(
+            slope,
+            plain.effect.unwrap().value.get() * 2f64.powi(to - from),
+            1e-12,
+        );
+    }
+    // P2-M5's points, whose robust error is 0, at the scale that made both errors 0: refused for
+    // the robust error alone.
+    let points = [
+        (-1.0, -1.0),
+        (-1.0, -1.0),
+        (-1.0, -1.0),
+        (0.0, -0.125),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.0, 0.125),
+        (1.0, 1.0),
+        (1.0, 1.0),
+        (1.0, 1.0),
+    ];
+    let (x, y): (Vec<f64>, Vec<f64>) = points.into_iter().unzip();
+    let fit = least_squares(&scaled(&y, -540), &[scaled(&x, 530)]).unwrap();
+    assert_eq!(
+        fit.classical[0], 0.0,
+        "both errors in the units of the data are 0"
+    );
+    for (from, to) in [(0, 0), (530, -540), (-540, 530)] {
+        let found = ols(&scaled(&x, from), &scaled(&y, to));
+        assert!(
+            matches!(found, Err(VerifyError::DegenerateVariance)),
+            "{from} {to}: {found:?}"
+        );
+    }
+}
+
 #[test]
 fn st_repeated_entities_are_refused() {
     assert!(check_independence(120, 100).is_ok());

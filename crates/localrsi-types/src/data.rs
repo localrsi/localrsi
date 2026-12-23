@@ -485,7 +485,7 @@ pub enum OutputForm {
     Sum,
     /// `avg(x)`.
     Mean,
-    /// `var_samp(x)`, `variance(x)`, `var_pop(x)`, or the square of a standard deviation.
+    /// `var_samp(x)`, or the square of `stddev_samp(x)`. A population variance is [`Self::Other`].
     Variance,
     /// Anything else, such as an expression over aggregates.
     #[default]

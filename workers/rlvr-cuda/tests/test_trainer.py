@@ -27,6 +27,7 @@ PACKAGE = next(p.name for p in ROOT.glob("localrsi_*") if (p / "trainer.py").is_
 models = importlib.import_module(f"{PACKAGE}.models")
 protocol = importlib.import_module(f"{PACKAGE}.protocol")
 reference = importlib.import_module(f"{PACKAGE}.reference")
+snapshot = importlib.import_module(f"{PACKAGE}.snapshot")
 trainer = importlib.import_module(f"{PACKAGE}.trainer")
 
 VOCABULARY = 50
@@ -51,13 +52,13 @@ class Engine:
         self.weight, self.momentum, self.gradient = 1.0, 0.0, 0.0
         self.updates: list[float] = []
 
-    def load(self, base: Path, lora: dict, seed: int, digest: str, verify) -> None:
-        self.base = base
+    def load(self, lora: dict, seed: int, digest: str, verified) -> None:
         if self.loaded != digest:
             self.loaded = None
             self.reads.append(digest)
             self.reading()
-            verify()
+            # The folder a real engine reads: the private copy, never the base folder.
+            self.base = verified()
             self.loaded = digest
 
     def snapshot(self) -> None:
@@ -150,6 +151,7 @@ class Steps(unittest.TestCase):
         self.engine = Engine()
         job = protocol.Job(3, 4 << 30, run)
         self.trainer = trainer.Trainer(job, self.engine, models.resolve)
+        self.addCleanup(self.trainer.snapshots.close)
 
     def open(self, method=None, **fields) -> dict:
         body = request(method or GRPO, batch_size=8) | fields
@@ -285,11 +287,14 @@ class Steps(unittest.TestCase):
 
     def test_11d_the_base_is_hashed_on_every_open_and_reused_by_its_digest(self):
         """No size or time decides whether the files are the same: every open reads them. The
-        engine reads them only for a new digest, and then they are hashed again."""
-        with mock.patch.object(trainer, "hash_files", wraps=trainer.hash_files) as hashing:
+        engine reads them only for a new digest, from a copy hashed again as it is written."""
+        with (
+            mock.patch.object(trainer, "hash_files", wraps=trainer.hash_files) as hashing,
+            mock.patch.object(snapshot, "_digest", wraps=snapshot._digest) as copying,
+        ):
             for _ in range(3):
                 self.open()
-            self.assertEqual(hashing.call_count, 4)
+            self.assertEqual((hashing.call_count, copying.call_count), (3, 1))
         self.assertEqual(self.engine.reads, [self.wanted()])
         (self.base / "config.json").write_bytes(b'{"model_type": "qwen3", "x": 1}')
         self.open()
@@ -339,19 +344,40 @@ class Steps(unittest.TestCase):
         self.assertEqual(self.trainer.checkpoint({})["adapter"]["base_weights_hash"], named)
 
     def test_11d_a_base_swapped_while_the_engine_reads_it_is_refused(self):
-        """The files are hashed, then read by the engine. One replaced in between would leave
-        weights in memory that the hash does not describe. The engine keeps nothing of them."""
+        """The files are hashed, then copied for the engine. One replaced in between would leave
+        weights in memory that the hash does not describe. The engine keeps nothing of them, and
+        no copy is left."""
         original = FILES["model.safetensors"]
         self.engine.reading = lambda: self.rewrite(original.replace(b"weights", b"WEIGHTS", 1))
         self.refused("trainer.base_weights")
         self.assertIsNone(self.engine.loaded)
         self.assertIsNone(self.trainer.request)
+        self.assertEqual(list(self.trainer.snapshots.root.iterdir()), [])
         # Put back, the same digest is read again: nothing of the refused read is reused.
         self.engine.reading = lambda: None
         self.rewrite(original)
         self.open()
         self.assertEqual(self.engine.reads, [self.wanted(), self.wanted()])
         self.assertEqual(self.trainer.checkpoint({})["adapter"]["base_weights_hash"], self.wanted())
+
+    def test_11e_the_engine_reads_a_private_copy_and_never_the_base_folder(self):
+        """`11e`, High (P5-C2a-fix3 #14). The engine read the base folder by its path, and the
+        files were hashed again after the read: swapped for the read and back before the hash,
+        other weights stayed in memory. The engine is now handed a copy that only this process
+        can write, whose bytes were hashed as they were written."""
+        self.open()
+        copy = self.engine.base
+        self.assertFalse(copy.is_relative_to(self.project))
+        self.assertEqual(copy.parent, self.trainer.snapshots.root)
+        self.assertEqual({p.name: p.read_bytes() for p in copy.iterdir()}, FILES)
+        # Changed after the copy, the base folder changes nothing that the engine reads.
+        (self.base / "model.safetensors").write_bytes(b"other weights")
+        self.assertEqual((copy / "model.safetensors").read_bytes(), FILES["model.safetensors"])
+        # The next job hashes the new files and reads them from a new copy. The old one is gone.
+        self.open()
+        self.assertFalse(copy.exists())
+        self.assertEqual((self.engine.base / "model.safetensors").read_bytes(), b"other weights")
+        self.assertEqual(list(self.trainer.snapshots.root.iterdir()), [self.engine.base])
 
 
 class Models(unittest.TestCase):

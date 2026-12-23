@@ -2,8 +2,9 @@
 
 Every function here is deterministic and model-free. The gate:
 
-1. drops duplicate content, then splits documents into Discovery (Fit and InnerHoldout) and
-   SealedVault, 60/40 by document hash;
+1. joins documents into clusters (identical content or one source group) and drops duplicate
+   content, then splits whole clusters into Discovery (Fit and InnerHoldout) and SealedVault,
+   60/40 by the hash of each cluster's smallest document ID;
 2. hash-locks each partition (lock format v2: partition, IDs, domains and bytes) and refuses bytes
    that do not match the lock of the partition the caller expects;
 3. audits every pair of partitions for exact duplicate documents and shared byte spans;
@@ -24,7 +25,7 @@ import re
 import struct
 import threading
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from . import SCHEMA_VERSION
@@ -181,26 +182,46 @@ def dedupe(docs: Iterable[Document]) -> tuple[list[Document], list[str]]:
 
     Run before splitting, so two copies of one text can never land on both sides of the Vault.
     Returns the kept documents sorted by ID and the dropped IDs. Duplicate IDs raise.
+
+    The clusters are found on every document BEFORE any is dropped (P5-C2a-fix3 #12): a dropped
+    copy can be the only link between two sources. Every kept document of a cluster with a source
+    group then carries the cluster key as its group, so the locks and the wire bind the whole
+    cluster and `cluster_index` of any partition finds it again. A cluster without a group gets
+    none, so a corpus without groups keeps its locks and its split.
     """
+    docs = list(docs)
     seen: set[str] = set()
-    best: dict[bytes, Document] = {}
     for doc in docs:
         if doc.doc_id in seen:
             raise ValueError(f"duplicate document id {doc.doc_id!r}")
         seen.add(doc.doc_id)
+    keys = cluster_index(docs)
+    grouped = {keys[d.doc_id] for d in docs if d.group is not None}
+    best: dict[bytes, Document] = {}
+    for doc in docs:
         held = best.get(doc.digest)
         if held is None or doc.doc_id < held.doc_id:
             best[doc.digest] = doc
-    kept = sorted(best.values(), key=lambda d: d.doc_id)
+    kept = sorted(
+        (replace(d, group=keys[d.doc_id]) if keys[d.doc_id] in grouped else d for d in best.values()),
+        key=lambda d: d.doc_id,
+    )
     kept_ids = {d.doc_id for d in kept}
     return kept, sorted(seen - kept_ids)
 
 
 def split(docs: Iterable[Document], seed: int, fold: int = 0) -> dict[str, list[Document]]:
+    """Whole clusters: every document goes where the smallest ID of its cluster goes
+    (P5-C2a-fix3 #12), so one cluster never straddles the Vault. A document alone in its cluster
+    is placed by its own ID, as before."""
     kept, _ = dedupe(docs)
+    keys = cluster_index(kept)
+    anchor: dict[str, str] = {}
+    for doc in kept:  # sorted by ID: the first of a cluster is its smallest ID
+        anchor.setdefault(keys[doc.doc_id], doc.doc_id)
     out: dict[str, list[Document]] = {p: [] for p in PARTITIONS}
     for doc in kept:
-        out[partition_of(doc.doc_id, seed, fold)].append(doc)
+        out[partition_of(anchor[keys[doc.doc_id]], seed, fold)].append(doc)
     return out
 
 
@@ -939,6 +960,11 @@ class PairedComparison:
     positive_clusters: int
     replicates: int  # sign patterns evaluated (all 2^G when exact)
     ci_replicates: int
+    # P5-C2a-fix3 #10: the merged per-cluster bit differences `D_g`, in the order the test used
+    # them (at most `max_clusters` finite floats), so the core can recompute the counts, the
+    # effect and the p-value instead of taking them on trust.
+    nonzero_clusters: int
+    cluster_deltas: tuple[float, ...]
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -950,6 +976,8 @@ class PairedComparison:
             "clusters": self.clusters,
             "source_clusters": self.source_clusters,
             "positive_clusters": self.positive_clusters,
+            "nonzero_clusters": self.nonzero_clusters,
+            "cluster_deltas": list(self.cluster_deltas),
             "replicates": self.replicates,
             "ci_replicates": self.ci_replicates,
             "test": TEST_METHOD,
@@ -1073,10 +1101,13 @@ def paired_cluster_test(
     total_bytes = sum(sizes)
     point = math.fsum(diffs) / total_bytes if total_bytes else 0.0
     positive = sum(1 for d in diffs if d > 0)
+    nonzero = sum(1 for d in diffs if d != 0)
+    deltas = tuple(diffs)  # P5-C2a-fix3 #10: what the core recomputes `p` from
     if g < settings.min_clusters:
         return PairedComparison(
-            "insufficient_clusters", None, point, None, None, 1.0, g, source, positive, 0, 0
-        )
+            "insufficient_clusters", None, point, None, None, 1.0, g, source, positive, 0, 0,
+            nonzero, deltas,
+        )  # fmt: skip
     ints = _exact_integers(diffs)
     if g <= settings.exact_max_clusters:
         count, patterns = _sign_flip_exact(ints)
@@ -1091,8 +1122,9 @@ def paired_cluster_test(
         diffs, sizes, point, ci_reps, SplitMix64.derive(seed, "sealed-cluster-ci"), cancel
     )
     return PairedComparison(
-        "tested", method, point, low, high, min(1.0, p), g, source, positive, replicates, ci_reps
-    )
+        "tested", method, point, low, high, min(1.0, p), g, source, positive, replicates, ci_reps,
+        nonzero, deltas,
+    )  # fmt: skip
 
 
 # ---- freeze manifest ------------------------------------------------------------------------

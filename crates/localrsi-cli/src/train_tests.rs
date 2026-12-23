@@ -357,48 +357,10 @@ impl World {
     }
 
     fn machine(&self) -> Machine {
-        let assigned = |tier| TierAssignment {
-            tier,
-            model: MODEL.to_owned(),
-            estimated_peak_bytes: 4 << 30,
-            tight: false,
-        };
+        let (hardware, plan) = profile();
         Machine {
-            hardware: HardwareProfile {
-                schema_version: 1,
-                os: "macos".to_owned(),
-                os_version: "26.2".to_owned(),
-                arch: "arm64".to_owned(),
-                performance_cores: 8,
-                efficiency_cores: 4,
-                ram_bytes: 32 << 30,
-                free_disk_bytes: 100 << 30,
-                accelerator: Accelerator::None,
-                gpu_ceiling: None,
-                rdma: RdmaStatus {
-                    thunderbolt_generation: 4,
-                    os_supported: false,
-                    enabled: None,
-                    devices: vec![],
-                    blockers: vec![],
-                },
-                backends: vec![],
-            },
-            plan: TierPlan {
-                schema_version: 1,
-                swarm_model: Some(MODEL.to_owned()),
-                context_tokens: 8_192,
-                kv_4bit: false,
-                slots: 4,
-                inference_budget_bytes: 11 << 30,
-                training_budget_bytes: 10 << 30,
-                assignments: vec![
-                    assigned(ResearchTier::Tier1Rft),
-                    assigned(ResearchTier::Tier2Grpo),
-                    assigned(ResearchTier::Tier3SelfPlay),
-                ],
-                blocked: vec![],
-            },
+            hardware,
+            plan,
             trainer: self.trainer.clone(),
         }
     }
@@ -439,6 +401,53 @@ impl World {
     fn json(&self, job: &str, name: &str) -> Value {
         serde_json::from_slice(&std::fs::read(self.file(job, name)).unwrap()).unwrap()
     }
+}
+
+/// The machine of these tests: what the probe would say of a 32 GB Mac that trains tiers 1 to 3.
+fn profile() -> (HardwareProfile, TierPlan) {
+    let assigned = |tier| TierAssignment {
+        tier,
+        model: MODEL.to_owned(),
+        estimated_peak_bytes: 4 << 30,
+        tight: false,
+    };
+    (
+        HardwareProfile {
+            schema_version: 1,
+            os: "macos".to_owned(),
+            os_version: "26.2".to_owned(),
+            arch: "arm64".to_owned(),
+            performance_cores: 8,
+            efficiency_cores: 4,
+            ram_bytes: 32 << 30,
+            free_disk_bytes: 100 << 30,
+            accelerator: Accelerator::None,
+            gpu_ceiling: None,
+            rdma: RdmaStatus {
+                thunderbolt_generation: 4,
+                os_supported: false,
+                enabled: None,
+                devices: vec![],
+                blockers: vec![],
+            },
+            backends: vec![],
+        },
+        TierPlan {
+            schema_version: 1,
+            swarm_model: Some(MODEL.to_owned()),
+            context_tokens: 8_192,
+            kv_4bit: false,
+            slots: 4,
+            inference_budget_bytes: 11 << 30,
+            training_budget_bytes: 10 << 30,
+            assignments: vec![
+                assigned(ResearchTier::Tier1Rft),
+                assigned(ResearchTier::Tier2Grpo),
+                assigned(ResearchTier::Tier3SelfPlay),
+            ],
+            blocked: vec![],
+        },
+    )
 }
 
 fn refused(result: anyhow::Result<Exit>, exit: Exit, text: &str) {
@@ -636,4 +645,69 @@ async fn p2_h5_real_canonical_sql_does_not_break_the_holdout() {
             "{claim}"
         );
     }
+}
+
+/// P5-C2a-fix3 #9: `specialize` trained with no tokenizer and with the base that the model
+/// server's descriptor named. It binds what `train` binds: the hash of the files on this machine,
+/// a server bound to that hash, and the server's own tokenizer.
+#[tokio::test(flavor = "multi_thread")]
+async fn fix3_9_specialize_binds_the_verified_weights_and_the_tokenizer() {
+    let _ = crate::install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let endpoint = serve(Policy::Abstain, true).await;
+    let (hardware, plan) = profile();
+    let bind = |route: &str| {
+        let line = format!(
+            "specialize {} --target refunded --model {MODEL} --endpoint {endpoint} --route {route}",
+            dir.path().join("purchases.csv").display()
+        );
+        let global = ["localrsi", "--project", project.to_str().unwrap()];
+        let cli = Cli::try_parse_from(global.into_iter().chain(line.split_whitespace())).unwrap();
+        let Command::Specialize(args) = cli.command else {
+            panic!("{line}")
+        };
+        let app = App::new(cli.global, CancellationToken::new());
+        let (hardware, plan) = (hardware.clone(), plan.clone());
+        async move { crate::specialize::text_backend(&app, &args, &hardware, &plan).await }
+    };
+    // Without the weights on this machine a route that trains is refused before the run, and the
+    // others stay at prompts: no base, no tokenizer, and no hash that a server could name.
+    for route in ["rft", "grpo"] {
+        let result = bind(route).await.map(|_| Exit::Success);
+        refused(result, Exit::Preflight, "are not on this machine");
+    }
+    for route in ["auto", "gepa"] {
+        let bound = bind(route).await.unwrap();
+        assert_eq!(bound.base_weights, None, "{route}");
+        assert!(bound.codec.is_none(), "{route}");
+        assert_eq!(bound.backend.descriptor().weights_hash, None, "{route}");
+    }
+    write_fixture(&project.join("models").join(MODEL));
+    let message = ChatMessage {
+        role: ChatRole::User,
+        content: localrsi_types::redact::Redacted::literal("hi"),
+        tool_call_id: None,
+    };
+    for route in ["rft", "grpo", "auto"] {
+        let bound = bind(route).await.unwrap();
+        let base = bound.base_weights.unwrap();
+        assert_eq!(base.to_string(), FIXTURE_HASH, "{route}");
+        assert_eq!(
+            bound.backend.descriptor().weights_hash,
+            Some(base),
+            "{route}"
+        );
+        // The tokenizer is the server's: its template, one token per character.
+        let codec = bound.codec.unwrap();
+        let encoded = codec.encode(std::slice::from_ref(&message)).await.unwrap();
+        assert_eq!(encoded, tokens("<user>hi\n<assistant>"), "{route}");
+        assert_eq!(
+            codec.decode(&encoded).await.unwrap(),
+            "<user>hi\n<assistant>"
+        );
+    }
+    // A prompt-only route needs no weights, and does not read them.
+    let bound = bind("gepa").await.unwrap();
+    assert!(bound.base_weights.is_none() && bound.codec.is_none());
 }

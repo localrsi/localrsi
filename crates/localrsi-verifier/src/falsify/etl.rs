@@ -558,9 +558,14 @@ struct UnitBreak {
     /// Share of the shifted rows that are on those days.
     covered: f64,
     /// The block looks like usual values in another unit: it went on for days, has enough rows to
-    /// have a spread, and the spread is that of the usual values. Ten expensive orders on one day
-    /// have none of that, and a query cannot tell them from an error.
+    /// have a spread, the spread is that of the usual values, and its rows took the place of usual
+    /// ones. Ten expensive orders on one day have none of that, and a query cannot tell them from
+    /// an error.
     corroborated: bool,
+    /// Usual rows that the days of the block lack against a typical day, as a share of its shifted
+    /// rows. A unit break turns usual rows into shifted ones and leaves the day as large as ever;
+    /// real purchases at a hundred times the price come on top of a full day (P5-C2a-fix3 #6).
+    displaced: f64,
 }
 
 impl UnitBreak {
@@ -568,6 +573,10 @@ impl UnitBreak {
     const MIN_COVERED: f64 = 0.8;
     const SUSTAINED_ROWS: f64 = 30.0;
     const SUSTAINED_DAYS: f64 = 3.0;
+    /// At least this share of the shifted rows must be missing among the usual ones.
+    const MIN_DISPLACED: f64 = 0.5;
+    /// Days without the block, to say how many rows a day has.
+    const TYPICAL_DAYS: usize = 7;
 
     fn find(evidence: &EvidenceSet) -> Result<Option<Self>, VerifyError> {
         let Ok(frame) = Frame::get(evidence, "fb1.scale.day") else {
@@ -609,13 +618,12 @@ impl UnitBreak {
                 let incident = |(n, all): (&f64, &f64)| {
                     *n >= INCIDENT_ROWS && n * total > INCIDENT_SHARE * rows * all
                 };
-                let on: Vec<f64> = side
-                    .iter()
-                    .zip(&all)
-                    .filter(|day| incident(*day))
-                    .map(|(n, _)| *n)
+                let on: Vec<usize> = (0..side.len())
+                    .filter(|&day| incident((&side[day], &all[day])))
                     .collect();
-                let (days, inside) = (on.len() as f64, on.iter().sum::<f64>());
+                let inside: f64 = on.iter().map(|&day| side[day]).sum();
+                let days = on.len() as f64;
+                let displaced = Self::displaced(&usual, &all, &on, inside);
                 return Ok(Some(Self {
                     factor: factor.copysign(mean),
                     rows,
@@ -624,11 +632,30 @@ impl UnitBreak {
                     covered: inside / rows,
                     corroborated: days >= Self::SUSTAINED_DAYS
                         && inside >= Self::SUSTAINED_ROWS
-                        && deviation >= 0.5 * usually,
+                        && deviation >= 0.5 * usually
+                        && displaced >= Self::MIN_DISPLACED,
+                    displaced,
                 }));
             }
         }
         Ok(None)
+    }
+
+    /// The usual rows that the days `on` lack against the median day without the block, as a
+    /// share of the `shifted` rows on them. 0 if too few other days say what a day holds.
+    fn displaced(usual: &[f64], all: &[f64], on: &[usize], shifted: f64) -> f64 {
+        let mut others: Vec<f64> = (0..all.len())
+            .filter(|day| !on.contains(day))
+            .map(|day| all[day])
+            .collect();
+        if others.len() < Self::TYPICAL_DAYS || shifted <= 0.0 {
+            return 0.0;
+        }
+        others.sort_by(f64::total_cmp);
+        let middle = others.len() / 2;
+        let typical = f64::midpoint(others[(others.len() - 1) / 2], others[middle]);
+        let lacking = crate::math::sum(on.iter().map(|&day| typical - usual[day]));
+        lacking / shifted
     }
 
     fn describe(self, finding: Finding) -> Finding {
@@ -636,6 +663,7 @@ impl UnitBreak {
             .with("unit_break_rows", self.rows)
             .with("unit_break_days", self.days)
             .with("unit_break_covered", self.covered)
+            .with("unit_break_displaced", self.displaced)
             .with("unit_factor", 10f64.powf(self.factor))
     }
 }

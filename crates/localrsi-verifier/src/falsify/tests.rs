@@ -42,6 +42,7 @@ fn fb_simpson_kidney_vector() {
             table(vec![
                 ("x1", text(["=A", "=B"])),
                 ("x2", text(["", ""])),
+                ("cohort", whole([1, 1])),
                 ("n", whole([350, 350])),
                 ("sum_y", real([273.0, 289.0])),
                 ("sum_y2", real([273.0, 289.0])),
@@ -94,6 +95,7 @@ fn fb_simpson_without_a_usable_stratum_is_not_a_pass() {
                 table(vec![
                     ("x1", text(["=A", "=B"])),
                     ("x2", text(["", ""])),
+                    ("cohort", whole([1, 1])),
                     ("n", whole([a[0] + a[1], b[0] + b[1]])),
                     ("sum_y", real([ra[0] + ra[1], rb[0] + rb[1]])),
                     ("sum_y2", real([ra[0] + ra[1], rb[0] + rb[1]])),
@@ -145,6 +147,7 @@ fn fb_a_small_reversal_is_unresolved_and_blocks_on_both_sides() {
     let base = table(vec![
         ("x1", text(["=A", "=B"])),
         ("x2", text(["", ""])),
+        ("cohort", whole([1, 1])),
         ("n", whole([50, 50])),
         ("sum_y", real([405.0, 95.0])),
         (
@@ -209,6 +212,73 @@ fn fb_a_small_reversal_is_unresolved_and_blocks_on_both_sides() {
             "{found:?}"
         );
     }
+}
+
+/// P5-C2a-fix3 #4: FB-2 compares the claim's own two groups, or nothing. It never picks the
+/// strongest of several contrasts, never reads a base that is not the claim's groups, and never
+/// uses a stratum whose child rows had more levels than a set holds.
+#[test]
+fn fb_simpson_compares_only_the_claims_own_two_groups() {
+    let mut claim = forecast_claim();
+    claim.test = StatTest::WelchT;
+    claim.measurement.shape = SampleShape::GroupedMoments;
+    let base = |x1: Vec<&str>, cohort: Option<i64>| {
+        let k = x1.len();
+        let mut columns = vec![
+            ("x1", text(x1)),
+            ("x2", text(vec![""; k])),
+            ("n", whole(vec![200; k])),
+            ("sum_y", real((0..k).map(|i| 60.0 + 20.0 * i as f64))),
+            ("sum_y2", real((0..k).map(|i| 60.0 + 20.0 * i as f64))),
+        ];
+        if let Some(flag) = cohort {
+            columns.push(("cohort", whole(vec![flag; k])));
+        }
+        table(columns)
+    };
+    // The same gap in both strata: the effect holds within them.
+    let strata = |z: [&str; 2]| {
+        table(vec![
+            ("x1", text(["=a", "=a", "=b", "=b"])),
+            ("x2", text(["", "", "", ""])),
+            ("z", text([z[0], z[1], z[0], z[1]])),
+            ("n", whole([100, 100, 100, 100])),
+            ("sum_y", real([30.0, 30.0, 40.0, 40.0])),
+            ("sum_y2", real([30.0, 30.0, 40.0, 40.0])),
+        ])
+    };
+    let check = |base: localrsi_types::data::QueryResult, z: [&str; 2]| {
+        let evidence: EvidenceSet = BTreeMap::from([
+            ("fb2.base".to_owned(), base),
+            ("fb2.z.00:sales.size".to_owned(), strata(z)),
+        ]);
+        simpson::check(&claim, &evidence).unwrap()
+    };
+    let exact = check(base(vec!["=a", "=b"], Some(1)), ["=large", "=small"]);
+    assert_eq!(exact.verdict, Verdict::Pass, "{exact:?}");
+    let unresolved = |finding: &super::Finding, why: &str| match &finding.verdict {
+        Verdict::Unresolved { reason } => assert!(reason.contains(why), "{reason}"),
+        other => panic!("{other:?}"),
+    };
+    // Three groups: one of them against the rest would be a contrast nobody tested.
+    let three = check(base(vec!["=a", "=b", "=c"], Some(1)), ["=large", "=small"]);
+    unresolved(&three, "exactly two groups");
+    // Levels that the lineage rebuilt, or a planner that found no groups.
+    unresolved(
+        &check(base(vec!["=a", "=b"], None), ["=large", "=small"]),
+        "own groups",
+    );
+    unresolved(
+        &check(base(vec!["=a", "=b"], Some(0)), ["=large", "=small"]),
+        "own groups",
+    );
+    // Child rows with more levels than a set holds stratify nothing.
+    let overflow = check(base(vec!["=a", "=b"], Some(1)), ["&-1", "&3"]);
+    assert!(
+        matches!(overflow.verdict, Verdict::Unresolved { .. }),
+        "{overflow:?}"
+    );
+    assert_eq!(overflow.metrics["candidates_truncated"].get(), 1.0);
 }
 
 #[test]
@@ -407,6 +477,99 @@ fn fb_forecast_seasons_come_from_the_series() {
     let exact: Vec<f64> = (0..40).map(|i| (i % 2) as f64).collect();
     let found = forecast(&labels, &exact, &exact);
     assert!(!matches!(found.verdict, Verdict::Pass), "{found:?}");
+}
+
+/// P5-C2a-fix3 #7: whole-number labels had only the seasons 2 to 7, so a prediction that knew the
+/// day of an hourly series beat every simple rule. A day is 24 hours, whatever the labels count,
+/// and the event times of the blocks name steps that are on no usual clock.
+#[test]
+fn fix3_7_hourly_whole_numbers_have_the_season_of_a_day() {
+    let hours: Vec<String> = (0..480).map(|hour| hour.to_string()).collect();
+    let hours: Vec<&str> = hours.iter().map(String::as_str).collect();
+    let mut random = crate::math::Random::new("test.fix3.7", &[]);
+    let mut daily = |season: usize| -> Vec<f64> {
+        (0..480)
+            .map(|i| 50.0 * (std::f64::consts::TAU * (i % season) as f64 / season as f64).sin())
+            .map(|value| value + random.normal())
+            .collect()
+    };
+    // Knows the hour of the day, and errs like the seasonal rule: by another draw of the noise.
+    let (outcome, prediction) = (daily(24), daily(24));
+    let found = forecast(&hours, &outcome, &prediction);
+    let below = Verdict::Reject {
+        check: CheckId::BelowBaseline,
+    };
+    assert_eq!(found.verdict, below, "{found:?}");
+    // Blocks of 2.4 hours are 10 to a day, and no usual season is a multiple of 10. Only their
+    // event times say what they are.
+    let (outcome, prediction) = (daily(10), daily(10));
+    let without = forecast(&hours, &outcome, &prediction);
+    assert_eq!(without.verdict, Verdict::Pass, "{without:?}");
+    let id = localrsi_types::id::HypothesisId([9; 16]);
+    let starts =
+        |late: f64| (0..480).map(move |i| 1.7e9 + i as f64 * 8_640.0 + late * (i % 5) as f64);
+    let evidence = BTreeMap::from([
+        (
+            "fb4.losses".to_owned(),
+            table(vec![
+                ("block", text(&hours)),
+                ("outcome", real(outcome.iter().copied())),
+                ("prediction", real(prediction.iter().copied())),
+            ]),
+        ),
+        (
+            super::plan::BLOCKS_KEY.to_owned(),
+            table(vec![
+                ("block", text(&hours)),
+                ("first", real(starts(300.0))),
+                ("last", real(starts(300.0).map(|t| t + 1_500.0))),
+            ]),
+        ),
+    ]);
+    assert!(super::baseline::chronology(&evidence).unwrap().is_none());
+    let with = super::baseline::check(id, &forecast_claim(), &evidence).unwrap();
+    assert_eq!(with.verdict, below, "{with:?}");
+}
+
+/// P5-C2a-fix3 #7: a missing block was looked up one season at a time back to the first one, so
+/// the valid labels `0..20` and `1000000000000..` took about 1.4e11 lookups for one forecast. The
+/// blocks seen are indexed by their remainder, and each forecast is one lookup per rule.
+#[test]
+fn fix3_7_sparse_whole_number_labels_are_forecast_in_linear_time() {
+    let far = 1_000_000_000_000_i64;
+    let labels: Vec<String> = (0..20)
+        .chain((0..20).map(|i| far + i))
+        .map(|label| label.to_string())
+        .collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let mut random = crate::math::Random::new("test.fix3.7.sparse", &[]);
+    let outcome: Vec<f64> = (0..40).map(|_| 100.0 + 10.0 * random.normal()).collect();
+    let prediction: Vec<f64> = outcome.iter().map(|y| y + 0.5 * random.normal()).collect();
+    let losses = super::forecast_losses(
+        &labels
+            .iter()
+            .map(|label| (*label).to_owned())
+            .collect::<Vec<_>>(),
+        &outcome,
+        &prediction,
+    )
+    .unwrap();
+    assert!(losses.baseline_total().is_finite() && losses.baseline_total() > 0.0);
+    let found = forecast(&labels, &outcome, &prediction);
+    assert_eq!(found.verdict, Verdict::Pass, "{found:?}");
+    // A season of seven is answered by the block a whole number of weeks back, or the last one.
+    let mut history = super::baseline::History::new(&[7]);
+    history.add(0, 1.0);
+    history.add(3, 2.0);
+    history.add(far, 4.0);
+    let seasonal = super::baseline::Rule::Seasonal(7);
+    assert_eq!(history.predict(seasonal, far + 1), Some(4.0));
+    assert_eq!(history.predict(seasonal, 7), Some(1.0));
+    assert_eq!(history.predict(seasonal, far + 7), Some(4.0));
+    // A week before 9 is 2, and no block has its remainder: the last value answers.
+    assert_eq!(history.predict(seasonal, 9), Some(4.0));
+    // A week before 17 is 10, which is missing, and the week before that answers.
+    assert_eq!(history.predict(seasonal, 17), Some(2.0));
 }
 
 /// `11e`, P2-H4: the label `!` was the code for null. It is a label like any other, which names no

@@ -391,6 +391,8 @@ struct World {
     backend: Arc<EchoBackend>,
     tiers: Vec<ResearchTier>,
     codec: bool,
+    /// The weights that the command hashed on this machine.
+    base: Option<ContentHash>,
     overlap: Vec<VaultOverlap>,
 }
 
@@ -550,6 +552,7 @@ impl World {
             skills,
             tiers: vec![],
             codec: true,
+            base: Some(ContentHash::of_parts("test", &[])),
             overlap: vec![],
             home,
         }
@@ -589,6 +592,7 @@ impl World {
                 codec: self
                     .codec
                     .then(|| Arc::new(Characters) as Arc<dyn ChatCodec>),
+                base_weights: self.base,
                 hardware: hardware(),
                 split: VaultSplitReport {
                     split_hash: hash("split"),
@@ -967,6 +971,33 @@ async fn fr069_a_model_that_does_not_fit_is_exit_5_before_training() {
     assert!(lock(&world.trainer.calls).is_empty());
     world.codec = false;
     assert_eq!(exit_code(&world.run().await.unwrap_err()), 5);
+}
+
+/// P5-C2a-fix3 #9: the base of an adapter was whatever the model server's descriptor said. It is
+/// the hash of the files on this machine, and the server must be bound to it.
+#[tokio::test]
+async fn fix3_9_training_needs_the_weights_on_this_machine_and_a_server_bound_to_them() {
+    let mut world = World::new(&tickets(1_500));
+    world.tiers = vec![ResearchTier::Tier1Rft];
+    let verified = ContentHash::of_parts("test", &[]);
+    for (base, refusal) in [
+        (None, "whose weights are not on this machine"),
+        (
+            Some(ContentHash::of_parts("other", &[])),
+            "not bound to the weights on this machine",
+        ),
+    ] {
+        world.base = base;
+        let error = world.run().await.unwrap_err();
+        assert_eq!(exit_code(&error), 5, "{error}");
+        assert!(error.to_string().contains(refusal), "{error}");
+        assert!(lock(&world.trainer.calls).is_empty());
+    }
+    world.base = Some(verified);
+    world.run().await.unwrap();
+    let calls = lock(&world.trainer.calls);
+    assert!(!calls.is_empty());
+    assert!(calls.iter().all(|r| r.base_weights_hash == verified));
 }
 
 #[tokio::test]

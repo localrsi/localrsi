@@ -26,6 +26,7 @@ from .training import GRPO, TrainingTests, request, write_model
 class Training(TrainingTests, unittest.TestCase):
     package = package
     engine = staticmethod(engine.MlxEngine)
+    loader = "load_model"
 
     @staticmethod
     def tensor(value: np.ndarray) -> mx.array:

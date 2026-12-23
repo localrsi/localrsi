@@ -362,3 +362,101 @@ fn a9_an_invented_entity_key_is_refused() {
     );
     assert!(matches!(plan, Err(VerifyError::ClaimRoles { .. })));
 }
+
+/// P5-C2a-fix3 #1 (Critical): the denominator of a proportion is every eligible row of its arm.
+/// Astra's query divides the successes by the failures, and moved a two-sided `p` from 0.179 to
+/// 3.67e-7. A count that chooses its rows by a `CASE` or a `FILTER` is no `n`, and `successes`
+/// must add up the values of exactly the rows that `n` counts.
+#[test]
+fn fix3_1_a_proportion_is_divided_by_every_row_it_counts() {
+    const COUNTS: SampleShape = SampleShape::GroupedCounts;
+    let rates = |sql: &'static str| claim("t", "y", &["x"], COUNTS, sql);
+    refused(
+        &rates(
+            "SELECT x AS grp, count(CASE WHEN y = 0 THEN 1 END) AS n, sum(y) AS successes \
+             FROM t GROUP BY x",
+        ),
+        "`n` must be count",
+    );
+    for (sql, because) in [
+        (
+            "SELECT x AS grp, count(*) FILTER (WHERE y = 0) AS n, sum(y) AS successes \
+             FROM t GROUP BY x",
+            "`n` must be count",
+        ),
+        (
+            "SELECT x AS grp, count(CASE WHEN y IS NULL THEN 1 END) AS n, sum(y) AS successes \
+             FROM t GROUP BY x",
+            "`n` must be count",
+        ),
+        (
+            "SELECT x AS grp, count(y) FILTER (WHERE y = 0) AS n, sum(y) AS successes \
+             FROM t GROUP BY x",
+            "`n` must be count",
+        ),
+        // A column of an inner query that is a CASE is no column of the table.
+        (
+            "SELECT q.x AS grp, count(q.f) AS n, sum(q.y) AS successes FROM \
+             (SELECT x, y, CASE WHEN y = 0 THEN 1 END AS f FROM t) AS q GROUP BY q.x",
+            "`n` must be count",
+        ),
+        // `n` counts the values, and `successes` adds up something of the other rows.
+        (
+            "SELECT x AS grp, count(y) AS n, sum(CASE WHEN y IS NULL THEN 1 ELSE 0 END) \
+             AS successes FROM t GROUP BY x",
+            "count the values that `successes` sums",
+        ),
+        // The numerator chooses its own rows.
+        (
+            "SELECT x AS grp, count(*) AS n, sum(y) FILTER (WHERE y = 1) AS successes \
+             FROM t GROUP BY x",
+            "the same rows",
+        ),
+    ] {
+        refused(&rates(sql), because);
+    }
+    for honest in [
+        "SELECT x AS grp, count(*) AS n, sum(y) AS successes FROM t GROUP BY x",
+        "SELECT x AS grp, count(y) AS n, sum(y) AS successes FROM t GROUP BY x",
+        "SELECT x AS grp, count(1) AS n, sum(y) AS successes FROM t GROUP BY x",
+        "SELECT x AS grp, count(*) AS n, sum(CASE WHEN y = 1 THEN 1 ELSE 0 END) AS successes \
+         FROM t GROUP BY x",
+    ] {
+        accepted(&rates(honest));
+    }
+    // A mean beside a count that chooses its rows is refused the same way.
+    refused(
+        &claim(
+            "t",
+            "y",
+            &["x"],
+            MOMENTS,
+            "SELECT x AS grp, count(*) FILTER (WHERE y > 0) AS n, avg(y) AS mean, \
+             var_samp(y) AS variance FROM t GROUP BY x",
+        ),
+        "`n` must be count",
+    );
+}
+
+/// P5-C2a-fix3 #2: Welch takes the unbiased variance. `var_pop` and `stddev_pop` divide by `n`
+/// and shrink every standard error; they are refused, `var_samp` and `stddev_samp` squared pass.
+#[test]
+fn fix3_2_a_population_variance_is_no_welch_variance() {
+    let moments = |sql: &'static str| claim("t", "y", &["x"], MOMENTS, sql);
+    for sql in [
+        "SELECT x AS grp, count(*) AS n, avg(y) AS mean, var_pop(y) AS variance FROM t GROUP BY x",
+        "SELECT x AS grp, count(*) AS n, avg(y) AS mean, power(stddev_pop(y), 2) AS variance \
+         FROM t GROUP BY x",
+        "SELECT x AS grp, count(*) AS n, avg(y) AS mean, stddev_pop(y) * stddev_pop(y) \
+         AS variance FROM t GROUP BY x",
+    ] {
+        refused(&moments(sql), "`variance` must be var_samp");
+    }
+    for honest in [
+        "SELECT x AS grp, count(*) AS n, avg(y) AS mean, var_samp(y) AS variance FROM t GROUP BY x",
+        "SELECT x AS grp, count(y) AS n, avg(y) AS mean, power(stddev_samp(y), 2) AS variance \
+         FROM t GROUP BY x",
+    ] {
+        accepted(&moments(honest));
+    }
+}

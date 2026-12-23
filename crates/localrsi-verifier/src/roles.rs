@@ -156,11 +156,16 @@ pub(crate) fn check(
     contrast(claim, &features, measure.as_ref(), &labels, ontology)
 }
 
-/// `n` counts, and everything next to it summarizes the same rows.
+/// `n` counts every eligible row, and everything next to it summarizes the same rows.
+///
+/// The guard gives a count that chooses its rows, `count(*) FILTER (WHERE …)` or
+/// `count(CASE WHEN y = 0 THEN 1 END)`, no count form, and an aggregate with a `FILTER` rows of
+/// its own (P5-C2a-fix3 #1).
 fn same_rows(n: &OutputRole, values: &[&OutputRole]) -> Result<(), VerifyError> {
     if !matches!(n.form, OutputForm::Rows | OutputForm::Count) {
         return Err(refuse(
-            "`n` must be count(*) or count of the measured column, and nothing else",
+            "`n` must be count(*) or count of the measured column, with no FILTER and no CASE, \
+             and nothing else",
         ));
     }
     if values
@@ -168,7 +173,8 @@ fn same_rows(n: &OutputRole, values: &[&OutputRole]) -> Result<(), VerifyError> 
         .any(|value| value.population == 0 || value.population != n.population)
     {
         return Err(refuse(
-            "`n` and the values next to it must summarize the same rows",
+            "`n` and the values next to it must summarize the same rows, with no FILTER on any \
+             of them",
         ));
     }
     Ok(())
@@ -283,6 +289,14 @@ fn measured(
                 ));
             }
             counts(n)?;
+            // A proportion is `successes / n`: `n` is every row of the arm, or exactly the rows
+            // whose value `successes` adds up. `count(y)` beside `sum(CASE WHEN y IS NULL …)`
+            // counts other rows than the ones it is divided into (P5-C2a-fix3 #1).
+            if n.form == OutputForm::Count && n.argument != successes.argument {
+                return Err(refuse(
+                    "`n` must be count(*), or count the values that `successes` sums",
+                ));
+            }
             same_rows(n, &[successes])
         }
         SampleShape::Contingency => {
@@ -727,6 +741,41 @@ mod tests {
             let successes = role("successes", &["readmitted"], made_up);
             refused(&claim, rates(role("n", &[], F::Rows), successes));
         }
+    }
+
+    /// P5-C2a-fix3 #1: `count(CASE WHEN y = 0 THEN 1 END) AS n, sum(y) AS successes` divides the
+    /// successes by the failures. The guard gives such a count no count form and other rows; a
+    /// count of another expression than the one summed is refused as well.
+    #[test]
+    fn a_proportion_is_divided_by_every_row_it_counts() {
+        let claim = claim_on("readmitted", &["ward"], SampleShape::GroupedCounts);
+        let rates = |n: OutputRole| QueryRoles {
+            outputs: vec![
+                role("grp", &["ward"], F::Value),
+                n,
+                role("successes", &["readmitted"], F::Sum),
+            ],
+            aggregated: vec![base("readmitted")],
+            grouping: vec![base("ward")],
+            ..QueryRoles::default()
+        };
+        // `count(readmitted)` beside `sum(readmitted)`: the same values.
+        verdict(&claim, rates(role("n", &["readmitted"], F::Count))).unwrap();
+        // `count(CASE WHEN readmitted IS NULL THEN 1 END)`: rows that `successes` does not sum.
+        let mut failures = role("n", &["readmitted"], F::Count);
+        failures.argument = 8;
+        let why = refused(&claim, rates(failures));
+        assert!(
+            why.contains("count the values that `successes` sums"),
+            "{why}"
+        );
+        // A count with a FILTER or a CASE, as the guard describes it.
+        let why = refused(&claim, rates(role("n", &["readmitted"], F::Other)));
+        assert!(why.contains("no FILTER and no CASE"), "{why}");
+        let mut chosen = role("n", &[], F::Rows);
+        chosen.population = 9;
+        let why = refused(&claim, rates(chosen));
+        assert!(why.contains("the same rows"), "{why}");
     }
 
     /// 11e section 1: a transform that writes `grp` from `y`.

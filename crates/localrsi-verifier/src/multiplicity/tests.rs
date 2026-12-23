@@ -392,6 +392,7 @@ fn mt_vault_falsifiers_act_before_the_correction() {
         table(vec![
             ("x1", text(["=A", "=B"])),
             ("x2", text(["", ""])),
+            ("cohort", whole([1, 1])),
             ("n", whole([350, 350])),
             ("sum_y", real([ok, 289.0])),
             ("sum_y2", real([ok, 289.0])),

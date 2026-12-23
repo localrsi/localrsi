@@ -46,6 +46,21 @@ const PAIR_STRATA: usize = 8;
 const MAX_GROUPS: u64 = 9_000;
 /// Levels that a set of child levels tells apart. A sum of 51 powers of two is exact in a double.
 const MAX_SET: u32 = 51;
+/// The set of a key whose child rows have more levels than [`MAX_SET`]: no set can say which
+/// (P5-C2a-fix3 #4). Read as the level `&-1`, which no condition and no stratum uses.
+const TOO_MANY_LEVELS: i64 = -1;
+/// The claim's own measured rows, with their groups, in the queries of FB-2.
+const COHORT: &str = "claim_cohort";
+/// Columns of [`COHORT`]: the group that the claim's SQL gives a row, and the value it measures.
+const COHORT_GROUP: &str = "localrsi_cohort_group";
+const COHORT_VALUE: &str = "localrsi_cohort_value";
+/// Rows of the entity table that share a key with a child table and are told apart one by one
+/// when late children are taken away. The later ones share a part, and the children that all of
+/// them knew (P5-C2a-fix3 #5).
+const FACT_PARTS: usize = 8;
+/// Columns that the fact parts add to a copy of the entity table.
+const FACT_TIME: &str = "localrsi_fact_time";
+const FACT_PART: &str = "localrsi_fact_part";
 /// Delays after a calendar day that an exposure may have.
 const MAX_LAG_DAYS: u32 = 7;
 /// Days between two short loads of one incident. A day in between is suspicious too: it may count as
@@ -554,7 +569,8 @@ impl<'a> Planner<'a> {
     ///
     /// - A number is folded to its maximum: one of them is at least `c` if the largest is.
     /// - Any other column becomes the set of its levels, as a sum of powers of two. Bit `r` is the
-    ///   level with rank `r`, and everything after the first 50 levels shares the last bit.
+    ///   level with rank `r`. A key with a level beyond the first 51 gets [`TOO_MANY_LEVELS`]
+    ///   instead of a set that would put it together with level 51 (P5-C2a-fix3 #4).
     /// - Several columns become the set of their combinations, so that a condition on two of them
     ///   holds only where one child row satisfies both. Numbers are cut into bins for that.
     /// - An outcome is 1 if any of its rows is.
@@ -610,8 +626,10 @@ impl<'a> Planner<'a> {
             _ => format!("SELECT {named}, dense_rank() OVER (ORDER BY {c}) AS r {from}"),
         };
         format!(
-            "SELECT {s}, CAST(sum(s.b) AS bigint) AS v \
-             FROM (SELECT DISTINCT {d}, {} AS b FROM ({ranked}) AS d) AS s GROUP BY {grouped}",
+            "SELECT {s}, {} AS v \
+             FROM (SELECT DISTINCT {d}, d.r AS r, {} AS b FROM ({ranked}) AS d) AS s \
+             GROUP BY {grouped}",
+            set_or_overflow("s"),
             power_of_two(&format!("least(d.r, {}) - 1", MAX_SET))
         )
     }
@@ -673,16 +691,35 @@ impl<'a> Planner<'a> {
             );
         }
         format!(
-            "SELECT s.k0 AS k0, CAST(sum(s.b) AS bigint) AS v \
-             FROM (SELECT DISTINCT d.k0 AS k0, {} AS b \
+            "SELECT s.k0 AS k0, {} AS v \
+             FROM (SELECT DISTINCT d.k0 AS k0, d.r AS r, {} AS b \
              FROM (SELECT {day} AS k0, dense_rank() OVER (ORDER BY {c}) AS r FROM {name} AS g \
              WHERE {c} IS NOT NULL) AS d) AS s GROUP BY s.k0",
+            set_or_overflow("s"),
             power_of_two(&format!("least(d.r, {}) - 1", MAX_SET))
         )
     }
 
+    /// `FROM` with the claim's rows of `rows`, if any, and the joins that `columns` need.
+    fn rows_from(&self, rows: &Rows<'_>, columns: &[&Column<'_>]) -> String {
+        let mut needs: Vec<&Column<'_>> = rows.needs.iter().collect();
+        needs.extend(columns);
+        let table = (!rows.table.is_empty()).then_some(rows.table.as_str());
+        self.joined_to(&needs, table, &rows.join)
+    }
+
     /// `FROM` with the joins that `columns` need.
     fn from(&self, columns: &[&Column<'_>]) -> String {
+        self.joined(columns, "")
+    }
+
+    /// `FROM` with `first` right after the entity table, then the joins that `columns` need.
+    fn joined(&self, columns: &[&Column<'_>], first: &str) -> String {
+        self.joined_to(columns, None, first)
+    }
+
+    /// [`Self::joined`] with `table`, if any, in the place of the entity table.
+    fn joined_to(&self, columns: &[&Column<'_>], table: Option<&str>, first: &str) -> String {
         let mut joins: Vec<String> = Vec::new();
         for column in columns {
             for join in self.joins(column) {
@@ -691,11 +728,8 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        format!(
-            "{} AS f{}",
-            table_name(&self.sources[0].table.table),
-            joins.concat()
-        )
+        let table = table.map_or_else(|| table_name(&self.sources[0].table.table), str::to_owned);
+        format!("{table} AS f{first}{}", joins.concat())
     }
 
     fn seconds(&self, column: &Column<'_>) -> String {
@@ -766,6 +800,12 @@ impl<'a> Planner<'a> {
     /// `None` if the claim has a transform or a sample that is not one row per group, or if the
     /// guard could not take its query apart.
     fn remeasured(&self, repair: Option<(&TableRef, &str)>) -> Option<String> {
+        let repairs: Vec<(&TableRef, &str)> = repair.into_iter().collect();
+        Some(format!("{} ORDER BY grp", self.measured_once(&repairs)?))
+    }
+
+    /// The claim over `repairs`, one row per group and without an order.
+    fn measured_once(&self, repairs: &[(&TableRef, &str)]) -> Option<String> {
         let measurement = &self.claim.measurement;
         let columns = match measurement.shape {
             SampleShape::GroupedCounts => "claim.successes",
@@ -780,11 +820,37 @@ impl<'a> Planner<'a> {
         // subquery is lost, and the hash of an answer, which the freeze and a replay compare,
         // depends on it.
         Some(format!(
-            "WITH {} SELECT CAST(claim.grp AS text) AS grp, claim.n, {columns} FROM ({}) AS claim \
-             ORDER BY grp",
-            definitions(parts, self.schema, repair)?,
+            "WITH {} SELECT CAST(claim.grp AS text) AS grp, claim.n, {columns} FROM ({}) AS claim",
+            definitions_with(parts, self.schema, repairs)?,
             parts.body.get()
         ))
+    }
+
+    /// The claim once over each set of `parts`, with one row per part and group. The verifier
+    /// adds up the groups of all parts ([`super::repeat`]).
+    fn measured_in_parts(&self, parts: &[Vec<(&TableRef, String)>]) -> Option<String> {
+        let columns = match self.claim.measurement.shape {
+            SampleShape::GroupedCounts => "successes",
+            _ => "mean, variance",
+        };
+        let mut branches = Vec::with_capacity(parts.len());
+        for (i, repairs) in parts.iter().enumerate() {
+            let repairs: Vec<(&TableRef, &str)> = repairs
+                .iter()
+                .map(|(table, body)| (*table, body.as_str()))
+                .collect();
+            let alias = format!("p{i}");
+            let picked: Vec<String> = columns
+                .split(", ")
+                .map(|column| format!("{alias}.{column} AS {column}"))
+                .collect();
+            branches.push(format!(
+                "SELECT {alias}.grp AS grp, {alias}.n AS n, {} FROM ({}) AS {alias}",
+                picked.join(", "),
+                self.measured_once(&repairs)?
+            ));
+        }
+        Some(format!("{} ORDER BY grp", branches.join(" UNION ALL ")))
     }
 
     /// Adds one repair, with the claim as it is next to it.
@@ -830,8 +896,21 @@ impl<'a> Planner<'a> {
             }
         }
         if let Some(outcome) = &outcome {
+            // FB-2 compares the claim's own groups within strata, or nothing (P5-C2a-fix3 #4).
+            // Without them it says so, in a result that the Vault reproduces, so that a missing
+            // result is still an error.
+            match self.cohort() {
+                Some(cohort) => self.strata(&cohort, outcome, &features, time.as_ref(), proposals),
+                None => {
+                    let sql = format!(
+                        "SELECT CAST(0 AS bigint) AS cohort, CAST(count(*) AS bigint) AS n \
+                         FROM {} AS f",
+                        table_name(&self.sources[0].table.table)
+                    );
+                    self.add(FalsifierKind::SimpsonParadox, "fb2.base", &sql);
+                }
+            }
             if let Some(rows) = self.exposed_rows(outcome, &exposures, time.as_ref()) {
-                self.strata(&rows, outcome, &features, time.as_ref(), proposals);
                 self.entities(&rows);
             }
             self.leakage(outcome, &features, time.as_ref());
@@ -1272,6 +1351,132 @@ impl<'a> Planner<'a> {
             y: self.outcome(outcome),
             filter: filter.join(" AND "),
             needs,
+            with: String::new(),
+            table: String::new(),
+            join: String::new(),
+        })
+    }
+
+    /// FB-2's rows: those that the claim's sealed SQL measures, each with the group that the SQL
+    /// gives it, the value it measures and the columns of its entity row (P5-C2a-fix3 #4). If an
+    /// inner `GROUP BY` lost a column, the rows are joined to the entity table by its primary key.
+    ///
+    /// The lineage names the columns of a contrast but not its condition: `kind = 'phone' AND
+    /// agent = 'ann'` of one child row is not "a phone call and a call by Ann", and the strongest
+    /// of all the conditions the lineage allows is not the one the claim tested. The SQL says
+    /// both. `None`, and FB-2 is unresolved, where it cannot be followed: a shape without two
+    /// groups, a transform, rows that the guard could not follow back, or rows that lost a column
+    /// and have no primary key to be found by.
+    fn cohort(&self) -> Option<Rows<'a>> {
+        let measurement = &self.claim.measurement;
+        if measurement.transform.is_some() || is_volume(self.claim) {
+            return None;
+        }
+        let form = |name: &str| {
+            let mut outputs = self.sealed.roles.outputs.iter();
+            outputs.find(|output| output.name == name).map(|o| o.form)
+        };
+        // The value of each row as the claim's statistic takes it, and the rows it takes.
+        let (value, kept) = match measurement.shape {
+            SampleShape::GroupedMoments => (
+                "CAST(m.\"mean\" AS double precision)",
+                "m.\"n\" IS NOT NULL AND m.\"mean\" IS NOT NULL",
+            ),
+            // `n` counts the row, and a row without a value adds nothing to `sum`.
+            SampleShape::GroupedCounts if form("successes")? == OutputForm::Count => (
+                "CASE WHEN m.\"successes\" IS NULL THEN 0.0 ELSE 1.0 END",
+                "m.\"n\" IS NOT NULL",
+            ),
+            SampleShape::GroupedCounts => (
+                "coalesce(CAST(m.\"successes\" AS double precision), 0.0)",
+                "m.\"n\" IS NOT NULL",
+            ),
+            SampleShape::GroupedValues => (
+                "CAST(m.\"value\" AS double precision)",
+                "m.\"value\" IS NOT NULL",
+            ),
+            _ => return None,
+        };
+        let parts = self.sealed.parts.as_ref()?;
+        let entity = &self.claim.lineage.entity;
+        let rows = parts.measured.iter().find(|rows| rows.table == *entity)?;
+        // Names of the `WITH` clause, which a table or a column of that name would shadow.
+        let taken = |name: &str| {
+            [COHORT, COHORT_GROUP, COHORT_VALUE]
+                .iter()
+                .any(|own| name.eq_ignore_ascii_case(own))
+        };
+        let visible = &self.sources[0].table;
+        let shadowed = self.schema.tables.iter().any(|t| taken(&t.table.name))
+            || visible.columns.iter().any(|c| taken(&c.name));
+        if shadowed {
+            return None;
+        }
+        let definitions = definitions(parts, self.schema, None)?;
+        let place = |column: &str| rows.columns.iter().position(|kept| kept == column);
+        let selected = format!(
+            "CAST(m.\"grp\" AS text) AS {COHORT_GROUP}, {value} AS {COHORT_VALUE} FROM ({}) AS m \
+             WHERE m.\"grp\" IS NOT NULL AND {kept}",
+            rows.sql.get()
+        );
+        let (x1, y) = (
+            format!("'=' || f.{COHORT_GROUP}"),
+            format!("f.{COHORT_VALUE}"),
+        );
+        let filter = format!("f.{COHORT_GROUP} IS NOT NULL AND f.{COHORT_VALUE} IS NOT NULL");
+        // Each measured row with every column of its entity row: these rows are `f`, and a key
+        // is not needed (TrapBench and file sources declare none). Copies of a row stay copies.
+        let every: Option<Vec<String>> = visible
+            .columns
+            .iter()
+            .map(|c| place(&c.name).map(|at| format!("m.unit_key_{at} AS {}", quoted(&c.name))))
+            .collect();
+        if let Some(columns) = every.filter(|columns| !columns.is_empty()) {
+            return Some(Rows {
+                x1,
+                x2: "''".to_owned(),
+                y,
+                filter,
+                needs: Vec::new(),
+                with: format!(
+                    "WITH {definitions}, \"{COHORT}\" AS (SELECT {}, {selected}) ",
+                    columns.join(", ")
+                ),
+                table: format!("\"{COHORT}\""),
+                join: String::new(),
+            });
+        }
+        // An inner `GROUP BY` lost a column: the rows are found again by the primary key.
+        let key = &visible.primary_key;
+        if key.is_empty() {
+            return None;
+        }
+        let places = key
+            .iter()
+            .map(|column| place(column))
+            .collect::<Option<Vec<usize>>>()?;
+        let keys: Vec<String> = places
+            .iter()
+            .enumerate()
+            .map(|(i, at)| format!("m.unit_key_{at} AS k{i}"))
+            .collect();
+        let on: Vec<String> = key
+            .iter()
+            .enumerate()
+            .map(|(i, column)| format!("r.k{i} = f.{}", quoted(column)))
+            .collect();
+        Some(Rows {
+            x1: format!("'=' || r.{COHORT_GROUP}"),
+            x2: "''".to_owned(),
+            y: format!("r.{COHORT_VALUE}"),
+            filter: format!("r.{COHORT_GROUP} IS NOT NULL AND r.{COHORT_VALUE} IS NOT NULL"),
+            needs: Vec::new(),
+            with: format!(
+                "WITH {definitions}, \"{COHORT}\" AS (SELECT {}, {selected}) ",
+                keys.join(", ")
+            ),
+            table: String::new(),
+            join: format!(" JOIN \"{COHORT}\" AS r ON {}", on.join(" AND ")),
         })
     }
 
@@ -1356,19 +1561,18 @@ impl<'a> Planner<'a> {
         self.add(FB, "fb2.base", &base);
         let grouped = |planner: &Self, columns: &[&Column<'a>]| {
             let z: Vec<String> = columns.iter().map(|c| planner.level(c, 5)).collect();
-            let mut needs: Vec<&Column<'_>> = rows.needs.iter().collect();
-            needs.extend(columns);
             format!(
-                "SELECT s.x1 AS x1, s.x2 AS x2, s.z AS z, CAST(count(*) AS bigint) AS n, \
+                "{}SELECT s.x1 AS x1, s.x2 AS x2, s.z AS z, CAST(count(*) AS bigint) AS n, \
                  CAST(sum(s.y) AS double precision) AS sum_y, \
                  CAST(sum(s.y * s.y) AS double precision) AS sum_y2 \
                  FROM (SELECT {} AS x1, {} AS x2, {} AS y, {} AS z FROM {} WHERE {}) AS s \
                  GROUP BY s.x1, s.x2, s.z ORDER BY s.x1, s.x2, s.z",
+                rows.with,
                 rows.x1,
                 rows.x2,
                 rows.y,
                 z.join(" || '|' || "),
-                planner.from(&needs),
+                planner.rows_from(rows, columns),
                 rows.filter
             )
         };
@@ -1405,12 +1609,13 @@ impl<'a> Planner<'a> {
         row_key(keys)
     }
 
-    /// Totals per exposure level, and the unweighted mean of entity means next to them.
+    /// Totals per exposure level, and the unweighted mean of entity means next to them. `cohort`
+    /// says that the levels are the claim's own groups ([`Planner::cohort`]).
     fn base(&self, rows: &Rows<'_>) -> String {
-        let needs: Vec<&Column<'_>> = rows.needs.iter().collect();
         let key = self.entity_key().unwrap_or_else(|| "0".to_owned());
         format!(
-            "SELECT e.x1 AS x1, e.x2 AS x2, CAST(sum(e.n) AS bigint) AS n, \
+            "{}SELECT e.x1 AS x1, e.x2 AS x2, CAST(sum(e.n) AS bigint) AS n, \
+             CAST({} AS bigint) AS cohort, \
              CAST(sum(e.s) AS double precision) AS sum_y, \
              CAST(sum(e.q) AS double precision) AS sum_y2, CAST(count(*) AS bigint) AS entities, \
              CAST(sum(e.s / e.n) AS double precision) AS sum_rate, \
@@ -1420,10 +1625,12 @@ impl<'a> Planner<'a> {
              FROM (SELECT {} AS x1, {} AS x2, {} AS y, {key} AS k FROM {} WHERE {}) AS s \
              GROUP BY s.x1, s.x2, s.k) AS e \
              GROUP BY e.x1, e.x2 ORDER BY e.x1, e.x2",
+            rows.with,
+            u8::from(!rows.with.is_empty()),
             rows.x1,
             rows.x2,
             rows.y,
-            self.from(&needs),
+            self.rows_from(rows, &[]),
             rows.filter
         )
     }
@@ -1433,9 +1640,8 @@ impl<'a> Planner<'a> {
         let Some(key) = self.entity_key() else {
             return;
         };
-        let needs: Vec<&Column<'_>> = rows.needs.iter().collect();
         let sql = format!(
-            "SELECT r.x1 AS x1, r.x2 AS x2, CASE WHEN r.place <= ceil(0.01 * r.entities) THEN 1 \
+            "{}SELECT r.x1 AS x1, r.x2 AS x2, CASE WHEN r.place <= ceil(0.01 * r.entities) THEN 1 \
              ELSE 0 END AS is_top, CAST(count(*) AS bigint) AS entities, \
              CAST(sum(r.n) AS bigint) AS n, CAST(sum(r.s) AS double precision) AS sum_y, \
              CAST(sum(r.q) AS double precision) AS sum_y2 \
@@ -1450,10 +1656,11 @@ impl<'a> Planner<'a> {
              GROUP BY s.x1, s.x2, s.k) AS e) AS i) AS r \
              GROUP BY r.x1, r.x2, CASE WHEN r.place <= ceil(0.01 * r.entities) THEN 1 ELSE 0 END \
              ORDER BY r.x1, r.x2, is_top",
+            rows.with,
             rows.x1,
             rows.x2,
             rows.y,
-            self.from(&needs),
+            self.rows_from(rows, &[]),
             rows.filter
         );
         self.add(FalsifierKind::Fragility, "fb5.entities", &sql);
@@ -1555,8 +1762,15 @@ impl<'a> Planner<'a> {
     }
 
     /// Children that happened after a row they belong to, like a coupon that was sent because of
-    /// a refund. A claim may already leave them out, so it is measured again without them. `mixed`
-    /// counts those that a later row with the same key did know.
+    /// a refund. A claim may already leave them out, so it is measured again without them.
+    ///
+    /// Availability is a matter of each row and its own time (P5-C2a-fix3 #5). Rows of the entity
+    /// table may share a key, like the orders of one customer: a coupon of day 5 is late for the
+    /// order of day 1 and known to the order of day 10. The claim is measured once per part of
+    /// the entity table that has at most one row per key, the `j`-th row of each key by time,
+    /// with the children that this row knew, and the parts are added up. Rows past the
+    /// [`FACT_PARTS`]-th of a key share the last part, with the children known to all of them;
+    /// `mixed` says that a key had that many.
     fn late_children(
         &mut self,
         when: Option<&str>,
@@ -1570,7 +1784,17 @@ impl<'a> Planner<'a> {
         else {
             return;
         };
-        let keys = |alias: &str, names: &[String], named: bool| {
+        let (foreign, own) = (foreign.clone(), own.clone());
+        let (child, entity) = (source.table, self.sources[0].table);
+        if [FACT_TIME, FACT_PART].iter().any(|added| {
+            entity
+                .columns
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(added))
+        }) {
+            return;
+        }
+        let list = |alias: &str, names: &[String], named: bool| {
             let parts: Vec<String> = names
                 .iter()
                 .enumerate()
@@ -1590,33 +1814,56 @@ impl<'a> Planner<'a> {
             .enumerate()
             .map(|(i, key)| format!("o.k{i} = g.{}", quoted(key)))
             .collect();
-        let child = source.table;
-        // Rows of the entity table may share a key, like the orders of one customer. A child row
-        // was known to all of them only if it came before the first.
         let t = self.seconds(time);
-        let from = format!(
-            "{} AS g LEFT JOIN (SELECT {}, min({t}) AS a, max({t}) AS b FROM {} AS f GROUP BY {}) \
-             AS o ON {}",
-            table_name(&child.table),
-            keys("f", own, true),
-            table_name(&self.sources[0].table.table),
-            keys("f", own, false),
-            on.join(" AND ")
-        );
         let when = format!("date_part('epoch', g.{})", quoted(when));
+        // Every row of the entity table with its time and its part.
+        let ranked = format!(
+            "SELECT {}, {t} AS \"{FACT_TIME}\", least(row_number() OVER (PARTITION BY {} \
+             ORDER BY {t}), {FACT_PARTS}) AS \"{FACT_PART}\" FROM {} AS f",
+            all_columns(entity, "f"),
+            list("f", &own, false),
+            table_name(&entity.table),
+        );
+        // Pairs of a row and a child with its key.
         let counts = format!(
             "SELECT CAST(count(*) AS bigint) AS n, \
-             CAST(sum(CASE WHEN {when} > o.a THEN 1 ELSE 0 END) AS bigint) AS late, \
-             CAST(sum(CASE WHEN {when} > o.a AND {when} <= o.b THEN 1 ELSE 0 END) AS bigint) \
-             AS mixed FROM {from} WHERE o.a IS NOT NULL AND g.{} IS NOT NULL",
+             CAST(sum(CASE WHEN {when} > o.t THEN 1 ELSE 0 END) AS bigint) AS late, \
+             CAST(coalesce(max(CASE WHEN o.m > {FACT_PARTS} THEN 1 ELSE 0 END), 0) AS bigint) \
+             AS mixed FROM {} AS g JOIN (SELECT {}, {t} AS t, count(*) OVER (PARTITION BY {}) \
+             AS m FROM {} AS f) AS o ON {} WHERE o.t IS NOT NULL AND g.{} IS NOT NULL",
+            table_name(&child.table),
+            list("f", &own, true),
+            list("f", &own, false),
+            table_name(&entity.table),
+            on.join(" AND "),
             quoted(&feature.column.name)
         );
-        let body = format!(
-            "SELECT {} FROM {from} WHERE o.a IS NULL OR {when} <= o.a",
-            all_columns(child, "g")
-        );
         self.add(FB, format!("fb3.children.{name}"), &counts);
-        self.repair(FB, &format!("known.{name}"), &child.table, &body);
+        let parts: Vec<Vec<(&TableRef, String)>> = (1..=FACT_PARTS)
+            .map(|part| {
+                let facts = format!(
+                    "SELECT {} FROM ({ranked}) AS f WHERE f.\"{FACT_PART}\" = {part}",
+                    all_columns(entity, "f")
+                );
+                // A child is kept for the rows of this part that it came before, all of them.
+                let known = format!(
+                    "SELECT {} FROM {} AS g LEFT JOIN (SELECT {}, min(r.\"{FACT_TIME}\") AS a \
+                     FROM ({ranked}) AS r WHERE r.\"{FACT_PART}\" = {part} GROUP BY {}) AS o \
+                     ON {} WHERE o.a IS NULL OR {when} <= o.a",
+                    all_columns(child, "g"),
+                    table_name(&child.table),
+                    list("r", &own, true),
+                    list("r", &own, false),
+                    on.join(" AND ")
+                );
+                vec![(&entity.table, facts), (&child.table, known)]
+            })
+            .collect();
+        let (Some(raw), Some(sql)) = (self.remeasured(None), self.measured_in_parts(&parts)) else {
+            return;
+        };
+        self.add(FB, format!("fb3.claim.known.{name}"), &sql);
+        self.add(FB, "fb3.claim.raw", &raw);
     }
 
     /// D-5: a column of a joined table that holds the latest state of something, with nothing that
@@ -1873,6 +2120,12 @@ struct Rows<'a> {
     y: String,
     filter: String,
     needs: Vec<Column<'a>>,
+    /// A `WITH` clause that the query starts with, or nothing.
+    with: String,
+    /// What `f` is, if not the entity table: a relation of the `WITH` clause with its columns.
+    table: String,
+    /// A join to `f` that comes before all others, or nothing.
+    join: String,
 }
 
 /// Visible columns of a table, as `alias."name"` and with their own names.
@@ -1893,7 +2146,20 @@ fn definitions(
     schema: &VisibleSchema,
     repaired: Option<(&TableRef, &str)>,
 ) -> Option<String> {
-    if repaired.is_some_and(|(table, _)| !parts.tables.contains(table)) {
+    let repaired: Vec<(&TableRef, &str)> = repaired.into_iter().collect();
+    definitions_with(parts, schema, &repaired)
+}
+
+/// [`definitions`] with any number of repaired tables.
+fn definitions_with(
+    parts: &QueryParts,
+    schema: &VisibleSchema,
+    repaired: &[(&TableRef, &str)],
+) -> Option<String> {
+    if repaired
+        .iter()
+        .any(|(table, _)| !parts.tables.contains(table))
+    {
         return None;
     }
     let mut definitions = Vec::with_capacity(parts.tables.len());
@@ -1905,9 +2171,9 @@ fn definitions(
             return None;
         }
         let table = names::table(schema, reference)?;
-        let body = match repaired {
-            Some((repaired, body)) if repaired == reference => body.to_owned(),
-            _ => format!(
+        let body = match repaired.iter().find(|(table, _)| *table == reference) {
+            Some((_, body)) => (*body).to_owned(),
+            None => format!(
                 "SELECT {} FROM {} AS f",
                 all_columns(table, "f"),
                 table_name(reference)
@@ -1979,11 +2245,26 @@ pub(crate) fn independence(
         SampleShape::GroupedValues => (&["grp", "value"], "grp", false),
         SampleShape::Pairs => (&["x", "y"], "", false),
         SampleShape::Design => (&["y"], "", false),
-        SampleShape::PairedLosses => (&["outcome", "prediction"], "block", false),
+        // The ticket drops a row without its block, as one without an outcome or a prediction.
+        SampleShape::PairedLosses => (&["block", "outcome", "prediction"], "block", false),
     };
     if key.is_none() && !counted {
         return Ok(None);
     }
+    // P5-C2a-fix3 #3: the test sees complete cases only. A regression drops every row with a
+    // missing regressor, so they are counted here neither as rows nor as entities: twenty
+    // patients with ten complete rows each are not independent because a thousand others have a
+    // row without `x1`.
+    let regressors: Vec<&str> = match shape {
+        SampleShape::Design => sealed
+            .roles
+            .outputs
+            .iter()
+            .map(|output| output.name.as_str())
+            .filter(|name| *name != "y")
+            .collect(),
+        _ => Vec::new(),
+    };
     let summed = shape == SampleShape::GroupedCounts
         && sealed
             .roles
@@ -1992,6 +2273,7 @@ pub(crate) fn independence(
             .any(|output| output.name == "successes" && output.form == OutputForm::Sum);
     let mut filter: Vec<String> = present
         .iter()
+        .chain(&regressors)
         .map(|column| format!("m.{} IS NOT NULL", quoted(column)))
         .collect();
     if summed {
@@ -2104,6 +2386,15 @@ fn identity(table: &VisibleTable) -> Vec<String> {
 /// Days since 1970 of a time column.
 fn day_of(column: &str) -> String {
     format!("CAST(floor(date_part('epoch', {column}) / 86400) AS bigint)")
+}
+
+/// The sum of the bits `b` of the distinct ranks `r` of `s`, or [`TOO_MANY_LEVELS`] if a rank does
+/// not have a bit of its own.
+fn set_or_overflow(s: &str) -> String {
+    format!(
+        "CASE WHEN max({s}.r) > {MAX_SET} THEN CAST({TOO_MANY_LEVELS} AS bigint) \
+         ELSE CAST(sum({s}.b) AS bigint) END"
+    )
 }
 
 fn power_of_two(exponent: &str) -> String {

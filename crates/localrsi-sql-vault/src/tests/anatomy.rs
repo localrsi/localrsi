@@ -105,6 +105,51 @@ fn a_literal_in_a_summary_is_a_constant() {
     }
 }
 
+/// P5-C2a-fix3 #1 and #2: a count that chooses its rows is no count, an aggregate with a
+/// `FILTER` summarizes rows of its own, and a population variance is no variance.
+#[test]
+fn a_count_that_chooses_its_rows_and_a_population_variance_have_no_form() {
+    for (n, form) in [
+        ("count(*)", OutputForm::Rows),
+        ("count(1)", OutputForm::Rows),
+        ("count(amount)", OutputForm::Count),
+        ("count(CAST(amount AS double precision))", OutputForm::Count),
+        ("count(*) FILTER (WHERE amount = 0)", OutputForm::Other),
+        ("count(amount) FILTER (WHERE amount = 0)", OutputForm::Other),
+        ("count(CASE WHEN amount = 0 THEN 1 END)", OutputForm::Other),
+        ("count(coalesce(amount, 0))", OutputForm::Other),
+        ("count(NULL)", OutputForm::Other),
+        ("var_pop(amount)", OutputForm::Other),
+        ("power(stddev_pop(amount), 2)", OutputForm::Other),
+        ("var_samp(amount)", OutputForm::Variance),
+        ("power(stddev_samp(amount), 2)", OutputForm::Variance),
+    ] {
+        let sql = format!("SELECT status AS grp, {n} AS n FROM orders GROUP BY status");
+        assert_eq!(forms(&sql, &["n"]), [form], "{n}");
+    }
+    let found = parts(
+        "SELECT status AS grp, count(*) AS n, sum(amount) FILTER (WHERE amount > 1) AS successes \
+         FROM orders GROUP BY status",
+    );
+    assert_eq!(output(&found, "successes").form, OutputForm::Sum);
+    assert_ne!(
+        output(&found, "n").population,
+        output(&found, "successes").population
+    );
+    let same = parts(
+        "SELECT status AS grp, count(amount) AS n, sum(amount) AS successes FROM orders \
+         GROUP BY status",
+    );
+    assert_eq!(
+        output(&same, "n").population,
+        output(&same, "successes").population
+    );
+    assert_eq!(
+        output(&same, "n").argument,
+        output(&same, "successes").argument
+    );
+}
+
 /// `n` of one set of rows does not go with the mean of another.
 #[test]
 fn outputs_of_different_rows_have_different_populations() {

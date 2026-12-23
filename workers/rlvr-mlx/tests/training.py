@@ -109,7 +109,8 @@ GRPO = {
 
 
 class TrainingTests:
-    """Mixed into a `unittest.TestCase` that sets `package` and `engine()`."""
+    """Mixed into a `unittest.TestCase` that sets `package`, `engine()`, and `loader`: the name of
+    the function in `engine.py` that reads a base folder."""
 
     def setUp(self):
         self.trainer_module, self.protocol = self.package.trainer, self.package.protocol
@@ -124,9 +125,11 @@ class TrainingTests:
     def fresh(self, pressure=lambda: None):
         """A trainer as in a new process."""
         job = self.protocol.Job(3, 4 << 30, self.run_dir)
-        return self.trainer_module.Trainer(
+        trainer = self.trainer_module.Trainer(
             job, self.engine(), self.package.models.resolve, pressure
         )
+        self.addCleanup(trainer.snapshots.close)
+        return trainer
 
     def rows(self, count: int, seed: int = 0, **fields) -> list:
         random = np.random.default_rng(seed)
@@ -528,14 +531,64 @@ class TrainingTests:
         reads = []
 
         def refuse():
-            raise self.protocol.WorkerError("trainer.base_weights", "changed while read")
+            raise self.protocol.WorkerError("trainer.base_weights", "changed while copied")
+
+        def copy(name: str):
+            def verified() -> Path:
+                reads.append(name)
+                return base
+
+            return verified
 
         with self.assertRaises(self.protocol.WorkerError):
-            engine.load(base, lora, 1, "a", refuse)
-        engine.load(base, lora, 1, "a", lambda: reads.append("a"))
-        engine.load(base, lora, 1, "a", lambda: reads.append("reused"))
-        engine.load(base, lora, 1, "b", lambda: reads.append("b"))
+            engine.load(lora, 1, "a", refuse)
+        engine.load(lora, 1, "a", copy("a"))
+        engine.load(lora, 1, "a", copy("reused"))
+        engine.load(lora, 1, "b", copy("b"))
         self.assertEqual(reads, ["a", "b"])
+
+    def test_11e_the_loader_reads_the_private_copy_and_not_the_base_folder(self):
+        """`11e`, High (P5-C2a-fix3 #14). The loader read the base folder, which others can
+        write, and the files were hashed again after the read: swapped for the read and back
+        before the hash, other weights stayed in memory. The loader is now handed a private copy
+        whose bytes were hashed as they were written, and no change to the folder reaches it."""
+        module = self.package.engine
+        real = getattr(module, self.loader)
+        base = self.project / "models" / "tiny"
+        original = {n: (base / n).read_bytes() for n in ("config.json", "model.safetensors")}
+        (self.project / "elsewhere.json").write_bytes(original["config.json"])
+        seen = []
+
+        def load(folder, *rest):
+            folder = Path(folder)
+            seen.append((folder, {p.name: p.read_bytes() for p in folder.iterdir()}))
+            # While the engine reads: other weights, a link in place of a file, a file more.
+            (base / "model.safetensors").write_bytes(bytes(len(original["model.safetensors"])))
+            (base / "config.json").unlink()
+            (base / "config.json").symlink_to(self.project / "elsewhere.json")
+            (base / "added.json").write_text("{}")
+            return real(folder, *rest)
+
+        with mock.patch.object(module, self.loader, load):
+            engine = self.open({"method": "rft"})
+        ((folder, files),) = seen
+        self.assertFalse(folder.is_relative_to(self.project))
+        self.assertEqual(folder.parent, self.trainer.snapshots.root)
+        self.assertEqual(files, original)
+        parts = [part for n, content in original.items() for part in (n.encode(), content)]
+        verified = self.protocol.hash_parts("localrsi.base_weights.v1", parts)
+        self.assertEqual((self.trainer.base_hash, folder.name), (verified, verified))
+        # In memory are the verified weights: the scores of a new engine on the original files.
+        rows = self.parsed(self.rows(2))
+        loaded = engine.score(rows)[0]
+        for name in ("config.json", "added.json"):
+            (base / name).unlink()
+        for name, content in original.items():
+            (base / name).write_bytes(content)
+        other = self.fresh()
+        clean = self.open({"method": "rft"}, trainer=other).score(rows)[0]
+        for a, b in zip(loaded, clean, strict=True):
+            np.testing.assert_allclose(a, b, rtol=0, atol=1e-6)
 
     def test_11d_a_base_rewritten_with_the_same_size_and_time_is_loaded_again(self):
         """`11d`, High. Before, the hash was cached by size and change time and the engine kept

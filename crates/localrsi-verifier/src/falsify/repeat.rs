@@ -1,8 +1,9 @@
 //! The claim's own query, repeated over a table without its suspicious rows.
 //!
 //! The planner writes `{family}.claim.raw`, the claim as it is, next to one `{family}.claim.{name}`
-//! per kind of suspicious rows. All of them have one row per group. They are optional: a claim
-//! that cannot be repeated is judged by the rest of its battery.
+//! per kind of suspicious rows. All of them have one row per group, or one per group and part of
+//! the rows, which add up. They are optional: a claim that cannot be repeated is judged by the
+//! rest of its battery.
 
 use localrsi_types::{error::VerifyError, verify::EvidenceSet};
 
@@ -90,12 +91,16 @@ fn groups(frame: &Frame<'_>) -> Result<Groups, VerifyError> {
             })
             .collect()
     };
-    let cells = names.into_iter().zip(cells);
-    let mut groups: Groups = cells
-        .filter_map(|(name, cell)| Some((name?, cell?)))
-        .collect();
+    // A claim measured in parts has one row per part and group (P5-C2a-fix3 #5). The sums of a
+    // group add up; its moments do not.
+    let mut merged: std::collections::BTreeMap<String, Cell> = std::collections::BTreeMap::new();
+    for (name, cell) in names.into_iter().zip(cells) {
+        if let (Some(name), Some(cell)) = (name, cell) {
+            merged.entry(name).or_default().add(cell);
+        }
+    }
+    let mut groups: Groups = merged.into_iter().collect();
     groups.retain(|(_, cell)| cell.n > 0.0);
-    groups.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(groups)
 }
 

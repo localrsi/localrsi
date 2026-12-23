@@ -55,7 +55,7 @@ lock_v2(partition, docs) = sha256(hash_parts("localrsi.pretrain.lock.v2",
     [partition, (doc_id, domain, sha256(data)) for docs sorted by doc_id ..., u64le(n) || u64le(total_bytes)]))
 ```
 
-`hash_parts` prefixes every part, the domain label included, with its u64 little-endian length. When any document of the partition has a source group, the label is `localrsi.pretrain.lock.v2.groups` and each document contributes `(doc_id, domain, group_part, sha256(data))`, with `group_part` `\x00` for no group and `\x01` followed by the UTF-8 name otherwise. A group therefore changes the lock and the freeze; a partition without groups keeps the hash it always had. A lock is exactly `{version: 2, partition, documents, bytes, hash}`, with `partition` one of `fit`, `inner_holdout`, `sealed_vault`. A lock with other keys, another version, a duplicate document ID, or presented for the wrong partition is refused, even when the bytes match. Identical contents are deduplicated before splitting, so two copies of one text cannot land on both sides.
+`hash_parts` prefixes every part, the domain label included, with its u64 little-endian length. When any document of the partition has a source group, the label is `localrsi.pretrain.lock.v2.groups` and each document contributes `(doc_id, domain, group_part, sha256(data))`, with `group_part` `\x00` for no group and `\x01` followed by the UTF-8 name otherwise. A group therefore changes the lock and the freeze; a partition without groups keeps the hash it always had. A lock is exactly `{version: 2, partition, documents, bytes, hash}`, with `partition` one of `fit`, `inner_holdout`, `sealed_vault`. A lock with other keys, another version, a duplicate document ID, or presented for the wrong partition is refused, even when the bytes match. Identical contents are deduplicated before splitting, so two copies of one text cannot land on both sides. The clusters of the Sealed test are found on every document before any copy is dropped, since a dropped copy can be the only link between two sources. Each kept document of a cluster with a source group then carries the cluster key (`c:` and the smallest content digest of the cluster, in hex) as its group, so the lock and the wire bind the whole cluster. The split places a cluster whole, by the bucket of its smallest kept ID (P5-C2a-fix3 #12). A corpus without groups keeps its locks and its split.
 
 ### `audit_corpus` and `train_rung`
 
@@ -67,6 +67,7 @@ lock_v2(partition, docs) = sha256(hash_parts("localrsi.pretrain.lock.v2",
   - Without `max_steps`, the run is time-based, and `schedule_steps` is required.
 - `eval_window` (default 32, at most 8192) sets the evaluation protocol `document_windows.v1`: non-overlapping windows inside each document. A non-finite log-probability, a positive log-probability beyond 1e-12 of noise, or a non-finite measurement is an integrity failure.
 - An accepted trial's receipt carries `freeze_entry = {exact, steps, schedule_steps}`, which goes into the manifest unchanged. Rejected trials carry `null`.
+- The core refuses a trial receipt whose numbers disagree (P5-C2a-fix3 #11). `assessment.measured_bpb` must equal `inner_eval.bpb`. An accepted trial must rank exactly that BPB, scored over every Inner byte (`inner_eval.scored_bytes` is the Inner lock's `bytes`), and must have completed exactly `max_steps` steps. Unless the verdict is `rejected_integrity`, `tokens_seen = steps * tokens_per_step`, and each completed step has 1 to `batch_size * seq_len` tokens.
 
 ### Freeze manifest
 
@@ -112,6 +113,14 @@ How the test works:
 - The confidence interval is a cluster bootstrap, widened by `sqrt(G / (G - 1))`.
 
 Each finalist row carries `comparison`, `p_value` (one-sided, unadjusted) and `certifiable`. The verifier applies the frozen correction (`multiplicity.method`, never silently BH) and considers only rows with `certifiable: true`. A failed finalist has `p = 1`. The core also recomputes each receipt's `receipt_hash`, the genome `exact` from the echoed genome, the cluster count, method, replicate grid, effect and scored bytes, and refuses a receipt that disagrees.
+
+A `comparison` also carries `cluster_deltas`: the per-cluster paired differences `D_g` after merging, in the order the test used them, at most `max_clusters` finite floats. It also carries `positive_clusters` and `nonzero_clusters`. The core recomputes everything from `cluster_deltas` (P5-C2a-fix3 #10):
+
+- their number is `clusters`, and the two counts are the counts of `D_g > 0` and `D_g != 0`;
+- `delta_bpb` is `math.fsum(cluster_deltas)` divided by the Sealed bytes;
+- `p_value` is recomputed bit for bit with exact arithmetic: up to 16 clusters over every sign pattern, and above that over the worker's own Monte Carlo stream `SplitMix64.derive(seed + i, "sealed-sign-flip")` for finalist `i`.
+
+So 6 positive clusters of 12 can never claim `p = 1/4096`.
 
 ### Worker loop
 

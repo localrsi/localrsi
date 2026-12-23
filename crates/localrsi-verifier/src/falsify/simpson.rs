@@ -6,7 +6,7 @@ use localrsi_types::{error::VerifyError, verify::*};
 
 use super::{
     Finding,
-    evidence::{Cell, Exposure, Frame, by_level, cells, contrast},
+    evidence::{Cell, Exposure, Frame, TOO_MANY_LEVELS, by_level, cells, contrast},
     is_volume,
 };
 use crate::{
@@ -41,6 +41,15 @@ struct Standardized {
     /// Weight of the strata whose sign differs from the overall sign.
     reversed: f64,
     strata: usize,
+}
+
+/// A stratum whose child rows have more levels than a set holds: its levels are not the
+/// strata they say (P5-C2a-fix3 #4).
+fn too_many_levels(frame: &Frame<'_>) -> Result<bool, VerifyError> {
+    let levels = frame.text("z")?;
+    Ok(levels
+        .iter()
+        .any(|z| z.split('|').any(|part| part == TOO_MANY_LEVELS)))
 }
 
 fn read(frame: &Frame<'_>, exposure: &Exposure) -> Result<BTreeMap<String, Stratum>, VerifyError> {
@@ -242,16 +251,27 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
             "The claim names no exposure: neither a feature nor a window.",
         ));
     }
+    // P5-C2a-fix3 #4: the claim's own groups, as its sealed SQL forms them, or nothing. A
+    // contrast rebuilt from the lineage, or the strongest of several, is not the one tested.
+    const NO_COHORT: &str = "The claim's own groups could not be followed from its SQL to the rows \
+                             of its table, so no stratum compares them.";
     let base = Frame::get(evidence, "fb2.base")?;
     if base.truncated() {
         return Ok(Finding::unresolved("The exposure has too many levels."));
     }
+    let flags = if base.has("cohort") {
+        base.sums("cohort")?
+    } else {
+        Vec::new()
+    };
+    if flags.is_empty() || flags.iter().any(|flag| *flag != 1.0) {
+        return Ok(Finding::unresolved(NO_COHORT));
+    }
     let totals = by_level(cells(&base)?);
-    // The rarest and the most common contrast are all in the base table, so one choice serves
-    // every stratum below.
-    let Some((exposure, _)) = Exposure::strongest(&totals) else {
+    // One contrast serves every stratum below: the claim's.
+    let Some(exposure) = Exposure::of_claim(&totals) else {
         return Ok(Finding::unresolved(
-            "The exposure has fewer than two levels with data.",
+            "The claim's SQL does not compare exactly two groups with data.",
         ));
     };
     let (a, b) = exposure.split(totals.iter().map(|(l, c)| (l, *c)));
@@ -262,7 +282,7 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
     let mut truncated = 0usize;
     let mut candidates = Vec::new();
     for (key, frame) in Frame::all(evidence, "fb2.z.") {
-        if frame.truncated() {
+        if frame.truncated() || too_many_levels(&frame)? {
             // More levels than a stratum may have.
             truncated += 1;
             continue;
@@ -304,7 +324,7 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
     for (key, frame) in Frame::all(evidence, "fb2.pair.") {
         let numbers = index(key);
         let inside = numbers.split('.').all(|n| top.contains(n));
-        if !inside || frame.truncated() {
+        if !inside || frame.truncated() || too_many_levels(&frame)? {
             continue;
         }
         let strata = read(&frame, &exposure)?;

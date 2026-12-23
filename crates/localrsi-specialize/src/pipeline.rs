@@ -69,8 +69,12 @@ const READ_MS: u64 = 600_000;
 /// Parts of a run that the frozen contracts do not carry (see [`SpecializeDeps::context`]).
 pub struct SpecializeContext {
     pub redactor: Arc<dyn Redactor>,
-    /// Needed for training only. Without one, text tasks stay at prompts.
+    /// The tokenizer of the model server. Needed for training only, which refuses without it.
     pub codec: Option<Arc<dyn ChatCodec>>,
+    /// The hash of the base weights on this machine, from their files, the one that the trainer
+    /// names (`11e`, M-4). Needed for training only. No server or catalog can supply it, and the
+    /// backend must be bound to it (P5-C2a-fix3 #9).
+    pub base_weights: Option<ContentHash>,
     pub hardware: HardwareProfile,
     /// How the data plane sealed the Vault.
     pub split: VaultSplitReport,
@@ -634,12 +638,21 @@ impl Pipeline<'_> {
         parent: Option<LoraAdapterRef>,
     ) -> Result<TrainRequest, SwarmError> {
         let descriptor = backend.descriptor();
+        // P5-C2a-fix3 #9: the base is what the files on this machine hash to, never what a model
+        // server says, and the server is bound to it, so that its adapters are judged on it.
+        let unsupported = |capability: &str| TrainerError::Unsupported {
+            capability: capability.to_owned(),
+        };
         let base_weights_hash =
-            descriptor
-                .weights_hash
-                .ok_or_else(|| TrainerError::Unsupported {
-                    capability: "training a model whose weights are not on this machine".to_owned(),
-                })?;
+            self.deps.context.base_weights.ok_or_else(|| {
+                unsupported("training a model whose weights are not on this machine")
+            })?;
+        if descriptor.weights_hash != Some(base_weights_hash) {
+            return Err(unsupported(
+                "training through a model server that is not bound to the weights on this machine",
+            )
+            .into());
+        }
         let online = matches!(method, TrainMethod::Grpo { .. });
         Ok(TrainRequest {
             schema_version: schema::TRAIN_REQUEST,

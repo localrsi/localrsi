@@ -290,6 +290,7 @@ pub(super) struct Train {
     pub(super) backend: String,
     pub(super) steps: u64,
     pub(super) tokens_seen: u64,
+    pub(super) tokens_per_step: u64,
     pub(super) wall_seconds: Option<f64>,
     pub(super) step_seconds_max: Option<f64>,
     pub(super) peak_memory_bytes: u64,
@@ -318,11 +319,26 @@ struct Assessment {
     verdict: String,
     reward: f64,
     bpb: Option<f64>,
+    /// The Inner BPB as measured, which a failed run keeps too (`eval_gate.Assessment`).
+    measured_bpb: Option<f64>,
     #[serde(default)]
     integrity: Vec<String>,
     #[serde(default)]
     failures: Vec<String>,
 }
+
+/// `inner_eval`: the Inner holdout as scored (`eval_gate.BpbResult.as_dict`).
+#[derive(Debug, Deserialize)]
+struct InnerEval {
+    bpb: Option<f64>,
+    scored_bytes: u64,
+    #[serde(default)]
+    problems: Vec<String>,
+}
+
+/// P5-C2a-fix3 #11: `engine.Sampler` only yields rows of `seq_len >= 16` bytes, so a completed
+/// step trains on at least one token.
+const MIN_STEP_TOKENS: u64 = 1;
 
 #[derive(Debug, Deserialize)]
 struct RawTrial {
@@ -342,6 +358,7 @@ struct RawTrial {
     pinned_steps: u64,
     schedule_steps: u64,
     freeze_entry: Option<FrozenRun>,
+    inner_eval: Option<InnerEval>,
     assessment: Assessment,
     reward: f64,
 }
@@ -391,6 +408,9 @@ impl Trial {
 /// the `exact` it names, every trial reports a finite, non-negative wall time and slowest step,
 /// the steps it pinned are the steps it trained over the horizon it was given, and only the
 /// certified PE-02 audit (`n = 50`, tolerance 0) can accept.
+///
+/// P5-C2a-fix3 #11: the ranked BPB must be the measured Inner BPB over every Inner byte, an
+/// accepted trial must have completed exactly its steps, and the tokens must add up.
 pub(super) fn trial(raw: Value, expect: &TrialExpect<'_>) -> anyhow::Result<Trial> {
     let bad = || malformed("trial");
     if !digest_matches(&raw) {
@@ -402,6 +422,22 @@ pub(super) fn trial(raw: Value, expect: &TrialExpect<'_>) -> anyhow::Result<Tria
         && genome_exact(&raw.genome.genome).as_deref() == Some(exact.as_str())
         && requested_in(expect.genome, &raw.genome.genome, "");
     let measured = |value: Option<f64>| finite_nonnegative(value).is_some();
+    // P5-C2a-fix3 #11: a number the receipt states twice must agree. The BPB the assessment
+    // measured is the one the Inner evaluation reports, whatever the verdict.
+    let inner_bpb = raw.inner_eval.as_ref().and_then(|e| e.bpb);
+    let measured_ok = raw.assessment.measured_bpb.map(f64::to_bits) == inner_bpb.map(f64::to_bits);
+    // PE-04 as `eval_gate.assess` applies it, so it holds unless the verdict is
+    // `rejected_integrity`: the same tokens every step, `tokens_seen = steps * tokens_per_step`,
+    // and from `MIN_STEP_TOKENS` to the genome's `batch_size * seq_len` per completed step.
+    let genome_u64 = |path: &str| raw.genome.genome.pointer(path).and_then(Value::as_u64);
+    let batch_tokens = genome_u64("/data/batch_size")
+        .zip(genome_u64("/arch/seq_len"))
+        .and_then(|(rows, seq_len)| rows.checked_mul(seq_len));
+    let t = &raw.train;
+    let tokens_ok = t.steps.checked_mul(t.tokens_per_step) == Some(t.tokens_seen)
+        && (t.steps == 0
+            || batch_tokens
+                .is_some_and(|most| (MIN_STEP_TOKENS..=most).contains(&t.tokens_per_step)));
     let consistent = raw.schema_version == 1
         && raw.receipt == "pretrain_trial"
         && raw.worker.kind == "pretrain_runner"
@@ -429,7 +465,8 @@ pub(super) fn trial(raw: Value, expect: &TrialExpect<'_>) -> anyhow::Result<Tria
         && measured(raw.train.step_seconds_max)
         && raw.reward.is_finite()
         && (PENALTY_INTEGRITY..=1.0).contains(&raw.reward)
-        && raw.assessment.reward.to_bits() == raw.reward.to_bits();
+        && raw.assessment.reward.to_bits() == raw.reward.to_bits()
+        && measured_ok;
     if !consistent {
         return Err(bad());
     }
@@ -438,10 +475,20 @@ pub(super) fn trial(raw: Value, expect: &TrialExpect<'_>) -> anyhow::Result<Tria
             let bpb = finite_nonnegative(raw.assessment.bpb).ok_or_else(bad)?;
             let entry = raw.freeze_entry.ok_or_else(bad)?;
             let within = |value: Option<f64>, ceiling: f64| value.is_some_and(|v| v <= ceiling);
+            // P5-C2a-fix3 #11: the ranked BPB is the measured Inner BPB of every Inner byte, and
+            // a step-based run that ended `ok` completed exactly the steps it was given.
+            let inner_ok = raw.inner_eval.as_ref().is_some_and(|e| {
+                e.problems.is_empty()
+                    && e.scored_bytes == expect.inner.bytes
+                    && e.bpb.map(f64::to_bits) == Some(bpb.to_bits())
+            });
             let ok = entry.exact == exact
                 && entry.steps == raw.pinned_steps
                 && entry.schedule_steps == raw.schedule_steps
                 && entry.steps >= 1
+                && raw.train.steps == expect.max_steps
+                && inner_ok
+                && tokens_ok
                 && raw.audit_policy.certified
                 && raw.train.status == "ok"
                 && raw.train.tokens_seen > 0
@@ -456,7 +503,8 @@ pub(super) fn trial(raw: Value, expect: &TrialExpect<'_>) -> anyhow::Result<Tria
             (Some(bpb), Some(entry))
         }
         "failed" | "rejected_integrity" => {
-            if raw.assessment.bpb.is_some() || raw.freeze_entry.is_some() {
+            let accounted = tokens_ok || raw.assessment.verdict == "rejected_integrity";
+            if raw.assessment.bpb.is_some() || raw.freeze_entry.is_some() || !accounted {
                 return Err(bad());
             }
             (None, None)
@@ -641,6 +689,9 @@ struct Comparison {
     clusters: u64,
     source_clusters: u64,
     positive_clusters: u64,
+    /// P5-C2a-fix3 #10: the counts and the p-value are recomputed from these differences.
+    nonzero_clusters: u64,
+    cluster_deltas: Vec<f64>,
     replicates: u64,
     ci_replicates: u64,
     test: String,
@@ -776,6 +827,219 @@ impl Grid {
             && c.ci_replicates == ci
             && self.on_grid(c.p_value)
     }
+
+    /// P5-C2a-fix3 #10: the comparison follows from the per-cluster differences it carries:
+    /// their number, the positive and non-zero counts, the pooled effect over the Sealed bytes
+    /// and, when tested, the p-value itself, recomputed as the worker computes it (every sign
+    /// pattern up to 16 clusters, else the worker's own Monte Carlo stream for `seed`). A
+    /// p-value its own differences cannot give ("6 of 12 positive, p = 1/4096") is refused.
+    /// Call it after `matches`, which bounds the method and the replicates.
+    fn reproduced(&self, c: &Comparison, sealed_bytes: u64, seed: u64) -> bool {
+        let deltas = &c.cluster_deltas;
+        if deltas.len() as u64 != self.clusters
+            || sealed_bytes == 0
+            || !deltas.iter().all(|d| d.is_finite() && d.abs() <= DELTA_MAX)
+        {
+            return false;
+        }
+        let positive = deltas.iter().filter(|d| **d > 0.0).count() as u64;
+        let nonzero = deltas.iter().filter(|d| **d != 0.0).count() as u64;
+        // `point = math.fsum(diffs) / total_bytes`, and the clusters hold every Sealed byte.
+        let effect = fsum(deltas) / sealed_bytes as f64;
+        if c.positive_clusters != positive || c.nonzero_clusters != nonzero || c.delta_bpb != effect
+        {
+            return false;
+        }
+        if !self.tested() {
+            return true;
+        }
+        let p = if self.clusters <= EXACT_MAX_CLUSTERS {
+            // The smallest p that `nonzero` differences can give is one pattern in 2^nonzero.
+            if c.p_value < 1.0 / (1u64 << nonzero) as f64 {
+                return false;
+            }
+            exact_sign_flip(deltas)
+        } else {
+            monte_carlo_sign_flip(deltas, REPLICATES, seed)
+        };
+        p.to_bits() == c.p_value.to_bits()
+    }
+}
+
+// ---------------------------------------------------------------- the sign-flip test, again
+
+/// A difference above this is refused, so no sum of 256 of them can overflow and every sum
+/// below stays exact (P5-C2a-fix3 #10).
+const DELTA_MAX: f64 = 1e300;
+
+/// `eval_gate.ExactSum`: Shewchuk's non-overlapping partials in increasing magnitude, whose sum
+/// is exactly the sum of everything added, a value and later its negation included.
+#[derive(Default)]
+struct ExactSum {
+    partials: Vec<f64>,
+}
+
+impl ExactSum {
+    fn add(&mut self, value: f64) {
+        let mut x = value;
+        let mut kept = 0;
+        for index in 0..self.partials.len() {
+            let mut y = self.partials[index];
+            if x.abs() < y.abs() {
+                std::mem::swap(&mut x, &mut y);
+            }
+            let hi = x + y;
+            let lo = y - (hi - x);
+            if lo != 0.0 {
+                self.partials[kept] = lo;
+                kept += 1;
+            }
+            x = hi;
+        }
+        self.partials.truncate(kept);
+        self.partials.push(x);
+    }
+
+    /// The exact sum is at most zero. The parts do not overlap, so the sign of the sum is the
+    /// sign of the largest non-zero part.
+    fn at_most_zero(&self) -> bool {
+        self.partials
+            .iter()
+            .rev()
+            .find(|part| **part != 0.0)
+            .is_none_or(|part| *part < 0.0)
+    }
+
+    /// `math.fsum` of everything added: the exact sum rounded once, half to even, by the last
+    /// step of CPython's `math_fsum`.
+    fn value(&self) -> f64 {
+        let mut parts: Vec<f64> = self
+            .partials
+            .iter()
+            .copied()
+            .filter(|p| *p != 0.0)
+            .collect();
+        let Some(mut hi) = parts.pop() else {
+            return 0.0;
+        };
+        let mut lo = 0.0;
+        while let Some(y) = parts.pop() {
+            let x = hi;
+            hi = x + y;
+            lo = y - (hi - x);
+            if lo != 0.0 {
+                break;
+            }
+        }
+        if let Some(next) = parts.last()
+            && ((lo < 0.0 && *next < 0.0) || (lo > 0.0 && *next > 0.0))
+        {
+            let y = lo * 2.0;
+            let x = hi + y;
+            if y == x - hi {
+                hi = x;
+            }
+        }
+        hi
+    }
+}
+
+fn fsum(values: &[f64]) -> f64 {
+    let mut sum = ExactSum::default();
+    values.iter().for_each(|v| sum.add(*v));
+    sum.value()
+}
+
+/// `eval_gate._sign_flip_exact`. A pattern counts when `T* >= T`, which holds exactly when the
+/// clusters it flips sum to at most zero. A zero difference doubles the patterns and the count
+/// alike, so only the non-zero ones are enumerated, the flipped set walking a Gray code: one
+/// cluster in or out per pattern. At most 16 clusters.
+fn exact_sign_flip(deltas: &[f64]) -> f64 {
+    let nonzero: Vec<f64> = deltas.iter().copied().filter(|d| *d != 0.0).collect();
+    let patterns = 1u32 << nonzero.len().min(EXACT_MAX_CLUSTERS as usize);
+    let mut flipped = ExactSum::default();
+    let mut inside = 0u32;
+    let mut count = 1u64; // nothing flipped: the observed pattern
+    for step in 1..patterns {
+        let bit = step.trailing_zeros();
+        let Some(delta) = nonzero.get(bit as usize) else {
+            break;
+        };
+        flipped.add(if (inside >> bit) & 1 == 1 {
+            -delta
+        } else {
+            *delta
+        });
+        inside ^= 1 << bit;
+        count += u64::from(flipped.at_most_zero());
+    }
+    count as f64 / f64::from(patterns)
+}
+
+/// `_util.SplitMix64`, seeded as `SplitMix64.derive(seed, label)`.
+struct SplitMix64(u64);
+
+impl SplitMix64 {
+    fn derive(seed: u64, label: &str) -> Self {
+        let hash = hash_parts(
+            "localrsi.pretrain.rng.v1",
+            &[&seed.to_le_bytes(), label.as_bytes()],
+        );
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = hash;
+        Self(u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+}
+
+/// `eval_gate._sign_flip_monte_carlo` on the stream the worker drew: a replicate starts on a
+/// fresh word, one byte of it per block of eight clusters, and bit `j` of the byte keeps the sign
+/// of the block's cluster `j`. `p = (1 + b) / (R + 1)`.
+fn monte_carlo_sign_flip(deltas: &[f64], replicates: u64, seed: u64) -> f64 {
+    let mut rng = SplitMix64::derive(seed, "sealed-sign-flip");
+    let mut flipped = Vec::with_capacity(deltas.len());
+    let mut count = 0u64;
+    for _ in 0..replicates {
+        flipped.clear();
+        let (mut word, mut left) = (0u64, 0u32);
+        for block in deltas.chunks(8) {
+            if left < 8 {
+                (word, left) = (rng.next_u64(), 64);
+            }
+            for (bit, delta) in block.iter().enumerate() {
+                if (word >> bit) & 1 == 0 && *delta != 0.0 {
+                    flipped.push(*delta);
+                }
+            }
+            word >>= 8;
+            left -= 8;
+        }
+        count += u64::from(sums_to_at_most_zero(&flipped));
+    }
+    (count + 1) as f64 / (replicates + 1) as f64
+}
+
+/// The exact sum of `values` is at most zero. A plain sum of `n <= 256` terms is off by less
+/// than `n 2^-53 sum|v|` (Higham, *Accuracy and Stability of Numerical Algorithms*, section
+/// 4.2), so a plain sum beyond eight times that has the exact sum's sign. Only nearer to zero
+/// is the sum taken exactly, which keeps 64 finalists of 256 clusters cheap.
+fn sums_to_at_most_zero(values: &[f64]) -> bool {
+    let (plain, size) = values
+        .iter()
+        .fold((0.0f64, 0.0f64), |(sum, size), v| (sum + v, size + v.abs()));
+    let bound = 4.0 * values.len() as f64 * f64::EPSILON * size;
+    if bound >= f64::MIN_POSITIVE && plain.abs() > bound {
+        return plain < 0.0;
+    }
+    let mut exact = ExactSum::default();
+    values.iter().for_each(|v| exact.add(*v));
+    exact.at_most_zero()
 }
 
 /// The effect a comparison reports is the difference of the two Sealed BPBs it compares, up to
@@ -791,6 +1055,9 @@ fn same_effect(delta: f64, baseline: f64, candidate: f64) -> bool {
 /// the core computes from the Sealed documents: one document can never be 40 clusters), the
 /// method, the replicate grid, the effect, the scored bytes and the replay gates of the baseline
 /// and every certifiable finalist.
+///
+/// P5-C2a-fix3 #10: every comparison's counts, effect and p-value are recomputed from the
+/// per-cluster differences it carries (`Grid::reproduced`).
 pub(super) fn sealed(
     raw: Value,
     manifest: &Value,
@@ -853,8 +1120,10 @@ pub(super) fn sealed(
         return Err(bad());
     }
     let mut rows = Vec::with_capacity(finalists.len());
-    for (row, frozen) in raw.finalists.iter().zip(finalists) {
+    for (index, (row, frozen)) in raw.finalists.iter().zip(finalists).enumerate() {
         let p = row.p_value;
+        // `runner.op_evaluate_sealed` seeds finalist `i`'s test with `seed + i`.
+        let seed = raw.seed.wrapping_add(index as u64);
         if row.exact != frozen.exact
             || row.steps != frozen.steps
             || row.schedule_steps != frozen.schedule_steps
@@ -873,7 +1142,8 @@ pub(super) fn sealed(
                 && row.sealed.scored_bytes == sealed_bytes
                 && comparison.p_value.to_bits() == p.to_bits()
                 && grid.matches(comparison)
-                && bpb.is_some_and(|b| same_effect(comparison.delta_bpb, baseline_bpb, b));
+                && bpb.is_some_and(|b| same_effect(comparison.delta_bpb, baseline_bpb, b))
+                && grid.reproduced(comparison, sealed_bytes, seed);
             if !valid {
                 return Err(bad());
             }
@@ -882,10 +1152,9 @@ pub(super) fn sealed(
         } else {
             // A row that cannot be certified carries p = 1 (`05` MT-09); anything else lies. A
             // comparison it carries must be one that the cluster count made insufficient.
-            let explained = row
-                .comparison
-                .as_ref()
-                .is_none_or(|c| !grid.tested() && grid.matches(c));
+            let explained = row.comparison.as_ref().is_none_or(|c| {
+                !grid.tested() && grid.matches(c) && grid.reproduced(c, sealed_bytes, seed)
+            });
             if p != 1.0 || !explained {
                 return Err(bad());
             }
@@ -1161,18 +1430,28 @@ mod tests {
 
     fn echoed_genome() -> Value {
         json!({"schema_version": 1,
-               "arch": {"n_layer": 1, "d_model": 32, "mlp_ratio": 2.0},
+               "arch": {"n_layer": 1, "d_model": 32, "mlp_ratio": 2.0, "seq_len": 64},
                "optim": {"name": "adamw", "lr": 0.001, "muon_momentum": 0.95, "muon_ns_steps": 5},
                "schedule": {"name": "cosine", "warmup_frac": 0.0, "min_lr_ratio": 0.1,
                             "wsd_decay_frac": 0.2},
                "data": {"batch_size": 16, "curriculum": {"a": 0.25, "b": 0.75}}})
     }
 
+    /// Tokens of one step of the fixture: at most `batch_size * seq_len = 16 * 64`.
+    const STEP_TOKENS: u64 = 16;
+
+    /// A receipt as `runner.op_train_rung` writes it: the measured and the ranked BPB are the
+    /// Inner evaluation's, over every Inner byte, and `tokens_seen = steps * tokens_per_step`
+    /// (P5-C2a-fix3 #11: the BPB, the scored bytes and the tokens were not reconciled).
     fn trial_receipt(verdict: &str, bpb: Option<f64>, steps: u64) -> Value {
         let (fit, inner, _) = locks();
         let genome = echoed_genome();
         let exact = genome_exact(&genome).unwrap();
         let accepted = verdict == "accepted";
+        let inner_eval = bpb.map_or(Value::Null, |b| {
+            json!({"bpb": b, "perplexity": b.exp2(), "nll_nats_per_byte": b * std::f64::consts::LN_2,
+                   "scored_bytes": inner.bytes, "problems": []})
+        });
         signed(json!({
             "schema_version": 1,
             "receipt": "pretrain_trial",
@@ -1188,7 +1467,8 @@ mod tests {
             "audit_policy": {"ngram_bytes": 50, "tolerance": 0.0, "certified": true},
             "corpus": {"fit": fit, "inner_holdout": inner},
             "train": {"status": if accepted { "ok" } else { "diverged" }, "backend": "python",
-                      "steps": steps, "tokens_seen": 10, "wall_seconds": 0.5,
+                      "steps": steps, "tokens_seen": steps * STEP_TOKENS,
+                      "tokens_per_step": STEP_TOKENS, "wall_seconds": 0.5,
                       "step_seconds_max": 0.1, "peak_memory_bytes": 100},
             "pinned_steps": steps,
             "schedule_steps": 12,
@@ -1197,8 +1477,9 @@ mod tests {
             } else {
                 Value::Null
             },
+            "inner_eval": inner_eval,
             "assessment": {"verdict": verdict, "reward": if accepted { 0.5 } else { -0.1 },
-                           "bpb": bpb, "measured_bpb": 3.0, "integrity": [], "failures": []},
+                           "bpb": bpb, "measured_bpb": bpb, "integrity": [], "failures": []},
             "reward": if accepted { 0.5 } else { -0.1 },
         }))
     }
@@ -1345,6 +1626,92 @@ mod tests {
         assert!(trial(signed(failed), &expect).is_err());
     }
 
+    /// P5-C2a-fix3 #11: a ranked BPB of 2.5 when the Inner evaluation measured 3.0, and 12
+    /// completed steps with 10 tokens, were accepted. The ranked BPB is the measured Inner BPB
+    /// of every Inner byte, an accepted trial completed exactly its steps, and the tokens add up.
+    #[test]
+    fn fix3_11_the_ranked_bpb_steps_and_tokens_are_reconciled() {
+        let (fit, inner, _) = locks();
+        let code = "d".repeat(64);
+        let genome = requested_genome();
+        let expect = expect(&fit, &inner, &code, &genome);
+        let honest = trial(trial_receipt("accepted", Some(2.5), 12), &expect).unwrap();
+        assert_eq!(
+            (honest.bpb, honest.train.steps, honest.train.tokens_seen),
+            (Some(2.5), 12, 12 * STEP_TOKENS)
+        );
+        let refused: [Edit; 13] = [
+            // Ranked 2.5, measured 3.0: in the evaluation, the assessment, or both.
+            Box::new(|r| r["inner_eval"]["bpb"] = json!(3.0)),
+            Box::new(|r| r["assessment"]["measured_bpb"] = json!(3.0)),
+            Box::new(|r| {
+                r["inner_eval"]["bpb"] = json!(3.0);
+                r["assessment"]["measured_bpb"] = json!(3.0);
+            }),
+            Box::new(|r| r["inner_eval"] = Value::Null),
+            // Not every Inner byte scored, or a scoring problem.
+            Box::new(|r| r["inner_eval"]["scored_bytes"] = json!(4)),
+            Box::new(|r| r["inner_eval"]["problems"] = json!(["coverage"])),
+            // 12 completed steps with 10 tokens, however the step size is stated.
+            Box::new(|r| {
+                r["train"]["tokens_seen"] = json!(10);
+                r["train"]["tokens_per_step"] = json!(0);
+            }),
+            Box::new(|r| {
+                r["train"]["tokens_seen"] = json!(10);
+                r["train"]["tokens_per_step"] = json!(1);
+            }),
+            Box::new(|r| r["train"]["tokens_seen"] = json!(10)),
+            // A step of zero tokens, or of more than `batch_size * seq_len`.
+            Box::new(|r| {
+                r["train"]["tokens_seen"] = json!(0);
+                r["train"]["tokens_per_step"] = json!(0);
+            }),
+            Box::new(|r| {
+                r["train"]["tokens_seen"] = json!(12 * 1025);
+                r["train"]["tokens_per_step"] = json!(1025);
+            }),
+            Box::new(|r| r["train"]["tokens_per_step"] = Value::Null),
+            // 11 of the 12 steps it was given, told consistently everywhere else.
+            Box::new(|r| {
+                r["train"]["steps"] = json!(11);
+                r["train"]["tokens_seen"] = json!(11 * STEP_TOKENS);
+                r["pinned_steps"] = json!(11);
+                r["freeze_entry"]["steps"] = json!(11);
+            }),
+        ];
+        for (index, edit) in refused.into_iter().enumerate() {
+            assert!(
+                trial(edited(edit), &expect).is_err(),
+                "edit {index} was accepted"
+            );
+        }
+        // The largest honest step is accepted; a failed trial's tokens must add up too, and its
+        // measured BPB, kept out of the ranking, must still be the evaluation's.
+        let widest = edited(|r| {
+            r["train"]["tokens_seen"] = json!(12 * 1024);
+            r["train"]["tokens_per_step"] = json!(1024);
+        });
+        assert!(trial(widest, &expect).is_ok());
+        let mut failed = trial_receipt("failed", None, 12);
+        assert!(trial(failed.clone(), &expect).is_ok());
+        failed["train"]["tokens_seen"] = json!(10);
+        assert!(trial(signed(failed), &expect).is_err());
+        let mut empty = trial_receipt("failed", None, 12);
+        empty["train"]["tokens_seen"] = json!(0);
+        empty["train"]["tokens_per_step"] = json!(0);
+        assert!(trial(signed(empty), &expect).is_err());
+        let mut measured = trial_receipt("failed", None, 12);
+        measured["assessment"]["measured_bpb"] = json!(2.5);
+        assert!(trial(signed(measured), &expect).is_err());
+        // `rejected_integrity` is the worker's own verdict on bad accounting: kept, never ranked.
+        let mut rejected = trial_receipt("rejected_integrity", None, 12);
+        rejected["train"]["tokens_seen"] = json!(10);
+        rejected["assessment"]["integrity"] = json!(["accounting_tokens"]);
+        let rejected = trial(signed(rejected), &expect).unwrap();
+        assert!(!rejected.accepted() && rejected.bpb.is_none());
+    }
+
     fn sealed_receipt(manifest: &Value, freeze: &str, source: u64, rows: Vec<Value>) -> Value {
         let accepted = json!({"status": "ok", "steps": 4, "verdict": "accepted",
                               "integrity": [], "failures": [], "loss_digest": "x"});
@@ -1372,14 +1739,42 @@ mod tests {
         }))
     }
 
-    /// A row as the worker writes it for `source` independent clusters (`paired_cluster_test`).
-    fn row(c: char, bpb: Option<f64>, p: f64, source: u64) -> Value {
+    /// The seed of finalist `c` of the frozen `[a, c]`: `op_evaluate_sealed` tests finalist `i`
+    /// with the manifest seed (7) plus `i`.
+    fn seed_of(c: char) -> u64 {
+        7 + u64::from(c == 'c')
+    }
+
+    /// A row as the worker writes it for `source` independent clusters (`paired_cluster_test`):
+    /// equal per-cluster differences that add up to the Sealed effect over the 70 Sealed bytes.
+    fn row(c: char, bpb: Option<f64>, source: u64) -> Value {
+        let clusters = source.min(256);
+        let total = bpb.map_or(0.0, |b| (3.0 - b) * 70.0);
+        with_deltas(
+            c,
+            bpb,
+            source,
+            &vec![total / clusters as f64; clusters as usize],
+        )
+    }
+
+    /// A row whose comparison carries `deltas`, with the counts, the effect and the p-value they
+    /// give (P5-C2a-fix3 #10: the fixture claimed half the clusters positive, and any p).
+    fn with_deltas(c: char, bpb: Option<f64>, source: u64, deltas: &[f64]) -> Value {
         let clusters = source.min(256);
         let tested = clusters >= 8;
-        let (method, replicates) = match (tested, clusters <= 16) {
-            (false, _) => (Value::Null, 0),
-            (true, true) => (json!("sign_flip_exact"), 1u64 << clusters),
-            (true, false) => (json!("sign_flip_monte_carlo"), 10_000),
+        let (method, replicates, p) = match (tested, clusters <= 16) {
+            (false, _) => (Value::Null, 0, 1.0),
+            (true, true) => (
+                json!("sign_flip_exact"),
+                1u64 << clusters,
+                exact_sign_flip(deltas),
+            ),
+            (true, false) => (
+                json!("sign_flip_monte_carlo"),
+                10_000,
+                monte_carlo_sign_flip(deltas, 10_000, seed_of(c)),
+            ),
         };
         json!({
             "exact": c.to_string().repeat(64), "steps": 4, "schedule_steps": 4,
@@ -1389,14 +1784,24 @@ mod tests {
             "sealed": {"bpb": bpb, "scored_bytes": 70, "problems": []},
             "comparison": {"status": if tested { "tested" } else { "insufficient_clusters" },
                            "method": method,
-                           "delta_bpb": bpb.map_or(0.0, |b| 3.0 - b),
-                           "ci95": null, "p_value": if tested { p } else { 1.0 },
+                           "delta_bpb": fsum(deltas) / 70.0,
+                           "ci95": null, "p_value": p,
                            "clusters": clusters, "source_clusters": source,
-                           "positive_clusters": clusters / 2, "replicates": replicates,
+                           "positive_clusters": deltas.iter().filter(|d| **d > 0.0).count(),
+                           "nonzero_clusters": deltas.iter().filter(|d| **d != 0.0).count(),
+                           "cluster_deltas": deltas,
+                           "replicates": replicates,
                            "ci_replicates": if tested { 2000 } else { 0 },
                            "test": "cluster_sign_flip.v1", "null": "symmetric"},
-            "p_value": if tested { p } else { 1.0 }, "certifiable": tested,
+            "p_value": p, "certifiable": tested,
         })
+    }
+
+    /// The same row, claiming the p-value `p`.
+    fn claiming(mut row: Value, p: f64) -> Value {
+        row["p_value"] = json!(p);
+        row["comparison"]["p_value"] = json!(p);
+        row
     }
 
     struct Case {
@@ -1441,43 +1846,35 @@ mod tests {
         }
     }
 
-    // `(1 + b) / 10001`: Monte Carlo values on the grid.
+    // `(1 + b) / 10001` with `b = 0`: every cluster gained, so no random pattern is as extreme.
     const P_MC: f64 = 1.0 / 10_001.0;
-    const P_HALF: f64 = 5_001.0 / 10_001.0;
-    const P_HIGH: f64 = 9_001.0 / 10_001.0;
 
     #[test]
     fn a_sealed_receipt_must_answer_the_frozen_experiment_exactly() {
         let c = case();
         let good = c
-            .rows(
-                vec![
-                    row('a', Some(2.8), P_MC, 40),
-                    row('c', Some(3.5), P_HIGH, 40),
-                ],
-                40,
-            )
+            .rows(vec![row('a', Some(2.8), 40), row('c', Some(3.5), 40)], 40)
             .unwrap();
         assert_eq!(good.baseline_bpb, 3.0);
         assert_eq!(good.rows[0].p_test, P_MC);
         // Worse than the baseline on the Vault: p = 1 before the correction.
         assert_eq!(good.rows[1].p_test, 1.0);
         // Wrong order, a missing row, p out of range, a non-certifiable row with p < 1, no BPB.
-        let mut uncertified = row('a', Some(2.8), 0.01, 40);
+        let mut uncertified = claiming(row('a', Some(2.8), 40), 0.01);
         uncertified["certifiable"] = json!(false);
         for rows in [
-            vec![row('c', Some(2.8), P_MC, 40), row('a', Some(2.8), P_MC, 40)],
-            vec![row('a', Some(2.8), P_MC, 40)],
+            vec![row('c', Some(2.8), 40), row('a', Some(2.8), 40)],
+            vec![row('a', Some(2.8), 40)],
             vec![
-                row('a', Some(2.8), 0.0, 40),
-                row('c', Some(2.8), P_HALF, 40),
+                claiming(row('a', Some(2.8), 40), 0.0),
+                row('c', Some(2.8), 40),
             ],
             vec![
-                row('a', Some(2.8), 1.5, 40),
-                row('c', Some(2.8), P_HALF, 40),
+                claiming(row('a', Some(2.8), 40), 1.5),
+                row('c', Some(2.8), 40),
             ],
-            vec![uncertified, row('c', Some(2.8), P_HALF, 40)],
-            vec![row('a', None, P_MC, 40), row('c', Some(2.8), P_HALF, 40)],
+            vec![uncertified, row('c', Some(2.8), 40)],
+            vec![row('a', None, 40), row('c', Some(2.8), 40)],
         ] {
             assert!(c.rows(rows, 40).is_err());
         }
@@ -1486,10 +1883,7 @@ mod tests {
             &c.manifest,
             &c.freeze,
             40,
-            vec![
-                row('a', Some(2.8), P_MC, 40),
-                row('c', Some(2.9), P_HALF, 40),
-            ],
+            vec![row('a', Some(2.8), 40), row('c', Some(2.9), 40)],
         );
         receipt["baseline"]["sealed"]["bpb"] = Value::Null;
         assert!(c.check(signed(receipt), 40).is_err());
@@ -1498,10 +1892,7 @@ mod tests {
             &c.manifest,
             &c.freeze,
             40,
-            vec![
-                row('a', Some(2.8), P_MC, 40),
-                row('c', Some(2.9), P_HALF, 40),
-            ],
+            vec![row('a', Some(2.8), 40), row('c', Some(2.9), 40)],
         );
         receipt["audits"]["inner_holdout:sealed_vault"]["contaminated_bytes"] = json!(50);
         assert!(c.check(signed(receipt), 40).is_err());
@@ -1509,10 +1900,7 @@ mod tests {
             &c.manifest,
             &"0".repeat(64),
             40,
-            vec![
-                row('a', Some(2.8), P_MC, 40),
-                row('c', Some(2.9), P_HALF, 40),
-            ],
+            vec![row('a', Some(2.8), 40), row('c', Some(2.9), 40)],
         );
         assert!(c.check(receipt, 40).is_err());
     }
@@ -1524,27 +1912,18 @@ mod tests {
     fn the_cluster_count_method_grid_and_effect_are_the_cores_own() {
         let c = case();
         // The worker claims 40 clusters; the Sealed partition has one document.
-        let claimed = vec![
-            row('a', Some(2.8), P_MC, 40),
-            row('c', Some(2.9), P_HALF, 40),
-        ];
+        let claimed = vec![row('a', Some(2.8), 40), row('c', Some(2.9), 40)];
         assert!(c.rows(claimed, 1).is_err());
         let receipt = sealed_receipt(
             &c.manifest,
             &c.freeze,
             40,
-            vec![
-                row('a', Some(2.8), P_MC, 40),
-                row('c', Some(2.9), P_HALF, 40),
-            ],
+            vec![row('a', Some(2.8), 40), row('c', Some(2.9), 40)],
         );
         assert!(c.check(receipt, 1).is_err());
         // With one cluster nothing is certifiable, and the receipt that says so is accepted.
         let honest = c
-            .rows(
-                vec![row('a', Some(2.8), 1.0, 1), row('c', Some(2.9), 1.0, 1)],
-                1,
-            )
+            .rows(vec![row('a', Some(2.8), 1), row('c', Some(2.9), 1)], 1)
             .unwrap();
         assert!(
             honest
@@ -1554,18 +1933,15 @@ mod tests {
         );
         // Exact below 17 clusters: p must be k / 2^G.
         assert!(
-            c.rows(
-                vec![
-                    row('a', Some(2.8), 1.0 / 4096.0, 12),
-                    row('c', Some(2.9), 0.5, 12)
-                ],
-                12
-            )
-            .is_ok()
+            c.rows(vec![row('a', Some(2.8), 12), row('c', Some(2.9), 12)], 12)
+                .is_ok()
         );
         assert!(
             c.rows(
-                vec![row('a', Some(2.8), 1e-4, 12), row('c', Some(2.9), 0.5, 12)],
+                vec![
+                    claiming(row('a', Some(2.8), 12), 1e-4),
+                    row('c', Some(2.9), 12)
+                ],
                 12
             )
             .is_err()
@@ -1574,14 +1950,14 @@ mod tests {
         assert!(
             c.rows(
                 vec![
-                    row('a', Some(2.8), 1e-4, 40),
-                    row('c', Some(2.9), P_HALF, 40)
+                    claiming(row('a', Some(2.8), 40), 1e-4),
+                    row('c', Some(2.9), 40)
                 ],
                 40
             )
             .is_err()
         );
-        let edits: [Rewrite; 8] = [
+        let edits: [Rewrite; 14] = [
             Box::new(|r| r["comparison"]["method"] = json!("sign_flip_exact")),
             Box::new(|r| r["comparison"]["replicates"] = json!(99)),
             Box::new(|r| r["comparison"]["ci_replicates"] = json!(99)),
@@ -1590,13 +1966,19 @@ mod tests {
             Box::new(|r| r["comparison"]["delta_bpb"] = json!(0.9)),
             Box::new(|r| r["sealed"]["scored_bytes"] = json!(69)),
             Box::new(|r| r["train"]["failures"] = json!(["divergence"])),
+            // P5-C2a-fix3 #10: counts, differences and effect that do not follow from each other.
+            Box::new(|r| r["comparison"]["positive_clusters"] = json!(20)),
+            Box::new(|r| r["comparison"]["nonzero_clusters"] = json!(39)),
+            Box::new(|r| r["comparison"]["cluster_deltas"] = json!(vec![0.35; 39])),
+            Box::new(|r| r["comparison"]["cluster_deltas"] = json!(vec![0.35; 257])),
+            Box::new(|r| r["comparison"]["cluster_deltas"][3] = json!(1e301)),
+            Box::new(|r| r["comparison"]["cluster_deltas"][3] = json!(0.36)),
         ];
         for (index, edit) in edits.iter().enumerate() {
-            let mut first = row('a', Some(2.8), P_MC, 40);
+            let mut first = row('a', Some(2.8), 40);
             edit(&mut first);
             assert!(
-                c.rows(vec![first, row('c', Some(2.9), P_HALF, 40)], 40)
-                    .is_err(),
+                c.rows(vec![first, row('c', Some(2.9), 40)], 40).is_err(),
                 "edit {index} was accepted"
             );
         }
@@ -1605,10 +1987,7 @@ mod tests {
             &c.manifest,
             &c.freeze,
             40,
-            vec![
-                row('a', Some(2.8), P_MC, 40),
-                row('c', Some(2.9), P_HALF, 40),
-            ],
+            vec![row('a', Some(2.8), 40), row('c', Some(2.9), 40)],
         );
         receipt["baseline"]["train"]["verdict"] = json!("failed");
         assert!(c.check(signed(receipt), 40).is_err());
@@ -1617,13 +1996,218 @@ mod tests {
             &c.manifest,
             &c.freeze,
             40,
-            vec![
-                row('a', Some(2.8), P_MC, 40),
-                row('c', Some(2.9), P_HALF, 40),
-            ],
+            vec![row('a', Some(2.8), 40), row('c', Some(2.9), 40)],
         );
         receipt["receipt_hash"] = Value::Null;
         assert!(c.check(receipt, 40).is_err());
+    }
+
+    /// P5-C2a-fix3 #10, Critical: the core took the worker's sign-flip p-value on trust, so "6 of
+    /// 12 clusters positive, exact p = 1/4096" passed, 1/4096 being on the exact grid. The row
+    /// now carries its 12 differences: only when all 12 are gains is the observed pattern the
+    /// only one as extreme as itself.
+    #[test]
+    fn fix3_10_six_positive_of_twelve_clusters_never_give_one_in_4096() {
+        let c = case();
+        // Six gains and six losses that add up to the effect: 0.2 bit/byte over 70 bytes.
+        let six = [
+            3.0, 3.0, 3.0, 3.0, 3.0, 3.0, -1.0, -1.0, -1.0, -0.5, -0.25, -0.25,
+        ];
+        let lie = claiming(with_deltas('a', Some(2.8), 12, &six), 1.0 / 4096.0);
+        assert_eq!(lie["comparison"]["positive_clusters"], 6);
+        assert!(Grid::new(12).on_grid(1.0 / 4096.0));
+        assert!(c.rows(vec![lie, row('c', Some(2.9), 12)], 12).is_err());
+        let mut recounted = claiming(with_deltas('a', Some(2.8), 12, &six), 1.0 / 4096.0);
+        recounted["comparison"]["positive_clusters"] = json!(12);
+        assert!(
+            c.rows(vec![recounted, row('c', Some(2.9), 12)], 12)
+                .is_err()
+        );
+        // What these differences do give, by brute force over every flipped set (the sums are
+        // exact in binary): 130 / 4096. With it, the row is accepted.
+        let brute = (0u32..1 << 12)
+            .filter(|mask| {
+                let flipped = (0..12).filter(|j| (mask >> j) & 1 == 1);
+                flipped.map(|j| six[j]).sum::<f64>() <= 0.0
+            })
+            .count();
+        assert_eq!(brute, 130);
+        assert_eq!(exact_sign_flip(&six), 130.0 / 4096.0);
+        let honest = c
+            .rows(
+                vec![
+                    with_deltas('a', Some(2.8), 12, &six),
+                    row('c', Some(2.9), 12),
+                ],
+                12,
+            )
+            .unwrap();
+        assert_eq!(honest.rows[0].p_test, 130.0 / 4096.0);
+        // Twelve gains do give 1/4096. Eight gains and four zeros give at best 1/2^8: a zero
+        // cluster changes nothing under either sign.
+        let twelve = c
+            .rows(vec![row('a', Some(2.8), 12), row('c', Some(2.9), 12)], 12)
+            .unwrap();
+        assert_eq!(twelve.rows[0].p_test, 1.0 / 4096.0);
+        let mut eight = vec![1.75; 8];
+        eight.extend([0.0; 4]);
+        let zeros = with_deltas('a', Some(2.8), 12, &eight);
+        assert_eq!(zeros["comparison"]["nonzero_clusters"], 8);
+        assert_eq!(zeros["p_value"], json!(1.0 / 256.0));
+        let lie = claiming(zeros.clone(), 1.0 / 4096.0);
+        assert!(c.rows(vec![lie, row('c', Some(2.9), 12)], 12).is_err());
+        assert!(c.rows(vec![zeros, row('c', Some(2.9), 12)], 12).is_ok());
+    }
+
+    /// P5-C2a-fix3 #10: above 16 clusters the p-value is the worker's Monte Carlo count. The core
+    /// draws the same stream, `SplitMix64.derive(seed + i, "sealed-sign-flip")`, and counts again:
+    /// a p-value one replicate off, or the count of another finalist's stream, is refused.
+    #[test]
+    fn fix3_10_the_monte_carlo_p_value_is_the_workers_own_stream() {
+        let c = case();
+        // 14 losses of 0.5 and 26 gains, adding up to 14 bits over the 70 bytes.
+        let mixed: Vec<f64> = (0..40)
+            .map(|i| if i % 3 == 0 { -0.5 } else { 21.0 / 26.0 })
+            .collect();
+        let p = monte_carlo_sign_flip(&mixed, REPLICATES, 7);
+        let k = (p * 10_001.0).round();
+        assert!(
+            k > 1.0 && k < 10_001.0,
+            "a p-value strictly inside the grid: {k}"
+        );
+        let honest = c
+            .rows(
+                vec![
+                    with_deltas('a', Some(2.8), 40, &mixed),
+                    row('c', Some(2.9), 40),
+                ],
+                40,
+            )
+            .unwrap();
+        assert_eq!(honest.rows[0].p_test, p);
+        for other in [(k - 1.0) / 10_001.0, (k + 1.0) / 10_001.0] {
+            let lie = claiming(with_deltas('a', Some(2.8), 40, &mixed), other);
+            assert!(c.rows(vec![lie, row('c', Some(2.9), 40)], 40).is_err());
+        }
+        let theirs = monte_carlo_sign_flip(&mixed, REPLICATES, 8);
+        assert_ne!(theirs, p);
+        let lie = claiming(with_deltas('a', Some(2.8), 40, &mixed), theirs);
+        assert!(c.rows(vec![lie, row('c', Some(2.9), 40)], 40).is_err());
+    }
+
+    /// `math.fsum` vectors of CPython's `test_math`: the effect is the worker's exact sum,
+    /// rounded once, bit for bit.
+    #[test]
+    fn fix3_10_exact_sums_round_as_math_fsum() {
+        let two = |n: i32| 2f64.powi(n);
+        let harmonic: Vec<f64> = (1..=1000).map(|n| 1.0 / f64::from(n)).collect();
+        let alternating: Vec<f64> = (1..=1000)
+            .map(|n| (if n % 2 == 0 { 1.0 } else { -1.0 }) / f64::from(n))
+            .collect();
+        let cases: [(Vec<f64>, f64); 9] = [
+            (vec![], 0.0),
+            (vec![1e100, 1.0, -1e100, 1e-100, 1e50, -1.0, -1e50], 1e-100),
+            (vec![two(53), -0.5, -two(-54)], two(53) - 1.0),
+            (vec![two(53), 1.0, two(-100)], two(53) + 2.0),
+            (vec![two(53) + 10.0, 1.0, two(-100)], two(53) + 12.0),
+            (vec![two(53) - 4.0, 0.5, two(-54)], two(53) - 3.0),
+            (vec![1e16, 1.0, 1e-16], 10_000_000_000_000_002.0),
+            (harmonic, f64::from_bits(0x401d_f11f_45f4_e61a)),
+            (alternating, f64::from_bits(0xbfe6_2a2a_f1bd_3624)),
+        ];
+        for (values, want) in cases {
+            assert_eq!(fsum(&values).to_bits(), want.to_bits(), "{values:?}");
+        }
+        // The sign of a sum that rounding would lose is still exact.
+        let tiny = f64::from_bits(1);
+        for (values, at_most_zero) in [
+            (vec![1e16, 1.0, -1e16], false),
+            (vec![1e16, -1.0, -1e16], true),
+            (vec![1e-300, -1e-300], true),
+            (vec![tiny], false),
+            (vec![two(60), tiny, -two(60)], false),
+            (vec![], true),
+        ] {
+            assert_eq!(sums_to_at_most_zero(&values), at_most_zero, "{values:?}");
+        }
+    }
+
+    /// P5-C2a-fix3 #10: the core recomputes, bit for bit, what `eval_gate.paired_cluster_test` of
+    /// the worker reports: exact and Monte Carlo, ties, zeros, differences from 1e-300 to 1e16
+    /// that no rounded sum could order, clusters merged above 256, and too few clusters.
+    #[tokio::test]
+    async fn fix3_10_the_core_recomputes_the_workers_sign_flip_tests() {
+        let script = r#"
+import sys, json
+sys.path.insert(0, sys.argv[1])
+from localrsi_pretrain_runner import eval_gate as V
+from localrsi_pretrain_runner._util import SplitMix64
+rng = SplitMix64(5)
+pool = [1e16, -1e16, 1.0, -0.5, -0.5, 3.0, -3.0, 1e-300, 2.0**-60, -(2.0**-60), 7.0, -7.0]
+out = []
+for g, seed, kind in [(5, 1, 0), (8, 2, 0), (12, 3, 1), (16, 4, 2), (12, 5, 4), (17, 6, 0),
+                      (24, 7, 4), (40, 8, 1), (64, 9, 3), (300, 10, 2)]:
+    sizes = [50 + rng.below(400) for _ in range(g)]
+    base = [0.0 if kind == 4 else 1000.0 + 10.0 * i + rng.random() for i in range(g)]
+    diffs = []
+    for i in range(g):
+        if kind == 1:
+            d = [0.0, 2.5, 2.5, -2.5][i % 4]
+        elif kind == 2:
+            d = (rng.random() - 0.45) * 10.0 ** (rng.below(13) - 9)
+        elif kind == 3:
+            d = rng.random() - 0.3 if i % 21 == 0 else 0.0
+        elif kind == 4:
+            d = pool[i % 12] * (1 + i // 12)
+        else:
+            d = (rng.random() - 0.4) * 10.0
+        diffs.append(d)
+    keys = tuple(f"c:{i:04d}" for i in range(g))
+    scores = lambda bits: V.ClusterScores(keys, tuple(bits), tuple(sizes))
+    cand = [b - d for b, d in zip(base, diffs)]
+    result = V.paired_cluster_test(scores(cand), scores(base), seed)
+    out.append([result.as_dict(), sum(sizes), seed])
+print(json.dumps(out))
+"#;
+        let package =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../workers/pretrain-runner");
+        let package = std::fs::canonicalize(package).unwrap();
+        let output = super::super::worker::isolated_python(&package)
+            .unwrap()
+            .args(["-c", script])
+            .arg(&package)
+            .stdout(std::process::Stdio::piped())
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        let cases: Vec<(Value, u64, u64)> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(cases.len(), 10);
+        let mut methods = std::collections::BTreeSet::new();
+        for (raw, bytes, seed) in cases {
+            let comparison: Comparison = serde_json::from_value(raw.clone()).unwrap();
+            let grid = Grid::new(comparison.source_clusters);
+            assert!(grid.matches(&comparison), "{raw}");
+            assert!(grid.reproduced(&comparison, bytes, seed), "{raw}");
+            if grid.tested() {
+                let mut lie = comparison;
+                let step = if lie.method.as_deref() == Some("sign_flip_exact") {
+                    1.0 / (1u64 << lie.clusters) as f64
+                } else {
+                    1.0 / (REPLICATES + 1) as f64
+                };
+                lie.p_value = if lie.p_value > 0.5 {
+                    lie.p_value - step
+                } else {
+                    lie.p_value + step
+                };
+                assert!(!grid.reproduced(&lie, bytes, seed), "{raw}");
+                methods.insert(lie.method);
+            } else {
+                methods.insert(comparison.method);
+            }
+        }
+        assert_eq!(methods.len(), 3, "{methods:?}");
     }
 
     /// `11e`: BH was applied whatever the run asked for. The frozen method is applied by the

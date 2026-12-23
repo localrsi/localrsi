@@ -22,7 +22,7 @@ pub(crate) const MAX_MISSING_SHARE: f64 = 0.05;
 
 /// One simple forecast of a block from the blocks before it.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Rule {
+pub(super) enum Rule {
     Mean,
     Median,
     Last,
@@ -33,21 +33,36 @@ enum Rule {
 
 /// What the blocks before the current one say, updated block by block.
 #[derive(Default)]
-struct History {
+pub(super) struct History {
     means: BTreeMap<i64, f64>,
     sorted: Vec<f64>,
     total: crate::math::Sum,
+    /// For each season, the periods seen by their remainder: the latest block a whole number of
+    /// seasons back is one lookup, however many periods between are missing (P5-C2a-fix3 #7).
+    /// Labels `0, 1` and `1000000000000` are three blocks, not a trillion steps.
+    classes: BTreeMap<i64, BTreeMap<i64, BTreeMap<i64, f64>>>,
 }
 
 impl History {
-    fn add(&mut self, period: i64, mean: f64) {
+    pub(super) fn new(seasons: &[i64]) -> Self {
+        Self {
+            classes: seasons.iter().map(|s| (*s, BTreeMap::new())).collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn add(&mut self, period: i64, mean: f64) {
         self.means.insert(period, mean);
         let at = self.sorted.partition_point(|value| *value < mean);
         self.sorted.insert(at, mean);
         self.total.add(mean);
+        for (season, classes) in &mut self.classes {
+            let class = classes.entry(period.rem_euclid(*season)).or_default();
+            class.insert(period, mean);
+        }
     }
 
-    fn predict(&self, rule: Rule, period: i64) -> Option<f64> {
+    pub(super) fn predict(&self, rule: Rule, period: i64) -> Option<f64> {
         let (first, start) = self.means.first_key_value()?;
         let (last, end) = self.means.last_key_value()?;
         let n = self.sorted.len();
@@ -62,14 +77,12 @@ impl History {
             Rule::Seasonal(season) => {
                 // A block may be missing, then the season before it answers. Without any the rule
                 // has nothing better than the last value.
-                let mut at = period - season * ((period - last + season - 1) / season).max(1);
-                while at >= *first {
-                    if let Some(value) = self.means.get(&at) {
-                        return Some(*value);
-                    }
-                    at -= season;
-                }
-                *end
+                let ahead = period.saturating_sub(*last).saturating_add(season - 1);
+                let at = period.saturating_sub(season.saturating_mul((ahead / season).max(1)));
+                let class = self.classes.get(&season);
+                let class = class.and_then(|classes| classes.get(&at.rem_euclid(season)));
+                let found = class.and_then(|class| class.range(..=at).next_back());
+                found.map_or(*end, |(_, value)| *value)
             }
         })
     }
@@ -80,20 +93,32 @@ impl History {
 ///
 /// The order of the blocks, the distance between them and the seasons come from what their labels
 /// say about time ([`Timeline`]). A block is forecast from the mean outcomes of the blocks before
-/// it alone (rolling origin); the first [`MIN_HISTORY`] have no forecast and are left out. Of the
-/// simple rules the one with the smallest loss over all scored blocks is the baseline. That
-/// choice sees the outcomes, which can only favour the baseline. Losses are absolute errors.
+/// it alone (rolling origin); the first [`MIN_HISTORY`] have no forecast and are left out, and so
+/// are those in the first season of the longest seasonal rule. Of the simple rules the one with
+/// the smallest loss over all scored blocks is the baseline. That choice sees the outcomes, which
+/// can only favour the baseline. Losses are absolute errors.
 pub(crate) fn forecast_losses(
     block: &[String],
     outcome: &[f64],
     prediction: &[f64],
+) -> Result<Losses, VerifyError> {
+    forecast_losses_at(block, outcome, prediction, None)
+}
+
+/// [`forecast_losses`] with the seconds per step that the event times of whole-number blocks show
+/// ([`cadence`]).
+fn forecast_losses_at(
+    block: &[String],
+    outcome: &[f64],
+    prediction: &[f64],
+    cadence: Option<i64>,
 ) -> Result<Losses, VerifyError> {
     if block.len() != outcome.len() || block.len() != prediction.len() {
         return Err(invalid(
             "block, outcome and prediction have different lengths",
         ));
     }
-    let timeline = Timeline::read(block)?;
+    let timeline = Timeline::read_at(block, cadence)?;
     let mut rows: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
     for (row, period) in timeline.periods.iter().enumerate() {
         rows.entry(*period).or_default().push(row);
@@ -105,20 +130,33 @@ pub(crate) fn forecast_losses(
             found: rows.len() as u64,
         });
     }
+    // P5-C2a-fix3 #7: a seasonal rule has nothing to say in its first season, and a rule that
+    // is scored there loses to any prediction that knew the season. One takes part only if a full
+    // season after the first block leaves at least half of the blocks to score, and the blocks are
+    // scored from the end of the longest one, so that every rule forecasts each from its history.
+    let periods: Vec<i64> = rows.keys().copied().collect();
+    let origin = periods.first().copied().unwrap_or(0);
+    let after = |season: i64| periods.partition_point(|p| p.saturating_sub(origin) < season);
+    let needed = MIN_BLOCKS.max(periods.len().div_ceil(2));
+    let seasons: Vec<i64> = timeline
+        .seasons
+        .iter()
+        .copied()
+        .filter(|season| periods.len() - after(*season) >= needed)
+        .collect();
+    let start = seasons
+        .iter()
+        .map(|season| after(*season))
+        .fold(MIN_HISTORY, usize::max);
     let rules: Vec<Rule> = [Rule::Mean, Rule::Median, Rule::Last, Rule::Drift]
         .into_iter()
-        .chain(
-            timeline
-                .seasons
-                .iter()
-                .map(|season| Rule::Seasonal(*season)),
-        )
+        .chain(seasons.iter().map(|season| Rule::Seasonal(*season)))
         .collect();
-    let mut history = History::default();
+    let mut history = History::new(&seasons);
     let mut losses = vec![crate::math::Sum::default(); rules.len()];
     let mut forecasts: Vec<Vec<f64>> = Vec::with_capacity(rows.len());
     for (period, members) in &rows {
-        if history.means.len() >= MIN_HISTORY {
+        if history.means.len() >= start {
             let values = rules
                 .iter()
                 .map(|rule| history.predict(*rule, *period))
@@ -138,8 +176,7 @@ pub(crate) fn forecast_losses(
         .min_by(|a, b| losses[*a].get().total_cmp(&losses[*b].get()))
         .unwrap_or(0);
     let (mut kept, mut model, mut baseline) = (Vec::new(), Vec::new(), Vec::new());
-    for (number, (members, values)) in (0u32..).zip(rows.values().skip(MIN_HISTORY).zip(&forecasts))
-    {
+    for (number, (members, values)) in (0u32..).zip(rows.values().skip(start).zip(&forecasts)) {
         for row in members {
             kept.push(number);
             model.push(crate::math::finite((outcome[*row] - prediction[*row]).abs())?.get());
@@ -147,6 +184,16 @@ pub(crate) fn forecast_losses(
         }
     }
     Losses::new(&kept, &model, &baseline)
+}
+
+/// Seconds per unit of whole-number blocks, from the event times of their rows (FB-1,
+/// [`BLOCKS_KEY`], P5-C2a-fix3 #7). It names the seasons of whole-number labels.
+fn cadence(evidence: &EvidenceSet) -> Result<Option<i64>, VerifyError> {
+    let Ok(frame) = Frame::get(evidence, BLOCKS_KEY) else {
+        return Ok(None);
+    };
+    let (labels, first) = (frame.text("block")?, frame.numbers("first")?);
+    Ok(super::timeline::cadence(&labels, &first))
 }
 
 /// Whether the blocks happened in the order, and at the distances, that their labels claim. The
@@ -237,7 +284,8 @@ pub(super) fn check(
             "The blocks are no dates, timestamps or whole numbers, so nothing says which came first.",
         ));
     }
-    let losses = match forecast_losses(&blocks, &outcome, &prediction) {
+    let cadence = cadence(evidence)?;
+    let losses = match forecast_losses_at(&blocks, &outcome, &prediction, cadence) {
         Ok(losses) => losses,
         Err(VerifyError::InsufficientData { .. }) => {
             return Ok(Finding::unresolved(

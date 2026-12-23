@@ -167,8 +167,8 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
 }
 
 /// Child rows that came after a row they belong to are a consequence of it at best. The claim may
-/// have left them out by itself, so what counts is whether it needs them. The repeated claim has
-/// only children that every row with their key could know.
+/// have left them out by itself, so what counts is whether it needs them. In the repeated claim
+/// each row has the children that came before its own time.
 fn late_children(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError> {
     for (name, frame) in Frame::all(evidence, "fb3.children.") {
         let (n, late) = (frame.sum("n")?, frame.sum("late")?);
@@ -185,8 +185,9 @@ fn late_children(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError>
                 .with(format!("late_share[{name}]"), late / n),
             ));
         }
-        // Some of the removed children were known to a later row with the same key, so an effect
-        // that goes with them may have been an honest one of those rows.
+        // Each row lost only the children that came after it (P5-C2a-fix3 #5), except where more
+        // rows shared a key than the repair tells apart: the last of them lost the children that
+        // came after the first of them, and an effect that goes with those may be honest.
         let mixed = if frame.has("mixed") {
             frame.sum("mixed")?
         } else {

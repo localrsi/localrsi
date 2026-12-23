@@ -18,9 +18,9 @@ use localrsi_types::{
     swarm::SplitPreference,
     time::{Clock, UnixMillis},
     verify::{
-        CheckId, Claim, ClaimLineage, Direction, EvidencePlan, EvidenceSet, FalsificationReport,
-        FalsifierKind, Measurement, MinEffect, Registration, SampleShape, StatTest, Verdict,
-        Verifier,
+        CheckId, CheckSpec, Claim, ClaimLineage, Direction, EvidencePlan, EvidenceSet,
+        FalsificationReport, FalsifierKind, Measurement, MinEffect, Registration, SampleShape,
+        StatTest, Verdict, Verifier,
     },
 };
 use localrsi_verifier::StandardVerifier;
@@ -307,6 +307,85 @@ async fn a10_rows_per_entity_are_counted_after_the_filters_of_the_claim() {
     );
 }
 
+/// P5-C2a-fix3 #3: a regression sees complete cases only. 1,000 patients with one visit and no
+/// age, and 20 with ten visits and an age: on all rows that is 1.18 visits per patient, and on
+/// the rows that the regression fits it is ten. The same for a forecast whose block is missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn fix3_3_rows_without_a_regressor_or_a_block_are_not_counted_as_independent() {
+    let owner = |visit: i64| {
+        if visit < 1_000 {
+            visit
+        } else {
+            1_000 + (visit - 1_000) % 20
+        }
+    };
+    let visits = (0..1_200).map(|v| {
+        let (patient, day) = (owner(v), v * 7 % 200);
+        // Only the returning patients have an age, and a week to forecast.
+        let (age, week) = if v < 1_000 {
+            (String::new(), String::new())
+        } else {
+            (format!("{}", 20 + v % 50), format!("w{:02}", day / 7))
+        };
+        format!(
+            "{v},{patient},{},{age},{week},{:.2},{:.2}",
+            at(day, v % 300),
+            100.0 * noise(v, 1),
+            100.0 * noise(v, 2)
+        )
+    });
+    let world = World::new(
+        &[(
+            "visits",
+            "visit_id,patient_id,admit_ts,age,week,cost,guess",
+            visits.collect(),
+        )],
+        "tables:\n  - {name: visits, class: temporal, column: admit_ts, primary_key: [visit_id]}\n",
+    )
+    .await;
+    let mut ontology = world.source.ontology().clone();
+    for entity in &mut ontology.entities {
+        entity.key = vec!["patient_id".to_owned()];
+    }
+    let count = async |claim: &Claim| {
+        let (schema, sealed) = (world.source.schema(), world.sealed(claim).await);
+        let query = StandardVerifier.independence_query(claim, &sealed, schema, &ontology);
+        let query = query.expect("a query").expect("an entity key");
+        let counts = world.ask(&query.sql).await;
+        (StandardVerifier.check_independence(&counts), counts)
+    };
+    let design = claim(
+        "visits",
+        "patient_id",
+        "cost",
+        &["age"],
+        SampleShape::Design,
+        "SELECT v.cost AS y, v.age AS x1 FROM visits AS v",
+    );
+    let (fitted, counts) = count(&design).await;
+    assert_eq!(total(&counts, "entities"), 20.0);
+    assert!((100.0..140.0).contains(&total(&counts, "n")));
+    assert!(
+        matches!(fitted, Err(VerifyError::PseudoReplication { rows_per_entity })
+            if rows_per_entity > 5.0),
+        "{fitted:?}"
+    );
+    let forecast = claim(
+        "visits",
+        "patient_id",
+        "cost",
+        &["guess"],
+        SampleShape::PairedLosses,
+        "SELECT v.week AS block, v.cost AS outcome, v.guess AS prediction FROM visits AS v",
+    );
+    let (scored, counts) = count(&forecast).await;
+    assert_eq!(total(&counts, "entities"), 20.0);
+    assert!(
+        matches!(scored, Err(VerifyError::PseudoReplication { .. })),
+        "{scored:?}"
+    );
+}
+
 // ---------------------------------------------------------------- D1, D2, D3, D5: joined tables
 
 /// 600 visits in two wards, and `calls` with `(visit, minutes after the visit, kind, agent,
@@ -501,6 +580,97 @@ async fn d3_two_conditions_on_a_child_mean_one_child_row() {
     );
 }
 
+/// P5-C2a-fix3 #4: FB-2 compares the groups that the claim's SQL forms, row by row. The claim is
+/// north against the other two wards; east against the rest is the larger contrast, and the
+/// lineage, which names only `ward`, allowed it. A child column with 60 levels stratifies nothing:
+/// its sets cannot tell them apart, and say so instead of folding the last ten into one.
+#[tokio::test(flavor = "multi_thread")]
+async fn fix3_4_fb2_compares_the_claims_own_groups_and_never_folds_a_child_silently() {
+    let mut visits = Vec::new();
+    let mut calls = Vec::new();
+    for v in 0..900 {
+        let ward = ["north", "south", "east"][(v % 3) as usize];
+        let shift = match ward {
+            "north" => 5.0,
+            "east" => 30.0,
+            _ => 0.0,
+        };
+        let cost = 50.0 + 20.0 * noise(v, 2) + shift;
+        let day = v * 7 % 200;
+        visits.push(format!("{v},{},{},{ward},{cost:.2}", v / 3, at(day, 0)));
+        calls.push(format!(
+            "{v},{v},{},phone,agent{:02},1,1",
+            at(day, 5),
+            v % 60
+        ));
+    }
+    let world = World::new(
+        &[
+            ("visits", "visit_id,patient_id,visited_at,ward,cost", visits),
+            (
+                "calls",
+                "call_id,visit_id,called_at,kind,agent,answered,score",
+                calls,
+            ),
+        ],
+        "tables:\n  - {name: visits, class: temporal, column: visited_at, primary_key: [visit_id]}\n  \
+         - {name: calls, class: temporal, column: called_at, primary_key: [call_id], \
+         clear: [answered, score]}\n\
+         relations:\n  - {from: calls, columns: [visit_id], to: visits, to_columns: [visit_id]}\n",
+    )
+    .await;
+    let sql = "SELECT CASE WHEN v.ward = 'north' THEN 'a' ELSE 'b' END AS grp, count(*) AS n, \
+               avg(v.cost) AS mean, var_samp(v.cost) AS variance FROM visits AS v GROUP BY 1";
+    let about = claim("visits", "visit_id", "cost", &["ward"], MOMENTS, sql);
+    let (evidence, report) = world.examine(&about).await;
+    let base = &evidence["fb2.base"];
+    assert_eq!(labels(base, "x1"), ["=a", "=b"]);
+    assert_eq!(numbers(base, "cohort"), [Some(1.0), Some(1.0)]);
+    // The rows of each group are the claim's own, and so is the effect.
+    let measured = world
+        .ask(&Redacted::text(
+            &ByteRedactor,
+            &format!("SELECT * FROM ({sql}) AS c ORDER BY c.grp"),
+        ))
+        .await;
+    assert_eq!(numbers(base, "n"), numbers(&measured, "n"));
+    let means = numbers(&measured, "mean");
+    let (a, b) = (means[0].expect("a mean"), means[1].expect("a mean"));
+    let simpson = report
+        .results
+        .iter()
+        .find(|r| r.falsifier == FalsifierKind::SimpsonParadox)
+        .expect("FB-2");
+    let effect = simpson.metrics["effect"].get();
+    assert!(
+        (effect - (a - b)).abs() < 1e-9,
+        "{effect} against {}",
+        a - b
+    );
+    // A Skeptic's stratum of the child with 60 agents: no set, and no stratum.
+    let (schema, ontology) = (world.source.schema(), world.source.ontology());
+    let sealed = world.sealed(&about).await;
+    let proposal = CheckSpec {
+        falsifier: FalsifierKind::SimpsonParadox,
+        strata: vec!["calls.agent".to_owned()],
+        window: None,
+    };
+    let plan = StandardVerifier.plan_evidence(&about, &sealed, schema, ontology, &[proposal]);
+    let plan = plan.expect("a plan");
+    let agents = plan
+        .queries
+        .iter()
+        .find(|q| q.key.starts_with("fb2.z.") && q.key.ends_with("calls.agent"))
+        .expect("the proposed stratum");
+    let strata = world.ask(&agents.sql).await;
+    let levels = labels(&strata, "z");
+    assert!(levels.iter().any(|z| z == "&-1"), "{levels:?}");
+    assert!(
+        levels.iter().any(|z| z.starts_with('&') && z != "&-1"),
+        "{levels:?}"
+    );
+}
+
 /// `11d`, P5-A: a call that came after the visit is a consequence of it at best, visit by visit.
 #[tokio::test(flavor = "multi_thread")]
 async fn d5_children_are_compared_with_the_time_of_their_own_fact() {
@@ -527,6 +697,99 @@ async fn d5_children_are_compared_with_the_time_of_their_own_fact() {
     let children = &evidence["fb3.children.00:kind"];
     assert_eq!(total(children, "late"), 0.0);
     assert_eq!(verdict(&report, FalsifierKind::Leakage), &Verdict::Pass);
+}
+
+/// Customers with an order on day 1 and one on day 10 of their own, and for half of them a promo
+/// coupon on day 5. `leaky` puts the high amounts on the first orders, which the coupon followed;
+/// otherwise they are on the second orders, which the coupon came before.
+async fn coupons(leaky: bool) -> (World, Claim) {
+    let (mut orders, mut sent) = (Vec::new(), Vec::new());
+    for customer in 0..400 {
+        let start = customer * 7 % 180;
+        let couponed = customer % 2 == 0;
+        for (place, day) in [(0, start), (1, start + 9)] {
+            let id = 2 * customer + place;
+            let lifted = couponed && (place == 0) == leaky;
+            let amount = 50.0 + 20.0 * noise(id, 6) + if lifted { 40.0 } else { 0.0 };
+            orders.push(format!("{id},{customer},{},{amount:.2}", at(day, 0)));
+        }
+        if couponed {
+            sent.push(format!("{customer},{customer},{},promo", at(start + 4, 0)));
+        }
+    }
+    let world = World::new(
+        &[
+            ("orders", "order_id,customer_id,ordered_at,amount", orders),
+            ("coupons", "coupon_id,customer_id,sent_at,kind", sent),
+        ],
+        "tables:\n  - {name: orders, class: temporal, column: ordered_at, primary_key: [order_id]}\n  \
+         - {name: coupons, class: temporal, column: sent_at, primary_key: [coupon_id]}\n\
+         relations:\n  - {from: coupons, columns: [customer_id], to: orders, \
+         to_columns: [customer_id]}\n",
+    )
+    .await;
+    let sql = "SELECT CASE WHEN c.customer_id IS NOT NULL THEN 'a' ELSE 'b' END AS grp, \
+               count(*) AS n, avg(o.amount) AS mean, var_samp(o.amount) AS variance \
+               FROM orders AS o LEFT JOIN (SELECT DISTINCT customer_id FROM coupons \
+               WHERE kind = 'promo') AS c ON c.customer_id = o.customer_id GROUP BY 1";
+    let mut about = claim(
+        "orders",
+        "order_id",
+        "amount",
+        &["coupons.kind"],
+        MOMENTS,
+        sql,
+    );
+    about.lineage.event_time = Some("ordered_at".to_owned());
+    (world, about)
+}
+
+/// P5-C2a-fix3 #5: a coupon of day 5 is late for the order of day 1 and known to the order of
+/// day 10 of the same customer. It is taken from the first and left to the second, so an effect
+/// of the second orders stands, and one of the first orders is rejected. Taking it from both,
+/// as the earliest order of the key would have it, left both undecided.
+#[tokio::test(flavor = "multi_thread")]
+async fn fix3_5_a_late_child_is_late_for_its_own_fact_and_known_to_a_later_one() {
+    for leaky in [false, true] {
+        let (world, about) = coupons(leaky).await;
+        let (evidence, report) = world.examine(&about).await;
+        let children = &evidence["fb3.children.00:kind"];
+        // One late pair per couponed customer, its first order; the second knew the coupon. At
+        // the end of Discovery some customers have one order of the two.
+        let (late, pairs) = (total(children, "late"), total(children, "n"));
+        assert!(
+            late > 0.45 * pairs && late < 0.55 * pairs,
+            "{late} of {pairs}"
+        );
+        assert_eq!(total(children, "mixed"), 0.0);
+        let (raw, known) = (
+            &evidence["fb3.claim.raw"],
+            &evidence["fb3.claim.known.00:kind"],
+        );
+        // The first orders of couponed customers move to the other group, and no row is lost.
+        let couponed = |result: &QueryResult| {
+            let groups = labels(result, "grp").into_iter().zip(numbers(result, "n"));
+            groups
+                .filter(|(group, _)| group == "a")
+                .map(|(_, n)| n.expect("a count"))
+                .sum::<f64>()
+        };
+        assert!(couponed(known) > 0.0, "{leaky}");
+        assert!(couponed(known) < couponed(raw), "{leaky}");
+        assert_eq!(total(known, "n"), total(raw, "n"), "{leaky}");
+        let expected = if leaky {
+            Verdict::Reject {
+                check: CheckId::AvailabilityTime,
+            }
+        } else {
+            Verdict::Pass
+        };
+        assert_eq!(
+            verdict(&report, FalsifierKind::Leakage),
+            &expected,
+            "{leaky}"
+        );
+    }
 }
 
 /// `11d`, P5-A: `(a|b, c)` and `(a, b|c)` were one key, so two rows looked like one loaded twice.
@@ -569,13 +832,27 @@ async fn d5_parts_of_a_key_that_hold_the_separator_stay_apart() {
 
 /// Orders of 200 days, and what `amount` makes of an order number and its day.
 async fn shop(amount: impl Fn(i64, i64) -> f64) -> (World, Claim) {
-    let rows = (0..4_000).map(|n| {
-        let day = n / 20;
-        let channel = if n % 2 == 0 { "app" } else { "web" };
-        format!("{n},{},{channel},{:.2}", at(day, n % 20), amount(n, day))
-    });
+    shop_and(amount, &[]).await
+}
+
+/// [`shop`], and more app orders `(day, amount)` on top of the usual ones.
+async fn shop_and(amount: impl Fn(i64, i64) -> f64, more: &[(i64, f64)]) -> (World, Claim) {
+    let mut rows: Vec<String> = (0..4_000)
+        .map(|n| {
+            let day = n / 20;
+            let channel = if n % 2 == 0 { "app" } else { "web" };
+            format!("{n},{},{channel},{:.2}", at(day, n % 20), amount(n, day))
+        })
+        .collect();
+    for (i, (day, amount)) in more.iter().enumerate() {
+        let n = 4_000 + i as i64;
+        rows.push(format!(
+            "{n},{},app,{amount:.2}",
+            at(*day, 30 + i as i64 % 20)
+        ));
+    }
     let world = World::new(
-        &[("orders", "order_id,ordered_at,channel,amount", rows.collect())],
+        &[("orders", "order_id,ordered_at,channel,amount", rows)],
         "tables:\n  - {name: orders, class: temporal, column: ordered_at, primary_key: [order_id]}\n",
     )
     .await;
@@ -612,6 +889,31 @@ async fn d4_real_premium_orders_keep_their_rows() {
     assert_eq!(verdict(&report, FalsifierKind::EtlOutage), &Verdict::Pass);
 }
 
+/// P5-C2a-fix3 #6: a premium line sold on three days, ten orders a day at a hundred times the usual
+/// price and spread like it. They come on top of full days: no usual order is missing, so nothing
+/// says they are in another unit. The effect needs them, and it is undecided, never refuted.
+#[tokio::test(flavor = "multi_thread")]
+async fn fix3_6_sustained_premium_purchases_are_no_unit_break() {
+    let premium: Vec<(i64, f64)> = (0..30)
+        .map(|i| (60 + i / 10, 100.0 * usual(10_000 + i)))
+        .collect();
+    let (world, claim) = shop_and(|n, _| usual(n), &premium).await;
+    let (evidence, report) = world.examine(&claim).await;
+    assert_eq!(total(&evidence["fb1.scale.day"], "n_high"), 30.0);
+    let etl = report
+        .results
+        .iter()
+        .find(|r| r.falsifier == FalsifierKind::EtlOutage)
+        .expect("FB-1");
+    assert!(
+        matches!(&etl.verdict, Verdict::Unresolved { .. }),
+        "{:?}",
+        etl.verdict
+    );
+    assert!(etl.metrics["unit_break_displaced"].get() < 0.5, "{etl:?}");
+    assert_eq!(etl.metrics["unit_break_days"].get(), 3.0);
+}
+
 /// Three days on which the app reported cents, and one real order at the usual price in cents on
 /// another day. The repair removes the days' shifted rows, and neither that order nor a low value.
 #[tokio::test(flavor = "multi_thread")]
@@ -638,6 +940,13 @@ async fn d4_a_unit_break_is_repaired_on_its_days_and_on_its_side() {
             check: CheckId::RowCountCliff
         }
     );
+    // The shifted rows took the place of usual ones: the days are no larger than the others.
+    let etl = report
+        .results
+        .iter()
+        .find(|r| r.falsifier == FalsifierKind::EtlOutage)
+        .expect("FB-1");
+    assert!(etl.metrics["unit_break_displaced"].get() > 0.8, "{etl:?}");
 }
 
 /// `11d`, P5-A: the repair of a table in a schema. The guard takes the claim's own query apart, so
