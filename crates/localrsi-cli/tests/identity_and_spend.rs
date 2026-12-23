@@ -1,5 +1,5 @@
 //! Regressions of the independent audit (`11`) on run identity, the vault ledger, spending and
-//! file modes: H-1, H-2, H-3, H-4, M-1 and M-3. Offline: the model is a loopback mock of a llama.cpp
+//! file modes: H-1, H-2, H-3, H-4 and M-1. Offline: the model is a loopback mock of a llama.cpp
 //! server.
 
 use std::{

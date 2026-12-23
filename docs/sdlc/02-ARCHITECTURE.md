@@ -637,7 +637,7 @@ NFR-032 asks for 3.4 on four Macs, which requires `τ ≤ 0.417`. If training is
 
 ### 8.2 Mode B
 
-Started with `train --cluster jaccl`. It needs Thunderbolt 5 on every Mac, for example M4 Max or M3 Ultra. A 192 GB M2 Ultra has Thunderbolt 4 and uses Mode A.
+Planned. In v0.1 `train --cluster jaccl` checks the mesh, writes the hostfile and refuses with exit 3, because `rlvr-mlx` trains on one Mac. The rest of this section is the design. It needs Thunderbolt 5 on every Mac, for example M4 Max or M3 Ultra. A 192 GB M2 Ultra has Thunderbolt 4 and uses Mode A.
 
 `mlx.distributed` runs one Python process per Mac. Each holds the full frozen base and the same adapter. Each computes gradients on its share of the batch, and `all_sum` adds the LoRA gradients once per step.
 
@@ -653,7 +653,7 @@ Only gradients cross the link: `4 bytes × P`, or 61 MB per step for Qwen3-8B at
 | :--- | :--- |
 | ARC-65 | `cluster jaccl plan` MUST verify, and name each failure: macOS 26.2 or later; Thunderbolt 5 on every node; a cable between **every pair** (JACCL needs a full mesh); equal MLX versions; RDMA devices in `ibv_devices` on each node (TR-46) |
 | ARC-66 | The user enables RDMA by hand (TR-47). `localrsi` checks and explains, and never changes the setting |
-| ARC-67 | `train --cluster jaccl` (Mode B) and `cluster jaccl launch` (Mode C) run the same checks as `plan`, exit 5 if one fails, then write the hostfile and run `mlx.launch --backend jaccl --hostfile <file>` with an argument list, never through a shell |
+| ARC-67 | `train --cluster jaccl` (Mode B) and `cluster jaccl launch` (Mode C) run the same checks as `plan`, exit 5 if one fails, then write `<project>/cluster/jaccl-hosts.json`. Mode C runs `mlx.launch --backend jaccl --hostfile <file>` with an argument list, never through a shell. Mode B refuses with exit 3 in v0.1, names the hostfile, and never trains on one Mac instead. The MLX versions are not measured yet, so the checks do not pass from the command line (`01`, FR-083) |
 | ARC-68 | `MLX_METAL_FAST_SYNCH` stays unset. MLX documents possible deadlocks |
 | ARC-69 | All ranks compare a hash of the adapter every 50 steps (TR-48). A difference stops the job |
 | ARC-70 | Rank 0 is the ordinary `rlvr-mlx` worker and talks to the core. Other ranks have no socket and no data access. If any rank dies, all stop, and the job resumes from the last checkpoint, on fewer Macs if the user chooses |

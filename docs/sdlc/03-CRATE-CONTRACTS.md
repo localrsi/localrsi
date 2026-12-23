@@ -8065,7 +8065,8 @@ pub struct TrainArgs {
 pub enum ClusterArg {
     /// Mode A: rollouts on paired nodes, one trainer.
     Lan,
-    /// Mode B: data-parallel LoRA over Thunderbolt 5.
+    /// Mode B: data-parallel LoRA over Thunderbolt 5. Checks the mesh and writes its hostfile;
+    /// the training itself is not in this version and is refused.
     Jaccl,
 }
 

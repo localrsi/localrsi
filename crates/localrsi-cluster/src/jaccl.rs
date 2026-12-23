@@ -6,7 +6,7 @@
 //! | Command | Function | Job |
 //! | :--- | :--- | :--- |
 //! | `cluster jaccl plan` | [`plan_mesh`] | Checks only |
-//! | `train --cluster jaccl` (Mode B) | [`data_parallel`] | LoRA training, whole model on every Mac |
+//! | `train --cluster jaccl` (Mode B) | [`plan`] | Checks and hostfile, then refused. [`data_parallel`] is the command for a trainer that adds gradients across Macs, which v0.1 does not have |
 //! | `cluster jaccl launch` (Mode C) | [`teacher`] | Inference with one model sharded over all Macs |
 
 use std::{
@@ -513,7 +513,7 @@ pub struct DataParallelJob {
     pub environment: RankEnvironment,
 }
 
-/// `train --cluster jaccl`.
+/// Command of Mode B. Nothing runs it in v0.1: `rlvr-mlx` trains on one Mac (`11`, M-3).
 pub fn data_parallel(
     plan: &MeshPlan,
     hostfile: &Path,
