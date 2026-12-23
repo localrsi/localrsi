@@ -1,26 +1,25 @@
 //! Token-level JSON rewrite with an explicit stack (spec `04` §6.6).
 //!
 //! Untouched tokens are copied as they are, so numbers keep their digits and the layout stays.
+//!
+//! The document is read twice. The first pass finds objects in which one member names the secret
+//! that another one holds, because the name may come last. The second pass rewrites.
 
 use std::borrow::Cow;
 
 use localrsi_types::{error::RedactError, redact::SecretClass};
 
 use crate::{
+    bytes::View,
     engine::{Hits, marker},
-    recognize::{classify_key, is_harmless},
+    name::classify,
+    pair::{is_name_key, is_value_key},
     redact_text,
+    value::{is_flag, is_secret_flag},
 };
 
 /// Strings that contain JSON are opened this many levels deep, then treated as text (RED-44).
 const MAX_EMBEDDED: u8 = 4;
-
-#[derive(Clone, Copy)]
-struct Frame {
-    object: bool,
-    /// Set beneath a secret key (RED-43).
-    class: Option<SecretClass>,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Expect {
@@ -36,6 +35,21 @@ enum Expect {
 
 struct Invalid(usize);
 
+/// A token at `from..end` of the document that is neither a key nor a bracket.
+enum Scalar<'t> {
+    Text(&'t str),
+    Number,
+    Constant,
+}
+
+/// Sees the tokens of a document in order. The brackets it is told about are balanced.
+trait Visitor {
+    fn open(&mut self, at: usize, object: bool);
+    fn close(&mut self);
+    fn key(&mut self, from: usize, end: usize, key: &str);
+    fn scalar(&mut self, from: usize, end: usize, value: Scalar);
+}
+
 pub fn redact(raw: &str) -> Result<(String, Hits), RedactError> {
     let mut hits = Hits::default();
     match rewrite(raw, 0, &mut hits) {
@@ -47,13 +61,33 @@ pub fn redact(raw: &str) -> Result<(String, Hits), RedactError> {
 }
 
 fn rewrite<'a>(raw: &'a str, level: u8, hits: &mut Hits) -> Result<Cow<'a, str>, Invalid> {
+    let mut pairs = Pairs::default();
+    walk(raw, &mut pairs)?;
+    let mut found = pairs.found;
+    found.sort_unstable_by_key(|(at, _)| *at);
+    let mut writer = Writer {
+        raw,
+        level,
+        hits,
+        pairs: found.into_iter().peekable(),
+        stack: Vec::new(),
+        member: None,
+        out: String::new(),
+        flushed: 0,
+    };
+    walk(raw, &mut writer)?;
+    if writer.flushed == 0 {
+        return Ok(Cow::Borrowed(raw));
+    }
+    writer.out.push_str(&raw[writer.flushed..]);
+    Ok(Cow::Owned(writer.out))
+}
+
+/// Checks the grammar and reports every token.
+fn walk(raw: &str, visitor: &mut dyn Visitor) -> Result<(), Invalid> {
     let bytes = raw.as_bytes();
-    let mut out = String::new();
-    // `raw[flushed..i]` is unchanged and not in `out` yet.
-    let mut flushed = 0;
-    let mut stack: Vec<Frame> = Vec::new();
-    // Class of the member whose value comes next.
-    let mut class = None;
+    // Whether each open container is an object.
+    let mut stack: Vec<bool> = Vec::new();
     let mut expect = Expect::Value;
     let mut i = 0;
     loop {
@@ -69,7 +103,8 @@ fn rewrite<'a>(raw: &'a str, level: u8, hits: &mut Hits) -> Result<Cow<'a, str>,
         match (expect, b) {
             (Expect::Value | Expect::ValueOrEnd, b'{' | b'[') => {
                 let object = b == b'{';
-                stack.push(Frame { object, class });
+                visitor.open(i, object);
+                stack.push(object);
                 expect = if object {
                     Expect::KeyOrEnd
                 } else {
@@ -78,11 +113,10 @@ fn rewrite<'a>(raw: &'a str, level: u8, hits: &mut Hits) -> Result<Cow<'a, str>,
                 i += 1;
             }
             (Expect::ValueOrEnd | Expect::KeyOrEnd | Expect::CommaOrEnd, b'}' | b']') => {
-                let closed = stack.pop().ok_or(Invalid(i))?;
-                if closed.object != (b == b'}') {
+                if stack.pop() != Some(b == b'}') {
                     return Err(Invalid(i));
                 }
-                class = stack.last().and_then(|frame| frame.class);
+                visitor.close();
                 expect = if stack.is_empty() {
                     Expect::Nothing
                 } else {
@@ -91,9 +125,7 @@ fn rewrite<'a>(raw: &'a str, level: u8, hits: &mut Hits) -> Result<Cow<'a, str>,
                 i += 1;
             }
             (Expect::CommaOrEnd, b',') => {
-                let frame = stack.last().copied().ok_or(Invalid(i))?;
-                class = frame.class;
-                expect = if frame.object {
+                expect = if stack.last() == Some(&true) {
                     Expect::Key
                 } else {
                     Expect::Value
@@ -102,11 +134,7 @@ fn rewrite<'a>(raw: &'a str, level: u8, hits: &mut Hits) -> Result<Cow<'a, str>,
             }
             (Expect::KeyOrEnd | Expect::Key, b'"') => {
                 let (end, key) = string(raw, i)?;
-                let inherited = stack.last().and_then(|frame| frame.class);
-                class = inherited.or_else(|| classify_key(&key));
-                if let Cow::Owned(clean) = redact_text(&key, hits) {
-                    replace(raw, &mut out, &mut flushed, i, end, &clean);
-                }
+                visitor.key(i, end, &key);
                 i = skip_space(bytes, end);
                 if bytes.get(i) != Some(&b':') {
                     return Err(Invalid(i));
@@ -116,26 +144,13 @@ fn rewrite<'a>(raw: &'a str, level: u8, hits: &mut Hits) -> Result<Cow<'a, str>,
             }
             (Expect::Value | Expect::ValueOrEnd, b'"') => {
                 let (end, value) = string(raw, i)?;
-                let clean = match class {
-                    Some(_) if is_harmless(&value) => None,
-                    Some(class) => {
-                        hits.add(class);
-                        Some(Cow::Borrowed(marker(class)))
-                    }
-                    None => changed(redact_string(&value, level, hits)),
-                };
-                if let Some(clean) = clean {
-                    replace(raw, &mut out, &mut flushed, i, end, &clean);
-                }
+                visitor.scalar(i, end, Scalar::Text(&value));
                 i = end;
                 expect = after_value;
             }
             (Expect::Value | Expect::ValueOrEnd, b'-' | b'0'..=b'9') => {
                 let end = number(bytes, i)?;
-                if let Some(class) = class {
-                    hits.add(class);
-                    replace(raw, &mut out, &mut flushed, i, end, marker(class));
-                }
+                visitor.scalar(i, end, Scalar::Number);
                 i = end;
                 expect = after_value;
             }
@@ -144,27 +159,217 @@ fn rewrite<'a>(raw: &'a str, level: u8, hits: &mut Hits) -> Result<Cow<'a, str>,
                     .into_iter()
                     .find(|word| bytes[i..].starts_with(word))
                     .ok_or(Invalid(i))?;
+                visitor.scalar(i, i + word.len(), Scalar::Constant);
                 i += word.len();
                 expect = after_value;
             }
             _ => return Err(Invalid(i)),
         }
     }
-    if expect != Expect::Nothing {
-        return Err(Invalid(i));
+    if expect == Expect::Nothing {
+        Ok(())
+    } else {
+        Err(Invalid(i))
     }
-    if flushed == 0 {
-        return Ok(Cow::Borrowed(raw));
-    }
-    out.push_str(&raw[flushed..]);
-    Ok(Cow::Owned(out))
 }
 
-fn changed(text: Cow<'_, str>) -> Option<Cow<'static, str>> {
-    match text {
-        Cow::Owned(text) => Some(Cow::Owned(text)),
-        Cow::Borrowed(_) => None,
+/// Finds containers with a secret that another member or element names: objects such as
+/// `{"name": "DB_PASSWORD", "value": ..}`, and header tuples such as `["Authorization", ".."]`.
+#[derive(Default)]
+struct Pairs {
+    stack: Vec<PairFrame>,
+    /// Where such a container starts, and the class of the secret in it.
+    found: Vec<(usize, SecretClass)>,
+}
+
+struct PairFrame {
+    at: usize,
+    object: bool,
+    /// The next value of this object is a name.
+    names: bool,
+    /// Elements of an array. A third one, or one that is no string, makes it no tuple.
+    elements: u8,
+    class: Option<SecretClass>,
+}
+
+/// Elements of an array that is no tuple.
+const NO_TUPLE: u8 = 3;
+
+impl Visitor for Pairs {
+    fn open(&mut self, at: usize, object: bool) {
+        if let Some(frame) = self.stack.last_mut() {
+            frame.elements = NO_TUPLE;
+        }
+        self.stack.push(PairFrame {
+            at,
+            object,
+            names: false,
+            elements: 0,
+            class: None,
+        });
     }
+
+    fn close(&mut self) {
+        let Some(frame) = self.stack.pop() else {
+            return;
+        };
+        if let Some(class) = frame.class
+            && (frame.object || frame.elements == 2)
+        {
+            self.found.push((frame.at, class));
+        }
+    }
+
+    fn key(&mut self, _: usize, _: usize, key: &str) {
+        if let Some(frame) = self.stack.last_mut() {
+            frame.names = is_name_key(key.as_bytes());
+        }
+    }
+
+    fn scalar(&mut self, _: usize, _: usize, value: Scalar) {
+        let Some(frame) = self.stack.last_mut() else {
+            return;
+        };
+        let Scalar::Text(text) = value else {
+            frame.elements = NO_TUPLE;
+            return;
+        };
+        if frame.object {
+            if frame.names && frame.class.is_none() {
+                frame.class = classify(text.as_bytes());
+            }
+            return;
+        }
+        if frame.elements == 0 {
+            frame.class = classify(text.as_bytes())
+                .filter(|class| *class != SecretClass::Kv || text.contains('-'));
+        }
+        frame.elements = NO_TUPLE.min(frame.elements + 1);
+    }
+}
+
+/// Copies the document and replaces secrets.
+struct Writer<'a, 'h> {
+    raw: &'a str,
+    level: u8,
+    hits: &'h mut Hits,
+    /// From [`Pairs`], in the order of the document.
+    pairs: std::iter::Peekable<std::vec::IntoIter<(usize, SecretClass)>>,
+    stack: Vec<Frame>,
+    /// Class of the member whose value comes next.
+    member: Option<SecretClass>,
+    out: String,
+    /// `raw[flushed..]` is not in `out` yet.
+    flushed: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Frame {
+    object: bool,
+    /// Set beneath a secret key (RED-43).
+    class: Option<SecretClass>,
+    /// The class of the secret that a member or the first element names.
+    pair: Option<SecretClass>,
+    /// Whether an array has an element already.
+    started: bool,
+    /// The last element of an array was a flag such as `--password`.
+    flag: bool,
+}
+
+impl Writer<'_, '_> {
+    /// The class of the value that starts here.
+    fn class(&mut self) -> Option<SecretClass> {
+        let frame = self.stack.last_mut()?;
+        if frame.object {
+            return self.member;
+        }
+        let second = std::mem::replace(&mut frame.started, true);
+        frame.class.or(frame.pair.filter(|_| second))
+    }
+
+    fn replace(&mut self, from: usize, end: usize, clean: &str) {
+        self.out.push_str(&self.raw[self.flushed..from]);
+        encode(clean, &mut self.out);
+        self.flushed = end;
+    }
+
+    fn replace_secret(&mut self, from: usize, end: usize, class: SecretClass) {
+        self.hits.add(class);
+        self.replace(from, end, marker(class));
+    }
+}
+
+impl Visitor for Writer<'_, '_> {
+    fn open(&mut self, at: usize, object: bool) {
+        let class = self.class();
+        let pair = self.pairs.next_if(|(start, _)| *start == at);
+        self.stack.push(Frame {
+            object,
+            class,
+            pair: pair.map(|(_, class)| class),
+            started: false,
+            flag: false,
+        });
+    }
+
+    fn close(&mut self) {
+        self.stack.pop();
+    }
+
+    fn key(&mut self, from: usize, end: usize, key: &str) {
+        let frame = self.stack.last().copied();
+        let named = frame
+            .and_then(|frame| frame.pair)
+            .filter(|_| is_value_key(key.as_bytes()));
+        self.member = frame
+            .and_then(|frame| frame.class)
+            .or_else(|| classify(key.as_bytes()))
+            .or(named);
+        if let Cow::Owned(clean) = redact_text(key, self.hits) {
+            self.replace(from, end, &clean);
+        }
+    }
+
+    fn scalar(&mut self, from: usize, end: usize, value: Scalar) {
+        let mut class = self.class();
+        if let Some(frame) = self.stack.last_mut().filter(|frame| !frame.object) {
+            let text = match value {
+                Scalar::Text(text) => text.as_bytes(),
+                _ => b"",
+            };
+            let after_flag = std::mem::replace(&mut frame.flag, is_secret_flag(text));
+            if after_flag && !is_flag(&whole(text), 0).unwrap_or(false) {
+                class = class.or(Some(SecretClass::Kv));
+            }
+        }
+        match (value, class) {
+            (Scalar::Text(text), Some(class)) if !is_harmless(text) => {
+                self.replace_secret(from, end, class);
+            }
+            (Scalar::Number, Some(class)) => self.replace_secret(from, end, class),
+            (Scalar::Text(text), None) => {
+                if let Cow::Owned(clean) = redact_string(text, self.level, self.hits) {
+                    self.replace(from, end, &clean);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn whole(text: &[u8]) -> View<'_> {
+    View {
+        buf: text,
+        at_end: true,
+        floor: 0,
+    }
+}
+
+/// Whether a JSON string beneath a secret key can stay.
+fn is_harmless(value: &str) -> bool {
+    let v = whole(value.as_bytes());
+    let all = |found| found == Ok(Some(value.len()));
+    value.is_empty() || all(v.marker(0)) || all(v.constant(0))
 }
 
 /// Recursion ends at [`MAX_EMBEDDED`], whatever the input.
@@ -181,12 +386,6 @@ fn redact_string<'a>(value: &'a str, level: u8, hits: &mut Hits) -> Cow<'a, str>
         }
     }
     redact_text(value, hits)
-}
-
-fn replace(raw: &str, out: &mut String, flushed: &mut usize, from: usize, end: usize, clean: &str) {
-    out.push_str(&raw[*flushed..from]);
-    encode(clean, out);
-    *flushed = end;
 }
 
 fn encode(text: &str, out: &mut String) {

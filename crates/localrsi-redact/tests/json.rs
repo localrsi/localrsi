@@ -169,6 +169,69 @@ fn document() -> impl Strategy<Value = Value> {
     })
 }
 
+/// A name of whole words in one of the usual spellings.
+fn name() -> impl Strategy<Value = String> {
+    let word = |list: &[&str]| {
+        prop::sample::select(list.iter().map(|w| w.to_string()).collect::<Vec<_>>())
+    };
+    let before = word(&["", "db", "forward", "x", "max"]);
+    let core = word(&[
+        "password",
+        "passwords",
+        "secret",
+        "token",
+        "api key",
+        "api keys",
+        "account key",
+        "encryption key",
+        "access key",
+        "pass",
+        "primary key",
+        "tokens",
+        "cookie",
+        "authorization",
+        "note",
+        "monkey",
+        "pwd",
+    ]);
+    let after = word(&["", "prod", "base", "count", "name", "id", "1"]);
+    (before, core, after, 0..4).prop_map(|(before, core, after, style)| {
+        let joined = format!("{before} {core} {after}");
+        let words: Vec<_> = joined.split_whitespace().collect();
+        match style {
+            0 => words.join("_"),
+            1 => words.join("-").to_uppercase(),
+            2 => words.join(" "),
+            _ => words
+                .iter()
+                .enumerate()
+                .fold(String::new(), |name, (i, word)| {
+                    let (first, rest) = word.split_at(usize::from(i > 0));
+                    name + &first.to_uppercase() + rest
+                }),
+        }
+    })
+}
+
+/// Documents about names. Their strings hold no secret by themselves.
+fn named() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        prop::sample::select(vec!["null", "true", "7", "-0.5"])
+            .prop_map(|raw| Value::Raw(raw.to_owned())),
+        prop::sample::select(vec!["", "null", "leaf", "a \"b\" c"])
+            .prop_map(|text| Value::Text(text.to_owned())),
+        name().prop_map(Value::Text),
+    ];
+    leaf.prop_recursive(4, 40, 4, |inner| {
+        let fixed = prop::sample::select(vec!["name", "Value", "value", "key", "Name", "type"]);
+        let key = prop_oneof![3 => fixed.prop_map(str::to_owned), 1 => name()];
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..4).prop_map(Value::Array),
+            prop::collection::vec((key, inner), 0..5).prop_map(Value::Object),
+        ]
+    })
+}
+
 /// Same containers and keys. Leaves may only turn into redacted strings.
 fn same_shape(before: &Value, after: &Value) -> bool {
     match (before, after) {
@@ -195,6 +258,14 @@ proptest! {
         let parsed = parse(&text).unwrap();
         prop_assert!(same_shape(&value, &parsed), "{} -> {}", raw, text);
         prop_assert!(!text.contains("SECRET"));
+    }
+
+    /// P2-M16: names, name and value members in either order, and header tuples.
+    #[test]
+    fn p2_m16_the_json_walker_equals_the_reference(value in named()) {
+        let raw = value.to_string();
+        let expected = reference::redact(&value, None);
+        prop_assert_eq!(parse(&redact(&raw)).unwrap(), expected, "{}", raw);
     }
 
     #[test]

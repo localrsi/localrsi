@@ -4,7 +4,7 @@
 //! window reports [`NeedMore`](crate::bytes::NeedMore) and is asked again from the same anchor.
 //! Chunk invariance (RED-01) follows, because both modes run the same decisions on the same bytes.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, ops::Range};
 
 use localrsi_types::{
     redact::{RedactionHit, RedactionReport, SecretClass},
@@ -13,15 +13,15 @@ use localrsi_types::{
 
 use crate::{
     anchors::{Cursor, OVERLAP},
-    bytes::View,
+    bytes::{View, is_blank, visit},
     discard::{Discard, Progress},
-    recognize::{self, Region, Verdict},
+    recognize::{self, Region, Verdict, Wait},
 };
 
 /// Undecided input held at most, counted from the anchor (RED-03).
 pub const HOLD_MAX: usize = 64 * 1024;
-/// Raw bytes kept before the current position for key, quote and scheme look-behind.
-pub const HISTORY: usize = 128;
+/// Raw bytes kept before the current position for key, quote, scheme and member look-behind.
+pub const HISTORY: usize = 256;
 
 /// In marker and report order.
 pub const CLASSES: [SecretClass; 8] = [
@@ -86,6 +86,46 @@ thread_local! {
     static LOWER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Takes the output: clean parts of the input, and markers.
+pub trait Sink {
+    fn copy(&mut self, buf: &[u8], range: Range<usize>);
+    fn push(&mut self, text: &str);
+}
+
+impl Sink for Vec<u8> {
+    fn copy(&mut self, buf: &[u8], range: Range<usize>) {
+        self.extend_from_slice(&buf[range]);
+    }
+
+    fn push(&mut self, text: &str) {
+        self.extend_from_slice(text.as_bytes());
+    }
+}
+
+/// Builds the output of a whole `&str` from parts of it, so nobody has to check again that it is
+/// UTF-8. The window must be all of `input`.
+pub struct TextSink<'a> {
+    pub input: &'a str,
+    pub out: String,
+}
+
+impl Sink for TextSink<'_> {
+    fn copy(&mut self, buf: &[u8], range: Range<usize>) {
+        if self.out.capacity() == 0 {
+            self.out.reserve(self.input.len() + 64);
+        }
+        match self.input.get(range.clone()) {
+            Some(text) => self.out.push_str(text),
+            // Cuts are next to ASCII bytes (RED-06), so this is never needed.
+            None => self.out.push_str(&String::from_utf8_lossy(&buf[range])),
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        self.out.push_str(text);
+    }
+}
+
 pub struct Pass {
     /// Everything before this index is decided.
     pub consumed: usize,
@@ -99,6 +139,8 @@ pub struct Pass {
 pub struct Engine {
     /// Set while the bytes of a secret are being dropped. The marker is already out.
     discard: Option<Discard>,
+    /// Set while blanks before an undecided value pass through.
+    wait: Option<Wait>,
     pub hits: Hits,
     floor: usize,
     region: Option<Region>,
@@ -107,7 +149,7 @@ pub struct Engine {
 impl Engine {
     /// Scans `buf[pos..]`. `buf[..pos]` is history. Replacements go to `out`, together with the
     /// clean bytes before them; the caller copies the clean tail.
-    pub fn run(&mut self, buf: &[u8], pos: usize, at_end: bool, out: &mut Vec<u8>) -> Pass {
+    pub fn run(&mut self, buf: &[u8], pos: usize, at_end: bool, out: &mut dyn Sink) -> Pass {
         LOWER.with(|lower| match lower.try_borrow_mut() {
             Ok(mut lower) => self.scan(buf, pos, at_end, out, &mut lower),
             Err(_) => self.scan(buf, pos, at_end, out, &mut Vec::new()),
@@ -119,7 +161,7 @@ impl Engine {
         buf: &[u8],
         mut pos: usize,
         at_end: bool,
-        out: &mut Vec<u8>,
+        out: &mut dyn Sink,
         lower: &mut Vec<u8>,
     ) -> Pass {
         let mut flushed = pos;
@@ -140,9 +182,19 @@ impl Engine {
                 pos = at;
                 flushed = at;
                 match progress {
-                    Progress::Done { escapes } => {
-                        out.extend(std::iter::repeat_n(b'\\', escapes));
-                        self.floor = at;
+                    Progress::Done { escapes, quote } => {
+                        for _ in 0..escapes {
+                            out.push("\\");
+                        }
+                        match quote {
+                            Some(b'"') => out.push("\""),
+                            Some(b'\'') => out.push("'"),
+                            Some(_) => out.push("`"),
+                            None => {}
+                        }
+                        // The backslashes that went out again are the last bytes before `at`, and
+                        // the next recognizer must see them: `\n--password x`.
+                        self.floor = if quote.is_none() { at - escapes } else { at };
                         self.discard = None;
                     }
                     Progress::More | Progress::Undecided => {
@@ -154,38 +206,57 @@ impl Engine {
                     }
                 }
             }
-            let Some((at, anchor)) = cursor.next(buf, pos, limit) else {
-                return Pass {
-                    consumed: limit.max(pos),
-                    flushed,
-                    waiting: false,
-                };
-            };
             let view = View {
                 buf,
                 at_end,
                 floor: self.floor,
             };
-            match recognize::recognize(&view, at, anchor, &mut self.region) {
-                Err(_) => {
+            let (at, verdict) = if let Some(wait) = self.wait {
+                let blanks = buf[pos..].iter().take_while(|b| is_blank(**b)).count();
+                visit(blanks);
+                pos += blanks;
+                if pos == buf.len() && !at_end {
                     return Pass {
-                        consumed: at,
+                        consumed: pos,
                         flushed,
-                        waiting: true,
+                        waiting: false,
                     };
                 }
-                Ok(Verdict::Clean) => pos = at + 1,
-                Ok(Verdict::Secret {
+                (pos, recognize::resume(&view, pos, wait))
+            } else {
+                let Some((at, anchor)) = cursor.next(buf, pos, limit) else {
+                    return Pass {
+                        consumed: limit.max(pos),
+                        flushed,
+                        waiting: false,
+                    };
+                };
+                let verdict = recognize::recognize(&view, at, anchor, &mut self.region);
+                (at, verdict)
+            };
+            let Ok(verdict) = verdict else {
+                return Pass {
+                    consumed: at,
+                    flushed,
+                    waiting: true,
+                };
+            };
+            let waited = self.wait.take().is_some();
+            match verdict {
+                // The byte after the blanks may itself start an anchor.
+                Verdict::Clean => pos = at + usize::from(!waited),
+                Verdict::Wait { resume, wait } => {
+                    pos = resume;
+                    self.wait = Some(wait);
+                }
+                Verdict::Secret {
                     class,
                     from,
                     resume,
                     discard,
-                }) => {
-                    if out.capacity() == 0 {
-                        out.reserve(buf.len() + 64);
-                    }
-                    out.extend_from_slice(&buf[flushed..from]);
-                    out.extend_from_slice(marker(class).as_bytes());
+                } => {
+                    out.copy(buf, flushed..from);
+                    out.push(marker(class));
                     self.hits.add(class);
                     pos = resume;
                     flushed = resume;
