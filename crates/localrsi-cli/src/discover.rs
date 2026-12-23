@@ -580,7 +580,7 @@ pub async fn execute(
 ) -> anyhow::Result<RunReceipt> {
     let project = app.project.clone();
     let run_dir = project.join("runs").join(run_id.to_string());
-    std::fs::create_dir_all(&run_dir)?;
+    app.private_dir(&run_dir)?;
     let clock: Arc<dyn Clock> = app.clock.clone();
     let redactor = app.redactor.clone();
     let verifier: Arc<dyn Verifier> = Arc::new(localrsi_verifier::StandardVerifier);
@@ -958,7 +958,7 @@ pub async fn replay_run(
     if scratch.exists() {
         std::fs::remove_dir_all(&scratch)?;
     }
-    std::fs::create_dir_all(&scratch)?;
+    app.private_dir(&scratch)?;
     for name in [
         "vault-ledger.db",
         "vault-ledger.db-wal",

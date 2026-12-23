@@ -109,7 +109,7 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
     let (run_id, config_hash) = run_id_of(&config)?;
     let (hardware, plan) = crate::probe::detect().await?;
     let run_dir = app.run_dir(run_id);
-    std::fs::create_dir_all(&run_dir)?;
+    app.private_dir(&run_dir)?;
     let data = std::path::absolute(&args.data)?;
     let launch = Launch {
         schema_version: 1,

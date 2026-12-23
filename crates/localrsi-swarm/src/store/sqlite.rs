@@ -1,7 +1,7 @@
 //! Opening the SQLite files with the settings of `02` section 6.2, and running recipes on them.
 
 use std::{
-    fs::{self, File, TryLockError},
+    fs::{File, TryLockError},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -20,7 +20,7 @@ use sqlx::{
     },
 };
 
-use super::recipes::Recipe;
+use super::{private, recipes::Recipe};
 
 pub static STATE: Migrator = sqlx::migrate!("./migrations/state");
 pub static VAULT_LEDGER: Migrator = sqlx::migrate!("./migrations/vault_ledger");
@@ -70,8 +70,8 @@ pub(crate) fn backend(error: impl Into<Cause>) -> StoreError {
 impl Databases {
     pub async fn open(project_dir: &Path, run_id: RunId) -> Result<Self, StoreError> {
         let run_dir = project_dir.join("runs").join(run_id.to_string());
-        create_private_dir(&run_dir).map_err(backend)?;
-        let lock = File::create(run_dir.join("lock")).map_err(backend)?;
+        private::dir_in(project_dir, &run_dir).map_err(backend)?;
+        let lock = private::create(&run_dir.join("lock")).map_err(backend)?;
         lock.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => StoreError::LeaseHeld { run: run_id },
             TryLockError::Error(error) => backend(error),
@@ -145,16 +145,6 @@ impl Databases {
     }
 }
 
-/// `0700`, as `02` section 6.1 asks. SQLite creates its side files with the mode of the database,
-/// and nobody else can enter the directory.
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
-}
-
 #[must_use]
 pub fn settings(file: &Path, cache_kib: u32) -> SqliteConnectOptions {
     SqliteConnectOptions::new()
@@ -173,6 +163,7 @@ async fn open(
     connections: u32,
     migrations: Option<&Migrator>,
 ) -> Result<SqlitePool, StoreError> {
+    private::database(options.get_filename()).map_err(backend)?;
     let pool = SqlitePoolOptions::new()
         .min_connections(connections)
         .max_connections(connections)

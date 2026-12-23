@@ -234,7 +234,7 @@ async fn train(
     let run_id = run_of(request.job_id);
     let seed = request.seed;
     let run_dir = app.run_dir(run_id);
-    std::fs::create_dir_all(&run_dir)?;
+    app.private_dir(&run_dir)?;
     let stores = localrsi_swarm::open_sqlite(&app.project, run_id, app.clock.clone()).await?;
     let record = stores
         .runs
@@ -706,7 +706,7 @@ async fn planted_environment(
         .map_err(|error| refuse(Exit::Failure, error.to_string()))?;
     let dir = run_dir.join("synthetic").join(scenario);
     let data = dir.join("data");
-    std::fs::create_dir_all(&data)?;
+    app.private_dir(&data)?;
     db.write_csv(&data)?;
     let ontology = dir.join("ontology.yaml");
     write_atomic(&ontology, crate::bench::b1::ontology(&db).as_bytes())?;

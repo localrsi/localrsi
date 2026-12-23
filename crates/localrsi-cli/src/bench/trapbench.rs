@@ -13,6 +13,7 @@ mod world;
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -298,7 +299,7 @@ impl Database {
         for table in &self.tables {
             let csv = table.to_csv();
             let file = table.file_name();
-            std::fs::write(dir.join(&file), csv.as_bytes())?;
+            localrsi_swarm::store::private::create(&dir.join(&file))?.write_all(csv.as_bytes())?;
             written.push((file, sha256_hex(csv.as_bytes())));
         }
         Ok(written)

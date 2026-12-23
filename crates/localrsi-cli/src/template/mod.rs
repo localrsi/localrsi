@@ -33,7 +33,7 @@ use self::{
     worker::{TAG_FIT, TAG_INNER, TAG_SEALED, Worker},
 };
 use crate::{
-    app::{App, hex, templates_dir},
+    app::{App, hex, templates_dir, write_atomic},
     cli::{DiscoverArgs, Exit, RouteArg, SpecializeArgs},
     exit::refuse,
 };
@@ -570,7 +570,7 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
         &(max_finalists as u64).to_le_bytes(),
     ]);
     let run_dir = app.run_dir(run_id);
-    corpus::private_dir(&run_dir)?;
+    app.private_dir(&run_dir)?;
     app.note(format!(
         "run {run_id}: pretrain-research, {population} recipes, {} rungs (eta {eta}), backend \
          {backend}; vault isolation: physical ({} Fit, {} inner holdout, {} Sealed documents; \
@@ -913,12 +913,12 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
     check_receipt(&receipt, &template)?;
     let hash = ContentHash::of_json("localrsi.receipt.v1", &receipt)?;
     receipt["receipt_hash"] = json!(hash);
-    corpus::write_private(
+    write_atomic(
         &run_dir.join("receipt.json"),
         &serde_json::to_vec_pretty(&receipt)?,
     )?;
     let report = report(&receipt, run_id);
-    corpus::write_private(&run_dir.join("report.md"), report.as_bytes())?;
+    write_atomic(&run_dir.join("report.md"), report.as_bytes())?;
     app.emit(&receipt)?;
     app.say(format!(
         "run {run_id}: best inner BPB {} vs baseline {reference:.4}; {certified} of {} finalists \

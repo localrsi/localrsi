@@ -140,6 +140,7 @@ async fn join(app: &App, coordinator: &str, code: &str) -> anyhow::Result<Exit> 
         .next()
         .ok_or_else(|| refuse(Exit::Usage, "the coordinator address does not resolve"))?;
     let dir = worker_dir(app);
+    app.private_dir(&dir)?;
     localrsi_cluster::join(address, code, &node_name(), dir.clone()).await?;
     let cluster = localrsi_cluster::joined_coordinator(&dir)?;
     app.say(format!("paired with {cluster}"));

@@ -20,7 +20,7 @@ use sqlx::sqlite::SqliteRow;
 
 use super::{
     access::{Packed, Write, conflict, db, get, hash, int, key, missing, tag, unsigned},
-    export,
+    export, private,
     recipes::Recipe,
     sqlite::{Databases, Value, backend},
     state::{
@@ -990,14 +990,8 @@ impl ControlStore for Databases {
     }
 
     async fn save(&self, name: &str, body: Vec<u8>) -> Result<(), StoreError> {
-        let (file, part) = (self.dir.join(name), self.dir.join(format!("{name}.part")));
-        let write = move || {
-            let mut open = std::fs::File::create(&part)?;
-            std::io::Write::write_all(&mut open, &body)?;
-            open.sync_all()?;
-            std::fs::rename(&part, &file)
-        };
-        tokio::task::spawn_blocking(write)
+        let file = self.dir.join(name);
+        tokio::task::spawn_blocking(move || private::write_atomic(&file, &body))
             .await
             .map_err(backend)?
             .map_err(backend)

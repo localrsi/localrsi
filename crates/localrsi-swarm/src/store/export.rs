@@ -16,6 +16,7 @@ use tokio::io::AsyncWriteExt;
 use super::{
     access::{Packed, bytes, conflict, db, get, hash, key, unsigned, untag},
     control::{Grounding, Other, Totals},
+    private,
     sqlite::{Databases, backend},
 };
 use crate::core::event::ControlEvent;
@@ -84,7 +85,7 @@ pub(crate) const fn steers(command: &ControlCommand) -> bool {
 /// One epoch at a time, so the file may be larger than the memory. Renamed into place at the end.
 pub(super) async fn transcripts(store: &Databases, run: RunId) -> Result<(), StoreError> {
     let (path, part) = (store.dir.join(FILE), store.dir.join(format!("{FILE}.part")));
-    let mut file = tokio::fs::File::create(&part).await.map_err(backend)?;
+    let mut file = tokio::fs::File::from_std(private::create(&part).map_err(backend)?);
     let mut text = String::new();
     let first = "SELECT body_json FROM control_log WHERE run_id = ?1 AND lsn = 1";
     let first = sqlx::query(first)
@@ -153,7 +154,8 @@ pub(super) async fn transcripts(store: &Databases, run: RunId) -> Result<(), Sto
     file.write_all(text.as_bytes()).await.map_err(backend)?;
     file.sync_all().await.map_err(backend)?;
     drop(file);
-    tokio::fs::rename(&part, &path).await.map_err(backend)
+    tokio::fs::rename(&part, &path).await.map_err(backend)?;
+    private::sync_dir(&store.dir).map_err(backend)
 }
 
 async fn steps(

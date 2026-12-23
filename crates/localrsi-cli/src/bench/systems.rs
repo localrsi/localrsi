@@ -84,7 +84,7 @@ pub async fn run(app: &App, profile: ProfileArg) -> anyhow::Result<Exit> {
         .seeds
         .insert("bench".to_owned(), json!([app.seed.to_string()]));
     let scratch = app.project.join("bench").join("scratch");
-    std::fs::create_dir_all(&scratch)?;
+    app.private_dir(&scratch)?;
     let exe = executable()?;
 
     app.note("SYS-2 cold start");
@@ -693,7 +693,7 @@ async fn monty(exe: &Path, per_program: usize) -> anyhow::Result<Vec<Trial>> {
 
 async fn memo(app: &App, scratch: &Path, submissions: usize) -> anyhow::Result<Vec<Trial>> {
     let data = scratch.join("memo");
-    std::fs::create_dir_all(&data)?;
+    app.private_dir(&data)?;
     let csv = data.join("orders.csv");
     let mut random = Mix(3);
     let mut text = String::from("order_id,customer_id,event_ts,amount,status\n");
@@ -708,7 +708,7 @@ async fn memo(app: &App, scratch: &Path, submissions: usize) -> anyhow::Result<V
             ["paid", "pending", "refunded"][random.below(3) as usize]
         ));
     }
-    std::fs::write(&csv, text)?;
+    crate::app::write_atomic(&csv, text.as_bytes())?;
     let project = scratch.join("memo-project");
     let run_id = localrsi_types::id::RunId::derive(&[b"sys6"]);
     let stores = localrsi_swarm::open_sqlite(&project, run_id, app.clock.clone()).await?;
@@ -806,7 +806,7 @@ async fn agents(exe: &Path, scratch: &Path, seconds: u64, seed: u64) -> anyhow::
     for count in [0u32, 100, 1_000] {
         let dir: PathBuf = scratch.join(format!("soak-{count}"));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
+        localrsi_swarm::store::private::build(&dir)?;
         let mut child = tokio::process::Command::new(exe)
             .arg("__scaffold-gate")
             .arg("soak")

@@ -804,7 +804,7 @@ Thresholds are gated on R-MAC and R-LINUX. CI runs the model-free subset on ever
 | NFR-015 | No egress by default | P0 | 0 packets beyond loopback, the data source and paired nodes. No telemetry of any kind | Packet capture during a full run |
 | NFR-016 | Secret redaction | P0 | 100% recall on the fixture corpus. Doubling adversarial input raises time by no more than 2.2× | Corpus and scaling tests |
 | NFR-017 | Memory safety and supply chain | P0 | `forbid(unsafe_code)` in every crate without FFI. No known vulnerable or license-incompatible dependency | `cargo deny` and `cargo audit` in CI |
-| NFR-018 | Local file protection | P0 | Run directories are `0700`, files `0600` | Permission test |
+| NFR-018 | Local file protection | P0 | The project directory, `runs/`, each run and every other directory below it are `0700`, files `0600`, also after a project that was open to others is used again. A directory above the project, and a project that is or holds the working or home directory, keeps its mode | Permission test |
 
 ### 5.4 Statistical rigor
 

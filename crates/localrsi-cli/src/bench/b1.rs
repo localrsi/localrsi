@@ -428,7 +428,7 @@ async fn run_unit(
     plan: &Plan,
 ) -> anyhow::Result<Ran> {
     let data = dir.join("data");
-    std::fs::create_dir_all(&data)?;
+    app.private_dir(&data)?;
     db.write_csv(&data)?;
     let ontology_file = dir.join("ontology.yaml");
     write_atomic(&ontology_file, ontology.as_bytes())?;
