@@ -22,6 +22,7 @@ the reply.
 from __future__ import annotations
 
 import json
+import math
 import os
 import resource
 import select
@@ -38,6 +39,25 @@ from .runner import OPERATIONS, RunnerError
 
 POLL_SECONDS = 0.2
 DEFAULT_HEARTBEAT_MS = 1000
+MAX_REQUEST_DOCUMENTS = 200_000
+MAX_REQUEST_BYTES = 1024 * 1024 * 1024  # and at most a quarter of the Welcome memory limit
+TOKEN_CHARS = frozenset("0123456789abcdefABCDEF")
+MIN_TOKEN_CHARS, MAX_TOKEN_CHARS = 32, 256
+
+
+def read_token(stream: Any) -> str | None:
+    """The one-time token from stdin: one line of 32 to 256 hex digits, read with a length bound
+    (finding 11c, Low). Anything else is None, and the worker exits without connecting."""
+    line = stream.readline(MAX_TOKEN_CHARS + 2)
+    if isinstance(line, bytes):
+        try:
+            line = line.decode("ascii")
+        except UnicodeDecodeError:
+            return None
+    token = line.strip()
+    if not MIN_TOKEN_CHARS <= len(token) <= MAX_TOKEN_CHARS or not set(token) <= TOKEN_CHARS:
+        return None
+    return token
 
 
 def resident_bytes() -> int:
@@ -65,6 +85,30 @@ def accelerator_bytes() -> int:
     return 0
 
 
+class _Job:
+    """One request. Its own cancel event, so a Cancel that arrives right after the Request can
+    never be erased by the end of the previous job (finding 11c Low, P2-L13)."""
+
+    def __init__(self, request_id: int) -> None:
+        self.request_id = request_id
+        self.cancel = threading.Event()
+        self.steps = 0
+        self.loss: float | None = None
+
+
+class _Pending:
+    """A request whose Data frames are arriving. Counts its documents and bytes against the
+    aggregate budget, and remembers a refusal or a Cancel to answer at EndOfData."""
+
+    def __init__(self, request_id: int, request: dict[str, Any]) -> None:
+        self.request_id = request_id
+        self.request = request
+        self.docs: dict[str, list[Document]] = {}
+        self.documents = 0
+        self.bytes = 0
+        self.refusal: RunnerError | None = None
+
+
 class Worker:
     def __init__(self, conn: frames.Connection, clock: Clock | None = None) -> None:
         self.conn = conn
@@ -72,9 +116,12 @@ class Worker:
         self.welcome: dict[str, Any] = {}
         self.busy = threading.Event()
         self.stop = threading.Event()
-        self.cancel = threading.Event()
         self.job: threading.Thread | None = None
+        self.active: _Job | None = None
         self.exit_code = 0
+        self.memory_limit = 0
+        self.over_memory = threading.Event()
+        self.measure = resident_bytes  # replaceable in tests
 
     # -- connection ---------------------------------------------------------------------------
 
@@ -93,20 +140,44 @@ class Worker:
         welcome = json.loads(frame[2])
         if not isinstance(welcome, dict):
             raise frames.FrameError("Welcome is not an object")
+        limit = welcome.get("memory_limit_bytes", 0) or 0
+        beat = welcome.get("heartbeat_ms", DEFAULT_HEARTBEAT_MS)
+        for value in (limit, beat):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise frames.FrameError("Welcome has an invalid number")
         self.welcome = welcome
-        engine.set_accelerator_limit(int(welcome.get("memory_limit_bytes", 0) or 0))
+        self.memory_limit = limit
+        engine.set_accelerator_limit(limit)
+
+    def request_byte_budget(self) -> int:
+        if self.memory_limit > 0:
+            return min(MAX_REQUEST_BYTES, self.memory_limit // 4)
+        return MAX_REQUEST_BYTES
 
     def _heartbeat(self) -> None:
         period = max(0.05, int(self.welcome.get("heartbeat_ms", DEFAULT_HEARTBEAT_MS)) / 1000.0)
         while not self.stop.wait(period):
+            resident = self.measure()
+            job = self.active
+            if self.memory_limit and resident > self.memory_limit and not self.over_memory.is_set():
+                # The process ceiling is the core's to enforce; the worker also stops itself.
+                self.over_memory.set()
+                if job is not None:
+                    job.cancel.set()
+                else:
+                    self.exit_code = 1
+                    self.stop.set()
             beat = {
-                "resident_bytes": resident_bytes(),
+                "resident_bytes": resident,
                 "accelerator_bytes": accelerator_bytes(),
                 "busy": self.busy.is_set(),
+                "request_id": job.request_id if job is not None else 0,
+                # Bounded progress summary of the running request: two numbers, never a history.
+                "progress": {"steps": job.steps, "loss": job.loss} if job is not None else None,
             }
             try:
                 self.conn.send(frames.HEARTBEAT, 0, dumps(beat).encode())
-            except OSError:
+            except (OSError, ValueError):
                 self.stop.set()
                 return
 
@@ -115,45 +186,74 @@ class Worker:
 
     # -- requests -----------------------------------------------------------------------------
 
-    def _run(self, request_id: int, request: dict[str, Any], docs: dict[str, list[Document]]) -> None:
+    def _run(self, job: _Job, request: dict[str, Any], docs: dict[str, list[Document]]) -> None:
+        def on_step(steps: int, loss: float) -> None:
+            job.steps = steps
+            job.loss = loss if math.isfinite(loss) else None
+
+        rid = job.request_id
         try:
             op = request.get("op")
             handler = OPERATIONS.get(op) if isinstance(op, str) else None
             if handler is None:
                 raise RunnerError("unknown_op", "unknown operation")
-            receipt = handler(request, docs, clock=self.clock, cancel=self.cancel)
-            self._reply(request_id, {"type": "pretrain", "receipt": receipt})
-            self._reply(request_id, {"type": "done"})
+            receipt = handler(request, docs, clock=self.clock, cancel=job.cancel, on_step=on_step)
+            if self.over_memory.is_set():
+                raise RunnerError("memory_limit", "resource limit", "budget")
+            self._reply(rid, {"type": "pretrain", "receipt": receipt})
+            self._reply(rid, {"type": "done"})
         except RunnerError as error:
-            self._safe_failed(request_id, error.report())
+            final = (
+                RunnerError("memory_limit", "resource limit", "budget")
+                if self.over_memory.is_set()
+                else error
+            )
+            self._safe_failed(rid, final.report())
         except (MemoryError, engine.PreflightError) as error:
             code = getattr(error, "code", "out_of_memory")
-            self._safe_failed(request_id, RunnerError(code, "resource limit", "budget").report())
+            self._safe_failed(rid, RunnerError(code, "resource limit", "budget").report())
         except Exception as error:  # noqa: BLE001 - the worker must answer, never crash silently
             report = RunnerError("internal", f"internal error: {type(error).__name__}").report()
-            self._safe_failed(request_id, report)
+            self._safe_failed(rid, report)
         finally:
+            self.active = None
             self.busy.clear()
-            self.cancel.clear()
+            if self.over_memory.is_set():
+                self.exit_code = 1  # resident memory does not shrink reliably: stop serving
+                self.stop.set()
 
     def _safe_failed(self, request_id: int, report: dict[str, Any]) -> None:
         try:
             self._reply(request_id, {"type": "failed", "error": report})
-        except OSError:
+        except (OSError, ValueError):
             self.stop.set()
 
+    def _ingest(self, pending: _Pending, payload: bytes) -> None:
+        """Adds one Data frame to the pending request, within the document and byte budgets.
+        Over a budget, the request is refused at EndOfData and its documents are dropped."""
+        if pending.refusal is not None:
+            return
+        for partition, doc in frames.unpack_documents(payload):
+            pending.documents += 1
+            pending.bytes += len(doc.data)
+            if pending.documents > MAX_REQUEST_DOCUMENTS or pending.bytes > self.request_byte_budget():
+                pending.refusal = RunnerError(
+                    "request_too_large", "the request exceeds the document or byte budget", "budget"
+                )
+                pending.docs = {}
+                return
+            pending.docs.setdefault(partition, []).append(doc)
+
     def serve(self, install_signals: bool = False) -> int:
-        """Reads frames until Shutdown, SIGTERM, end of stream or a protocol error."""
+        """Reads frames until Shutdown, SIGTERM, end of stream, a protocol error or a reader fault."""
         if install_signals:
             signal.signal(signal.SIGTERM, lambda *_: self._terminate())
         beat = threading.Thread(target=self._heartbeat, name="heartbeat", daemon=True)
         beat.start()
-        # The request being received: id, body, documents, and the refusal to send at EndOfData.
-        pending: tuple[int, dict[str, Any], dict[str, list[Document]], RunnerError | None] | None = None
+        pending: _Pending | None = None
         try:
             while not self.stop.is_set():
-                # Wait at frame boundaries only, so a timeout never splits a frame; the socket stays
-                # blocking for the heartbeat thread's sends.
+                # Wait at frame boundaries only; the frame itself then has an absolute deadline.
                 readable, _, _ = select.select([self.conn.sock], [], [], POLL_SECONDS)
                 if not readable:
                     continue
@@ -165,58 +265,75 @@ class Worker:
                     self._terminate()
                     break
                 if kind == frames.CANCEL:
-                    if self.busy.is_set():
-                        self.cancel.set()
+                    # A Cancel names its request. One for the running job stops it; one for the
+                    # request still receiving data refuses it at EndOfData; any other is stale.
+                    job = self.active
+                    if job is not None and job.request_id == request_id:
+                        job.cancel.set()
+                    elif pending is not None and pending.request_id == request_id and pending.refusal is None:
+                        pending.refusal = RunnerError("cancelled", "the request was cancelled", "cancelled")
+                        pending.docs = {}
                     continue
                 if kind == frames.REQUEST:
                     if self.busy.is_set() or pending is not None:
                         raise frames.FrameError("a second request while one is active")
+                    if request_id == 0:
+                        raise frames.FrameError("a request needs a non-zero ID")
                     request = json.loads(payload)
                     if not isinstance(request, dict):
                         raise frames.FrameError("a request is not a JSON object")
-                    pending = (request_id, request, {}, None)
+                    pending = _Pending(request_id, request)
                     continue
                 if kind == frames.DATA:
-                    if pending is None or pending[0] != request_id:
+                    if pending is None or pending.request_id != request_id:
                         raise frames.FrameError("data outside a request")
-                    if pending[3] is None:
-                        for partition, doc in frames.unpack_documents(payload):
-                            pending[2].setdefault(partition, []).append(doc)
+                    self._ingest(pending, payload)
                     continue
                 if kind == frames.FILE:
-                    if pending is None or pending[0] != request_id:
+                    if pending is None or pending.request_id != request_id:
                         raise frames.FrameError("file outside a request")
                     # Hand-off files are Arrow IPC with a blake3 hash; neither is in the stdlib.
                     # The request is answered with Failed once its EndOfData arrives.
-                    refusal = RunnerError("file_handoff_unsupported", "send documents in Data frames")
-                    pending = (pending[0], pending[1], {}, refusal)
+                    if pending.refusal is None:
+                        pending.refusal = RunnerError(
+                            "file_handoff_unsupported", "send documents in Data frames"
+                        )
+                    pending.docs = {}
                     continue
                 if kind == frames.END_OF_DATA:
-                    if pending is None or pending[0] != request_id:
+                    if pending is None or pending.request_id != request_id:
                         raise frames.FrameError("end of data outside a request")
-                    rid, request, docs, refusal = pending
-                    pending = None
-                    if refusal is not None:
-                        self._safe_failed(rid, refusal.report())
+                    done, pending = pending, None
+                    if done.refusal is not None:
+                        self._safe_failed(done.request_id, done.refusal.report())
                         continue
+                    job = _Job(done.request_id)
+                    self.active = job
                     self.busy.set()
                     self.job = threading.Thread(
-                        target=self._run, args=(rid, request, docs), name="request", daemon=True
+                        target=self._run, args=(job, done.request, done.docs), name="request", daemon=True
                     )
                     self.job.start()
                     continue
                 raise frames.FrameError(f"unexpected frame {frames.NAMES.get(kind, kind)}")
         except (frames.FrameError, json.JSONDecodeError, UnicodeDecodeError):
             self.exit_code = 1
+        except Exception:  # noqa: BLE001 - a reader fault must end the process, never leave beats running
+            self.exit_code = 1
         finally:
             self.stop.set()
+            job = self.active
+            if job is not None:
+                job.cancel.set()
             if self.job is not None:
                 self.job.join(timeout=10.0)
             self.conn.close()
         return self.exit_code
 
     def _terminate(self) -> None:
-        self.cancel.set()
+        job = self.active
+        if job is not None:
+            job.cancel.set()
         self.stop.set()
 
 
@@ -228,12 +345,15 @@ def connect(path: str) -> frames.Connection:
 
 def main(socket_path: str, token: str | None = None) -> int:
     """Entry point when the core starts the worker: token on stdin, socket path as argument."""
-    token = token if token is not None else sys.stdin.readline().strip()
+    token = token if token is not None else read_token(sys.stdin)
+    if token is None:
+        print("pretrain-runner: expected a hex token of 32 to 256 digits on stdin", file=sys.stderr)
+        return 1
     conn = connect(socket_path)
     worker = Worker(conn)
     try:
         worker.handshake(token)
-    except (frames.FrameError, json.JSONDecodeError, OSError):
+    except (frames.FrameError, json.JSONDecodeError, UnicodeDecodeError, OSError):
         conn.close()
         return 1
     return worker.serve(install_signals=threading.current_thread() is threading.main_thread())

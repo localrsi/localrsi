@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import socket
 import struct
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -239,7 +242,7 @@ class Serving(unittest.TestCase):
         self.assertTrue(self.started.wait(20))
         for _ in range(3):  # `working` and at least two heartbeats
             self.core.receive()
-        self.core.send(protocol.CANCEL)
+        self.core.send(protocol.CANCEL, b"", 1)  # the core names the request it cancels
         self.assertEqual(self.answer()[0][-1]["error"]["code"], "worker.cancelled")
         self.ask("echo")
         self.assertEqual(self.answer()[0][-1]["type"], "done")
@@ -249,6 +252,151 @@ class Serving(unittest.TestCase):
         self.thread.join(20)
         self.assertFalse(self.thread.is_alive())
         self.assertIsNone(self.result)
+
+
+@unittest.skipUnless(ARROW, "needs pyarrow")
+class Threads(unittest.TestCase):
+    """P2-L13: the stop event of each request, and a reader thread that fails."""
+
+    def start(self, handler, prepare=lambda server: None) -> protocol.Connection:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        ours, theirs = socket.socketpair()
+        self.addCleanup(ours.close)
+        ours.settimeout(20)
+        server = protocol.Server(theirs, "ml_zoo", "1", [], Path(folder.name))
+        prepare(server)
+        self.result: Exception | None = None
+
+        def serve():
+            try:
+                server.serve(b"\x01" * 32, lambda job: handler)
+            except protocol.ProtocolError as error:
+                self.result = error
+            finally:
+                theirs.close()
+
+        self.thread = threading.Thread(target=serve, daemon=True)
+        self.thread.start()
+        core = protocol.Connection(ours)
+        self.assertEqual(core.receive()[0], protocol.HELLO)
+        welcome = {"memory_limit_bytes": 1 << 30, "heartbeat_ms": 20, "seed": 3}
+        core.send_json(protocol.WELCOME, welcome)
+        return core
+
+    @staticmethod
+    def reply(core: protocol.Connection) -> dict:
+        while (frame := core.receive())[0] == protocol.HEARTBEAT:
+            pass
+        return json.loads(frame[2])
+
+    def test_a_cancel_right_behind_its_request_is_kept(self):
+        """The worst order: the computation starts only once the reader has seen the `Cancel`.
+        A shared event, cleared at the start of each request, lost it there."""
+        handled = threading.Semaphore(0)
+
+        def prepare(server):
+            receive, take = server.connection.receive, server.frames.get
+            after_cancel = False
+
+            def reading():
+                nonlocal after_cancel
+                if after_cancel:  # back for the next frame: done with the `Cancel`
+                    handled.release()
+                frame = receive()
+                after_cancel = frame is not None and frame[0] == protocol.CANCEL
+                return frame
+
+            def taking():
+                frame = take()
+                if isinstance(frame, tuple) and frame[0] == protocol.REQUEST:
+                    handled.acquire(timeout=20)
+                return frame
+
+            server.connection.receive, server.frames.get = reading, taking
+
+        def handler(request, batches, job):
+            job.check()
+            yield {"type": "ran"}
+
+        core = self.start(handler, prepare)
+        core.send_json(protocol.REQUEST, {"op": "x"}, 1)
+        core.send(protocol.END_OF_DATA, b"", 1)
+        core.send(protocol.CANCEL, b"", 1)
+        self.assertEqual(self.reply(core)["error"]["code"], "worker.cancelled")
+        # A late `Cancel` of request 1 does not stop request 2.
+        core.send_json(protocol.REQUEST, {"op": "x"}, 2)
+        core.send(protocol.END_OF_DATA, b"", 2)
+        core.send(protocol.CANCEL, b"", 1)
+        self.assertEqual(self.reply(core), {"type": "ran"})
+        self.assertEqual(self.reply(core), {"type": "done"})
+        core.send(protocol.SHUTDOWN)
+        self.thread.join(20)
+        self.assertIsNone(self.result)
+
+    def test_a_failed_reader_ends_the_server_and_its_heartbeats(self):
+        def prepare(server):
+            receive = server.connection.receive
+            calls = 0
+
+            def reading():
+                nonlocal calls
+                calls += 1
+                if calls > 1:  # the first is the handshake
+                    raise RuntimeError("row 17 has the value 42")
+                return receive()
+
+            server.connection.receive = reading
+
+        with mock.patch("sys.stderr"):
+            core = self.start(lambda *_: iter(()), prepare)
+            self.thread.join(20)
+        self.assertFalse(self.thread.is_alive())
+        self.assertIsInstance(self.result, protocol.ProtocolError)
+        self.assertNotIn("42", str(self.result))
+        while (frame := core.receive()) is not None:  # heartbeats sent before, then the end
+            self.assertEqual(frame[0], protocol.HEARTBEAT)
+
+    def test_a_failed_reader_ends_the_process_with_an_error(self):
+        """As the core starts a worker. Before, the process beat on and never read again."""
+        script = (
+            "import sys\n"
+            f"from {protocol.__name__} import Connection, main\n"
+            "receive, calls = Connection.receive, []\n"
+            "def reading(self):\n"
+            "    calls.append(1)\n"
+            "    if len(calls) > 1:\n"
+            "        raise RuntimeError('in the reader')\n"
+            "    return receive(self)\n"
+            "Connection.receive = reading\n"
+            "sys.exit(main('ml_zoo', '1', [], lambda job: None))\n"
+        )
+        with (
+            tempfile.TemporaryDirectory(prefix="lrsi-", dir="/tmp") as folder,
+            socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+        ):
+            listener.bind(f"{folder}/s")
+            listener.listen(1)
+            listener.settimeout(20)
+            process = subprocess.Popen(
+                [sys.executable, "-P", "-c", script, "--socket", f"{folder}/s"],
+                cwd=folder,
+                env={**os.environ, "PYTHONPATH": str(WORKERS / "rlvr-mlx")},
+                stdin=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.addCleanup(process.kill)
+            process.stdin.write(b"\x01" * protocol.TOKEN_BYTES)
+            process.stdin.close()
+            sock, _ = listener.accept()
+            with sock:
+                sock.settimeout(20)
+                core = protocol.Connection(sock)
+                self.assertEqual(core.receive()[0], protocol.HELLO)
+                welcome = {"memory_limit_bytes": 1 << 30, "heartbeat_ms": 20, "seed": 3}
+                core.send_json(protocol.WELCOME, welcome)
+                self.assertEqual(process.wait(timeout=20), 1)
+                self.assertIn(b"RuntimeError", process.stderr.read())
 
 
 class Copies(unittest.TestCase):
@@ -262,6 +410,7 @@ class Copies(unittest.TestCase):
             "../tests/core.py": ["rlvr-mlx", "rlvr-cuda", "ml-zoo"],
             "../tests/training.py": ["rlvr-mlx", "rlvr-cuda"],
             "../tests/test_reference.py": ["rlvr-mlx", "rlvr-cuda"],
+            "../tests/test_trainer.py": ["rlvr-mlx", "rlvr-cuda"],
         }
         for name, workers in packages.items():
             texts = {

@@ -23,9 +23,11 @@ caller closes the connection.
 
 from __future__ import annotations
 
+import select
 import socket
 import struct
 import threading
+import time
 from collections.abc import Iterable, Iterator
 
 from .eval_gate import PARTITION_TAGS, Document
@@ -86,15 +88,28 @@ def decode_header(raw: bytes) -> tuple[int, int, int, int]:
     return kind, request_id, sequence, length
 
 
+FRAME_SECONDS = 60.0  # a whole frame, header to last payload byte, must arrive within this
+WRITE_SECONDS = 60.0  # a whole frame must be written within this (`sendall` with a timeout)
+
+
 class Connection:
     """One framed stream. Sends are serialized by a lock, because the heartbeat thread sends too.
-    Sequence numbers are checked in both directions."""
+    Sequence numbers are checked in both directions.
 
-    def __init__(self, sock: socket.socket) -> None:
+    Deadlines are absolute per frame (finding 11c, High): a read waits with `select` for at most
+    the time left until `FRAME_SECONDS` after the frame began, so a peer that trickles one byte
+    at a time cannot hold the worker. A write uses the socket timeout, which since Python 3.5
+    bounds the whole `sendall`, not each chunk."""
+
+    def __init__(
+        self, sock: socket.socket, frame_seconds: float = FRAME_SECONDS, write_seconds: float = WRITE_SECONDS
+    ) -> None:
         self.sock = sock
+        self.frame_seconds = frame_seconds
         self._send_lock = threading.Lock()
         self._send_seq = 0
         self._recv_seq = 0
+        sock.settimeout(write_seconds)
 
     def send(self, kind: int, request_id: int = 0, payload: bytes = b"") -> None:
         with self._send_lock:
@@ -102,12 +117,18 @@ class Connection:
             self.sock.sendall(header + payload)
             self._send_seq += 1
 
-    def _read_exact(self, n: int) -> bytes | None:
+    def _read_exact(self, n: int, deadline: float, started: bool) -> bytes | None:
         chunks, got = [], 0
         while got < n:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise FrameError("frame deadline exceeded")
+            readable, _, _ = select.select([self.sock], [], [], left)
+            if not readable:
+                raise FrameError("frame deadline exceeded")
             chunk = self.sock.recv(min(n - got, 1 << 20))
             if not chunk:
-                if got == 0:
+                if got == 0 and not started:
                     return None
                 raise FrameError("connection closed inside a frame")
             chunks.append(chunk)
@@ -115,15 +136,16 @@ class Connection:
         return b"".join(chunks)
 
     def recv(self) -> tuple[int, int, bytes] | None:
-        """Next frame, or None at a clean end of stream."""
-        raw = self._read_exact(HEADER_BYTES)
+        """Next frame, or None at a clean end of stream. The deadline starts now."""
+        deadline = time.monotonic() + self.frame_seconds
+        raw = self._read_exact(HEADER_BYTES, deadline, started=False)
         if raw is None:
             return None
         kind, request_id, sequence, length = decode_header(raw)
         if sequence != self._recv_seq:
             raise FrameError("gap in sequence numbers")
         self._recv_seq += 1
-        payload = self._read_exact(length) if length else b""
+        payload = self._read_exact(length, deadline, started=True) if length else b""
         if payload is None:
             raise FrameError("connection closed inside a frame")
         return kind, request_id, payload

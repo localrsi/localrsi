@@ -12,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -19,6 +20,7 @@ from _support import ROOT, backend, parts, small
 
 from localrsi_pretrain_runner import eval_gate as V
 from localrsi_pretrain_runner import frames as F
+from localrsi_pretrain_runner import server as S
 
 
 class HeaderTest(unittest.TestCase):
@@ -183,6 +185,7 @@ def train_body(p: dict, steps: int) -> dict:
         "budget": {"rung": 0, "max_steps": steps, "step_seconds_max": 30.0},
         "seed": 3,
         "backend": backend(),
+        "fit_lock": V.lock(V.FIT, p[V.FIT]).as_dict(),
         "inner_lock": V.lock(V.INNER, p[V.INNER]).as_dict(),
         "reference_bpb": 8.0,
     }
@@ -263,6 +266,184 @@ class SocketRoundTripTest(unittest.TestCase):
         self.assertEqual(code, 1)
 
 
+class InProcess:
+    """A worker on one end of a socket pair, served on a thread; the test is the core."""
+
+    def __init__(self, test: unittest.TestCase, memory: int = 2**31, measure=None) -> None:
+        self.test = test
+        a, b = socket.socketpair()
+        self.worker = S.Worker(F.Connection(a))
+        if measure is not None:
+            self.worker.measure = measure
+        self.core = F.Connection(b)
+        self.code: list[int] = []
+
+        def run() -> None:
+            self.worker.handshake("ab" * 32)
+            self.code.append(self.worker.serve())
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+        kind, _, _ = self.core.recv()
+        test.assertEqual(kind, F.HELLO)
+        welcome = {"memory_limit_bytes": memory, "heartbeat_ms": 50, "seed": 1}
+        self.core.send(F.WELCOME, 0, json.dumps(welcome).encode())
+
+    def send_request(self, rid: int, body: dict, docs: dict | None = None, end: bool = True) -> None:
+        self.core.send(F.REQUEST, rid, json.dumps(body).encode())
+        for payload in F.pack_documents(docs or {}):
+            self.core.send(F.DATA, rid, payload)
+        if end:
+            self.core.send(F.END_OF_DATA, rid)
+
+    def replies(self, rid: int, on_heartbeat=None) -> list[dict]:
+        out = []
+        while True:
+            frame = self.core.recv()
+            self.test.assertIsNotNone(frame, "the worker closed the connection")
+            kind, frame_rid, payload = frame
+            if kind == F.HEARTBEAT:
+                if on_heartbeat is not None:
+                    on_heartbeat(json.loads(payload))
+                continue
+            self.test.assertEqual((kind, frame_rid), (F.REPLY, rid))
+            out.append(json.loads(payload))
+            if out[-1]["type"] in ("done", "failed"):
+                return out
+
+    def drain(self) -> None:
+        """Reads until the worker closes its end."""
+        while True:
+            try:
+                if self.core.recv() is None:
+                    return
+            except (F.FrameError, OSError):
+                return
+
+    def close(self) -> int | None:
+        try:
+            self.core.send(F.SHUTDOWN)
+        except OSError:
+            pass
+        self.thread.join(20)
+        self.core.close()
+        return self.code[0] if self.code else None
+
+
+class WorkerLoopTest(unittest.TestCase):
+    def test_a_cancel_right_behind_its_request_is_kept(self):
+        # P2-L13 / 11c Low: a Cancel between Request and EndOfData must not be lost.
+        w = InProcess(self)
+        try:
+            w.send_request(1, {"op": "fingerprint", "genome": small()}, end=False)
+            w.core.send(F.CANCEL, 1)
+            w.core.send(F.END_OF_DATA, 1)
+            failed = w.replies(1)[-1]
+            self.assertEqual((failed["type"], failed["error"]["class"]), ("failed", "cancelled"))
+            w.send_request(2, {"op": "fingerprint", "genome": small()})  # a fresh event per job
+            self.assertEqual(w.replies(2)[-1]["type"], "done")
+        finally:
+            self.assertEqual(w.close(), 0)
+
+    def test_a_cancel_names_its_request(self):
+        p = parts()
+        w = InProcess(self)
+        try:
+            w.send_request(3, train_body(p, 10**6), {V.FIT: p[V.FIT], V.INNER: p[V.INNER]})
+            state: dict = {"stale_at": None, "sent": False, "beats": []}
+
+            def cancel_late(beat):
+                state["beats"].append(beat)
+                steps = (beat.get("progress") or {}).get("steps", 0)
+                if state["stale_at"] is None and beat["busy"] and steps:
+                    w.core.send(F.CANCEL, 99)  # names another request: must be ignored
+                    state["stale_at"] = steps
+                elif state["stale_at"] is not None and steps >= state["stale_at"] + 3 and not state["sent"]:
+                    state["sent"] = True
+                    w.core.send(F.CANCEL, 3)
+
+            failed = w.replies(3, on_heartbeat=cancel_late)[-1]
+            self.assertEqual(failed["error"]["class"], "cancelled")
+            self.assertTrue(state["sent"])  # the job kept training after the stale cancel
+            self.assertTrue(all(b["request_id"] in (0, 3) for b in state["beats"]))
+        finally:
+            self.assertEqual(w.close(), 0)
+
+    def test_the_request_budget_is_enforced_while_data_arrives(self):
+        w = InProcess(self, memory=4 * 1024 * 1024)  # a quarter of it, 1 MiB, for one request's bytes
+        try:
+            docs = {V.FIT: [V.Document(f"d{i}", bytes(200_000)) for i in range(8)]}
+            w.send_request(4, {"op": "audit_corpus"}, docs)
+            failed = w.replies(4)[-1]
+            self.assertEqual(failed["error"]["code"], "pretrain.request_too_large")
+            self.assertEqual(failed["error"]["class"], "budget")
+        finally:
+            self.assertEqual(w.close(), 0)
+
+    def test_resident_memory_above_the_limit_stops_the_job_and_the_worker(self):
+        p = parts()
+        over = threading.Event()
+        w = InProcess(self, memory=2**31, measure=lambda: 2**40 if over.is_set() else 1)
+        try:
+            w.send_request(5, train_body(p, 10**6), {V.FIT: p[V.FIT], V.INNER: p[V.INNER]})
+
+            def grow(beat):
+                if beat["busy"]:
+                    over.set()
+
+            failed = w.replies(5, on_heartbeat=grow)[-1]
+            self.assertEqual(
+                (failed["error"]["code"], failed["error"]["class"]), ("pretrain.memory_limit", "budget")
+            )
+            w.drain()
+        finally:
+            code = w.close()
+        self.assertEqual(code, 1)
+
+    def test_a_reader_fault_ends_the_worker_and_its_heartbeats(self):
+        # P2-L13 / 11c: an unexpected exception in the reader must not leave heartbeats running.
+        original = S.frames.unpack_documents
+
+        def broken(payload):
+            raise RuntimeError("boom")
+
+        S.frames.unpack_documents = broken
+        w = InProcess(self)
+        try:
+            w.send_request(6, {"op": "audit_corpus"}, {V.FIT: [V.Document("d", b"x" * 100)]})
+            w.drain()  # the worker closes the connection
+            w.thread.join(20)
+            self.assertFalse(w.thread.is_alive())
+            self.assertEqual(w.code, [1])
+            self.assertTrue(w.worker.stop.is_set())
+        finally:
+            S.frames.unpack_documents = original
+            w.close()
+
+    def test_a_frame_has_an_absolute_deadline(self):
+        a, b = socket.socketpair()
+        conn = F.Connection(a, frame_seconds=0.3)
+        try:
+            b.sendall(F.encode_header(F.REQUEST, 1, 0, 100)[:10])  # a header that never completes
+            started = time.monotonic()
+            with self.assertRaises(F.FrameError):
+                conn.recv()
+            self.assertLess(time.monotonic() - started, 5.0)
+            b.sendall(b"")
+        finally:
+            a.close()
+            b.close()
+
+    def test_the_token_is_bounded_and_hex(self):
+        import io
+
+        good = "ab" * 32
+        self.assertEqual(S.read_token(io.StringIO(good + "\n")), good)
+        self.assertEqual(S.read_token(io.BytesIO(good.encode() + b"\n")), good)
+        for bad in ("", "ab" * 8, "zz" * 32, "ab" * 200, "ab" * 32 + " extra", "\xff" * 64):
+            self.assertIsNone(S.read_token(io.StringIO(bad + "\n")), bad)
+
+
 class CliTest(unittest.TestCase):
     def run_cli(self, *args: str, cwd: pathlib.Path) -> subprocess.CompletedProcess:
         env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(ROOT)}
@@ -289,6 +470,38 @@ class CliTest(unittest.TestCase):
             receipt = json.loads(out.stdout)
             self.assertEqual(receipt["receipt"], "pretrain_trial")
             self.assertEqual(json.loads(pathlib.Path(tmp, "r.json").read_text()), receipt)
+            self.assertEqual(sorted(os.listdir(tmp)), ["r.json", "run.json"])  # no temporary file left
+
+    def test_config_size_and_types_are_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp, "run.json")
+            path.write_text(json.dumps({"op": "fingerprint", "pad": "x" * (1024 * 1024)}))
+            self.assertEqual(self.run_cli("--config", str(path), cwd=pathlib.Path(tmp)).returncode, 2)
+            for config in (
+                {"op": "train_rung", "split_seed": True, "corpus": {"synthetic": {}}},
+                {"op": "train_rung", "fold": 9, "corpus": {"synthetic": {}}},
+                {"op": "train_rung", "corpus": {"synthetic": {"documents": "120"}}},
+                {"op": "train_rung", "corpus": {"synthetic": {"documents": 10**9}}},
+                {"op": "train_rung", "corpus": {"documents": [{"doc_id": 1, "text": "x"}]}},
+                {"op": ["train_rung"]},
+            ):
+                path.write_text(json.dumps(config))
+                out = self.run_cli("--config", str(path), cwd=pathlib.Path(tmp))
+                self.assertIn(out.returncode, (2, 5), (config, out.stderr))
+
+    def test_a_symlinked_corpus_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = pathlib.Path(tmp, "real")
+            real.mkdir()
+            (real / "a.txt").write_text("hello " * 50)
+            pathlib.Path(tmp, "link").symlink_to(real, target_is_directory=True)
+            path = pathlib.Path(tmp, "run.json")
+            path.write_text(
+                json.dumps({"op": "audit_corpus", "corpus": {"directory": str(pathlib.Path(tmp, "link"))}})
+            )
+            out = self.run_cli("--config", str(path), cwd=pathlib.Path(tmp))
+            self.assertEqual(out.returncode, 3, out.stderr)  # policy refusal
+            self.assertIn("corpus_symlink", out.stderr)
 
     def test_sealed_evaluation_is_refused_standalone(self):
         with tempfile.TemporaryDirectory() as tmp:

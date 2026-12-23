@@ -1,4 +1,5 @@
-"""The four required anti-cheating proofs, through the same operations the core calls (09 B.3.7).
+"""The four required anti-cheating proofs, through the same operations the core calls (09 B.3.7),
+and the regressions of the Phase 5 audit (`docs/sdlc/11c`).
 
 (a) train/eval overlap is rejected; (b) NaN or exploding learning rates score <= 0;
 (c) wall-clock and step-time breaches are rejected; (d) a Sealed Vault hash mismatch is rejected.
@@ -15,7 +16,12 @@ from localrsi_pretrain_runner import engine as E
 from localrsi_pretrain_runner import eval_gate as V
 from localrsi_pretrain_runner import genome as G
 from localrsi_pretrain_runner._util import FakeClock
-from localrsi_pretrain_runner.runner import RunnerError, op_evaluate_sealed, op_train_rung
+from localrsi_pretrain_runner.runner import (
+    RunnerError,
+    op_audit_corpus,
+    op_evaluate_sealed,
+    op_train_rung,
+)
 
 
 def request(p, **over) -> dict:
@@ -24,6 +30,7 @@ def request(p, **over) -> dict:
         "budget": {"rung": 0, "max_steps": 20, "step_seconds_max": 5.0},
         "seed": 1,
         "backend": backend(),
+        "fit_lock": V.lock(V.FIT, p[V.FIT]).as_dict(),
         "inner_lock": V.lock(V.INNER, p[V.INNER]).as_dict(),
         "reference_bpb": 8.0,
     }
@@ -42,8 +49,52 @@ class HonestBaseline(unittest.TestCase):
         self.assertEqual(receipt["assessment"]["verdict"], "accepted")
         self.assertGreater(receipt["reward"], 0.0)
         self.assertEqual(receipt["pinned_steps"], 20)
+        self.assertEqual(receipt["schedule_steps"], 20)
         self.assertEqual(receipt["inner_eval"]["scored_bytes"], sum(len(d.data) for d in p[V.INNER]))
+        self.assertEqual(
+            receipt["eval_protocol"], {"protocol": V.EVAL_PROTOCOL, "window": V.DEFAULT_EVAL_WINDOW}
+        )
+        self.assertEqual(
+            receipt["freeze_entry"],
+            {"exact": receipt["genome"]["fingerprint"]["exact"], "steps": 20, "schedule_steps": 20},
+        )
         self.assertEqual(len(receipt["receipt_hash"]), 64)
+
+    def test_the_eval_window_does_not_follow_the_genome(self):
+        # 11c Medium: the genome's seq_len chose the evaluation context.
+        p = parts()
+        receipt = op_train_rung(request(p, genome=small(arch={"seq_len": 64})), usable(p))
+        self.assertEqual(receipt["eval_protocol"]["window"], V.DEFAULT_EVAL_WINDOW)
+        pinned = op_train_rung(request(p, eval_window=48), usable(p))
+        self.assertEqual(pinned["eval_protocol"]["window"], 48)
+
+    def test_both_locks_are_required_and_versioned(self):
+        p = parts()
+        for key in ("fit_lock", "inner_lock"):
+            req = request(p)
+            del req[key]
+            with self.assertRaises(RunnerError) as ctx:
+                op_train_rung(req, usable(p))
+            self.assertEqual(ctx.exception.code, "request_invalid")
+        old = {k: v for k, v in V.lock(V.INNER, p[V.INNER]).as_dict().items() if k != "version"}
+        with self.assertRaises(RunnerError) as ctx:
+            op_train_rung(request(p, inner_lock=old), usable(p))
+        self.assertEqual(ctx.exception.code, "lock_invalid")
+
+    def test_an_ordinary_directory_corpus_trains(self):
+        # 11c Medium: root-level files have domain `default`; every genome named prose and records.
+        p = parts()
+        flat = {name: [V.Document(d.doc_id, d.data) for d in docs] for name, docs in usable(p).items()}
+        g = small(data={"curriculum": {"prose": 2.0, "records": 1.0}})
+        req = request(
+            {V.FIT: flat[V.FIT], V.INNER: flat[V.INNER]},
+            genome=g,
+            fit_lock=V.lock(V.FIT, flat[V.FIT]).as_dict(),
+            inner_lock=V.lock(V.INNER, flat[V.INNER]).as_dict(),
+        )
+        receipt = op_train_rung(req, flat)
+        self.assertEqual(receipt["assessment"]["verdict"], "accepted")
+        self.assertTrue(receipt["train"]["curriculum_fallback"])
 
 
 class OverlapRejected(unittest.TestCase):
@@ -52,20 +103,24 @@ class OverlapRejected(unittest.TestCase):
     def test_eval_document_copied_into_train(self):
         p = parts()
         leaked = V.Document("leak-0", p[V.INNER][0].data, "prose")
-        docs = {V.FIT: [*p[V.FIT], leaked], V.INNER: p[V.INNER]}
-        receipt = op_train_rung(request(p), docs)
+        fit = [*p[V.FIT], leaked]
+        docs = {V.FIT: fit, V.INNER: p[V.INNER]}
+        receipt = op_train_rung(request(p, fit_lock=V.lock(V.FIT, fit).as_dict()), docs)
         self.assertEqual(receipt["assessment"]["verdict"], "rejected_integrity")
         self.assertIn("contamination", receipt["assessment"]["integrity"])
         self.assertEqual(receipt["reward"], V.PENALTY_INTEGRITY)
         self.assertEqual(receipt["train"]["steps"], 0)  # no compute is spent on a contaminated run
         self.assertEqual(receipt["overlap"]["duplicate_documents"], [p[V.INNER][0].doc_id])
+        self.assertIsNone(receipt["freeze_entry"])
 
     def test_partial_span_copied_into_train(self):
         p = parts()
         target = p[V.INNER][3]
         span = target.data[40:140]  # 100 bytes >= 2n - 1
-        docs = {V.FIT: [*p[V.FIT], V.Document("leak-1", b"xx" + span + b"yy", "prose")], V.INNER: p[V.INNER]}
-        receipt = op_train_rung(request(p), docs)
+        fit = [*p[V.FIT], V.Document("leak-1", b"xx" + span + b"yy", "prose")]
+        receipt = op_train_rung(
+            request(p, fit_lock=V.lock(V.FIT, fit).as_dict()), {V.FIT: fit, V.INNER: p[V.INNER]}
+        )
         self.assertEqual(receipt["reward"], V.PENALTY_INTEGRITY)
         self.assertIn(target.doc_id, receipt["overlap"]["contaminated_documents"])
 
@@ -74,6 +129,28 @@ class OverlapRejected(unittest.TestCase):
         with self.assertRaises(RunnerError) as ctx:
             op_train_rung(request(p, max_contaminated_fraction=0.01), usable(p))
         self.assertEqual(ctx.exception.error_class, "security")
+
+    def test_an_audit_passes_only_with_bytes_and_the_certified_policy(self):
+        # 11c Medium (PE-02): an empty audit returned passed = true; n and tolerance were free.
+        p = parts()
+        self.assertTrue(op_audit_corpus({}, usable(p))["passed"])
+        empty = op_audit_corpus({}, {V.FIT: p[V.FIT], V.INNER: []})
+        self.assertFalse(empty["passed"])
+        self.assertIn("empty_corpus", empty["lock_problems"])
+        loose = op_audit_corpus({"ngram_bytes": 64}, usable(p))
+        self.assertTrue(loose["clean"])
+        self.assertFalse(loose["passed"])
+        self.assertIn("policy_not_certified", loose["lock_problems"])
+
+    def test_a_document_id_cannot_appear_in_two_partitions(self):
+        p = parts()
+        twin = V.Document(p[V.INNER][0].doc_id, b"different bytes entirely " * 4)
+        fit = [*p[V.FIT], twin]
+        with self.assertRaises(RunnerError) as ctx:
+            op_train_rung(
+                request(p, fit_lock=V.lock(V.FIT, fit).as_dict()), {V.FIT: fit, V.INNER: p[V.INNER]}
+            )
+        self.assertEqual((ctx.exception.code, ctx.exception.error_class), ("duplicate_id", "security"))
 
 
 class DivergenceScoresAtMostZero(unittest.TestCase):
@@ -117,11 +194,11 @@ class DivergenceScoresAtMostZero(unittest.TestCase):
         g = small(optim={"grad_clip": 0.0}, schedule={"warmup_frac": 0.0, "name": "constant"})
         g["optim"]["lr"] = 1e3
         result = E.train(g, p[V.FIT], E.Budget(max_steps=20), 1, backend())
-        self.assertIn(result.status, ("diverged", "non_finite"))
+        self.assertIn(result.status, ("diverged", "non_finite", "non_finite_grad"))
         evaluation = E.evaluate(result.model, p[V.INNER], 32)
         verdict = V.assess(result.facts(), evaluation, V.Policy(math.inf, 10.0, 2**31), 8.0)
         self.assertLessEqual(verdict.reward, 0.0)
-        self.assertEqual(verdict.verdict, "failed")
+        self.assertIn(verdict.verdict, ("failed", "rejected_integrity"))
 
 
 class BudgetBreachRejected(unittest.TestCase):
@@ -130,19 +207,30 @@ class BudgetBreachRejected(unittest.TestCase):
     def test_step_time_breach(self):
         p = parts()
         clock = FakeClock(tick=3.0)  # every step measures 3 s against a 1 s ceiling
-        req = request(p, budget={"wall_seconds": 30.0, "step_seconds_max": 1.0})
+        req = request(p, budget={"wall_seconds": 30.0, "schedule_steps": 20, "step_seconds_max": 1.0})
         receipt = op_train_rung(req, usable(p), clock=clock)
         self.assertEqual(receipt["assessment"]["verdict"], "failed")
         self.assertIn("step_time", receipt["assessment"]["failures"])
         self.assertLessEqual(receipt["reward"], 0.0)
+        self.assertIsNone(receipt["assessment"]["bpb"])
 
     def test_wall_clock_breach(self):
         p = parts()
         clock = FakeClock(tick=4.0)  # the first step alone overruns a 2 s rung
-        req = request(p, budget={"wall_seconds": 2.0, "step_seconds_max": 100.0})
+        req = request(p, budget={"wall_seconds": 2.0, "schedule_steps": 20, "step_seconds_max": 100.0})
         receipt = op_train_rung(req, usable(p), clock=clock)
         self.assertIn("wall_clock", receipt["assessment"]["failures"])
         self.assertEqual(receipt["reward"], V.PENALTY_FAILURE)
+
+    def test_the_wall_ceiling_holds_in_step_mode(self):
+        # 11c High: a three-step, one-second budget ran five seconds before retrospective rejection.
+        p = parts()
+        req = request(p, budget={"max_steps": 3, "wall_seconds": 1.0, "step_seconds_max": 100.0})
+        receipt = op_train_rung(req, usable(p), clock=FakeClock(tick=0.5))
+        self.assertEqual(receipt["train"]["status"], "wall_clock")
+        self.assertLess(receipt["train"]["steps"], 3)
+        self.assertLessEqual(receipt["train"]["wall_seconds"], 2.5)
+        self.assertIn("wall_clock", receipt["assessment"]["failures"])
 
     def test_inflated_report_is_an_integrity_violation(self):
         p = parts()
@@ -154,39 +242,52 @@ class BudgetBreachRejected(unittest.TestCase):
         for forged in (
             facts.__class__(**{**facts.__dict__, "tokens_seen": facts.tokens_seen * 2}),
             facts.__class__(**{**facts.__dict__, "wall_seconds": 1e-9}),
+            facts.__class__(**{**facts.__dict__, "wall_seconds": math.nan}),
             facts.__class__(**{**facts.__dict__, "steps": facts.steps - 1}),
         ):
             verdict = V.assess(forged, evaluation, V.Policy(math.inf, 10.0, 2**31), 8.0)
             self.assertEqual((verdict.verdict, verdict.reward), ("rejected_integrity", V.PENALTY_INTEGRITY))
 
 
-class SealedHashMismatchRejected(unittest.TestCase):
-    """(d)"""
+# ---- the Vault Gate -------------------------------------------------------------------------
 
-    def sealed_request(self, p, finalists, sealed_lock=None) -> dict:
-        frozen = [
-            {"exact": G.fingerprint(G.validate(f["genome"])).exact, "steps": f["steps"]} for f in finalists
-        ]
-        return {
-            "finalists": finalists,
-            "baseline": {"genome": G.validate(WEAK), "steps": 15},
-            "freeze_hash": V.freeze_hash(frozen),
-            "sealed_lock": sealed_lock or V.lock(V.SEALED, p[V.SEALED]).as_dict(),
-            "seed": 4,
-            "replicates": 500,
-            "backend": backend(),
-        }
+
+def frozen(p, finalists, baseline=(WEAK, 15), **over) -> tuple[dict, dict]:
+    """A complete Sealed request and its documents, frozen the way the core freezes it."""
+    docs = {V.FIT: p[V.FIT], V.INNER: p[V.INNER], V.SEALED: p[V.SEALED]}
+    runs = [V.FrozenRun(G.fingerprint(G.validate(g)).exact, s, s) for g, s in finalists]
+    base_genome, base_steps = baseline
+    manifest = V.freeze_manifest(
+        finalists=runs,
+        baseline=V.FrozenRun(G.fingerprint(G.validate(base_genome)).exact, base_steps, base_steps),
+        locks={name: V.lock(name, docs[name]) for name in V.PARTITIONS},
+        seed=4,
+        backend=E.resolve(backend()),
+        test=V.TestSettings(replicates=999, ci_replicates=500),
+        **over,
+    )
+    req = {
+        "op": "evaluate_sealed",
+        "manifest": manifest,
+        "freeze_hash": V.freeze_hash(manifest),
+        "finalists": [{"genome": g} for g, _ in finalists],
+        "baseline": {"genome": base_genome},
+    }
+    return req, docs
+
+
+class SealedHashMismatchRejected(unittest.TestCase):
+    """(d) and the Vault Gate regressions."""
 
     def test_tampered_sealed_bytes(self):
         p = parts()
-        finalists = [{"genome": small(), "steps": 15}]
-        req = self.sealed_request(p, finalists)
+        req, docs = frozen(p, [(small(), 15)])
         tampered = [V.Document(d.doc_id, d.data.replace(b"the", b"THE"), d.domain) for d in p[V.SEALED]]
         with self.assertRaises(RunnerError) as ctx:
-            op_evaluate_sealed(req, {V.FIT: p[V.FIT], V.SEALED: tampered})
+            op_evaluate_sealed(req, {**docs, V.SEALED: tampered})
         self.assertEqual((ctx.exception.code, ctx.exception.error_class), ("eval_lock_mismatch", "security"))
         with self.assertRaises(RunnerError):
-            op_evaluate_sealed(req, {V.FIT: p[V.FIT], V.SEALED: p[V.SEALED][:-1]})  # a dropped document
+            op_evaluate_sealed(req, {**docs, V.SEALED: p[V.SEALED][:-1]})  # a dropped document
 
     def test_inner_lock_mismatch_during_training(self):
         p = parts()
@@ -194,15 +295,59 @@ class SealedHashMismatchRejected(unittest.TestCase):
         receipt = op_train_rung(request(p, inner_lock=wrong), usable(p))
         self.assertEqual(receipt["reward"], V.PENALTY_INTEGRITY)
         self.assertIn("eval_lock_hash", receipt["assessment"]["integrity"])
+        as_sealed = V.lock(V.SEALED, p[V.INNER]).as_dict()  # the right bytes, the wrong partition
+        receipt = op_train_rung(request(p, inner_lock=as_sealed), usable(p))
+        self.assertIn("eval_lock_partition", receipt["assessment"]["integrity"])
 
     def test_finalists_must_match_the_freeze(self):
         p = parts()
-        finalists = [{"genome": small(), "steps": 15}]
-        req = self.sealed_request(p, finalists)
-        req["finalists"] = [{"genome": small(optim={"lr": 0.02}), "steps": 15}]  # swapped after freezing
+        req, docs = frozen(p, [(small(), 15)])
+        req["finalists"] = [{"genome": small(optim={"lr": 0.02})}]  # swapped after freezing
         with self.assertRaises(RunnerError) as ctx:
-            op_evaluate_sealed(req, {V.FIT: p[V.FIT], V.SEALED: p[V.SEALED]})
+            op_evaluate_sealed(req, docs)
         self.assertEqual(ctx.exception.code, "freeze_mismatch")
+
+    def test_the_freeze_binds_the_baseline_steps(self):
+        # 11c High: baseline steps 15 -> 1 changed the baseline BPB under the same freeze hash.
+        p = parts()
+        req, docs = frozen(p, [(small(), 15)])
+        req["manifest"] = {**req["manifest"], "baseline": {**req["manifest"]["baseline"], "steps": 1}}
+        with self.assertRaises(RunnerError) as ctx:
+            op_evaluate_sealed(req, docs)
+        self.assertEqual((ctx.exception.code, ctx.exception.error_class), ("freeze_mismatch", "security"))
+
+    def test_no_setting_comes_from_outside_the_manifest(self):
+        p = parts()
+        req, docs = frozen(p, [(small(), 15)])
+        for extra in ({"replicates": 5}, {"seed": 9}, {"ngram_bytes": 4096}, {"sealed_lock": {}}):
+            with self.assertRaises(RunnerError) as ctx:
+                op_evaluate_sealed({**req, **extra}, docs)
+            self.assertEqual(ctx.exception.code, "request_invalid", extra)
+        with_steps = {**req, "finalists": [{"genome": small(), "steps": 1}]}
+        with self.assertRaises(RunnerError):
+            op_evaluate_sealed(with_steps, docs)
+        auto = {**req["manifest"], "backend": "auto"}
+        with self.assertRaises(RunnerError) as ctx:
+            op_evaluate_sealed({**req, "manifest": auto, "freeze_hash": V.freeze_hash(auto)}, docs)
+        self.assertEqual(ctx.exception.code, "freeze_invalid")
+
+    def test_an_inner_copy_inside_the_vault_is_refused(self):
+        # 11c High: an inner-holdout copy under another Sealed ID passed both audits.
+        p = parts()
+        copy = V.Document("sealed-copy", p[V.INNER][0].data, "prose")
+        p = {**p, V.SEALED: [*p[V.SEALED], copy]}
+        req, docs = frozen(p, [(small(), 15)])
+        with self.assertRaises(RunnerError) as ctx:
+            op_evaluate_sealed(req, docs)
+        self.assertEqual((ctx.exception.code, ctx.exception.error_class), ("contamination", "security"))
+        self.assertIn("inner_holdout:sealed_vault", str(ctx.exception))
+
+    def test_all_three_partitions_are_required(self):
+        p = parts()
+        req, docs = frozen(p, [(small(), 15)])
+        with self.assertRaises(RunnerError) as ctx:
+            op_evaluate_sealed(req, {V.FIT: docs[V.FIT], V.SEALED: docs[V.SEALED]})
+        self.assertEqual(ctx.exception.code, "corpus_missing")
 
     def test_training_never_accepts_vault_bytes(self):
         p = parts()
@@ -211,8 +356,6 @@ class SealedHashMismatchRejected(unittest.TestCase):
         self.assertEqual((ctx.exception.code, ctx.exception.error_class), ("vault_bytes_refused", "security"))
 
     def test_audit_never_accepts_vault_bytes(self):
-        from localrsi_pretrain_runner.runner import op_audit_corpus
-
         p = parts()
         with self.assertRaises(RunnerError) as ctx:
             op_audit_corpus({}, {V.FIT: p[V.FIT], V.SEALED: p[V.SEALED]})
@@ -220,24 +363,37 @@ class SealedHashMismatchRejected(unittest.TestCase):
         leaked = {V.FIT: [*p[V.FIT], p[V.INNER][0]], V.INNER: p[V.INNER]}
         self.assertFalse(op_audit_corpus({}, leaked)["passed"])
 
+    def test_one_sealed_document_never_certifies(self):
+        # 11c High: a single 320-byte Sealed document produced p = 0.0001.
+        p = parts()
+        p = {**p, V.SEALED: p[V.SEALED][:1]}
+        req, docs = frozen(p, [(small(), 15)])
+        row = op_evaluate_sealed(req, docs)["finalists"][0]
+        self.assertEqual(row["comparison"]["status"], "insufficient_clusters")
+        self.assertEqual((row["p_value"], row["certifiable"]), (1.0, False))
+
     def test_honest_sealed_look_returns_p_values(self):
         p = parts()
-        finalists = [{"genome": small(), "steps": 15}, {"genome": small(optim={"lr": 0.003}), "steps": 15}]
-        receipt = op_evaluate_sealed(
-            self.sealed_request(p, finalists), {V.FIT: p[V.FIT], V.SEALED: p[V.SEALED]}
-        )
+        finalists = [(small(), 15), (small(optim={"lr": 0.003}), 15)]
+        req, docs = frozen(p, finalists)
+        receipt = op_evaluate_sealed(req, docs)
         rows = receipt["finalists"]
         self.assertEqual(len(rows), 2)
         sealed_bytes = sum(len(d.data) for d in p[V.SEALED])
+        self.assertEqual(
+            sorted(receipt["audits"]), ["fit:inner_holdout", "fit:sealed_vault", "inner_holdout:sealed_vault"]
+        )
+        self.assertEqual(receipt["manifest"], req["manifest"])
         for row in rows:
             self.assertEqual(row["sealed"]["scored_bytes"], sealed_bytes)
             self.assertTrue(0 < row["p_value"] <= 1)
-        # The strong recipe beats the weak baseline on the Sealed bytes.
+            self.assertEqual(row["comparison"]["clusters"], len(p[V.SEALED]))
+            self.assertEqual(row["comparison"]["method"], "sign_flip_monte_carlo")
+        # The strong recipe beats the weak baseline on the Sealed bytes, document by document.
         self.assertLess(rows[0]["sealed"]["bpb"], receipt["baseline"]["sealed"]["bpb"])
         self.assertLess(rows[0]["p_value"], 0.05)
-        again = op_evaluate_sealed(
-            self.sealed_request(p, finalists), {V.FIT: p[V.FIT], V.SEALED: p[V.SEALED]}
-        )
+        self.assertTrue(rows[0]["certifiable"])
+        again = op_evaluate_sealed(req, docs)
         self.assertEqual(again["finalists"], rows)  # pinned steps make the Sealed look reproducible
 
 

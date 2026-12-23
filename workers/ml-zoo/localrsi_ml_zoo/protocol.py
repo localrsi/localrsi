@@ -145,6 +145,37 @@ def hash_parts(domain: str, parts: Iterable[bytes]) -> str:
     return blake3(bytes(out)).hex()
 
 
+HASH_CHUNK = 16 * 1024 * 1024
+
+
+def hash_files(domain: str, folder: Path, names: Iterable[str]) -> str:
+    """`hash_parts(domain, [name, content, ...])` over files in `folder`, in the given order.
+
+    Read in chunks, so a weight file of many GB is never in memory at once. Needs the native
+    `blake3`: the reference implementation would take hours.
+    """
+    try:
+        from blake3 import blake3 as native
+    except ImportError as error:
+        message = "blake3 is not installed"
+        raise WorkerError("worker.missing_library", message) from error
+    hasher = native(max_threads=native.AUTO)
+    hasher.update(len(domain.encode()).to_bytes(8, "little") + domain.encode())
+    buffer = memoryview(bytearray(HASH_CHUNK))
+    for name in names:
+        hasher.update(len(name.encode()).to_bytes(8, "little") + name.encode())
+        with (folder / name).open("rb") as file:
+            size = os.fstat(file.fileno()).st_size
+            hasher.update(size.to_bytes(8, "little"))
+            left = size
+            while left and (n := file.readinto(buffer[: min(left, HASH_CHUNK)])):
+                hasher.update(buffer[:n])
+                left -= n
+        if left:
+            raise WorkerError("worker.file_changed", "a file changed while it was hashed")
+    return hasher.hexdigest()
+
+
 # ---------------------------------------------------------------- frames
 
 
@@ -330,7 +361,10 @@ def resident_bytes(pid: int = 0) -> int:
 
 
 class Job:
-    """What a handler may ask about its request."""
+    """What a handler may ask about its request.
+
+    The server gives `stop` a new event for every request, and never clears one (P2-L13).
+    """
 
     def __init__(self, seed: int, memory_limit: int, run: Path):
         self.seed, self.memory_limit, self.run = seed, memory_limit, run
@@ -396,27 +430,38 @@ class Server:
         self.kind, self.version, self.libraries = kind, version, libraries
         self.run, self.accelerator, self.resident = run, accelerator, resident
         self.busy = False
-        self.job: Job | None = None
         self.frames: queue.Queue = queue.Queue(maxsize=16)
         self.closed = threading.Event()
 
     def _read(self) -> None:
         error: Exception | None = None
+        # The ID and stop event of the request read last.
+        request, stop = 0, threading.Event()
         try:
             while (frame := self.connection.receive()) is not None:
                 if frame[0] == CANCEL:
-                    if self.job is not None:
-                        self.job.stop.set()
+                    if frame[1] == request:  # a late one for an older request stops nothing
+                        stop.set()
                 elif frame[0] == SHUTDOWN:
                     break
+                elif frame[0] == REQUEST:
+                    # P2-L13: made here, in the order of the frames, and sent with the request.
+                    # A `Cancel` right behind its `Request` is then never lost.
+                    request, stop = frame[1], threading.Event()
+                    self.frames.put((*frame, stop))
                 else:
                     self.frames.put(frame)
         except (ProtocolError, OSError) as problem:
             error = problem
-        self.closed.set()
-        if self.job is not None:
-            self.job.stop.set()
-        self.frames.put(error)
+        except Exception as problem:
+            # Where, not what. The process ends, rather than beating on without a reader.
+            where = "".join(traceback.format_tb(problem.__traceback__))
+            print(f"{where}{type(problem).__name__}", file=sys.stderr)
+            error = ProtocolError(f"the reader failed with {type(problem).__name__}")
+        finally:
+            self.closed.set()
+            stop.set()
+            self.frames.put(error)
 
     def _beat(self, seconds: float) -> None:
         while not self.closed.wait(seconds):
@@ -430,7 +475,8 @@ class Server:
             except OSError:
                 return
 
-    def _next(self) -> tuple[int, int, Any] | None:
+    def _next(self) -> tuple | None:
+        """The next frame. A `Request` carries its stop event as a fourth item."""
         frame = self.frames.get()
         if isinstance(frame, Exception):
             raise frame
@@ -454,13 +500,11 @@ class Server:
         beat = (welcome["heartbeat_ms"] / 1000,)
         threading.Thread(target=self._beat, args=beat, daemon=True).start()
         handler: Handler | None = None
-        self.job = job
         try:
             while (frame := self._next()) is not None:
                 if frame[0] != REQUEST:
                     raise ProtocolError("expected `Request`")
-                request, body = frame[1], json.loads(frame[2])
-                job.stop.clear()
+                request, body, job.stop = frame[1], json.loads(frame[2]), frame[3]
                 reader = BatchReader(self.run)
                 while (frame := self._next()) is not None and frame[0] != END_OF_DATA:
                     if frame[1] != request:

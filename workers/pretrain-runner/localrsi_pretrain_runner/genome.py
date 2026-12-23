@@ -18,6 +18,7 @@ from __future__ import annotations
 import functools
 import math
 from dataclasses import dataclass, field
+from fractions import Fraction
 from typing import Any
 
 from . import SCHEMA_VERSION
@@ -135,14 +136,36 @@ def _check_field(path: str, spec: Field, value: Any, issues: list[GenomeIssue]) 
                 bad("range", f"weight of {name!r} must be finite and >= 0")
                 continue
             out[name] = float(weight)
-        total = math.fsum(out.values())
-        if out and total <= 0:
-            return bad("sum", "curriculum weights must not all be zero")
         if not out:
             return None
-        # Six decimals keep the canonical form stable under re-normalization.
-        return {k: round(v / total, 6) for k, v in sorted(out.items())}
+        if math.fsum(out.values()) <= 0:
+            return bad("sum", "curriculum weights must not all be zero")
+        return normalize_weights(out)
     raise AssertionError(f"unknown field kind {spec.kind}")  # pragma: no cover
+
+
+WEIGHT_UNITS = 1_000_000
+
+
+def normalize_weights(weights: dict[str, float]) -> dict[str, float]:
+    """Exactly `WEIGHT_UNITS` integer units by largest remainder, returned as `units / 10^6`.
+
+    Shares are computed in exact rational arithmetic, each domain gets the floor of its share, and
+    the units left over go to the largest remainders (ties by name). Re-normalizing the output gives
+    the same units, because every share is then within 1e-9 of an integer: validation is idempotent
+    and the fingerprint of a canonical genome never moves (finding 11c, Medium)."""
+    exact = {k: Fraction(v) for k, v in weights.items()}
+    total = sum(exact.values(), Fraction(0))
+    units: dict[str, int] = {}
+    remainders: list[tuple[Fraction, str]] = []
+    for name in sorted(exact):
+        share = exact[name] * WEIGHT_UNITS / total
+        units[name] = share.numerator // share.denominator
+        remainders.append((share - units[name], name))
+    left = WEIGHT_UNITS - sum(units.values())
+    for _, name in sorted(remainders, key=lambda r: (-r[0], r[1]))[:left]:
+        units[name] += 1
+    return {name: units[name] / WEIGHT_UNITS for name in sorted(units)}
 
 
 def validate(raw: Any) -> dict[str, Any]:

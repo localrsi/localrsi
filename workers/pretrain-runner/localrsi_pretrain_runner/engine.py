@@ -17,17 +17,31 @@ scores bytes.
 
 from __future__ import annotations
 
+import bisect
+import hashlib
 import importlib.util
 import math
 import platform
+import struct
 import threading
 import tracemalloc
+from array import array
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from ._util import Clock, MonotonicClock, SplitMix64, median
-from .eval_gate import Document, RunFacts, bits_per_byte, eval_windows
+from .eval_gate import (
+    DEFAULT_EVAL_WINDOW,
+    WALL_TOLERANCE,
+    BpbResult,
+    Cancelled,
+    Document,
+    RunFacts,
+    bits_per_byte,
+    eval_windows,
+)
 from .genome import BOS, mlp_hidden, param_counts
 
 BACKENDS = ("numpy", "python", "mlx", "torch")
@@ -94,7 +108,7 @@ def build(genome: dict[str, Any], seed: int, backend: str, train_docs: Sequence[
     if backend == "python":
         from .python_backend import PythonMlp
 
-        return PythonMlp(genome, init_seed, b"".join(d.data for d in train_docs))
+        return PythonMlp(genome, init_seed, _alphabet(train_docs))
     if backend == "mlx":
         from .mlx_backend import MlxTransformer, set_memory_limit
 
@@ -120,7 +134,7 @@ def set_accelerator_limit(memory_limit_bytes: int) -> None:
 
 
 def learning_rate(genome: dict[str, Any], progress: float) -> float:
-    """Learning rate at `progress` in [0, 1] of the run (steps or wall time, see `Budget`)."""
+    """Learning rate at `progress` = step / schedule horizon, in [0, 1] (see `Budget`)."""
     s, peak = genome["schedule"], genome["optim"]["lr"]
     p = min(1.0, max(0.0, progress))
     warm = s["warmup_frac"]
@@ -144,38 +158,78 @@ def learning_rate(genome: dict[str, Any], progress: float) -> float:
 
 # ---- data -----------------------------------------------------------------------------------
 
+FALLBACK_POOL = "*"
+
+
+class _Pool:
+    """Documents of one curriculum domain. A row is drawn uniformly over every start position at
+    which a whole row fits inside one document."""
+
+    __slots__ = ("name", "docs", "ends", "total")
+
+    def __init__(self, name: str, docs: list[bytes], seq_len: int) -> None:
+        self.name, self.docs = name, docs
+        self.ends: list[int] = []
+        acc = 0
+        for data in docs:
+            acc += len(data) - seq_len + 1
+            self.ends.append(acc)
+        self.total = acc
+
+    def row(self, rng: SplitMix64, seq_len: int) -> bytes:
+        u = rng.below(self.total)
+        i = bisect.bisect_right(self.ends, u)
+        start = u - (self.ends[i - 1] if i else 0)
+        return self.docs[i][start : start + seq_len]
+
 
 class Sampler:
-    """Draws windows by curriculum weight, then uniformly inside the chosen domain.
+    """Draws rows by curriculum weight, then uniformly over the start positions of the domain.
+
+    A row is a slice of ONE document. Documents are never concatenated, so the training stream is
+    exactly the audited Fit documents and two Fit documents can never join into an evaluation
+    document (finding 11c, High). A document shorter than `seq_len` gives no row; it is counted
+    in `short_documents` and `short_bytes`.
 
     A document whose domain is not a curriculum key belongs to `default`. So `{"default": 1}` is
-    one pool of everything, and `{"prose": 1}` trains on prose only.
+    one pool of everything, and `{"prose": 1}` trains on prose only. When no weighted domain has a
+    row, the sampler falls back to one pool of every Fit document (`fallback`), so an ordinary
+    directory corpus whose domains the genome does not name still trains (finding 11c, Medium).
     """
 
     def __init__(
         self, docs: Sequence[Document], curriculum: dict[str, float], seq_len: int, rows: int, seed: int
     ) -> None:
-        parts: dict[str, list[bytes]] = {}
+        pools: dict[str, list[bytes]] = {}
+        everything: list[bytes] = []
+        self.short_documents = 0
+        self.short_bytes = 0
         for doc in sorted(docs, key=lambda d: d.doc_id):
+            if len(doc.data) < seq_len:
+                self.short_documents += 1
+                self.short_bytes += len(doc.data)
+                continue
             key = doc.domain if doc.domain in curriculum else "default"
-            parts.setdefault(key, []).append(doc.data)
-        streams = {k: b"".join(v) for k, v in parts.items()}
-        self.domains: list[tuple[str, bytes]] = []
+            pools.setdefault(key, []).append(doc.data)
+            everything.append(doc.data)
+        self.domains: list[_Pool] = []
         self.skipped: list[str] = []
         weights: list[float] = []
         for name, weight in sorted(curriculum.items()):
-            stream = streams.get(name, b"")
             if weight <= 0:
                 continue
-            if len(stream) < seq_len:
+            members = pools.get(name)
+            if not members:
                 self.skipped.append(name)
                 continue
-            self.domains.append((name, stream))
+            self.domains.append(_Pool(name, members, seq_len))
             weights.append(weight)
-        if not self.domains:
-            raise PreflightError(
-                "curriculum_empty", "no curriculum domain has at least seq_len training bytes"
-            )
+        self.fallback = not self.domains
+        if self.fallback:
+            if not everything:
+                raise PreflightError("curriculum_empty", "no Fit document has at least seq_len bytes")
+            self.domains.append(_Pool(FALLBACK_POOL, everything, seq_len))
+            weights = [1.0]
         total = math.fsum(weights)
         self.cumulative = []
         acc = 0.0
@@ -190,9 +244,7 @@ class Sampler:
         for _ in range(self.rows):
             u = self.rng.random()
             k = next((i for i, c in enumerate(self.cumulative) if u < c), len(self.domains) - 1)
-            stream = self.domains[k][1]
-            start = self.rng.below(len(stream) - self.seq_len + 1)
-            y = list(stream[start : start + self.seq_len])
+            y = list(self.domains[k].row(self.rng, self.seq_len))
             xs.append([BOS, *y[:-1]])
             ys.append(y)
         return xs, ys
@@ -200,43 +252,82 @@ class Sampler:
 
 # ---- budget and result ----------------------------------------------------------------------
 
+MAX_STEPS = 10_000_000  # hard cap on any run; bounds the per-step timing array to 80 MB
+CURVE_POINTS = 64
+EVAL_CHUNK = 256  # windows per backend call, so a cancel is seen during long evaluations
+
 
 @dataclass(frozen=True)
 class Budget:
-    """`wall_seconds` makes progress time-based (ranking inside a rung). `max_steps` alone makes it
-    step-based, which is what a reproduction and a Sealed re-run use."""
+    """`max_steps` makes the run step-based, which is what ranking, reproduction and a Sealed re-run
+    use. `wall_seconds` alone makes it time-based: it ends when the time is spent.
+
+    The learning-rate schedule is ALWAYS step-based, over `schedule_steps` (default `max_steps`),
+    so replaying the pinned steps of any run with the same horizon reproduces its losses bit for
+    bit; a time-based budget must therefore name its horizon (finding 11c, Medium).
+    `wall_ceiling_seconds` is a hard ceiling in step mode: the loop stops as soon as it is spent or
+    the next step would overrun it, instead of finishing and being rejected afterwards (11c, High).
+    """
 
     wall_seconds: float | None = None
     max_steps: int | None = None
     step_seconds_ceiling: float = 10.0
     memory_bytes_ceiling: int = 2 * 1024**3
     eval_every: int = 0
+    schedule_steps: int | None = None
+    wall_ceiling_seconds: float | None = None
 
     def __post_init__(self) -> None:
         if self.wall_seconds is None and self.max_steps is None:
             raise ValueError("a budget needs wall_seconds or max_steps")
-        if self.wall_seconds is not None and not (self.wall_seconds > 0 and math.isfinite(self.wall_seconds)):
-            raise ValueError("wall_seconds must be positive and finite")
-        if self.max_steps is not None and self.max_steps < 1:
-            raise ValueError("max_steps must be at least 1")
+        for name in ("wall_seconds", "wall_ceiling_seconds"):
+            value = getattr(self, name)
+            if value is not None and not (value > 0 and math.isfinite(value)):
+                raise ValueError(f"{name} must be positive and finite")
+        for name in ("max_steps", "schedule_steps"):
+            value = getattr(self, name)
+            if value is not None and not 1 <= value <= MAX_STEPS:
+                raise ValueError(f"{name} must be from 1 to {MAX_STEPS}")
+        if self.max_steps is None and self.schedule_steps is None:
+            raise ValueError("a wall-clock budget needs schedule_steps, so its schedule can be replayed")
+        if not self.step_seconds_ceiling > 0:
+            raise ValueError("step_seconds_ceiling must be positive")
 
     @property
     def mode(self) -> str:
-        return "time" if self.wall_seconds is not None else "steps"
+        return "time" if self.max_steps is None else "steps"
+
+    @property
+    def horizon(self) -> int:
+        return self.schedule_steps if self.schedule_steps is not None else self.max_steps  # type: ignore[return-value]
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "wall_seconds": self.wall_seconds,
             "max_steps": self.max_steps,
-            "step_seconds_ceiling": self.step_seconds_ceiling,
+            "schedule_steps": self.horizon,
+            "wall_ceiling_seconds": self.wall_ceiling_seconds,
+            "step_seconds_ceiling": self.step_seconds_ceiling
+            if math.isfinite(self.step_seconds_ceiling)
+            else None,
             "memory_bytes_ceiling": self.memory_bytes_ceiling,
             "eval_every": self.eval_every,
             "progress": self.mode,
+            "schedule": "steps",
         }
+
+
+def _finite(v: float) -> float | None:
+    return v if math.isfinite(v) else None
 
 
 @dataclass
 class TrainResult:
+    """Bounded summary of a run. Losses and gradient norms are streamed into fixed-size statistics
+    (first five, last five, a decimated curve of at most `2 * CURVE_POINTS` points and a sha256 over
+    every loss), so memory does not grow with the number of steps. Step times are kept exactly, at
+    8 bytes per step, because the reward uses their median and the gate their sum."""
+
     status: str
     backend: str
     steps: int = 0
@@ -244,19 +335,56 @@ class TrainResult:
     tokens_per_step: int = 0
     max_tokens_per_step: int = 0
     wall_seconds: float = 0.0
-    step_seconds: list[float] = field(default_factory=list)
-    losses: list[float] = field(default_factory=list)
-    grad_norms: list[float] = field(default_factory=list)
+    step_seconds: array = field(default_factory=lambda: array("d"))
+    loss_count: int = 0
+    first_losses: list[float] = field(default_factory=list)
+    recent_losses: deque = field(default_factory=lambda: deque(maxlen=5))
+    loss_curve: list[tuple[int, float]] = field(default_factory=list)
+    curve_stride: int = 1
+    non_finite_grads: int = 0
+    max_grad_norm: float = 0.0
     eval_curve: list[tuple[int, float]] = field(default_factory=list)
     peak_memory_bytes: int = 0
     ignored_fields: list[str] = field(default_factory=list)
     skipped_domains: list[str] = field(default_factory=list)
+    curriculum_fallback: bool = False
+    short_documents: int = 0
     memory_source: str = "none"
     model: Any = None
+    _loss_hash: Any = field(default_factory=hashlib.sha256, repr=False)
+
+    def record_loss(self, loss: float) -> None:
+        index = self.loss_count
+        self.loss_count += 1
+        if len(self.first_losses) < 5:
+            self.first_losses.append(loss)
+        self.recent_losses.append(loss)
+        self._loss_hash.update(struct.pack("<d", loss))
+        if index % self.curve_stride == 0:
+            self.loss_curve.append((index, loss))
+            if len(self.loss_curve) > 2 * CURVE_POINTS:
+                self.loss_curve = self.loss_curve[::2]
+                self.curve_stride *= 2
+
+    def record_grad(self, norm: float) -> None:
+        if math.isfinite(norm):
+            self.max_grad_norm = max(self.max_grad_norm, norm)
+        else:
+            self.non_finite_grads += 1
+
+    def record_eval(self, step: int, bpb: float) -> None:
+        self.eval_curve.append((step, bpb))
+        if len(self.eval_curve) > 2 * CURVE_POINTS:
+            self.eval_curve = self.eval_curve[::2]
+
+    @property
+    def loss_digest(self) -> str:
+        """sha256 over every loss as little-endian float64: equal digests mean bit-identical runs."""
+        return self._loss_hash.copy().hexdigest()
 
     def facts(self) -> RunFacts:
-        first = self.losses[0] if self.losses else math.inf
-        tail = self.losses[-5:]
+        first = self.first_losses[0] if self.first_losses else math.inf
+        tail = list(self.recent_losses)
         last = math.fsum(tail) / len(tail) if tail else math.inf
         return RunFacts(
             status=self.status,
@@ -265,36 +393,40 @@ class TrainResult:
             tokens_per_step=self.tokens_per_step,
             max_tokens_per_step=self.max_tokens_per_step,
             wall_seconds=self.wall_seconds,
-            step_seconds=tuple(self.step_seconds),
+            step_seconds=self.step_seconds,
             peak_memory_bytes=self.peak_memory_bytes,
             initial_loss=first,
             final_loss=last,
-            losses=len(self.losses),
+            losses=self.loss_count,
+            non_finite_grads=self.non_finite_grads,
         )
 
-    def as_dict(self, curve_points: int = 64) -> dict[str, Any]:
-        stride = max(1, math.ceil(len(self.losses) / curve_points))
-
-        def finite(v: float) -> float | None:
-            return v if math.isfinite(v) else None
-
+    def as_dict(self) -> dict[str, Any]:
+        facts = self.facts()
+        wall_ok = math.isfinite(self.wall_seconds) and self.wall_seconds > 0
         return {
             "status": self.status,
             "backend": self.backend,
             "steps": self.steps,
             "tokens_seen": self.tokens_seen,
             "tokens_per_step": self.tokens_per_step,
-            "wall_seconds": self.wall_seconds,
-            "step_seconds_median": median(self.step_seconds),
-            "step_seconds_max": max(self.step_seconds, default=0.0),
-            "tokens_per_second": self.tokens_seen / self.wall_seconds if self.wall_seconds > 0 else None,
+            "wall_seconds": _finite(self.wall_seconds),
+            "step_seconds_median": _finite(median(list(self.step_seconds))),
+            "step_seconds_max": _finite(max(self.step_seconds, default=0.0)),
+            "tokens_per_second": self.tokens_seen / self.wall_seconds if wall_ok else None,
             "peak_memory_bytes": self.peak_memory_bytes,
             "memory_source": self.memory_source,
-            "loss_curve": [[i, finite(self.losses[i])] for i in range(0, len(self.losses), stride)],
-            "final_loss": finite(self.facts().final_loss),
-            "eval_curve": [[s, finite(b)] for s, b in self.eval_curve],
+            "loss_curve": [[i, _finite(v)] for i, v in self.loss_curve],
+            "loss_digest": self.loss_digest,
+            "first_loss": _finite(facts.initial_loss),
+            "final_loss": _finite(facts.final_loss),
+            "max_grad_norm": _finite(self.max_grad_norm),
+            "non_finite_grads": self.non_finite_grads,
+            "eval_curve": [[s, _finite(b)] for s, b in self.eval_curve],
             "ignored_fields": self.ignored_fields,
             "skipped_domains": self.skipped_domains,
+            "curriculum_fallback": self.curriculum_fallback,
+            "short_documents": self.short_documents,
         }
 
 
@@ -351,9 +483,43 @@ class _Memory:
             tracemalloc.stop()
 
 
-def evaluate(model: Trainer, docs: Sequence[Document], window: int):
+def score(
+    model: Trainer, docs: Sequence[Document], window: int, cancel: threading.Event | None = None
+) -> tuple[list[float], bool]:
+    """log2 p of every byte of `docs` under the gate's window protocol, `EVAL_CHUNK` windows per
+    backend call with a cancel check between calls. The flag is False when a backend returned a
+    different number of scores than bytes for any chunk."""
     windows = eval_windows(docs, window)
-    return bits_per_byte(model.log2_probs(windows), sum(len(w) for w in windows))
+    out: list[float] = []
+    aligned = True
+    for i in range(0, len(windows), EVAL_CHUNK):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        chunk = windows[i : i + EVAL_CHUNK]
+        got = [float(v) for v in model.log2_probs(chunk)]
+        aligned = aligned and len(got) == sum(len(w) for w in chunk)
+        out += got
+    return out, aligned
+
+
+def evaluate(
+    model: Trainer,
+    docs: Sequence[Document],
+    window: int = DEFAULT_EVAL_WINDOW,
+    cancel: threading.Event | None = None,
+) -> BpbResult:
+    logp, aligned = score(model, docs, window, cancel)
+    expected = sum(len(d.data) for d in docs)
+    return bits_per_byte(logp, expected if aligned else expected + 1)  # misalignment is a coverage fault
+
+
+def _alphabet(docs: Sequence[Document]) -> bytes:
+    seen: set[int] = set()
+    for doc in docs:
+        seen.update(doc.data)
+        if len(seen) == 256:
+            break
+    return bytes(sorted(seen))
 
 
 def train(
@@ -366,34 +532,43 @@ def train(
     cancel: threading.Event | None = None,
     eval_docs: Sequence[Document] | None = None,
     on_step: Callable[[int, float], None] | None = None,
+    eval_window: int = DEFAULT_EVAL_WINDOW,
 ) -> TrainResult:
-    """Trains until the budget ends, a ceiling is hit or the loss stops being finite.
+    """Trains until the budget ends, a ceiling is hit or the loss or gradient stops being finite.
 
     An iteration is started only if the median of the last five iteration times still fits in the
-    remaining wall time, so an honest run does not end after its rung. Evaluation for `eval_curve` is paused
-    time: it does not count against the budget.
+    remaining wall time, so an honest run does not end after its rung. In step mode the same rule
+    against `wall_ceiling_seconds` (with the gate's tolerance) stops the run with `wall_clock`.
+    Evaluation for `eval_curve` is paused time: it does not count against the budget.
     """
     clock = clock or MonotonicClock()
     name = resolve(backend)
     report = preflight(genome, budget, name)
     if not report["ok"]:
         return TrainResult(status="preflight", backend=name)
-    model = build(genome, seed, name, train_docs)
     a = genome["arch"]
     rows = genome["data"]["batch_size"]
     sampler = Sampler(train_docs, genome["data"]["curriculum"], a["seq_len"], rows, seed)
+    model = build(genome, seed, name, train_docs)
+    ignored = list(getattr(model, "ignored_fields", []))
+    if sampler.fallback:
+        ignored.append("data.curriculum->all_fit_documents")
     result = TrainResult(
         status="ok",
         backend=name,
         model=model,
-        ignored_fields=list(getattr(model, "ignored_fields", [])),
+        ignored_fields=ignored,
         skipped_domains=sampler.skipped,
+        curriculum_fallback=sampler.fallback,
+        short_documents=sampler.short_documents,
         max_tokens_per_step=rows * a["seq_len"],
     )
     memory = _Memory(model)
     result.memory_source = memory.source
+    horizon = budget.horizon
+    ceiling = budget.wall_ceiling_seconds
     paused = 0.0
-    iterations: list[float] = []  # whole loop iterations: sampling, step and bookkeeping
+    iterations: list[float] = []  # recent whole loop iterations: sampling, step and bookkeeping
     start = clock.now()
     end: float | None = None
     previous: float | None = None
@@ -405,37 +580,48 @@ def train(
             now = clock.now()
             if previous is not None:
                 iterations.append(now - previous)
+                del iterations[:-5]
             previous = now
             if budget.max_steps is not None and result.steps >= budget.max_steps:
                 end = now
                 break
+            if result.steps >= MAX_STEPS:
+                end = now
+                break
             elapsed = now - start - paused
-            if budget.wall_seconds is not None:
-                if elapsed + median(iterations[-5:]) > budget.wall_seconds:
-                    end = now  # the next iteration would end after the rung
-                    break
-                progress = elapsed / budget.wall_seconds
-            else:
-                progress = result.steps / budget.max_steps  # type: ignore[operator]
-            lr = learning_rate(genome, progress)
+            upcoming = median(iterations)
+            if budget.wall_seconds is not None and elapsed + upcoming > budget.wall_seconds:
+                end = now  # the next iteration would end after the rung
+                break
+            if ceiling is not None and (
+                elapsed >= ceiling or elapsed + upcoming > ceiling * (1.0 + WALL_TOLERANCE)
+            ):
+                result.status = "wall_clock"  # stop now, not after the remaining steps
+                end = now
+                break
+            lr = learning_rate(genome, min(1.0, result.steps / horizon))
             xs, ys = sampler.batch()
             t0 = clock.now()
             loss, norm = model.step(xs, ys, lr)
             t1 = clock.now()
+            loss, norm = float(loss), float(norm)
             counter = getattr(model, "tokens_in", None)
             tokens = counter(ys) if counter is not None else sum(len(y) for y in ys)
             result.tokens_per_step = tokens
             result.steps += 1
             result.tokens_seen += tokens
             result.step_seconds.append(t1 - t0)
-            result.losses.append(loss)
-            result.grad_norms.append(norm)
+            result.record_loss(loss)
+            result.record_grad(norm)
             if on_step is not None:
                 on_step(result.steps, loss)
             if not math.isfinite(loss):
                 result.status = "non_finite"
                 break
-            if loss > EARLY_DIVERGENCE * result.losses[0]:
+            if not math.isfinite(norm):
+                result.status = "non_finite_grad"
+                break
+            if loss > EARLY_DIVERGENCE * result.first_losses[0]:
                 result.status = "diverged"
                 break
             result.peak_memory_bytes = max(result.peak_memory_bytes, memory.peak())
@@ -447,13 +633,15 @@ def train(
                 break
             if eval_docs and budget.eval_every and result.steps % budget.eval_every == 0:
                 e0 = clock.now()
-                bpb = evaluate(model, eval_docs, a["seq_len"])
-                result.eval_curve.append((result.steps, bpb.bpb))
+                bpb = evaluate(model, eval_docs, eval_window, cancel)
+                result.record_eval(result.steps, bpb.bpb)
                 e1 = clock.now()
                 paused += e1 - e0
                 previous = None if previous is None else previous + (e1 - e0)
     except MemoryError:
         result.status = "oom"
+    except Cancelled:
+        result.status = "cancelled"
     finally:
         result.wall_seconds = (end if end is not None else clock.now()) - start - paused
         result.peak_memory_bytes = max(result.peak_memory_bytes, memory.peak())

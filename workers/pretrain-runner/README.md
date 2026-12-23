@@ -7,14 +7,14 @@ It needs nothing beyond the Python standard library (3.11 or later). NumPy, MLX 
 | Module | Purpose |
 | :--- | :--- |
 | `genome.py` | Schema and validation (PG-01 to PG-05), parameter counts, the MAP-Elites descriptor, and the exact, coarse and sketch novelty keys with the novelty gate |
-| `eval_gate.py` | 60/40 document-hash split, partition locks, contamination audit, BPB, hard gates, reward, Sealed paired bootstrap |
-| `engine.py` | Backend registry, curriculum sampler, LR schedules, the budgeted training loop with rung cutoffs |
+| `eval_gate.py` | Deduplicated 60/40 document-hash split, version-2 partition locks, the three-pair contamination audit, BPB, hard gates, reward, the cluster sign-flip test and the freeze manifest |
+| `engine.py` | Backend registry, within-document curriculum sampler, step-based LR schedules, the budgeted training loop with rung cutoffs and a wall ceiling |
 | `numpy_backend.py` | Reference transformer with a hand-written backward pass (RMSNorm, RoPE, GQA/MQA, QK-norm, 5 activations, tying, AdamW, Muon) |
 | `python_backend.py` | Pure-stdlib byte MLP-LM proxy, always available |
 | `mlx_backend.py`, `torch_backend.py` | The same transformer on Apple Silicon and CUDA |
 | `frames.py`, `server.py` | `02` section 7.2 frames and the Unix domain socket worker loop |
 | `runner.py` | The five operations: `preflight`, `fingerprint`, `audit_corpus`, `train_rung`, `evaluate_sealed` |
-| `corpus.py` | Directory loader and a seeded synthetic corpus |
+| `corpus.py` | Root-confined, no-follow directory loader with budgets, and a bounded seeded synthetic corpus |
 
 ## Run
 
@@ -30,4 +30,91 @@ PYTHONPATH=workers/pretrain-runner python3 -m localrsi_pretrain_runner --backend
 
 ## Determinism
 
-Initialization, batch sampling and the bootstrap draw from SplitMix64 keyed by the request seed. The NumPy backend seeds PCG64 from that stream. Rungs on a wall-clock budget are fair for ranking. The receipt pins the number of steps reached, and reproduction and the Sealed look train for exactly that many steps. On one machine the NumPy and pure-Python backends reproduce losses and BPB bit for bit. Tests use a fake clock and never depend on wall time.
+Initialization, batch sampling, the sign-flip test and the cluster bootstrap draw from SplitMix64 keyed by the request seed. The NumPy backend seeds PCG64 from that stream. The learning rate depends only on the step and the schedule horizon (`schedule_steps`), never on elapsed time. Rungs on a wall-clock budget are fair for ranking. The receipt pins the number of steps reached and the horizon, and reproduction and the Sealed look train for exactly that many steps over the same horizon. On one machine the NumPy and pure-Python backends reproduce losses, `loss_digest` and BPB bit for bit. Tests use a fake clock and never depend on wall time.
+
+## Wire contract, version 2 (`docs/sdlc/11c`)
+
+The Phase 5 audit fixes changed the request and receipt shapes. The Rust core still speaks version 1: `crates/localrsi-cli/src/template.rs` sends v1 locks, a v1 freeze hash over `[{exact, steps}]` and an `evaluate_sealed` request with only Fit and Sealed bytes. **`e2e_pretrain_research_template` in `crates/localrsi-cli/tests/e2e.rs` fails until the core adopts the shapes below.** This branch may not edit `crates/`, so the Rust change is a follow-up.
+
+### Locks
+
+```text
+lock_v2(partition, docs) = sha256(hash_parts("localrsi.pretrain.lock.v2",
+    [partition, (doc_id, domain, sha256(data)) for docs sorted by doc_id ..., u64le(n) || u64le(total_bytes)]))
+```
+
+`hash_parts` prefixes every part, the domain label included, with its u64 little-endian length. A lock is exactly `{version: 2, partition, documents, bytes, hash}`, with `partition` one of `fit`, `inner_holdout`, `sealed_vault`. A lock with other keys, another version, a duplicate document ID, or presented for the wrong partition is refused, even when the bytes match. Identical contents are deduplicated before splitting, so two copies of one text cannot land on both sides.
+
+### `audit_corpus` and `train_rung`
+
+- `audit_corpus` audits Fit against the inner holdout. `passed` needs bytes on both sides, no overlap above the tolerance, matching locks when given, and the certified policy: `ngram_bytes = 50` and `max_contaminated_fraction = 0`. Any other policy reports `certified: false` and `passed: false`.
+- `train_rung` needs both `fit_lock` and `inner_lock`, and non-empty Fit and inner bytes. Problems with the inner lock appear unprefixed, and problems with the Fit lock prefixed `fit_`. Both are integrity failures (reward −0.2) and no step is trained.
+- Budget keys are `rung`, `wall_seconds`, `max_steps`, `schedule_steps`, `step_seconds_max`, `memory_bytes_max` and `eval_every`. Unknown keys are refused.
+  - With `max_steps`, the run is step-based, and `wall_seconds` becomes a hard ceiling checked while it trains. The status is then `wall_clock`.
+  - Without `max_steps`, the run is time-based, and `schedule_steps` is required.
+- `eval_window` (default 32, at most 8192) sets the evaluation protocol `document_windows.v1`: non-overlapping windows inside each document. A non-finite log-probability, a positive log-probability beyond 1e-12 of noise, or a non-finite measurement is an integrity failure.
+- An accepted trial's receipt carries `freeze_entry = {exact, steps, schedule_steps}`, which goes into the manifest unchanged. Rejected trials carry `null`.
+
+### Freeze manifest
+
+`eval_gate.freeze_manifest` builds the manifest, and `validate_manifest` refuses anything else. Every value is an integer, a string or null, so canonical JSON (sorted keys, no whitespace) is identical in Rust and Python.
+
+```json
+{
+  "schema": "localrsi.pretrain.freeze.v2",
+  "seed": 0,
+  "backend": "python",
+  "baseline": {"exact": "<64 hex>", "steps": 400, "schedule_steps": 400},
+  "finalists": [{"exact": "<64 hex>", "steps": 412, "schedule_steps": 500}],
+  "locks": {"fit": {"version": 2, "...": "..."}, "inner_holdout": {"...": "..."}, "sealed_vault": {"...": "..."}},
+  "eval": {"protocol": "document_windows.v1", "window": 32},
+  "audit": {"ngram_bytes": 50, "max_contaminated_ppm": 0,
+            "pairs": ["fit:inner_holdout", "fit:sealed_vault", "inner_holdout:sealed_vault"]},
+  "test": {"method": "cluster_sign_flip.v1", "cluster": "document_content", "min_clusters": 8,
+           "exact_max_clusters": 16, "max_clusters": 256, "replicates": 10000, "ci_replicates": 2000,
+           "ci_level_pct": 95},
+  "limits": {"memory_bytes_max": 2147483648, "wall_seconds_max": null}
+}
+```
+
+`freeze_hash = sha256(hash_parts("localrsi.pretrain.freeze.v2", [canonical_json(manifest)]))`. `backend` is the resolved backend (a trial receipt's `train.backend`), never `auto`. The audit block is fixed. A finalist may appear only once, and there are at most 64.
+
+### `evaluate_sealed`
+
+The request is exactly `{op, manifest, freeze_hash, finalists: [{genome}], baseline: {genome}}`, plus the bytes of **all three** partitions. Any other key is refused, because every setting comes from the manifest. The gate:
+
+1. checks the manifest and its hash, and matches each genome to its frozen fingerprint;
+2. checks that the frozen backend is the one that would run, and verifies the three locks;
+3. audits Fit–Inner, Fit–Sealed and Inner–Sealed at n = 50 with zero tolerance. Any overlap is a `security` error;
+4. retrains the baseline and each finalist for their pinned steps over their horizons, and scores each once on the Sealed bytes;
+5. compares each finalist with the baseline using a paired sign-flip test over document clusters.
+
+How the test works:
+
+- A cluster is one distinct document content, so copies and shared sources fall into one cluster. Above 256 clusters, the clusters are merged round-robin.
+- With fewer than 8 clusters the result is `insufficient_clusters` with `p = 1`.
+- Up to 16 clusters, every sign pattern is enumerated, which gives an exact p-value. Above that, `p = (1 + b) / (R + 1)` from Monte Carlo. One cluster can never give less than 1/2.
+- The confidence interval is a cluster bootstrap, widened by `sqrt(G / (G - 1))`.
+
+Each finalist row carries `comparison`, `p_value` (one-sided, unadjusted) and `certifiable`. The verifier applies the Vault BH correction and considers only rows with `certifiable: true`. A failed finalist has `p = 1`.
+
+### Worker loop
+
+- The token on stdin is 32 to 256 hex characters, read with a bound.
+- Request IDs start at 1. `Cancel` stops only the request whose ID it names; a stale ID is ignored.
+- Heartbeats carry `resident_bytes`, `accelerator_bytes`, `busy`, `request_id` and a two-number `progress`.
+- One request is at most 200,000 documents and 1 GiB, and never more than a quarter of the Welcome memory limit.
+- A frame must arrive in full within an absolute deadline.
+- Above the memory limit, the worker cancels the job, replies `memory_limit` (class `budget`) and exits 1.
+
+### Standalone mode
+
+The config is at most 1 MiB. Its keys are `corpus`, `split_seed`, `fold`, `baseline_genome` and the request keys of the operation.
+
+The directory loader:
+
+- never follows a symlink, refuses special files, and refuses files that change while being read;
+- skips top-level dot entries;
+- checks the per-file (8 MiB), total (1 GiB) and count (200,000) budgets before reading.
+
+A link or special file exits 3, and a corpus over budget exits 5. Receipts are written atomically: temporary file, `fsync`, rename.

@@ -13,7 +13,7 @@ import numpy as np
 from .container import pack, unpack
 from .models import LEARNERS, LightGbm, TimesFm
 from .protocol import Job, WorkerError, hash_parts, resident_bytes
-from .series import Series
+from .series import Series, fallback_metadata
 from .table import LABEL, Encoder, Table, read, text
 
 FOLDER = "tabular"
@@ -102,39 +102,46 @@ class Fitted:
     def predict(self, table: Table):
         table.time, table.groups = self.header["time"], tuple(self.header["groups"])
         if isinstance(self.learner, TimesFm):
-            return self._batch(point=self._continued(table))
+            point, fallback = self._continued(table)
+            return self._batch(point=point, fallback=fallback)
         x = self.encoder.transform(table)
-        base = 0.0
+        base, fallback = 0.0, None
         if self.series:
-            made, base = self.series.features(table, self.series.values.shape[1])
+            made, base, fallback = self.series.features(table, self.series.values.shape[1])
             x = np.hstack([x, made])
         out = self.learner.predict(x) if table.rows else np.empty((0, 2))
         classes = self.header["classes"]
         if not classes:
-            return self._batch(point=out.reshape(table.rows, -1)[:, 0] + base if table.rows else [])
+            point = out.reshape(table.rows, -1)[:, 0] + base if table.rows else []
+            return self._batch(point=point, fallback=fallback)
         best = out.argmax(1)
         label = [classes[i] for i in best]
         positive = self.header["positive"]
         score = out[:, classes.index(positive)] if positive is not None else out.max(1)
         return self._batch(label=label, score=np.clip(score, 0.0, 1.0))
 
-    def _continued(self, table: Table) -> np.ndarray:
+    def _continued(self, table: Table) -> tuple[np.ndarray, np.ndarray]:
+        """The forecasts, and which rows fell back (see `Series.features`)."""
         rows, steps = self.series.place(table)
         end = self.series.values.shape[1]
         if table.rows == 0:
-            return np.empty(0)
+            return np.empty(0), np.zeros(0, dtype=bool)
         used, where = np.unique(rows, return_inverse=True)
         horizon = max(1, int(steps.max()) - end + 1)
         ahead = self.learner.forecast(self.series.values[used], horizon)
         # A time inside the history gets its known value, or else the seasonal forecast.
-        _, base = self.series.features(table, end)
+        _, base, fallback = self.series.features(table, end)
         out = np.where(steps < end, base, 0.0)
         later = steps >= end
         out[later] = ahead[where[later], steps[later] - end]
-        return out
+        # Later, TimesFM continues the group's own history, or for a new group the mean of all.
+        fallback[later] = self.series.unseen(rows[later])
+        return out, fallback
 
     @staticmethod
-    def _batch(point=None, label=None, score=None):
+    def _batch(point=None, fallback=None, label=None, score=None):
+        """`fallback`, for a forecast: which rows fell back. Their share goes into the schema's
+        metadata, which the core may read and older cores ignore: they compare the fields only."""
         import pyarrow as pa
 
         rows = next(len(c) for c in (point, label) if c is not None)
@@ -147,7 +154,8 @@ class Fitted:
             pa.nulls(rows, kinds[n]) if c is None else pa.array(c, kinds[n])
             for n, c in columns.items()
         ]
-        return pa.record_batch(arrays, schema=pa.schema(list(kinds.items())))
+        about = None if fallback is None else fallback_metadata(np.asarray(fallback, dtype=bool))
+        return pa.record_batch(arrays, schema=pa.schema(list(kinds.items()), metadata=about))
 
     # -------------------------------------------------------------- file
 

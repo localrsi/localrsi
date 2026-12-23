@@ -59,6 +59,26 @@ class ValidationTest(unittest.TestCase):
         self.assertIn("data.curriculum:range", codes({"data": {"curriculum": {"a": -1}}}))
         self.assertIn("data.curriculum:type", codes({"data": {"curriculum": {}}}))
 
+    def test_canonical_genome_is_idempotent(self):
+        # 11c Medium: 1,1,4 normalized to .166667,.166667,.666667, then .666666 on revalidation.
+        g = G.validate({"data": {"curriculum": {"a": 1, "b": 1, "c": 4}}})
+        units = {k: round(v * G.WEIGHT_UNITS) for k, v in g["data"]["curriculum"].items()}
+        self.assertEqual(sum(units.values()), G.WEIGHT_UNITS)
+        self.assertEqual(G.validate(g), g)
+        self.assertEqual(G.fingerprint(G.validate(g)), G.fingerprint(g))
+        import random
+
+        rng = random.Random(7)
+        for _ in range(300):
+            n = rng.randint(1, G.MAX_DOMAINS)
+            raw = {f"d{i}": rng.choice([0, rng.random(), rng.randint(1, 10**6), 1e-9, 1e9]) for i in range(n)}
+            raw["d0"] = rng.random() + 1e-6  # never all zero
+            once = G.validate({"data": {"curriculum": raw}})
+            weights = once["data"]["curriculum"]
+            self.assertEqual(sum(round(v * G.WEIGHT_UNITS) for v in weights.values()), G.WEIGHT_UNITS)
+            self.assertEqual(G.validate(once), once, raw)
+            self.assertEqual(G.fingerprint(G.validate(once)).exact, G.fingerprint(once).exact)
+
 
 class DescriptorTest(unittest.TestCase):
     def test_attention_families(self):

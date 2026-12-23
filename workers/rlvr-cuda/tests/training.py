@@ -163,7 +163,7 @@ class TrainingTests:
 
     def parsed(self, rows: list) -> list:
         module = self.trainer_module
-        return module.read_rows(self.batches(rows), module.TRAIN_SCHEMA)
+        return module.read_rows(self.batches(rows), module.TRAIN_SCHEMA, VOCABULARY)
 
     def train(self, body, rows=None, resume=None, trainer=None) -> list[dict]:
         trainer = trainer or self.trainer
@@ -377,10 +377,46 @@ class TrainingTests:
         for row in rows:  # sampled by a policy that found them far less likely
             row["logprobs"] = [p - 1.0 if p else 0.0 for p in row["logprobs"]]
         before = self.weights(engine)
-        with mock.patch("sys.stderr"):
-            self.step(0, rows, beta=0.0)
+        checkpoint = self.step(0, rows, beta=0.0)
         for name, value in self.weights(engine).items():
             np.testing.assert_array_equal(value, before[name])
+        # P2-L9: the count reaches the core, which writes it into the step's receipt.
+        self.assertEqual(checkpoint["metrics"]["off_policy"], 4)
+
+    def test_p2_l12_a_huge_ratio_on_a_dropped_row_keeps_the_loss_finite(self):
+        """`exp` of a log-ratio above 88.7 is `inf` in float32. That row is dropped before the
+        loss, so `inf * 0 = NaN` never stops the step, and the other rows still train."""
+        self.train(request(GRPO))
+        engine = self.trainer.engine
+        rows = self.on_policy(engine, self.rows(4), lambda i: 1.0 if i % 2 else -1.0)
+        rows[0]["logprobs"] = [p - 100.0 if p else 0.0 for p in rows[0]["logprobs"]]
+        before = self.weights(engine)
+        checkpoint = self.step(0, rows)
+        self.assertTrue(math.isfinite(checkpoint["metrics"]["loss"]))
+        self.assertEqual(checkpoint["metrics"]["off_policy"], 1)
+        changed = [not np.array_equal(v, before[n]) for n, v in self.weights(engine).items()]
+        self.assertTrue(any(changed))
+
+    def test_p2_l12_token_ids_outside_the_vocabulary_are_refused(self):
+        self.train(request(GRPO))
+        engine = self.trainer.engine
+        self.assertEqual(engine.vocabulary, VOCABULARY)
+        rows = self.on_policy(engine, self.rows(2), lambda i: 1.0)
+        rows[1]["tokens"][3] = VOCABULARY
+        whole = self.batches(rows)
+        calls = [
+            ({"op": "train_step", "step": 0, "kl_beta": 0.02}, whole),
+            (
+                {"op": "score_tokens", "adapter_version": 0},
+                [b.select(["tokens", "loss_mask"]) for b in whole],
+            ),
+        ]
+        for call, batches in calls:
+            with self.subTest(call["op"]), self.assertRaises(self.protocol.WorkerError) as caught:
+                list(self.trainer(call, batches, self.trainer.job))
+            self.assertEqual(caught.exception.code, "trainer.token_range")
+        rows[1]["tokens"][3] = VOCABULARY - 1
+        self.step(0, rows)
 
     def test_score_tokens_answers_in_the_order_of_the_rows(self):
         import pyarrow as pa
@@ -433,6 +469,28 @@ class TrainingTests:
         self.assertTrue((folder / "adapter_config.json").is_file())
         kept = sorted(p.name for p in (self.run_dir / "checkpoints").iterdir())
         self.assertEqual(kept, [c["path"].split("/")[1] for c in names[-3:]])
+
+    def test_p2_l11_the_base_weights_hash_is_of_the_loaded_files(self):
+        """Computed from the folder the engine loads, not copied from the request."""
+        base = self.project / "models" / "tiny"
+
+        def wanted() -> str:
+            parts = []
+            for name in ("config.json", "model.safetensors"):
+                parts += [name.encode(), (base / name).read_bytes()]
+            return self.protocol.hash_parts("localrsi.base_weights.v1", parts)
+
+        body = request({"method": "rft"})
+        first = self.train(body, self.rows(4))[-1]["checkpoint"]["adapter"]
+        self.assertEqual(first["base_weights_hash"], wanted())
+        self.assertNotEqual(first["base_weights_hash"], body["base_weights_hash"])
+        (base / "notes.txt").write_text("not read by any engine")
+        config = json.loads((base / "config.json").read_text())
+        (base / "config.json").write_text(json.dumps(config | {"localrsi_note": 1}))
+        other = self.fresh()
+        second = self.train(body, self.rows(4), trainer=other)[-1]["checkpoint"]["adapter"]
+        self.assertEqual(second["base_weights_hash"], wanted())
+        self.assertNotEqual(second["base_weights_hash"], first["base_weights_hash"])
 
     def test_a_damaged_checkpoint_is_refused(self):
         body = request({"method": "rft"})
