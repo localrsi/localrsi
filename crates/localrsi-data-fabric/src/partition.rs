@@ -170,7 +170,22 @@ impl Partitions {
 
     /// Writes one side after the other. `policy` seals every read, so the predicate that fills a
     /// file is the predicate that guards queries.
+    ///
+    /// Refuses when `root` already holds a manifest: those are the sealed files of a run, for
+    /// another split or without the folds asked for, and they are its evidence. They are never
+    /// cleared (`11`, C-1). A directory without a manifest is the remains of a killed process.
     pub(crate) async fn write(root: PathBuf, job: Job<'_>) -> Result<Self, DataError> {
+        let manifest = root.join(MANIFEST);
+        let sealed = tokio::task::spawn_blocking(move || manifest.try_exists())
+            .await
+            .map_err(lost_task)?
+            .map_err(|error| file_error("read", Path::new(MANIFEST), &error))?;
+        if sealed {
+            return Err(connect(
+                "the partition files of this run were sealed with another split or without inner \
+                 folds; they are never overwritten",
+            ));
+        }
         let mut written = Vec::new();
         for partition in job.sides {
             let name = directory(*partition);

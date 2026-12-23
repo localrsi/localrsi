@@ -74,6 +74,10 @@ pub struct SpecializeContext {
     pub hardware: HardwareProfile,
     /// How the data plane sealed the Vault.
     pub split: VaultSplitReport,
+    /// Values of `--group` with rows in development and in the Vault, counted by the data plane
+    /// where both sides are visible; it refuses any above 0. `None` without `--group` (`11b`,
+    /// P2-H1).
+    pub vault_groups_shared: Option<u64>,
     pub project_dir: PathBuf,
     /// The run's directory inside the project, where workers write.
     pub run_dir: PathBuf,
@@ -1115,7 +1119,8 @@ impl Pipeline<'_> {
             "# Model card: `{}`\n\n\
              - Ships: **{}**\n- Task: {:?}, metric {:?} (fixed before training)\n\
              - Route: {}\n- Data: `{}`, {} development rows\n\
-             - Split: Fit {}, Calibration {}, Validation {}, Vault {}; {} groups shared; `{}`\n\
+             - Split: Fit {}, Calibration {}, Validation {}, Vault {}; `{}`\n\
+             - Groups shared within development: {}; between development and Vault: {}\n\
              - Vault isolation: {:?}\n- Seed: {}\n",
             self.settings.target,
             shipped.name,
@@ -1128,8 +1133,12 @@ impl Pipeline<'_> {
             size.calibration_rows,
             size.validation_rows,
             size.vault_rows,
-            size.groups_shared,
             report.split_hash,
+            size.groups_shared,
+            self.deps.context.vault_groups_shared.map_or_else(
+                || "not counted without --group".to_owned(),
+                |n| n.to_string()
+            ),
             self.deps.context.split.isolation,
             self.settings.seed,
         );

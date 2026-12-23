@@ -3,7 +3,7 @@
 //! (`--cluster jaccl`) starts only after the Thunderbolt 5 mesh preflight (FR-083).
 //!
 //! Environments are the Discovery side of earlier runs, sealed again with their four inner folds,
-//! and five TrapBench signal databases with planted truth. The Vault ticket of every source is
+//! and ten TrapBench signal databases with planted truth. The Vault ticket of every source is
 //! dropped unopened: a training run makes zero Vault reads (FR-074).
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -21,7 +21,7 @@ use localrsi_types::{
     error::SwarmError,
     hardware::{ResearchTier, TierPlan},
     id::{ContentHash, RunId, TrainingJobId},
-    inference::{ChatMessage, ChatRole},
+    inference::{ChatMessage, ChatRole, LoraAdapterRef, ModelDescriptor},
     num::{FiniteF64, UnitF64},
     sandbox::SandboxExecutor,
     schema,
@@ -29,19 +29,23 @@ use localrsi_types::{
     store::NewRun,
     swarm::{RunConfig, RunStatus, SplitPreference},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
     app::{App, executable, workers_dir, write_atomic},
     bench::trapbench::{self, Scale},
     cli::{ClusterArg, Exit, TierArg, TrainArgs},
-    discover::{self, Launch},
+    discover,
     exit::refuse,
     model,
 };
 
-/// Signal scenarios used as planted environments, one per skin.
-const PLANTED: [&str; 5] = ["S1-1", "S2-1", "S3-1", "S4-1", "S5-1"];
+/// Signal scenarios used as planted environments, two per skin. Promotion needs five databases
+/// held out from training, and at most half are held out (`11b`, P2-M10).
+const PLANTED: [&str; 10] = [
+    "S1-1", "S2-1", "S3-1", "S4-1", "S5-1", "S1-2", "S2-2", "S3-2", "S4-2", "S5-2",
+];
 const GRPO_STEPS: u64 = 100;
 
 fn finite(value: f64) -> anyhow::Result<FiniteF64> {
@@ -95,14 +99,27 @@ pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
             hostfile.display()
         ));
     }
-    model::check_egress(app, &args.backend)?;
+    // `--resume` continues the stored job with its own runs, tier, model and backend (`11`, M-4).
+    let stored = match &args.resume {
+        Some(id) => Some(stored_job(app, id).await?),
+        None => None,
+    };
+    let backend = match &stored {
+        Some(job) => job.launch.backend.args()?,
+        None => args.backend.clone(),
+    };
+    model::check_egress(app, &backend)?;
     let (hardware, plan) = crate::probe::detect().await?;
-    let tier = tier(args.tier, &plan);
-    let model_key = args
-        .model
-        .clone()
-        .or_else(|| plan.swarm_model.clone())
-        .ok_or_else(|| refuse(Exit::Preflight, "no model fits this machine; pass --model"))?;
+    let tier = match &stored {
+        Some(job) => tier_of_number(job.launch.tier)?,
+        None => tier(args.tier, &plan),
+    };
+    let model_key = match &stored {
+        Some(job) => job.launch.backend.model.clone(),
+        None => args.model.clone(),
+    }
+    .or_else(|| plan.swarm_model.clone())
+    .ok_or_else(|| refuse(Exit::Preflight, "no model fits this machine; pass --model"))?;
     if tier != ResearchTier::Tier0Gepa {
         localrsi_specialize::check_tier(&plan, tier, &model_key).map_err(|error| {
             refuse(
@@ -114,22 +131,53 @@ pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
             )
         })?;
     }
-    if args.from_runs.is_empty() && args.resume.is_none() {
+    let launch = match &stored {
+        Some(job) => job.launch.clone(),
+        None => TrainLaunch {
+            schema_version: TRAIN_LAUNCH_SCHEMA,
+            from_runs: args.from_runs.clone(),
+            tier: tier_number(tier),
+            backend: model::BackendChoice::new(&backend, Some(&model_key)),
+            from_base: args.from_base,
+        },
+    };
+    if launch.from_runs.is_empty() {
         return Err(refuse(Exit::Usage, "train needs --from-runs"));
+    }
+    let sandbox: Arc<dyn SandboxExecutor> = Arc::new(WorkerSandbox::for_gate(executable()?));
+    // Before any model or file: every run must still give the split it was sealed with (`11`,
+    // C-1). Its folds are sealed later, under `runs/<run>/folds`.
+    let mut reopened = Vec::new();
+    for run in &launch.from_runs {
+        reopened.push(reopen_run(app, run, &sandbox).await?);
     }
     let backends = model::connect(
         app,
-        &args.backend,
+        &backend,
         Some(&model_key),
         Some(&hardware),
         Some(&plan),
     )
     .await?;
     let descriptor = backends.primary.descriptor().clone();
-    let request = request(app, &args, tier, &descriptor, &plan)?;
-    let run_id = RunId::derive(&[b"train", &request.job_id.0]);
+    let (run_id, request) = match stored {
+        Some(job) => {
+            same_model(&job.request, &descriptor)?;
+            (job.run_id, job.request)
+        }
+        None => {
+            let base_weights_hash = weights_of(&descriptor)?;
+            let project = crate::cluster::project_store(app).await?;
+            let active = project.active_adapter(&descriptor.id).await?;
+            let init = starting_adapter(tier, active, launch.from_base, base_weights_hash)?;
+            let request = request(app, &launch, tier, &descriptor, &plan, init)?;
+            (RunId::derive(&[b"train", &request.job_id.0]), request)
+        }
+    };
+    let seed = request.seed;
     let run_dir = app.run_dir(run_id);
     std::fs::create_dir_all(&run_dir)?;
+    launch.write(&run_dir)?;
     let stores = localrsi_swarm::open_sqlite(&app.project, run_id, app.clock.clone()).await?;
     let record = stores
         .runs
@@ -148,14 +196,15 @@ pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
     }
     let lease = stores.runs.acquire_lease(run_id, "cli", 15_000).await?;
 
-    let sandbox: Arc<dyn SandboxExecutor> = Arc::new(WorkerSandbox::for_gate(executable()?));
     let mut environments = Vec::new();
     let mut planted = BTreeMap::new();
-    for run in &args.from_runs {
-        environments.push(environment_of_run(app, run, &sandbox).await?);
+    let mut databases = BTreeMap::new();
+    for run in reopened {
+        databases.insert(environments.len(), run.dataset);
+        environments.push(sealed_folds(run.open, run.split).await?);
     }
     for scenario in PLANTED {
-        let (folds, truth) = planted_environment(app, &run_dir, scenario, &sandbox).await?;
+        let (folds, truth) = planted_environment(app, seed, &run_dir, scenario, &sandbox).await?;
         planted.insert(environments.len(), truth);
         environments.push(folds);
     }
@@ -213,13 +262,14 @@ pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
             project_dir: app.project.clone(),
             run_dir: run_dir.clone(),
             planted,
+            databases,
             prompts: Prompts::default(),
             skeptic_adapter: None,
         },
     };
     let outcome = if tier == ResearchTier::Tier0Gepa {
         let (hash, file) = localrsi_specialize::evolve_prompts(
-            PromptRequest::new(model_key.clone(), app.seed),
+            PromptRequest::new(model_key.clone(), seed),
             &deps,
             app.cancel.clone(),
         )
@@ -260,14 +310,109 @@ fn failed(error: &SwarmError) -> anyhow::Error {
     refuse(exit, error.to_string())
 }
 
-fn request(
-    app: &App,
-    args: &TrainArgs,
-    tier: ResearchTier,
-    descriptor: &localrsi_types::inference::ModelDescriptor,
-    plan: &TierPlan,
-) -> anyhow::Result<TrainRequest> {
-    let base_weights_hash = descriptor.weights_hash.ok_or_else(|| {
+/// `runs/<train_id>/train-launch.json`: what the command line said that the request does not
+/// hold, so that `--resume` continues the same job (`11`, M-4). Never a key or a connection string.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct TrainLaunch {
+    schema_version: u32,
+    from_runs: Vec<String>,
+    /// 0 to 3.
+    tier: u8,
+    backend: model::BackendChoice,
+    from_base: bool,
+}
+
+const TRAIN_LAUNCH: &str = "train-launch.json";
+const TRAIN_LAUNCH_SCHEMA: u32 = 1;
+
+impl TrainLaunch {
+    fn read(run_dir: &Path) -> anyhow::Result<Option<Self>> {
+        let path = run_dir.join(TRAIN_LAUNCH);
+        let text = match std::fs::read(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let launch: Self = serde_json::from_slice(&text)?;
+        schema::check("train launch", launch.schema_version, TRAIN_LAUNCH_SCHEMA)?;
+        Ok(Some(launch))
+    }
+
+    fn write(&self, run_dir: &Path) -> anyhow::Result<()> {
+        write_atomic(
+            &run_dir.join(TRAIN_LAUNCH),
+            &serde_json::to_vec_pretty(self)?,
+        )
+    }
+}
+
+const fn tier_number(tier: ResearchTier) -> u8 {
+    match tier {
+        ResearchTier::Tier0Gepa => 0,
+        ResearchTier::Tier1Rft => 1,
+        ResearchTier::Tier2Grpo => 2,
+        _ => 3,
+    }
+}
+
+fn tier_of_number(number: u8) -> anyhow::Result<ResearchTier> {
+    match number {
+        0 => Ok(ResearchTier::Tier0Gepa),
+        1 => Ok(ResearchTier::Tier1Rft),
+        2 => Ok(ResearchTier::Tier2Grpo),
+        3 => Ok(ResearchTier::Tier3SelfPlay),
+        _ => Err(refuse(
+            Exit::Usage,
+            "the training run names an unknown tier",
+        )),
+    }
+}
+
+/// A training job as it was started.
+struct StoredJob {
+    run_id: RunId,
+    request: TrainRequest,
+    launch: TrainLaunch,
+}
+
+/// The request and launch of training run `id`, for `--resume` (`11`, M-4).
+async fn stored_job(app: &App, id: &str) -> anyhow::Result<StoredJob> {
+    let run_id: RunId = id
+        .parse()
+        .map_err(|_| refuse(Exit::Usage, format!("`{id}` is not a run ID")))?;
+    let run_dir = app.run_dir(run_id);
+    if !run_dir.join("state.db").exists() {
+        return Err(refuse(
+            Exit::Usage,
+            format!("there is no training run {run_id}"),
+        ));
+    }
+    let stores = localrsi_swarm::open_sqlite(&app.project, run_id, app.clock.clone()).await?;
+    let record = stores.runs.run(run_id).await?;
+    let RunConfig::Train { config } = record.run.config else {
+        return Err(refuse(
+            Exit::Usage,
+            format!("run {run_id} is not a training run"),
+        ));
+    };
+    let launch = TrainLaunch::read(&run_dir)?.ok_or_else(|| {
+        refuse(
+            Exit::Usage,
+            format!(
+                "training run {run_id} was started by an older version and cannot be resumed; \
+                 start it again with --from-runs"
+            ),
+        )
+    })?;
+    Ok(StoredJob {
+        run_id,
+        request: *config,
+        launch,
+    })
+}
+
+fn weights_of(descriptor: &ModelDescriptor) -> anyhow::Result<ContentHash> {
+    descriptor.weights_hash.ok_or_else(|| {
         refuse(
             Exit::Preflight,
             format!(
@@ -275,7 +420,85 @@ fn request(
                 descriptor.id
             ),
         )
-    })?;
+    })
+}
+
+/// A resumed job trains the model it started with.
+fn same_model(request: &TrainRequest, descriptor: &ModelDescriptor) -> anyhow::Result<()> {
+    let weights = weights_of(descriptor)?;
+    if descriptor.id != request.base_model || weights != request.base_weights_hash {
+        return Err(refuse(
+            Exit::Usage,
+            format!(
+                "the training run started on `{}`; the model server now serves other weights",
+                request.base_model
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Tiers 2 and 3 start from the project's active adapter for the base, which promotion
+/// certified, unless `--from-base` is given (`11`, M-4). Tiers 0 and 1 start from the base.
+fn starting_adapter(
+    tier: ResearchTier,
+    active: Option<LoraAdapterRef>,
+    from_base: bool,
+    base_weights_hash: ContentHash,
+) -> anyhow::Result<Option<LoraAdapterRef>> {
+    if matches!(tier, ResearchTier::Tier0Gepa | ResearchTier::Tier1Rft) || from_base {
+        return Ok(None);
+    }
+    match active {
+        Some(adapter) if adapter.base_weights_hash == base_weights_hash => Ok(Some(adapter)),
+        Some(adapter) => Err(refuse(
+            Exit::Usage,
+            format!(
+                "the active adapter of `{}` was trained on other weights; train tier 1 again, or \
+                 pass --from-base",
+                adapter.base_model
+            ),
+        )),
+        None => Err(refuse(
+            Exit::Usage,
+            format!(
+                "tier {} starts from a certified tier 1 adapter and this project has none for \
+                 this model: run `localrsi train --tier 1` first, or pass --from-base",
+                tier_name(tier)
+            ),
+        )),
+    }
+}
+
+/// The job: tier, base model, runs, seed and starting adapter. Another starting point is another
+/// job (`11`, M-4).
+fn job_id(
+    label: &[u8],
+    model: &str,
+    from_runs: &[String],
+    seed: u64,
+    start: Option<ContentHash>,
+) -> TrainingJobId {
+    let mut sources: Vec<&[u8]> = vec![label, model.as_bytes()];
+    sources.extend(from_runs.iter().map(String::as_bytes));
+    let seed = seed.to_le_bytes();
+    sources.push(&seed);
+    match &start {
+        Some(hash) => sources.extend([b"from adapter".as_slice(), hash.0.as_slice()]),
+        None => sources.push(b"from base"),
+    }
+    TrainingJobId::derive(&sources)
+}
+
+fn request(
+    app: &App,
+    launch: &TrainLaunch,
+    tier: ResearchTier,
+    descriptor: &ModelDescriptor,
+    plan: &TierPlan,
+    init_adapter: Option<LoraAdapterRef>,
+) -> anyhow::Result<TrainRequest> {
+    let base_weights_hash = weights_of(descriptor)?;
     let grpo = || -> anyhow::Result<GrpoSpec> {
         Ok(GrpoSpec {
             group_size: 8,
@@ -303,17 +526,14 @@ fn request(
         _ => (TrainMethod::Rft, b"tier 0"),
     };
     let online = !matches!(method, TrainMethod::Rft);
-    let mut sources: Vec<&[u8]> = vec![label, descriptor.id.as_bytes()];
-    sources.extend(args.from_runs.iter().map(String::as_bytes));
-    let seed = app.seed.to_le_bytes();
-    sources.push(&seed);
+    let start = init_adapter.as_ref().map(|adapter| adapter.adapter_hash);
     Ok(TrainRequest {
         schema_version: schema::TRAIN_REQUEST,
-        job_id: TrainingJobId::derive(&sources),
+        job_id: job_id(label, &descriptor.id, &launch.from_runs, app.seed, start),
         method,
         base_model: descriptor.id.clone(),
         base_weights_hash,
-        init_adapter: None,
+        init_adapter,
         lora: LoraSpec {
             rank: 16,
             alpha: finite(16.0)?,
@@ -336,41 +556,36 @@ fn request(
     })
 }
 
-/// The Discovery side of a finished run with its four inner folds. The Vault ticket is dropped.
-async fn environment_of_run(
+/// A finished run opened again with the split it was sealed with, and refused when the source
+/// changed since (`11`, C-1). Its folds go under `runs/<run>/folds`: the partition files of the
+/// run itself are never written again.
+async fn reopen_run(
     app: &App,
     run: &str,
     sandbox: &Arc<dyn SandboxExecutor>,
-) -> anyhow::Result<Vec<TrainFold>> {
+) -> anyhow::Result<discover::Reopened> {
     let run_id: RunId = run
         .parse()
         .map_err(|_| refuse(Exit::Usage, format!("`{run}` is not a run ID")))?;
-    let run_dir = app.run_dir(run_id);
-    let launch = Launch::read(&run_dir)?;
-    let config = discover::stored_config(app, run_id).await?;
-    let source = discover::source_config(&launch, discover::dsn_for(&launch)?, &run_dir)?;
-    sealed_folds(app, source, config.seed, config.split, sandbox).await
+    let files = app.run_dir(run_id).join("folds");
+    discover::reopen(app, run_id, &files, fabric_deps(app, sandbox)).await
 }
 
+fn fabric_deps(app: &App, sandbox: &Arc<dyn SandboxExecutor>) -> fabric::FabricDeps {
+    fabric::FabricDeps {
+        redactor: app.redactor.clone(),
+        sandbox: sandbox.clone(),
+        clock: app.clock.clone(),
+        memo: None,
+        memo_memory_bytes: 16 << 20,
+    }
+}
+
+/// The Discovery side with its four inner folds. The Vault ticket is dropped unopened.
 async fn sealed_folds(
-    app: &App,
-    source: fabric::SourceConfig,
-    seed: u64,
-    split: SplitPreference,
-    sandbox: &Arc<dyn SandboxExecutor>,
+    open: fabric::OpenSource,
+    split: localrsi_types::data::VaultSplitSpec,
 ) -> anyhow::Result<Vec<TrainFold>> {
-    let open = fabric::open(
-        source,
-        fabric::FabricDeps {
-            redactor: app.redactor.clone(),
-            sandbox: sandbox.clone(),
-            clock: app.clock.clone(),
-            memo: None,
-            memo_memory_bytes: 16 << 20,
-        },
-    )
-    .await?;
-    let split = open.propose_split(seed, split)?;
     let sealed = open.seal(split, true).await?;
     // `sealed.vault` is dropped here, unopened.
     Ok(sealed
@@ -386,11 +601,11 @@ async fn sealed_folds(
 /// A TrapBench signal database and what it really contains.
 async fn planted_environment(
     app: &App,
+    seed: u64,
     run_dir: &Path,
     scenario: &'static str,
     sandbox: &Arc<dyn SandboxExecutor>,
 ) -> anyhow::Result<(Vec<TrainFold>, PlantedTruth)> {
-    let seed = app.seed;
     let db = tokio::task::spawn_blocking(move || trapbench::generate(seed, scenario, Scale::Smoke))
         .await?
         .map_err(|error| refuse(Exit::Failure, error.to_string()))?;
@@ -412,7 +627,9 @@ async fn planted_environment(
         trapbench::SplitKind::Temporal => SplitPreference::Temporal,
         trapbench::SplitKind::Entity => SplitPreference::Entity,
     };
-    let folds = sealed_folds(app, source, seed, split, sandbox).await?;
+    let open = fabric::open(source, fabric_deps(app, sandbox)).await?;
+    let split = open.propose_split(seed, split)?;
+    let folds = sealed_folds(open, split).await?;
     let signals = db
         .planted
         .iter()
@@ -569,6 +786,86 @@ mod tests {
     fn tier_names_follow_the_tier_numbers() {
         assert!(tier_name(ResearchTier::Tier0Gepa).starts_with('0'));
         assert!(tier_name(ResearchTier::Tier3SelfPlay).starts_with('3'));
+    }
+
+    fn adapter(weights: u8) -> LoraAdapterRef {
+        LoraAdapterRef {
+            schema_version: 1,
+            adapter_hash: ContentHash([7; 32]),
+            version: 3,
+            base_model: "base".to_owned(),
+            base_weights_hash: ContentHash([weights; 32]),
+            rank: 16,
+            target_modules: vec!["q_proj".to_owned()],
+            size_bytes: 1,
+            path: "adapters/x".to_owned(),
+        }
+    }
+
+    /// M-4: tiers 2 and 3 start from the certified active adapter, or from the base with
+    /// `--from-base`; without either they are refused.
+    #[test]
+    fn m4_tier_2_starts_from_the_active_adapter_unless_from_base() {
+        let weights = ContentHash([1; 32]);
+        for tier in [ResearchTier::Tier2Grpo, ResearchTier::Tier3SelfPlay] {
+            let start = starting_adapter(tier, Some(adapter(1)), false, weights).unwrap();
+            assert_eq!(start, Some(adapter(1)));
+            let start = starting_adapter(tier, Some(adapter(1)), true, weights).unwrap();
+            assert_eq!(start, None);
+            assert_eq!(starting_adapter(tier, None, true, weights).unwrap(), None);
+            let error = starting_adapter(tier, None, false, weights).unwrap_err();
+            assert_eq!(crate::exit::exit_of(&error), Exit::Usage, "{error}");
+            assert!(error.to_string().contains("--from-base"), "{error}");
+            let error = starting_adapter(tier, Some(adapter(2)), false, weights).unwrap_err();
+            assert!(error.to_string().contains("other weights"), "{error}");
+        }
+        for tier in [ResearchTier::Tier0Gepa, ResearchTier::Tier1Rft] {
+            let start = starting_adapter(tier, Some(adapter(1)), false, weights).unwrap();
+            assert_eq!(start, None);
+        }
+    }
+
+    /// M-4: the starting adapter is part of the job, so a run from the base is another run.
+    #[test]
+    fn m4_the_starting_adapter_changes_the_job() {
+        let runs = ["r".to_owned()];
+        let base = job_id(b"grpo", "m", &runs, 7, None);
+        let from = job_id(b"grpo", "m", &runs, 7, Some(ContentHash([7; 32])));
+        assert_ne!(base, from);
+        assert_eq!(base, job_id(b"grpo", "m", &runs, 7, None));
+        assert_ne!(base, job_id(b"grpo", "m", &runs, 8, None));
+    }
+
+    /// M-4: the launch record round-trips, and an unknown tier is refused.
+    #[test]
+    fn m4_the_launch_of_a_training_run_is_kept_for_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(TrainLaunch::read(dir.path()).unwrap(), None);
+        let launch = TrainLaunch {
+            schema_version: TRAIN_LAUNCH_SCHEMA,
+            from_runs: vec!["run".to_owned()],
+            tier: tier_number(ResearchTier::Tier2Grpo),
+            backend: model::BackendChoice {
+                provider: "local".to_owned(),
+                endpoint: Some("http://127.0.0.1:8080".to_owned()),
+                api_key_env: None,
+                max_dollars: None,
+                hybrid_frontier: None,
+                model: Some("m".to_owned()),
+            },
+            from_base: true,
+        };
+        launch.write(dir.path()).unwrap();
+        assert_eq!(TrainLaunch::read(dir.path()).unwrap(), Some(launch));
+        for tier in [
+            ResearchTier::Tier0Gepa,
+            ResearchTier::Tier1Rft,
+            ResearchTier::Tier2Grpo,
+            ResearchTier::Tier3SelfPlay,
+        ] {
+            assert_eq!(tier_of_number(tier_number(tier)).unwrap(), tier);
+        }
+        assert!(tier_of_number(4).is_err());
     }
 
     #[test]

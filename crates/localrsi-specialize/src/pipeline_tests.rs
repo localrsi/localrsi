@@ -597,6 +597,7 @@ impl World {
                     vault_rows: self.gate.vault.rows as u64,
                     quarantined_rows: 0,
                 },
+                vault_groups_shared: None,
                 project_dir: self.home.path().to_owned(),
                 run_dir: self.home.path().join("runs/r"),
             },
@@ -661,6 +662,7 @@ async fn fr066_fr067_a_better_tabular_model_ships_after_one_look() {
         "one-split tree",
         "Physical",
         "## Limitations",
+        "between development and Vault: not counted without --group",
     ] {
         assert!(card.contains(part), "{part} is missing:\n{card}");
     }

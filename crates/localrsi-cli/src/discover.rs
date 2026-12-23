@@ -12,7 +12,7 @@ use localrsi_data_fabric as fabric;
 use localrsi_sandbox::WorkerSandbox;
 use localrsi_swarm::Route;
 use localrsi_types::{
-    data::{SchemaCatalog, VaultIsolation, VisibleSchema},
+    data::{SchemaCatalog, VaultIsolation, VaultSplitSpec, VisibleSchema},
     hardware::{HardwareProfile, HostPort, HostSample, TierPlan},
     id::{ContentHash, RunId},
     inference::{EgressClass, ModelDescriptor},
@@ -355,18 +355,148 @@ pub fn dsn_for(launch: &Launch) -> anyhow::Result<Option<String>> {
 
 /// The configuration that the run was created with, from `state.db`.
 pub async fn stored_config(app: &App, run_id: RunId) -> anyhow::Result<SwarmConfig> {
+    Ok(discovery_record(app, run_id).await?.0)
+}
+
+/// The configuration of a discovery and what its store recorded.
+async fn discovery_record(
+    app: &App,
+    run_id: RunId,
+) -> anyhow::Result<(SwarmConfig, localrsi_types::store::RunRecord)> {
     if !app.run_dir(run_id).join("state.db").exists() {
         return Err(refuse(Exit::Usage, format!("there is no run {run_id}")));
     }
     let stores = localrsi_swarm::open_sqlite(&app.project, run_id, app.clock.clone()).await?;
     let record = stores.runs.run(run_id).await?;
-    match record.run.config {
-        RunConfig::Discover { config } => Ok(*config),
+    match &record.run.config {
+        RunConfig::Discover { config } => Ok(((**config).clone(), record)),
         _ => Err(refuse(
             Exit::Usage,
             format!("run {run_id} is not a discovery"),
         )),
     }
+}
+
+/// `runs/<id>/split.json`: the split the run was sealed with. Every later command seals with it
+/// instead of proposing a split again (`11`, C-1).
+const SPLIT: &str = "split.json";
+const SPLIT_SCHEMA: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct StoredSplit {
+    schema_version: u32,
+    split: VaultSplitSpec,
+}
+
+fn write_split(run_dir: &Path, split: &VaultSplitSpec) -> anyhow::Result<()> {
+    let stored = StoredSplit {
+        schema_version: SPLIT_SCHEMA,
+        split: split.clone(),
+    };
+    write_atomic(&run_dir.join(SPLIT), &serde_json::to_vec_pretty(&stored)?)
+}
+
+fn read_split(run_dir: &Path) -> anyhow::Result<Option<VaultSplitSpec>> {
+    let path = run_dir.join(SPLIT);
+    let text = match std::fs::read(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let stored: StoredSplit = serde_json::from_slice(&text)?;
+    localrsi_types::schema::check("split", stored.schema_version, SPLIT_SCHEMA)?;
+    Ok(Some(stored.split))
+}
+
+/// The split to seal with, chosen before anything is sealed or written.
+///
+/// A run that was sealed before must meet the same data (its dataset fingerprint) and the same
+/// split (its split hash) again. Otherwise rows of its Sealed Vault could be on the Discovery
+/// side now, and reach training, drift guards or agents: refused with the policy exit (`11`,
+/// C-1). The stored split is used, so a change of ontology file or planner cannot move it.
+fn split_for(
+    open: &fabric::OpenSource,
+    run_dir: &Path,
+    config: &SwarmConfig,
+    record: &localrsi_types::store::RunRecord,
+) -> anyhow::Result<VaultSplitSpec> {
+    let Some(sealed) = record.split_hash else {
+        return Ok(open.propose_split(config.seed, config.split)?);
+    };
+    let changed = |why: &str| {
+        refuse(
+            Exit::Policy,
+            format!(
+                "the source no longer gives the split this run was sealed with: {why}. Nothing \
+                 was sealed again; start a new run on the data as it is now"
+            ),
+        )
+    };
+    if record.dataset_fingerprint != Some(open.catalog().dataset_fingerprint) {
+        return Err(changed("its data changed since"));
+    }
+    let split = match read_split(run_dir)? {
+        Some(split) => split,
+        None => open.propose_split(config.seed, config.split)?,
+    };
+    if fabric::split_hash(&split)? != sealed {
+        return Err(changed("its split differs"));
+    }
+    Ok(split)
+}
+
+/// A sealed discovery, opened again for another command.
+pub struct Reopened {
+    pub open: fabric::OpenSource,
+    /// The split the run was sealed with.
+    pub split: VaultSplitSpec,
+    /// The data the run was sealed on, which is the data now.
+    pub dataset: ContentHash,
+}
+
+/// Opens the source of the finished discovery `run_id` again, with the split it was sealed with
+/// (`11`, C-1). Partition files go under `files_dir`. Refused with the policy exit when the run
+/// was never sealed, or when its data or split changed since; then nothing is written.
+pub async fn reopen(
+    app: &App,
+    run_id: RunId,
+    files_dir: &Path,
+    deps: fabric::FabricDeps,
+) -> anyhow::Result<Reopened> {
+    let (_, record) = discovery_record(app, run_id).await?;
+    reopen_recorded(app, &record, files_dir, deps).await
+}
+
+/// [`reopen`] with the record of the run, for a command that holds its store open already.
+pub async fn reopen_recorded(
+    app: &App,
+    record: &localrsi_types::store::RunRecord,
+    files_dir: &Path,
+    deps: fabric::FabricDeps,
+) -> anyhow::Result<Reopened> {
+    let run_id = record.run.run_id;
+    let RunConfig::Discover { config } = &record.run.config else {
+        return Err(refuse(
+            Exit::Usage,
+            format!("run {run_id} is not a discovery"),
+        ));
+    };
+    let run_dir = app.run_dir(run_id);
+    let launch = Launch::read(&run_dir)?;
+    let (Some(dataset), Some(_)) = (record.dataset_fingerprint, record.split_hash) else {
+        return Err(refuse(
+            Exit::Policy,
+            format!("run {run_id} was never sealed, so it has no Discovery side to use"),
+        ));
+    };
+    let source = source_config(&launch, dsn_for(&launch)?, files_dir)?;
+    let open = fabric::open(source, deps).await?;
+    let split = split_for(&open, &run_dir, config, record)?;
+    Ok(Reopened {
+        open,
+        split,
+        dataset,
+    })
 }
 
 pub enum Mode {
@@ -503,10 +633,10 @@ pub async fn execute(
             .advance_phase(&lease, RunPhase::Connect, RunPhase::Seal)
             .await?;
     }
-    let split = open.propose_split(config.seed, config.split)?;
+    let split = split_for(&open, &run_dir, &config, &record)?;
     let dataset = open.catalog().dataset_fingerprint;
     let catalog = open.catalog().clone();
-    let sealed = open.seal(split, false).await?;
+    let sealed = open.seal(split.clone(), false).await?;
     let report = sealed.report.clone();
     // Strongest level first in the ordering.
     if report.isolation > config.min_isolation {
@@ -534,6 +664,7 @@ pub async fn execute(
     }
     match record.split_hash {
         None => {
+            write_split(&run_dir, &split)?;
             stores.runs.seal(&lease, dataset, report.split_hash).await?;
         }
         Some(stored) if stored == report.split_hash => {}

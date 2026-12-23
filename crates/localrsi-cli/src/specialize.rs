@@ -148,7 +148,13 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
     }
     let lease = stores.runs.acquire_lease(run_id, "cli", 15_000).await?;
     let gate_sandbox: Arc<dyn SandboxExecutor> = Arc::new(WorkerSandbox::for_gate(executable()?));
-    let open = fabric::open(
+    // `--group` and `--time` are placements of their own: with a group the Vault is split by it,
+    // so no entity has rows on both sides; the fabric counts and refuses any (`11b`, P2-H1).
+    let pins = fabric::SplitPins {
+        group: config.group.first().cloned(),
+        time: config.time.clone(),
+    };
+    let open = fabric::open_pinned(
         fabric::SourceConfig {
             name: launch.name.clone(),
             location: fabric::SourceLocation::Files(vec![data]),
@@ -157,6 +163,7 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
             ontology_yaml: None,
             run_dir: run_dir.clone(),
         },
+        pins,
         fabric::FabricDeps {
             redactor: app.redactor.clone(),
             sandbox: gate_sandbox,
@@ -172,12 +179,13 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
             .advance_phase(&lease, RunPhase::Connect, RunPhase::Seal)
             .await?;
     }
-    let preference = if config.time.is_some() {
-        SplitPreference::Temporal
-    } else if config.group.is_empty() {
-        SplitPreference::Auto
-    } else {
+    // The pins decide whenever a flag is given; this is the choice without them.
+    let preference = if !config.group.is_empty() {
         SplitPreference::Entity
+    } else if config.time.is_some() {
+        SplitPreference::Temporal
+    } else {
+        SplitPreference::Auto
     };
     let split = open.propose_split(config.seed, preference)?;
     let sealed = open.seal(split, false).await?;
@@ -185,6 +193,11 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
         "vault isolation: {:?}; {} Discovery rows, {} Vault rows",
         sealed.report.isolation, sealed.report.discovery_rows, sealed.report.vault_rows
     ));
+    if let (Some(group), Some(shared)) = (config.group.first(), sealed.groups_shared) {
+        app.note(format!(
+            "`{group}` values with rows in development and in the Vault: {shared}"
+        ));
+    }
 
     let backend: Option<Arc<dyn InferenceBackend>> = if needs_model(&args) {
         let backends = model::connect(
@@ -227,6 +240,7 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
                 codec: None,
                 hardware,
                 split: sealed.report,
+                vault_groups_shared: sealed.groups_shared,
                 project_dir: app.project.clone(),
                 run_dir: run_dir.clone(),
             },

@@ -266,6 +266,67 @@ impl Overrides {
         Ok(())
     }
 
+    /// The operator's `--group` and `--time` (`specialize`, `11b` P2-H1), as placements of every
+    /// table that has the column. A group always makes the split an entity split by that column;
+    /// a time beside it becomes the event time. Refused when the ontology file splits such a
+    /// table otherwise, or when no table has the column. Static and hidden tables are kept.
+    pub(crate) fn pin(
+        &mut self,
+        tables: &[TableSchema],
+        pins: &crate::fabric::SplitPins,
+    ) -> Result<(), DataError> {
+        let holding = |column: &str| {
+            let tables = tables.iter().filter(|table| {
+                let mut columns = table.columns.iter();
+                columns.any(|entry| entry.name == column)
+            });
+            tables.map(|table| table.table.clone()).collect::<Vec<_>>()
+        };
+        let missing = |flag: &str, column: &str| {
+            connect(format!(
+                "no table has the column `{column}` that {flag} names"
+            ))
+        };
+        // Reference data and hidden tables stay as the ontology file declares them.
+        let mut place = |table: TableRef, placement: Placement| -> Result<(), DataError> {
+            match self.placements.get(&table) {
+                Some(Placement::Static { .. } | Placement::Hidden) => Ok(()),
+                Some(found) if *found != placement => Err(connect(format!(
+                    "the ontology file gives `{table}` another split class than --group or --time"
+                ))),
+                _ => {
+                    self.placements.insert(table, placement);
+                    Ok(())
+                }
+            }
+        };
+        if let Some(group) = &pins.group {
+            let found = holding(group);
+            if found.is_empty() {
+                return Err(missing("--group", group));
+            }
+            for table in found {
+                let column = group.clone();
+                place(table, Placement::Entity { column })?;
+            }
+        }
+        if let Some(time) = &pins.time {
+            let found = holding(time);
+            if found.is_empty() {
+                return Err(missing("--time", time));
+            }
+            for table in found {
+                if pins.group.is_none() {
+                    let column = time.clone();
+                    place(table.clone(), Placement::Temporal { column })?;
+                    self.anchor.get_or_insert_with(|| table.clone());
+                }
+                self.event_times.insert(table, time.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// Puts supplied keys and times into the survey. A key that is not unique is refused: the
     /// guards rely on it when they decide the side of a child row.
     pub(crate) async fn apply(

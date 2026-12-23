@@ -51,7 +51,6 @@ pub async fn compile(app: &App, args: CompileArgs) -> anyhow::Result<Exit> {
     let run_dir = app.run_dir(run_id);
     let receipt = discover::read_receipt(&run_dir)?;
     let launch = Launch::read(&run_dir)?;
-    let config = discover::stored_config(app, run_id).await?;
     let stores = localrsi_swarm::open_sqlite(&app.project, run_id, app.clock.clone()).await?;
     let certified = stores
         .runs
@@ -73,7 +72,7 @@ pub async fn compile(app: &App, args: CompileArgs) -> anyhow::Result<Exit> {
         .ok_or_else(|| refuse(Exit::Policy, format!("{finding} has no certificate")))?;
     let draft = localrsi_swarm::compile_program(&candidate, certificate, &receipt)?;
     // Column types and drift guards come from the Discovery partition of the run (FR-087).
-    let discovery = reopen_discovery(app, &config, run_id, &launch).await?;
+    let discovery = reopen_discovery(app, &stores, run_id).await?;
     let program = localrsi_swarm::complete_program(&draft, &discovery, None).await?;
     drop(discovery);
     stores.project.put_program(&program).await?;
@@ -110,30 +109,26 @@ pub async fn compile(app: &App, args: CompileArgs) -> anyhow::Result<Exit> {
     Ok(Exit::Success)
 }
 
-/// The sealed Discovery side of a finished run. Sealing again finds the partition files by the
-/// split hash; the Vault ticket that comes with it is dropped unopened.
+/// The sealed Discovery side of a finished run, with the split it was sealed with. Sealing again
+/// finds its partition files by the split hash; a changed source is refused before anything is
+/// sealed (`11`, C-1). The Vault ticket that comes with it is dropped unopened.
 async fn reopen_discovery(
     app: &App,
-    config: &localrsi_types::swarm::SwarmConfig,
+    stores: &Stores,
     run_id: RunId,
-    launch: &Launch,
 ) -> anyhow::Result<localrsi_types::data::DiscoveryHandle> {
-    let source = discover::source_config(launch, discover::dsn_for(launch)?, &app.run_dir(run_id))?;
+    let record = stores.runs.run(run_id).await?;
     let sandbox: Arc<dyn SandboxExecutor> = Arc::new(WorkerSandbox::for_gate(executable()?));
-    let open = fabric::open(
-        source,
-        fabric::FabricDeps {
-            redactor: app.redactor.clone(),
-            sandbox,
-            clock: app.clock.clone(),
-            memo: None,
-            memo_memory_bytes: 16 << 20,
-        },
-    )
-    .await?;
-    let split = open.propose_split(config.seed, config.split)?;
+    let deps = fabric::FabricDeps {
+        redactor: app.redactor.clone(),
+        sandbox,
+        clock: app.clock.clone(),
+        memo: None,
+        memo_memory_bytes: 16 << 20,
+    };
+    let reopened = discover::reopen_recorded(app, &record, &app.run_dir(run_id), deps).await?;
     // The Vault ticket that comes with it is dropped unopened.
-    Ok(open.seal(split, false).await?.discovery)
+    Ok(reopened.open.seal(reopened.split, false).await?.discovery)
 }
 
 fn read_program(file: &Path) -> anyhow::Result<CompiledProgram> {

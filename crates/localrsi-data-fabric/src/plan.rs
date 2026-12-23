@@ -105,6 +105,41 @@ pub(crate) fn propose(
     })
 }
 
+/// The proposed split keeps the operator's columns (`11b`, P2-H1): a pinned group is the entity
+/// column of an entity split, and a pinned time alone is the column of a temporal split.
+pub(crate) fn check_pins(
+    split: &VaultSplitSpec,
+    pins: &crate::fabric::SplitPins,
+) -> Result<(), DataError> {
+    let keyed = |column: &str, entity: bool| {
+        split.tables.iter().any(|entry| match &entry.class {
+            TableClass::Entity { column: c } => entity && c == column,
+            TableClass::Temporal { column: c } => !entity && c == column,
+            _ => false,
+        })
+    };
+    match (&pins.group, &pins.time) {
+        (Some(group), _) => {
+            if !matches!(split.rule, SplitRule::Entity { .. }) || !keyed(group, true) {
+                return Err(split_error(format!(
+                    "the split cannot be made by entity `{group}`; check that it identifies at \
+                     least 10 groups"
+                )));
+            }
+        }
+        (None, Some(time)) => {
+            if !matches!(split.rule, SplitRule::Temporal { .. }) || !keyed(time, false) {
+                return Err(split_error(format!(
+                    "the split cannot be made in time by `{time}`; it needs a time on most rows \
+                     and on more than a few days"
+                )));
+            }
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
 fn temporal(
     survey: &Survey,
     overrides: &Overrides,

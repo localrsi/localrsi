@@ -289,6 +289,7 @@ pub enum TierArg {
 pub struct TrainArgs {
     #[arg(long, num_args = 1.., required_unless_present_any = ["resume", "rollback"])]
     pub from_runs: Vec<String>,
+    /// Continues training run TRAIN_ID with its stored runs, tier, model and backend.
     #[arg(long, value_name = "TRAIN_ID", conflicts_with = "from_runs")]
     pub resume: Option<String>,
     /// Reactivates the adapter that was active before the current one (FR-077).
@@ -298,7 +299,7 @@ pub struct TrainArgs {
     pub tier: TierArg,
     #[arg(long)]
     pub model: Option<String>,
-    /// Lets Tier 2 start without a certified Tier 1 adapter.
+    /// Lets Tiers 2 and 3 start from the base model instead of the project's certified adapter.
     #[arg(long)]
     pub from_base: bool,
     /// Tier 4. `--cluster` alone means `lan`.

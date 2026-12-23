@@ -11,7 +11,8 @@ use std::{
 use common::*;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use localrsi_data_fabric::{
-    DuckDb, OpenSource, Outside, SourceLocation, open, open_production, open_with,
+    DuckDb, OpenSource, Outside, SourceLocation, SplitPins, open, open_pinned, open_production,
+    open_with,
 };
 use localrsi_sql_vault::entity_bucket;
 use localrsi_types::{data::*, error::DataError, swarm::SplitPreference, verify::*};
@@ -293,6 +294,126 @@ async fn a_resumed_run_uses_the_files_it_wrote() {
     let source = opened(&data, &run, None).await;
     let error = source.seal(split, false).await.err().unwrap();
     assert!(error.to_string().contains("changed"), "{error}");
+}
+
+/// A second seal of a finished run, with another split, is refused and clears nothing (`11`, C-1).
+#[tokio::test]
+async fn c1_sealed_partitions_are_never_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    Shop::new().write(&data);
+    let source = opened(&data, &run, None).await;
+    let split = source.propose_split(7, SplitPreference::Entity).unwrap();
+    source.seal(split.clone(), false).await.unwrap();
+    let file = run.join("partitions/vault/t00002.parquet");
+    let before = fs::read(&file).unwrap();
+
+    let source = opened(&data, &run, None).await;
+    let other = source.propose_split(8, SplitPreference::Entity).unwrap();
+    assert_ne!(
+        localrsi_data_fabric::split_hash(&other).unwrap(),
+        localrsi_data_fabric::split_hash(&split).unwrap()
+    );
+    let error = source.seal(other, false).await.err().unwrap();
+    assert!(error.to_string().contains("never overwritten"), "{error}");
+    let source = opened(&data, &run, None).await;
+    let error = source.seal(split.clone(), true).await.err().unwrap();
+    assert!(error.to_string().contains("never overwritten"), "{error}");
+    assert_eq!(fs::read(&file).unwrap(), before);
+
+    // The run itself still resumes from its own files.
+    let source = opened(&data, &run, None).await;
+    source.seal(split, false).await.unwrap();
+}
+
+async fn pinned(data: &Path, run: &Path, group: Option<&str>, time: Option<&str>) -> OpenSource {
+    let location = SourceLocation::Files(vec![data.to_owned()]);
+    let pins = SplitPins {
+        group: group.map(str::to_owned),
+        time: time.map(str::to_owned),
+    };
+    // `customers.score` could change later: a temporal split needs it declared static.
+    let ontology = group.is_none().then_some(STATIC_CUSTOMERS);
+    let config = config(location, run.to_owned(), ontology);
+    open_pinned(config, pins, deps(None)).await.unwrap()
+}
+
+/// `--group` alone: an entity split by that column, whatever the preference (`11b`, P2-H1).
+#[tokio::test]
+async fn p2_h1_a_pinned_group_makes_an_entity_split_that_shares_no_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    Shop::new().write(&data);
+    let source = pinned(&data, &run, Some("customer_id"), None).await;
+    let split = source.propose_split(7, SplitPreference::Temporal).unwrap();
+    assert!(matches!(split.rule, SplitRule::Entity { .. }));
+    let by = TableClass::Entity {
+        column: "customer_id".to_owned(),
+    };
+    assert_eq!(class(&split, "orders"), Some(&by));
+    assert_eq!(class(&split, "customers"), Some(&by));
+    let sealed = source.seal(split, false).await.unwrap();
+    assert_eq!(sealed.groups_shared, Some(0));
+}
+
+/// `--time` alone: a temporal split on that column.
+#[tokio::test]
+async fn p2_h1_a_pinned_time_alone_makes_a_temporal_split() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    Shop::new().write(&data);
+    let source = pinned(&data, &run, None, Some("event_ts")).await;
+    let split = source.propose_split(7, SplitPreference::Entity).unwrap();
+    assert!(matches!(split.rule, SplitRule::Temporal { .. }));
+    assert!(
+        matches!(class(&split, "orders"), Some(TableClass::Temporal { column }) if column == "event_ts")
+    );
+    let sealed = source.seal(split, false).await.unwrap();
+    assert_eq!(sealed.groups_shared, None);
+}
+
+/// `--group` and `--time`: the Vault stays split by entity, the time only orders rows.
+#[tokio::test]
+async fn p2_h1_a_group_and_a_time_keep_the_vault_split_by_entity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    Shop::new().write(&data);
+    let source = pinned(&data, &run, Some("customer_id"), Some("event_ts")).await;
+    let split = source.propose_split(7, SplitPreference::Temporal).unwrap();
+    assert!(matches!(split.rule, SplitRule::Entity { .. }));
+    let by = TableClass::Entity {
+        column: "customer_id".to_owned(),
+    };
+    assert_eq!(class(&split, "orders"), Some(&by));
+    let sealed = source.seal(split, true).await.unwrap();
+    assert_eq!(sealed.groups_shared, Some(0));
+    assert_eq!(sealed.folds.len(), 4);
+}
+
+/// A column that no table has, or an ontology file that places the table otherwise, is refused.
+#[tokio::test]
+async fn p2_h1_pins_that_cannot_hold_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, run) = (dir.path().join("data"), dir.path().join("run"));
+    Shop::new().write(&data);
+    let open = |group: Option<&str>, time: Option<&str>, ontology: Option<&str>| {
+        let location = SourceLocation::Files(vec![data.clone()]);
+        let pins = SplitPins {
+            group: group.map(str::to_owned),
+            time: time.map(str::to_owned),
+        };
+        open_pinned(config(location, run.clone(), ontology), pins, deps(None))
+    };
+    let error = open(Some("nobody"), None, None).await.err().unwrap();
+    assert!(error.to_string().contains("--group"), "{error}");
+    let error = open(None, Some("never"), None).await.err().unwrap();
+    assert!(error.to_string().contains("--time"), "{error}");
+    let temporal = "version: 1\ntables:\n  - {name: orders, class: temporal, column: event_ts}\n";
+    let error = open(Some("customer_id"), None, Some(temporal))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("another split class"), "{error}");
 }
 
 #[tokio::test]
