@@ -138,6 +138,26 @@ fn linux(nvidia_smi: Option<&str>) -> RawFacts {
     }
 }
 
+/// A container with 8 GiB on a host with 62.5 GiB gets the plan of a small machine.
+#[test]
+fn p2_l18_the_plan_uses_the_memory_limit_of_the_container() {
+    let limited = |limits: &[&str]| {
+        let facts = RawFacts {
+            memory_limits: limits.iter().map(|text| (*text).to_owned()).collect(),
+            ..linux(None)
+        };
+        facts.profile().unwrap()
+    };
+    let host = 65_536_000 * 1024;
+    let small = limited(&["max\n", "8589934592\n", "17179869184\n"]);
+    assert_eq!(small.ram_bytes, 8 * GIB);
+    assert!(plan(&small).inference_budget_bytes < plan(&limited(&[])).inference_budget_bytes);
+    assert_eq!(limited(&["max\n"]).ram_bytes, host);
+    assert_eq!(limited(&["9223372036854771712\n"]).ram_bytes, host);
+    // A limit above the RAM does not add any.
+    assert_eq!(limited(&["1099511627776\n"]).ram_bytes, host);
+}
+
 /// A card with 0.94 of its memory free, the PRD §3.1 assumption.
 fn rtx(name: &str, gib: u64) -> HardwareProfile {
     let total = gib * 1024;
@@ -699,6 +719,7 @@ proptest! {
                 profiler: Some(text.clone()),
                 df: Some(text.clone()),
                 meminfo: Some(text.clone()),
+                memory_limits: vec![text.clone()],
                 efficiency_cpus: Some(text.clone()),
                 nvidia_smi: Some(text.clone()),
                 ibv_devices: Some(text.clone()),

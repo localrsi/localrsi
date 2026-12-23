@@ -615,7 +615,7 @@ Every requirement needs at least one automated test whose name contains its ID, 
 
 | ID | Requirement | Pri | Acceptance criteria |
 | :--- | :--- | :--- | :--- |
-| FR-001 | Detect chip, core counts, RAM, GPU model, VRAM, OS version and free disk | P0 | Correct on R-MAC and R-LINUX. Golden-fixture tests cover every section 3.5 row. A missing GPU yields a CPU-only plan, not an error |
+| FR-001 | Detect chip, core counts, RAM, GPU model, VRAM, OS version and free disk | P0 | Correct on R-MAC and R-LINUX. Golden-fixture tests cover every section 3.5 row. A missing GPU yields a CPU-only plan, not an error. In a Linux container the RAM is the smallest cgroup memory limit (v1 or v2) from the own group to the root, if that is below the physical RAM |
 | FR-002 | Read the GPU memory ceiling from the platform | P0 | On macOS, within 1% of Metal `recommendedMaxWorkingSetSize`, honoring a user-set `iogpu.wired_limit_mb`. On NVIDIA, uses free VRAM. Falls back to the section 3.1 fractions and labels the value `estimated` |
 | FR-003 | Compute tier, model and slots with a pure function `plan(profile, catalog)` | P0 | No I/O or clock access. Reproduces every cell of sections 3.4 and 3.5 from fixtures. Names the binding constraint for the next tier |
 | FR-004 | Detect `mlx-lm`, `llama.cpp`, `muse-inference`, vLLM and Ollama | P0 | Finds binaries on `PATH` and servers on default loopback ports. Each port check times out at 200 ms, checks run concurrently. No non-loopback traffic |

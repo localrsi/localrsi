@@ -8,17 +8,21 @@ use ratatui::text::Span;
 /// Longest text kept for one row. A line of a 240-column terminal fits, twice.
 const MAX_CHARS: usize = 480;
 
-/// Identifiers and statements come from the data source, so they may hold escape sequences or
-/// bidirectional overrides that would forge what the operator reads.
+/// Identifiers and statements come from the data source, so they may hold escape sequences,
+/// bidirectional controls or characters without a glyph that would forge or hide what the operator
+/// reads.
 #[must_use]
 pub fn clean(raw: &str) -> String {
     raw.chars()
         .take(MAX_CHARS)
         .map(|c| match c {
-            '\u{200b}'..='\u{200f}'
+            '\u{00ad}'
+            | '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'..='\u{2069}'
-            | '\u{feff}' => '\u{fffd}',
+            | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}' => '\u{fffd}',
             c if c.is_control() => ' ',
             c => c,
         })
@@ -312,6 +316,22 @@ mod tests {
         assert!(!text.chars().any(char::is_control));
         assert!(!text.contains('\u{202e}'));
         assert_eq!(clean(&"x".repeat(10_000)).len(), MAX_CHARS);
+    }
+
+    #[test]
+    fn p2_l20_invisible_characters_are_made_visible() {
+        for hidden in ['\u{61c}', '\u{ad}', '\u{e0000}', '\u{e0041}', '\u{e007f}'] {
+            assert_eq!(
+                clean(&format!("a{hidden}b")),
+                "a\u{fffd}b",
+                "{:x}",
+                u32::from(hidden)
+            );
+        }
+        // Their neighbors are text.
+        for shown in ['\u{ac}', '\u{ae}', '\u{61b}', '\u{61d}', '\u{e0100}'] {
+            assert_eq!(clean(&shown.to_string()), shown.to_string());
+        }
     }
 
     #[test]

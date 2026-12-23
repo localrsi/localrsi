@@ -989,7 +989,7 @@ The result is still one binary with no container and no Python.
 | LOG-04 | Training exporters read only redacted transcripts and check each record again. Any new match stops the export, because it means a sink was bypassed |
 | LOG-05 | Adapters may memorize training text. They are stored with mode `0600`. No v0.1 command uploads one to a model hub. Cloud burst requires egress consent |
 | LOG-06 | The HTTP server binds to loopback unless `--bind` names another address. On every bind, loopback included, it requires a random bearer token, checks `Host` against an allowlist and sends no permissive CORS header. The `Host` check stops a web page from reaching it through DNS rebinding |
-| LOG-07 | Panic messages and backtraces pass through redaction before printing |
+| LOG-07 | Panic messages and backtraces pass through redaction before printing. `main` installs the hook before anything else, also in the sandbox worker. The location stays. The TUI restores the terminal first and prints nothing itself |
 
 ---
 

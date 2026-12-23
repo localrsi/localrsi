@@ -25,6 +25,7 @@ use super::{
         Packed, Write, bytes, conflict, db, get, hash, int, key, missing, receipt_hash, tag,
         unsigned, untag,
     },
+    observe,
     recipes::Recipe,
     sqlite::{Databases, Value, backend},
 };
@@ -1069,6 +1070,26 @@ impl RunStore for Databases {
             })
         };
         rows.iter().map(event).collect()
+    }
+
+    async fn findings(
+        &self,
+        run_id: RunId,
+        changed_after: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<FindingRow>, StoreError> {
+        observe::findings(self, run_id, changed_after, limit).await
+    }
+
+    async fn finding_counts(
+        &self,
+        run_id: RunId,
+    ) -> Result<Vec<(HypothesisStatus, u64)>, StoreError> {
+        observe::finding_counts(self, run_id).await
+    }
+
+    async fn closed_epoch(&self, run_id: RunId) -> Result<u32, StoreError> {
+        observe::closed_epoch(self, run_id).await
     }
 }
 

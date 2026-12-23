@@ -45,7 +45,9 @@ mod feed;
 mod fmt;
 #[doc(hidden)]
 pub mod link_check;
+mod meter;
 mod model;
+mod reader;
 mod terminal;
 #[cfg(test)]
 mod tests;
@@ -53,14 +55,21 @@ mod view;
 
 use app::{App, Machine};
 use feed::{Batch, Follower};
+use meter::Meter;
 use model::StoreView;
 use terminal::{TerminalGuard, Tty};
+
+pub use meter::resident_bytes;
 
 /// 60 frames per second (NFR-010).
 const FRAME: Duration = Duration::from_millis(16);
 /// Batches applied per frame, so a long history cannot delay a key.
 const BATCHES_PER_FRAME: usize = 4;
 const COMMANDS: usize = 16;
+/// Between the terminal's library and the terminal.
+const WRITE_BUFFER: usize = 1 << 16;
+/// Between two counts of the bytes that the screen holds.
+const MEASURE: Duration = Duration::from_secs(1);
 /// How long a dropped [`run`] waits for the drawing thread to give the terminal back.
 const HANDOVER: Duration = Duration::from_millis(500);
 
@@ -122,7 +131,14 @@ pub async fn run_with(
         plan: fleet.plan,
     };
     let app = App::new(run_id, is_live, machine);
-    let inlets = attach(&mut tasks, run_id, runs, live, fleet.project);
+    let inlets = attach(
+        &mut tasks,
+        run_id,
+        runs,
+        live,
+        fleet.project,
+        Meter::install(),
+    );
 
     let mut signals = Signals::listen()?;
     let (done, mut finished) = oneshot::channel();
@@ -153,6 +169,7 @@ struct Inlets {
     store: watch::Receiver<Arc<StoreView>>,
     commands: mpsc::Sender<CommandEnvelope>,
     acks: mpsc::Receiver<(u64, CommandAck)>,
+    meter: Arc<Meter>,
 }
 
 fn attach(
@@ -161,6 +178,7 @@ fn attach(
     runs: Arc<dyn RunStore>,
     live: Option<LiveView>,
     project: Option<Arc<dyn ProjectStore>>,
+    meter: Arc<Meter>,
 ) -> Inlets {
     let (batch_out, batches) = mpsc::channel(8);
     let (store_out, store) = watch::channel(Arc::default());
@@ -174,9 +192,15 @@ fn attach(
         }
         None => (None, None),
     };
-    tasks.spawn(Follower::new(run_id, Arc::clone(&runs), batch_out).run(events));
-    tasks.spawn(feed::poll_store(
-        run_id, runs, project, read_only, store_out,
+    let follower = Follower::new(run_id, Arc::clone(&runs), batch_out, Arc::clone(&meter));
+    tasks.spawn(follower.run(events));
+    tasks.spawn(reader::poll_store(
+        run_id,
+        runs,
+        project,
+        read_only,
+        store_out,
+        Arc::clone(&meter),
     ));
     Inlets {
         snapshots,
@@ -184,6 +208,7 @@ fn attach(
         store,
         commands,
         acks,
+        meter,
     }
 }
 
@@ -201,6 +226,7 @@ impl Inlets {
                 break;
             };
             app.on_events(&batch);
+            self.meter.batch_applied(batch.heap_bytes());
         }
         if self.store.has_changed().unwrap_or(false) {
             let view = Arc::clone(&self.store.borrow_and_update());
@@ -272,13 +298,23 @@ fn draw_until_quit(mut app: App, mut inlets: Inlets, stop: &AtomicBool) -> io::R
     let started = Instant::now();
     // Declared first, so it is dropped after the last write of `terminal`.
     let _guard = TerminalGuard::enter(Tty)?;
-    let out = io::BufWriter::with_capacity(1 << 16, io::stdout());
+    let out = io::BufWriter::with_capacity(WRITE_BUFFER, io::stdout());
     let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
     let mut next_frame = started;
+    let mut next_measure = started;
     while !app.quit && !stop.load(Ordering::SeqCst) && terminal::is_active() {
         app.on_tick(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         inlets.drain(&mut app);
         let now = Instant::now();
+        if now >= next_measure {
+            // The library keeps the last frame and the next one.
+            let cells = terminal.current_buffer_mut().content.capacity();
+            let frames = 2 * cells * size_of::<ratatui::buffer::Cell>();
+            inlets
+                .meter
+                .set_screen(app.heap_bytes() + frames + WRITE_BUFFER);
+            next_measure = now + MEASURE;
+        }
         if app.dirty && now >= next_frame {
             app.dirty = false;
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;

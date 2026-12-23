@@ -3,6 +3,8 @@
 use localrsi_types::{error::ProbeError, hardware::*, schema};
 use serde_json::Value;
 
+use crate::cgroup;
+
 const GIB: u64 = 1 << 30;
 
 /// The `sysctl` names behind the macOS part of a profile.
@@ -39,6 +41,8 @@ pub struct RawFacts {
     pub df: Option<String>,
     /// `/proc/meminfo`.
     pub meminfo: Option<String>,
+    /// The limit files of the control groups this process is in.
+    pub memory_limits: Vec<String>,
     /// `/sys/devices/cpu_atom/cpus`: the efficiency cores of a hybrid x86 CPU.
     pub efficiency_cpus: Option<String>,
     /// `nvidia-smi` with [`NVIDIA_QUERY`].
@@ -64,6 +68,9 @@ fn unavailable(fact: &str, reason: &str) -> ProbeError {
 
 impl RawFacts {
     /// Fails only without RAM or disk figures, which every machine has.
+    ///
+    /// `ram_bytes` is what this process may use: in a container with a memory limit, the limit
+    /// and not the RAM of the host, which would make every plan too large (P2-L18).
     pub fn profile(self) -> Result<HardwareProfile, ProbeError> {
         let ram_bytes = self
             .sysctl("hw.memsize")
@@ -72,6 +79,8 @@ impl RawFacts {
             .or(self.ram_bytes)
             .filter(|bytes| *bytes > 0)
             .ok_or_else(|| unavailable("ram", "the system reports no memory size"))?;
+        let limit = cgroup::smallest_limit(self.memory_limits.iter().map(String::as_str));
+        let ram_bytes = limit.map_or(ram_bytes, |limit| limit.min(ram_bytes));
         let free_disk_bytes = self
             .df
             .as_deref()

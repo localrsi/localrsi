@@ -9,7 +9,10 @@ use localrsi_types::{
     verify::VaultVerdict,
 };
 
-use crate::fmt::{clean, short, words};
+use crate::{
+    fmt::{clean, short, words},
+    meter,
+};
 
 /// About 0.5 MB. Older events are in `run_events`.
 pub const LOG_CAPACITY: usize = 2_048;
@@ -303,6 +306,11 @@ impl EventLog {
             }
             self.first_id += 1;
         }
+    }
+
+    pub fn heap_bytes(&self) -> usize {
+        let text: usize = self.rows.iter().map(|row| row.text.capacity()).sum();
+        meter::deque(&self.rows) + meter::deque(&self.visible) + text
     }
 
     fn passes(&self, row: &EventRow) -> bool {

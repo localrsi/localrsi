@@ -13,8 +13,9 @@ async fn fr_001_this_machine_has_a_profile_and_a_plan() {
     println!("{}", serde_json::to_string_pretty(&profile).unwrap());
     println!("probed in {:?}", start.elapsed());
     assert!(profile.performance_cores > 0 && profile.free_disk_bytes > 0);
-    let sample = sample_host();
-    assert!(sample.available_bytes.unwrap() <= profile.ram_bytes);
+    // In a container the profile has the memory limit, and the sample the memory of the host.
+    let available = sample_host().available_bytes.unwrap();
+    assert!(available <= profile.ram_bytes || cfg!(target_os = "linux"));
     assert_ne!(profile.os_version, "unknown");
 
     let plan = TablePlanner.plan(&profile, &catalog());

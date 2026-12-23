@@ -18,6 +18,7 @@ use crate::{
     app::{App, Machine},
     attach,
     feed::{Batch, Follower},
+    meter::Meter,
 };
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -47,8 +48,9 @@ async fn a_slow_screen_loses_no_event_and_never_blocks_the_sender() {
     let store = Arc::new(FakeStore::default());
     let (sender, receiver) = broadcast::channel(16);
     let (out, mut batches) = mpsc::channel(1);
-    let task =
-        tokio::spawn(Follower::new(support::run_id(), store.clone(), out).run(Some(receiver)));
+    let meter = Arc::new(Meter::default());
+    let follower = Follower::new(support::run_id(), store.clone(), out, Arc::clone(&meter));
+    let task = tokio::spawn(follower.run(Some(receiver)));
     // The screen reads nothing. `send` of a broadcast is synchronous, so this loop would show it.
     for seq in 1..=5_000 {
         store.state().events.push(event(seq));
@@ -73,7 +75,7 @@ async fn gaps_that_nobody_can_fill_are_counted() {
     let store = Arc::new(FakeStore::default());
     let (sender, receiver) = broadcast::channel(16);
     let (out, mut batches) = mpsc::channel(8);
-    let follower = Follower::new(support::run_id(), store, out);
+    let follower = Follower::new(support::run_id(), store, out, Arc::default());
     tokio::spawn(follower.run(Some(receiver)));
     let mut foreign = event(3);
     foreign.run_id = localrsi_types::id::RunId([9; 16]);
@@ -89,7 +91,15 @@ async fn a_failing_store_is_reported_and_recovers() {
     *store.state() = support::filled(RunPhase::Scout, VaultIsolation::Physical);
     store.state().fail = true;
     let mut tasks = JoinSet::new();
-    let mut inlets = attach(&mut tasks, support::run_id(), store.clone(), None, None);
+    let meter = Arc::default();
+    let mut inlets = attach(
+        &mut tasks,
+        support::run_id(),
+        store.clone(),
+        None,
+        None,
+        meter,
+    );
     let mut app = App::new(support::run_id(), false, Machine::default());
     timeout(PATIENCE, inlets.store.changed())
         .await
@@ -127,7 +137,15 @@ async fn commands_go_through_the_port_and_come_back() {
         control: control.clone(),
     };
     let mut tasks = JoinSet::new();
-    let mut inlets = attach(&mut tasks, support::run_id(), store, Some(live), None);
+    let meter = Arc::default();
+    let mut inlets = attach(
+        &mut tasks,
+        support::run_id(),
+        store,
+        Some(live),
+        None,
+        meter,
+    );
     let mut app = App::new(support::run_id(), true, Machine::default());
     inlets.drain(&mut app);
     assert!(Arc::ptr_eq(&app.snapshot, &source.latest()));
@@ -172,6 +190,7 @@ async fn a_full_command_queue_is_busy() {
         store,
         commands,
         acks,
+        meter: Arc::default(),
     };
     let mut app = App::new(support::run_id(), true, Machine::default());
     for waiting in [1, 1, 1] {

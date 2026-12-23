@@ -6,8 +6,9 @@ use sysinfo::System;
 use tokio::{process::Command, task::spawn_blocking, time::timeout};
 
 use crate::{
-    backends,
+    backends, cgroup,
     facts::{NVIDIA_QUERY, RawFacts, SYSCTL_NAMES},
+    program::{DF, NVIDIA_SMI, Paths, installed},
 };
 
 /// `system_profiler` takes 0.3 s on an idle Mac and several times that on a busy one.
@@ -38,6 +39,24 @@ async fn on_macos<A: AsRef<OsStr>>(
     } else {
         None
     }
+}
+
+/// The first of `paths` that exists.
+async fn run_first(paths: Paths, args: [&str; 2]) -> Option<String> {
+    run(installed(paths)?, args).await
+}
+
+/// What the memory limits of this process say, outermost last. Empty outside of Linux.
+async fn memory_limits() -> Vec<String> {
+    let (membership, mounts) =
+        tokio::join!(read("/proc/self/cgroup"), read("/proc/self/mountinfo"));
+    let files =
+        cgroup::memory_limit_files(&membership.unwrap_or_default(), &mounts.unwrap_or_default());
+    let mut limits = vec![];
+    for file in files {
+        limits.extend(tokio::fs::read_to_string(file).await.ok());
+    }
+    limits
 }
 
 async fn read(path: &str) -> Option<String> {
@@ -75,17 +94,18 @@ pub async fn collect() -> RawFacts {
         on_macos("/usr/sbin/system_profiler", profiler_sections),
         on_macos("/usr/bin/ibv_devices", [""; 0]),
         on_macos("/usr/bin/rdma_ctl", ["status"]),
-        run("df", ["-Pk", "."]),
+        run_first(DF, ["-Pk", "."]),
         async {
             if cfg!(target_os = "macos") {
                 None
             } else {
-                run("nvidia-smi", NVIDIA_QUERY).await
+                run_first(NVIDIA_SMI, NVIDIA_QUERY).await
             }
         },
     );
-    let (meminfo, efficiency_cpus, backends, metal, fallback) = tokio::join!(
+    let (meminfo, memory_limits, efficiency_cpus, backends, metal, fallback) = tokio::join!(
         read("/proc/meminfo"),
+        memory_limits(),
         read("/sys/devices/cpu_atom/cpus"),
         backends::detect(),
         spawn_blocking(metal_working_set),
@@ -103,6 +123,7 @@ pub async fn collect() -> RawFacts {
         metal_working_set: metal.ok().flatten(),
         df,
         meminfo,
+        memory_limits,
         efficiency_cpus,
         nvidia_smi,
         ibv_devices,

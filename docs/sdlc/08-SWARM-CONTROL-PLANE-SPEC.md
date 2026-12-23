@@ -1389,9 +1389,10 @@ The store writer needs none of them. A cycle would need a request against this o
 ### 7.3 Memory governor
 
 ```text
-governed = max( ledger,  rss - data_plane )
+governed = max( ledger,  rss - data_plane - viewer )
 ledger      sum of the bounded structures of section 2.3 at their current size, updated by their owners
 data_plane  memo cache + DataFusion pools + Arrow results + in-process model, reported by their owners
+viewer      rows, events and screen of a TUI in this process, `localrsi_tui::resident_bytes()`, 0 without one
 ```
 
 The first term catches growth early. The second catches what nobody accounted for. `rss` and `data_plane` come from `HostPort`, once per second, and four times per second from level Soft on. A sample that fails keeps the last level.
@@ -1422,6 +1423,20 @@ coordinator ── every 50 ms at most ──► watch<Arc<SwarmSnapshot>>  ─�
 ```
 
 `SwarmSnapshot` is under 40 KB: totals, one row per island, backend and lane, the pools, and 8 bytes for each agent slot (1,024 × 8 = 8 KB). The 60 fps of NFR-010 is the TUI's own frame rate. It redraws from the newest snapshot, which changes at 10 Hz, or 20 Hz while a TUI is attached.
+
+The TUI holds at most 2,000 findings, the archive, 2,048 events and two frames. What it does not get from the live channels it reads from the store, once per second. While `last_seq`, phase and status of the run stay the same, that is the one row of the run. Otherwise:
+
+| Read | When |
+| :--- | :--- |
+| `RunStore::findings(run, None, 2000)`: the best rows, only the columns on the screen | Once, and again when fewer than 1,500 of them are left in the table |
+| `RunStore::findings(run, Some(seen), 2000)`: rows that an event after `seen` changed | After each change of `last_seq` |
+| `RunStore::finding_counts`: `count(*)` per status, exact at any number of findings | When one of the rows changed |
+| `RunStore::archive` | After an epoch close, because nothing else changes it |
+| `RunStore::certificates` | From phase `Gate` on, until there are some |
+
+2,000 findings with statements of 80 bytes take 1.7 MB (measured in `p2_h7_the_observatory_reports_its_own_bytes`), whatever the length of the run. They are not in the table of section 2.3, so section 7.3 counts them as `viewer`.
+
+A finding shows `✓` for a falsifier only if the stored falsification report says that it applied and passed. `–` means that it did not apply and `·` that there is no result.
 
 | Rule | Requirement |
 | :--- | :--- |
@@ -2461,6 +2476,9 @@ pub async fn run(
     runs: Arc<dyn RunStore>,
     live: Option<LiveView>,
 ) -> std::io::Result<()>;
+
+/// Heap bytes of the observatory of this process, for section 7.3.
+pub fn resident_bytes() -> u64;
 ```
 
 **`localrsi-cluster`**:
