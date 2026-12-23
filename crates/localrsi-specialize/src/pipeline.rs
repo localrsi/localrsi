@@ -372,6 +372,25 @@ impl Pipeline<'_> {
                 rows.rows(),
                 &values,
             )?;
+            // A series without history gets the median: above a fifth of Validation, the
+            // comparison would be against a constant, and it is refused (`11b`, P2-M7).
+            let exam = self.examples(self.data.split.validation().rows());
+            let fell = model.fallback_rows(&exam.frame)?;
+            let total = exam.frame.rows.max(1);
+            if fell * 5 > total {
+                return Err(SwarmError::Config {
+                    reason: format!(
+                        "the seasonal baseline has no history for {fell} of {total} Validation \
+                         rows and would answer them with a constant; the comparison is refused \
+                         above 20%. Give every series rows before the Validation period"
+                    ),
+                });
+            }
+            self.notes.push(format!(
+                "The seasonal baseline used its fallback, the median of Fit, on {fell} of {total} \
+                 Validation rows ({:.1}%; refused above 20%).",
+                100.0 * fell as f64 / total as f64
+            ));
             let next = self
                 .contend(
                     "seasonal naive",

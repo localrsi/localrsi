@@ -1120,8 +1120,12 @@ pub(crate) fn run(
     }
 
     let dataset_hash = frame.hash();
-    // Entities win over time: FR-063 allows no shared entity at all.
-    let by_time = groups.is_none() && time_values.is_some();
+    // Entities win over time: FR-063 allows no shared entity at all. A forecast with groups is
+    // the exception inside development: its groups are series, and each series needs its own
+    // history before Validation, or the seasonal baseline is a constant (`11b`, P2-M7). The Vault
+    // is still split by entity by the data plane.
+    let series = task == TaskKind::Forecasting && groups.is_some() && time_values.is_some();
+    let by_time = (groups.is_none() || series) && time_values.is_some();
     let split = split(SplitInput {
         seed: settings.seed,
         scope,
@@ -1131,6 +1135,7 @@ pub(crate) fn run(
         groups: groups.as_deref(),
         times: time_values.as_deref().filter(|_| by_time),
         classes: codes.as_deref(),
+        series,
     })?;
     // Another entity column may still cross the parts.
     if groups.is_some() {

@@ -776,6 +776,68 @@ async fn sp06_a_seasonal_series_keeps_the_seasonal_baseline() {
     );
 }
 
+/// Ten weekly shops, each from day `start(shop)` to day 120, in time order: the test world seals
+/// the latest 40% of rows.
+fn shops(start: impl Fn(usize) -> usize) -> Data {
+    let day = |i: usize| 1_700_000_000_000 + i as i64 * 86_400_000;
+    let mut random = Random::new("test.shops", &[]);
+    let (mut days, mut names, mut x, mut z, mut y) = (vec![], vec![], vec![], vec![], vec![]);
+    for d in 0..120 {
+        for shop in (0..10).filter(|shop| d >= start(*shop)) {
+            days.push(day(d));
+            names.push(format!("shop{shop}"));
+            x.push(random.unit() * 4.0);
+            z.push(random.normal());
+            y.push(50.0 + shop as f64 + (d % 7) as f64 * 10.0 + random.normal());
+        }
+    }
+    Data {
+        columns: vec![
+            (
+                "day",
+                Arc::new(arrow_array::TimestampMillisecondArray::from_iter_values(
+                    days,
+                )),
+            ),
+            ("shop", Arc::new(arrow_array::StringArray::from(names))),
+            ("x", Arc::new(Float64Array::from(x))),
+            ("z", Arc::new(Float64Array::from(z))),
+            ("sales", Arc::new(Float64Array::from(y))),
+        ],
+        target: "sales",
+    }
+}
+
+/// P2-M7: with `--group`, every series keeps its own history before Validation, so the seasonal
+/// baseline forecasts each shop's week instead of a constant, and the card reports its fallback.
+#[tokio::test]
+async fn p2_m7_grouped_forecasts_compare_against_each_series_history() {
+    let mut world = World::new(&shops(|_| 0));
+    world.settings.time = Some("day".into());
+    world.settings.group = vec!["shop".into()];
+    world.settings.task = Some(TaskKind::Forecasting);
+    world.run().await.unwrap();
+    let (manifest, card) = world.artifact();
+    assert_eq!(manifest["model"]["kind"], "seasonal");
+    assert_eq!(manifest["model"]["model"]["season"], 7);
+    assert!(
+        card.contains("used its fallback, the median of Fit, on 0 of"),
+        "{card}"
+    );
+}
+
+/// P2-M7: when more than a fifth of Validation has no series history, the comparison is refused.
+#[tokio::test]
+async fn p2_m7_a_baseline_that_is_mostly_a_constant_is_refused() {
+    // Half of the shops open after the Fit period, so a third of Validation has no history.
+    let mut world = World::new(&shops(|shop| if shop < 5 { 0 } else { 70 }));
+    world.settings.time = Some("day".into());
+    world.settings.group = vec!["shop".into()];
+    world.settings.task = Some(TaskKind::Forecasting);
+    let error = world.run().await.unwrap_err();
+    assert!(error.to_string().contains("refused above 20%"), "{error}");
+}
+
 #[tokio::test]
 async fn fr070_few_labels_evolve_the_prompt() {
     let world = World::new(&tickets(500));
