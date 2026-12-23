@@ -369,6 +369,16 @@ enum Verdict { Pass, Reject { check: CheckId, evidence: Evidence }, Unresolved {
 
 `Reject` is final. `Unresolved` blocks certification and is listed separately, so an unanswerable question is not hidden as a pass. Thresholds below are starting values, to be tuned on the `B1` development set only and then frozen.
 
+**Columns on other tables.** Exposure, outcome, entity and strata may be on any table that the ontology links to the entity table, at most two parent steps away or one child step, or on a table with one row per day and no link.
+
+| Reach | How a column gets to the rows of the entity table |
+| :--- | :--- |
+| Parent (many to one) | Joined on the key |
+| Child (one to many), such as contacts of an order | Folded to one value per parent key **before** the join: the set of levels among the child rows. The exposure is "some child row has this level", and "no child row" is a level too |
+| Calendar | Folded to one row per day, then joined on the day of the event, with a delay of 0 to 7 days |
+
+Every fact stays one row, so no join multiplies or drops a fact, and no fact counts twice.
+
 ### 6.1 FB-1: ETL and ingestion artifacts
 
 Input: the finding's tables, its window `W`, a baseline of the previous 8 comparable periods (same weekday for daily data), and all columns the finding uses.
@@ -396,6 +406,22 @@ Input: the finding's tables, its window `W`, a baseline of the previous 8 compar
        with the same keys does not move                                                -> Reject
      otherwise                                                                         -> Unresolved
 ```
+
+**Repeating the claim without its defects.** Steps 1 to 8 compare partitions through the columns in the claim's lineage. They miss a claim whose condition the lineage cannot express, and a defect that no partition count shows. So the claim's own SQL also runs over the entity table without the rows of each defect, as `fb1.claim.{name}`, next to `fb1.claim.raw`:
+
+| Repair | Rows left out | Check that fires |
+| :--- | :--- | :--- |
+| `nulls` | Days on which the load audit counted more unknown outcomes than the table shows, so that unknowns were stored as a value | `NullSpike` |
+| `distinct` | Second copies of rows that are equal in every column, the identifier too | `DuplicateSurge` |
+| `loaded` | Load incidents: from the first to the last day with `loaded_rows < 0.99 · expected_rows`, where neighbours lie at most 4 days apart. A day in between can count as complete only because it had no row of the kind that got lost | `RowCountCliff` |
+| `mature` | Rows younger than the time in which 95% of outcomes arrive | `MissingPartition` |
+| `scaled` | Values more than a factor of `10^1.5` from the median, if there is a unit break | `RowCountCliff`, with `unit_break_rows` and `unit_factor` |
+
+The rule of step 7 decides. For `mature`, which also removes good rows, `p > 0.05` counts only if a group lost more than a fifth of its rows. Rates share a pooled variance, because a group with no success has none of its own.
+
+**Unit break.** Values far off the usual scale are a unit and not a tail if there are at least 10, they lie around a factor of `10^±2` or `10^±3` (within 0.15 in `log10`), they spread like the usual values, and they came in a block of days. `CheckId` has no value of its own for it.
+
+These queries are optional evidence. An engine that does not take the claim's SQL as a subquery leaves the verdict to steps 1 to 8.
 
 `√med` in the scale is the Poisson noise floor. Without it a very regular baseline, with `MAD = 0`, flags ordinary variation. Step 7 matters because an outage inside the window does not make every finding false. Step 8 exists because removing the suspicious days would also remove a genuine drop.
 
@@ -434,6 +460,15 @@ Vector (kidney stone data, treatment A vs B): small stones 81/87 vs 234/270, lar
 | Identity | An ID-like feature (distinct ratio > 0.95) has importance in the top 5, or row order predicts the target |
 | Entity overlap | An entity appears in both training and evaluation rows |
 | Tautology | The claimed predictor is an arithmetic component of the target, found from the sealed SQL's column lineage or from an exact linear fit with `R² > 0.999` |
+
+Without a prediction time or a training split in the claim, four of them are found from the data:
+
+| Check | Evidence |
+| :--- | :--- |
+| Availability time, child table | The claim is repeated without child rows that came after the row they belong to (`fb3.claim.known.*`). Step 7 of FB-1 decides |
+| Window overlap | A number that a joined table holds about a group of rows fits the mean outcomes of those groups better than chance allows: the `F` of the lack of fit is below what sampling noise alone gives. It was computed from the same outcomes |
+| Entity overlap | Near-copies: rows equal in every column but the identifiers. The claim is repeated with one row of each (`fb3.claim.single`). Reject if one group loses more than a fifth of its rows, and the effect fails step 7 of FB-1 or the other group loses almost none |
+| Availability time, snapshot (D-5) | A joined column whose name says that it holds the latest state (`status`, `stage`, `lifetime`, `balance`, `last` and so on), on a table without `available_at` or `updated_at`. `confirmed_legitimate` in the ontology file releases it |
 
 Single-feature power can also be a real, obvious driver. The operator may confirm a feature as legitimate in the ontology file, and the receipt records it.
 

@@ -6,13 +6,14 @@ use std::{sync::Arc, time::Duration};
 use futures_util::StreamExt;
 use localrsi_types::{
     data::QueryFingerprint,
-    error::{Classify, DataError, ErrorClass, InferenceError},
+    error::{Classify, DataError, ErrorClass, InferenceError, SqlRejection},
     id::{AgentId, ContentHash, HypothesisId, RunId, StepId},
     inference::{
         CompletionChunk, CompletionRequest, CompletionStream, PlacementHint, SamplingParams,
         TokenUsage,
     },
     num::FiniteF64,
+    redact::Redacted,
     schema,
     verify::{Claim, FalsifierKind},
 };
@@ -424,7 +425,7 @@ async fn conclude(
     let packed = engines
         .compute(Priority::Usual, move || {
             Spoken::Assistant {
-                text: localrsi_types::redact::Redacted::text(&*shared.redactor, &text).into_inner(),
+                text: Redacted::text(&*shared.redactor, &text).into_inner(),
             }
             .pack()
         })
@@ -456,7 +457,12 @@ async fn decide(engines: &Arc<Engines>, job: &TurnJob, text: &str) -> (TurnResul
     let seed = engines.header.seed;
     let schema = engines.discovery.schema();
     match action::parse(text, job.archetype, seed, schema, &*engines.redactor) {
-        Err(_) => invalid(None, false),
+        Err(refused) => {
+            // Names are the model's own words, so they are redacted like all of its text.
+            let reason = Redacted::text(&*engines.redactor, &refused.to_string());
+            tracing::info!(agent = %job.agent, %reason, "an action was refused");
+            invalid(refused.cause(), false)
+        }
         Ok(Action::Query { .. }) => (TurnResult::Query, None),
         Ok(Action::Transform { .. }) => (TurnResult::Transform, None),
         Ok(Action::Answer) => (TurnResult::Answer, None),
@@ -472,9 +478,14 @@ async fn decide(engines: &Arc<Engines>, job: &TurnJob, text: &str) -> (TurnResul
             match engines.discovery.fingerprint(&request).await {
                 Ok(fingerprint) => match facts(engines, &claim, &fingerprint) {
                     Some(facts) => (TurnResult::Claim(facts), Some(*claim)),
-                    None => invalid(None, false),
+                    None => {
+                        let (entity, measure) = (&claim.lineage.entity, &claim.lineage.measure);
+                        tracing::info!(agent = %job.agent, %entity, %measure, "a claim was refused: the run does not search this table or measure");
+                        invalid(Some(SqlRejection::UnknownColumn), false)
+                    }
                 },
                 Err(DataError::Guard(error)) => {
+                    tracing::info!(agent = %job.agent, code = ?error.code, "the SQL of a claim was refused");
                     invalid(Some(error.code), error.class() == ErrorClass::Security)
                 }
                 Err(error) => {

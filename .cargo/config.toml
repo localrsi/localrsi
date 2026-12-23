@@ -1,3 +1,8 @@
+# Keeps the home directory of whoever builds a release out of the binary. The path is relative to
+# this repository. An empty `RUSTC_WRAPPER=` turns it off.
+[build]
+rustc-wrapper = "scripts/rustc-wrapper.sh"
+
 # A profile in a user's own `~/.cargo/config.toml` overrides the workspace manifest. These four
 # decide the size of the release binary (NFR-035), so the repository repeats them here, where they
 # win over the home directory.

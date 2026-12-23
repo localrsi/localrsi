@@ -8,6 +8,7 @@ use super::{
     Finding,
     evidence::{Cell, Frame},
     is_volume,
+    repeat::{Answer, repeat},
 };
 use crate::math::{Z95, invalid, sum};
 
@@ -58,6 +59,12 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
             }
         }
     }
+    if let Some(finding) = late_children(evidence)? {
+        return Ok(finding);
+    }
+    if let Some(finding) = copies(evidence)? {
+        return Ok(finding);
+    }
     if let Ok(frame) = Frame::get(evidence, "fb3.overlap") {
         let shared = frame.number("shared")?;
         if shared > 0.0 {
@@ -80,6 +87,16 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
     }
     if let Some(finding) = linear(evidence)? {
         return Ok(finding);
+    }
+    for (name, frame) in Frame::all(evidence, "fb3.fit.") {
+        if let Some(ratio) = lack_of_fit(&frame)? {
+            return Ok(Finding::reject(
+                CheckId::WindowOverlap,
+                "A number about a group fits the outcomes of its rows better than chance allows, \
+                 so it was computed from them.",
+            )
+            .with(format!("lack_of_fit[{name}]"), ratio));
+        }
     }
     for (name, frame) in Frame::all(evidence, "fb3.power.") {
         let power = ranked_power(&frame)?;
@@ -135,7 +152,90 @@ pub(super) fn check(claim: &Claim, evidence: &EvidenceSet) -> Result<Finding, Ve
             .with(format!("null_auc[{name}]"), auc));
         }
     }
+    // The weakest of the reasons comes last: it needs no trace of the outcome in the values.
+    for (name, frame) in Frame::all(evidence, "fb3.snapshot.") {
+        let n = frame.number("n")?;
+        if n > 0.0 {
+            return Ok(Finding::reject(
+                CheckId::AvailabilityTime,
+                "A feature holds the latest state of a joined row, and nothing says since when.",
+            )
+            .with(format!("undated_rows[{name}]"), n));
+        }
+    }
     Ok(passed)
+}
+
+/// Child rows that came after the row they belong to are a consequence of it at best. The claim
+/// may have left them out by itself, so what counts is whether it needs them.
+fn late_children(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError> {
+    for (name, frame) in Frame::all(evidence, "fb3.children.") {
+        let (n, late) = (frame.number("n")?, frame.number("late")?);
+        if late == 0.0 {
+            continue;
+        }
+        let answer = repeat(evidence, "fb3", &format!("known.{name}"), false)?;
+        if matches!(answer, Answer::Unknown | Answer::Fails(_)) {
+            return Ok(Some(
+                Finding::reject(
+                    CheckId::AvailabilityTime,
+                    "The effect needs related rows that came only after the row they belong to.",
+                )
+                .with(format!("late_share[{name}]"), late / n)
+                .changed(answer.change()),
+            ));
+        }
+    }
+    Ok(None)
+}
+
+/// Entities that are copies of others count one observation several times. A few exist in any data,
+/// on both sides of a claim. A group that mostly consists of them is not a sample.
+fn copies(evidence: &EvidenceSet) -> Result<Option<Finding>, VerifyError> {
+    let answer = repeat(evidence, "fb3", "single", false)?;
+    let Some(change) = answer.change() else {
+        return Ok(None);
+    };
+    let one_sided = change.least_kept() < 0.8 && change.kept[0].max(change.kept[1]) > 0.98;
+    let gone = matches!(answer, Answer::Fails(_)) && change.least_kept() < 0.8;
+    Ok((one_sided || gone).then(|| {
+        Finding::reject(
+            CheckId::EntityOverlap,
+            "Many rows of one group are near-copies of others under another entity.",
+        )
+        .changed(Some(change))
+    }))
+}
+
+/// `F` of the lack of fit of a line through group means, if it is too small for chance.
+///
+/// Means of `n` rows scatter around any true line by the variance within groups over `n`, so `F` is
+/// about 1, and larger if groups differ in ways that the feature does not explain. It can only be
+/// smaller if the feature knows the scatter itself.
+fn lack_of_fit(frame: &Frame<'_>) -> Result<Option<f64>, VerifyError> {
+    let read = |name: &str| frame.number(name);
+    let (groups, n) = (read("n_groups")?, read("n")?);
+    if groups < 30.0 || n < 2.0 * groups {
+        return Ok(None);
+    }
+    let (sum_x, sum_y) = (read("sum_x")?, read("sum_y")?);
+    let between = read("between_y")? - sum_y * sum_y / n;
+    let within = (read("sum_y2")? - read("between_y")?) / (n - groups);
+    let (sxx, sxy) = (
+        read("sum_x2")? - sum_x * sum_x / n,
+        read("sum_xy")? - sum_x * sum_y / n,
+    );
+    if within <= 0.0 || sxx <= 0.0 {
+        return Ok(None);
+    }
+    let df = groups - 2.0;
+    let ratio = ((between - sxy * sxy / sxx) / df / within).max(0.0);
+    let plain = between / (groups - 1.0) / within;
+    // Wilson and Hilferty: the cube root of a chi-square over its df is close to normal.
+    let slack = 2.0 / (9.0 * df);
+    let z = (ratio.cbrt() - (1.0 - slack)) / slack.sqrt();
+    // Groups that are alike beyond chance without the feature are odd for another reason.
+    Ok((ratio < 0.75 && z < -4.0 && plain >= 0.8).then_some(ratio))
 }
 
 fn too_good(name: &str, power: f64) -> Finding {

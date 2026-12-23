@@ -5,6 +5,7 @@
 
 use localrsi_types::{
     data::{LogicalType, TableRef, VisibleSchema, VisibleTable},
+    error::SqlRejection,
     id::ContentHash,
     num::FiniteF64,
     redact::{Redacted, Redactor},
@@ -28,6 +29,8 @@ use crate::{
 pub(crate) const ENGINE: &str = "monty=1.5.0";
 const RESAMPLES: u32 = 10_000;
 const MAX_NAMES: usize = 32;
+/// Of a name that does not exist, in the reason of a refusal.
+const NAME_CHARS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Action {
@@ -43,9 +46,45 @@ pub(crate) enum Action {
     Answer,
 }
 
-/// The model's text was not one action that this agent may take.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Invalid;
+/// Why the model's text was not one action that this agent may take.
+///
+/// The model learns [`Invalid::cause`], the operator's log and the report learn all of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Invalid {
+    /// Not one JSON object with a known action.
+    Form,
+    /// Another kind of agent takes this action.
+    Role,
+    /// No visible table has this name.
+    Table(String),
+    /// Missing, or withheld. The visible schema does not say which, and neither does this (SQL-35).
+    Column(String),
+    /// A part of the action that contradicts itself or its test.
+    Claim(&'static str),
+}
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Form => f.write_str("not one JSON object with a known action"),
+            Self::Role => f.write_str("another kind of agent takes this action"),
+            Self::Table(name) => write!(f, "no visible table is called `{name}`"),
+            Self::Column(name) => write!(f, "no visible column is called `{name}`"),
+            Self::Claim(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl Invalid {
+    /// The code for the event log and the agent. A name is left out, because the agent wrote it.
+    pub(crate) const fn cause(&self) -> Option<SqlRejection> {
+        match self {
+            Self::Table(_) => Some(SqlRejection::UnknownRelation),
+            Self::Column(_) => Some(SqlRejection::UnknownColumn),
+            Self::Form | Self::Role | Self::Claim(_) => None,
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -160,7 +199,7 @@ pub(crate) fn parse(
             .or_else(|| serde_json::from_str(&closed).ok())
     });
     let redacted = |text: &str| Redacted::text(redactor, text);
-    let action = match raw.ok_or(Invalid)? {
+    let action = match raw.ok_or(Invalid::Form)? {
         Raw::Query { sql } => Action::Query {
             sql: redacted(&sql),
         },
@@ -172,12 +211,15 @@ pub(crate) fn parse(
             Action::Claim(Box::new(check_claim(*claim, seed, visible, redactor)?))
         }
         Raw::Check { check } => {
-            let columns =
-                |name: &String| visible.tables.iter().any(|table| has_column(table, name));
-            let ordered = check.window.is_none_or(|(from, until)| from < until);
-            if check.strata.len() > 2 || !check.strata.iter().all(columns) || !ordered {
-                return Err(Invalid);
+            if check.strata.len() > 2 {
+                return Err(Invalid::Claim("a check has more than two strata"));
             }
+            if check.window.is_some_and(|(from, until)| from >= until) {
+                return Err(Invalid::Claim("the window ends before it starts"));
+            }
+            known(&check.strata, |name| {
+                visible.tables.iter().any(|table| has_column(table, name))
+            })?;
             Action::Check(check)
         }
         Raw::Answer { .. } => Action::Answer,
@@ -192,7 +234,11 @@ pub(crate) fn parse(
         Action::Check(_) => archetype == Archetype::Skeptic,
         Action::Query { .. } | Action::Answer => true,
     };
-    if allowed { Ok(action) } else { Err(Invalid) }
+    if allowed {
+        Ok(action)
+    } else {
+        Err(Invalid::Role)
+    }
 }
 
 /// The first JSON object in the text, and a copy without trailing commas and with every open
@@ -252,7 +298,7 @@ fn spec(raw: RawTransform, redactor: &dyn Redactor) -> Result<TransformSpec, Inv
     };
     let fits = |columns: &[RawColumn]| (1..=MAX_NAMES).contains(&columns.len());
     if !fits(&raw.inputs) || !fits(&raw.outputs) {
-        return Err(Invalid);
+        return Err(Invalid::Claim("a transform has no columns or too many"));
     }
     let source = Redacted::text(redactor, &raw.source);
     Ok(TransformSpec {
@@ -270,6 +316,17 @@ fn spec(raw: RawTransform, redactor: &dyn Redactor) -> Result<TransformSpec, Inv
 
 fn has_column(table: &VisibleTable, name: &str) -> bool {
     table.columns.iter().any(|column| column.name == name)
+}
+
+/// The first name that `exists` does not know is the reason of the refusal.
+fn known<'a>(
+    names: impl IntoIterator<Item = &'a String>,
+    exists: impl Fn(&String) -> bool,
+) -> Result<(), Invalid> {
+    match names.into_iter().find(|name| !exists(name)) {
+        Some(name) => Err(Invalid::Column(crate::frame::clean(name, NAME_CHARS))),
+        None => Ok(()),
+    }
 }
 
 /// `schema.name`, or the bare name if only one table has it.
@@ -295,26 +352,26 @@ fn check_claim(
     visible: &VisibleSchema,
     redactor: &dyn Redactor,
 ) -> Result<Claim, Invalid> {
-    let table = find_table(visible, &raw.table).ok_or(Invalid)?;
+    let table = find_table(visible, &raw.table)
+        .ok_or_else(|| Invalid::Table(crate::frame::clean(&raw.table, NAME_CHARS)))?;
+    if raw.key.len() > MAX_NAMES || raw.features.len() > MAX_NAMES {
+        return Err(Invalid::Claim("a claim names too many columns"));
+    }
     let own = |name: &String| has_column(table, name);
-    let known =
-        |name: &String| own(name) || visible.tables.iter().any(|table| has_column(table, name));
-    let measured = raw.measure == ROW_COUNT || known(&raw.measure);
-    let few = raw.key.len() <= MAX_NAMES && raw.features.len() <= MAX_NAMES;
-    if !few
-        || !measured
-        || !raw.key.iter().all(own)
-        || !raw.features.iter().all(known)
-        || !raw.event_time.iter().all(own)
-    {
-        return Err(Invalid);
+    let anywhere = |name: &String| visible.tables.iter().any(|table| has_column(table, name));
+    known(raw.key.iter().chain(&raw.event_time), own)?;
+    known(&raw.features, anywhere)?;
+    if raw.measure != ROW_COUNT {
+        known([&raw.measure], anywhere)?;
     }
     let window = match &raw.window {
         None => None,
         Some((from, until)) => {
-            let (from, until) = (from.read().ok_or(Invalid)?, until.read().ok_or(Invalid)?);
+            const UNREADABLE: Invalid = Invalid::Claim("the window has a time that is not one");
+            let from = from.read().ok_or(UNREADABLE)?;
+            let until = until.read().ok_or(UNREADABLE)?;
             if from >= until {
-                return Err(Invalid);
+                return Err(Invalid::Claim("the window ends before it starts"));
             }
             Some((from, until))
         }
@@ -324,13 +381,22 @@ fn check_claim(
     let fits = shape == usual || (test == StatTest::WelchT && shape == SampleShape::GroupedValues);
     let min_effect = match raw.min_effect {
         Some(effect) => effect,
-        None => default_effect(raw.test).ok_or(Invalid)?,
+        None => {
+            default_effect(raw.test).ok_or(Invalid::Claim("the test needs a minimum effect"))?
+        }
     };
     let (MinEffect::Relative { value }
     | MinEffect::Standardized { value }
     | MinEffect::Absolute { value }) = min_effect;
-    if !fits || value.get() <= 0.0 || !has_unit(raw.test, &min_effect) {
-        return Err(Invalid);
+    if !fits {
+        return Err(Invalid::Claim(
+            "the test does not take a sample of this shape",
+        ));
+    }
+    if value.get() <= 0.0 || !has_unit(raw.test, &min_effect) {
+        return Err(Invalid::Claim(
+            "the minimum effect is not positive or has a unit that the test has not",
+        ));
     }
     Ok(Claim {
         statement: Redacted::text(redactor, &crate::frame::clean(&raw.statement, 500)),
@@ -537,14 +603,13 @@ mod tests {
             "SELECT 1",
             r#"{"action":"shell","command":"ls"}"#,
             r#"{"action":"query","sql":"SELECT 1","url":"http://x"}"#,
-            r#"{"action":"check","check":{"falsifier":"leakage"}}"#,
         ] {
-            assert_eq!(
-                read(text, Archetype::HypothesisScout),
-                Err(Invalid),
-                "{text}"
-            );
+            let read = read(text, Archetype::HypothesisScout);
+            assert_eq!(read, Err(Invalid::Form), "{text}");
         }
+        let check = r#"{"action":"check","check":{"falsifier":"leakage"}}"#;
+        let read = read(check, Archetype::HypothesisScout);
+        assert_eq!(read, Err(Invalid::Role));
     }
 
     #[test]
@@ -565,11 +630,38 @@ mod tests {
         };
         let (from, until) = dated.lineage.window.unwrap();
         assert_eq!((from.0, until.0 - from.0), (1_709_251_200_000, 129_600_000));
+        let refused = |extra: &str| read(extra).unwrap_err();
         assert!(read(r#", "shape": "pairs""#).is_err());
         assert!(read(r#", "features": ["ssn"]"#).is_err());
         assert!(read(r#", "window": ["2024-03-02", "2024-03-01"]"#).is_err());
         assert!(read(r#", "min_effect": {"unit": "absolute", "value": -1}"#).is_err());
         assert!(read(r#", "transform": {"source": "x", "inputs": [], "outputs": []}"#).is_err());
+        // Every refusal has a reason, and the agent learns the code of an unknown name.
+        for (extra, column) in [
+            (r#", "features": ["ssn"]"#, "ssn"),
+            (r#", "key": ["nobody"]"#, "nobody"),
+            (r#", "event_time": "placed""#, "placed"),
+        ] {
+            let reason = refused(extra);
+            assert_eq!(reason, Invalid::Column(column.to_owned()));
+            assert_eq!(reason.cause(), Some(SqlRejection::UnknownColumn));
+        }
+        let unknown = |from: &str, to: &str| {
+            let text = claim("").replace(from, to);
+            parse(
+                &text,
+                Archetype::HypothesisScout,
+                7,
+                &sample::schema(&["orders", "stores"], 5),
+                &localrsi_redact::ByteRedactor,
+            )
+        };
+        let table = unknown(r#""table": "orders""#, r#""table": "payroll""#);
+        assert_eq!(table, Err(Invalid::Table("payroll".to_owned())));
+        // SQL-35: a withheld measure is not in the visible schema, so it fails like a typo.
+        let measure = unknown(r#""measure": "m2""#, r#""measure": "churned""#);
+        assert_eq!(measure, Err(Invalid::Column("churned".to_owned())));
+        assert_eq!(refused(r#", "shape": "pairs""#).cause(), None);
     }
 
     #[test]
@@ -582,8 +674,8 @@ mod tests {
             read(&text, Archetype::FeatureEngineer),
             Ok(Action::Transform { .. })
         ));
-        assert_eq!(read(&text, Archetype::AnomalyHunter), Err(Invalid));
-        assert_eq!(read(&text, Archetype::Skeptic), Err(Invalid));
+        assert_eq!(read(&text, Archetype::AnomalyHunter), Err(Invalid::Role));
+        assert_eq!(read(&text, Archetype::Skeptic), Err(Invalid::Role));
     }
 
     #[test]

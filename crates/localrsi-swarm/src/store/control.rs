@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use localrsi_types::{
-    error::{ErrorReport, StoreError},
+    error::{ErrorReport, SqlRejection, StoreError},
     id::{AgentId, ContentHash, HypothesisId, RunId},
     inference::TokenUsage,
     num::{FiniteF64, MicroUsd},
@@ -95,7 +95,7 @@ pub(crate) struct Other {
 }
 
 /// Run-level counts of the report.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Totals {
     pub(crate) scouts: u64,
     pub(crate) skeptics: u64,
@@ -106,6 +106,15 @@ pub(crate) struct Totals {
     pub(crate) candidates: u64,
     /// Accepted operator commands that steer (CP-163).
     pub(crate) steered: u64,
+    /// Turns that asked for nothing valid, by the code that the agent was given.
+    pub(crate) refused: Vec<(Option<SqlRejection>, u64)>,
+}
+
+/// Numbers that reports cite, and those that have a receipt (NFR-021).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Grounding {
+    pub cited: u64,
+    pub grounded: u64,
 }
 
 #[async_trait]
@@ -158,6 +167,9 @@ pub(crate) trait ControlStore: Send + Sync {
     async fn others(&self, run: RunId) -> Result<Vec<Other>, StoreError>;
 
     async fn totals(&self, run: RunId) -> Result<Totals, StoreError>;
+
+    /// Sums of the grounding receipts of a run.
+    async fn grounding(&self, run: RunId) -> Result<Grounding, StoreError>;
 
     /// Something that happened after the last batch. Survives the process like a batch does.
     async fn note(&self, lease: &Lease, event: &Event) -> Result<(), StoreError>;
@@ -918,6 +930,10 @@ impl ControlStore for Databases {
 
     async fn totals(&self, run: RunId) -> Result<Totals, StoreError> {
         export::totals(self, run).await
+    }
+
+    async fn grounding(&self, run: RunId) -> Result<Grounding, StoreError> {
+        export::grounding(self, run).await
     }
 
     async fn note(&self, lease: &Lease, event: &Event) -> Result<(), StoreError> {

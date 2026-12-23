@@ -285,7 +285,7 @@ hydrate(agent):                               runs in a prompt-builder permit (8
 | T-07 | `Generating` | `TurnEnded(Claim)` | Novelty gate passes | `AwaitSql` | Register, then measurement query |
 | T-08 | `Generating` | `TurnEnded(Claim)` | Novelty gate rejects | `Ready` or `AtRung` | Fixed tool message |
 | T-09 | `Generating` | `TurnEnded(Check)` | Skeptic only | `AwaitVerify` | Battery with the proposed check |
-| T-10 | `Generating` | `TurnEnded(Invalid)` | Router repairs exhausted (FR-034) | `Ready` or `AtRung` | Fixed error message |
+| T-10 | `Generating` | `TurnEnded(Invalid)` | Router repairs exhausted (FR-034), or the action names a table or column that is not visible | `Ready` or `AtRung` | Fixed error message, with the `SqlRejection` code if there is one. A withheld column and one that does not exist have the same code (SQL-35). The report counts refused turns by code |
 | T-11 | `Generating` | `TurnEnded(Answer)` | | `Finished` | None |
 | T-12 | `AwaitSql` | `ToolEnded(ok)` | Claim pipeline has a transform | `AwaitTransform` | `RunTransform` |
 | T-13 | `AwaitSql`, `AwaitTransform` | `ToolEnded(ok)` | Claim pipeline, sample complete | `AwaitVerify` | `RunTest` |

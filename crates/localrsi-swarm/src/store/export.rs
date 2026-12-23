@@ -15,7 +15,7 @@ use tokio::io::AsyncWriteExt;
 
 use super::{
     access::{Packed, bytes, conflict, db, get, hash, key, unsigned, untag},
-    control::{Other, Totals},
+    control::{Grounding, Other, Totals},
     sqlite::{Databases, backend},
 };
 use crate::core::event::ControlEvent;
@@ -301,6 +301,19 @@ pub(super) async fn totals(store: &Databases, run: RunId) -> Result<Totals, Stor
         .fetch_one(&store.readers)
         .await
         .map_err(db)?;
+    let refused = "SELECT json_extract(body_json, '$.body.outcome.result.cause') AS cause, COUNT(*) AS turns \
+                   FROM control_log WHERE run_id = ?1 AND kind = 'turn_ended' \
+                       AND json_extract(body_json, '$.body.outcome.result.action') = 'invalid' \
+                   GROUP BY cause ORDER BY turns DESC, cause";
+    let refused = sqlx::query(refused)
+        .bind(run.0.as_slice())
+        .fetch_all(&store.readers)
+        .await
+        .map_err(db)?;
+    let refused = refused.iter().map(|row| {
+        let cause: Option<String> = get(row, "cause")?;
+        Ok((cause.map(untag).transpose()?, unsigned(row, "turns")?))
+    });
     let commands = events(store, run, "operator_command").await?;
     let steered = commands.iter().filter(|event| {
         matches!(event, Event::OperatorCommand { command, ack, .. }
@@ -314,5 +327,21 @@ pub(super) async fn totals(store: &Databases, run: RunId) -> Result<Totals, Stor
         epochs: unsigned(&row, "epochs")?,
         candidates: unsigned(&row, "candidates")?,
         steered: steered.count() as u64,
+        refused: refused.collect::<Result<_, StoreError>>()?,
+    })
+}
+
+pub(super) async fn grounding(store: &Databases, run: RunId) -> Result<Grounding, StoreError> {
+    let sql = "SELECT COALESCE(SUM(json_extract(body_json, '$.total')), 0) AS cited, \
+                      COALESCE(SUM(json_extract(body_json, '$.grounded')), 0) AS grounded \
+               FROM verification_receipts WHERE run_id = ?1 AND kind = 'grounding'";
+    let row = sqlx::query(sql)
+        .bind(run.0.as_slice())
+        .fetch_one(&store.readers)
+        .await
+        .map_err(db)?;
+    Ok(Grounding {
+        cited: unsigned(&row, "cited")?,
+        grounded: unsigned(&row, "grounded")?,
     })
 }

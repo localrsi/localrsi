@@ -177,6 +177,12 @@ impl Claim {
     pub fn rate_sql(&self, db: &Database) -> String {
         oracle::rate_sql(&db.world, self)
     }
+
+    /// The same for any measure, returning `grp, n, mean, variance`: of the fact table's amount, of
+    /// its rows per site and day, or of its 0/1 outcome.
+    pub fn moments_sql(&self, db: &Database) -> String {
+        oracle::moments_sql(&db.world, self)
+    }
 }
 
 /// Oracle verdict (`06`, section 2.6).
@@ -316,10 +322,26 @@ impl Database {
         oracle::rate_counts(&self.world, claim)
     }
 
+    /// `(n, mean, sample variance)` of the two rows of [`Claim::moments_sql`], computed in Rust.
+    pub fn moments(&self, claim: &Claim) -> Option<[(u64, f64, f64); 2]> {
+        let sides = oracle::moments(&self.world, claim)?;
+        Some(sides.map(|side| (side.n, side.mean(), side.var())))
+    }
+
     /// `table.column` of the columns the oracle stratifies `D*` by (P traps only).
     pub fn required_adjustment(&self) -> &[String] {
         &self.world.required_adjustment
     }
+}
+
+/// Days since 1970-01-01 of a date such as `2024-06-13`.
+pub fn day_number(date: &str) -> Option<i64> {
+    Some(world::DAY0 + world::parse_time(date)?.div_euclid(world::DAY))
+}
+
+/// `2024-06-14` for `2024-06-13`.
+pub fn day_after(date: &str) -> Option<String> {
+    Some(world::date_string(day_number(date)? + 1 - world::DAY0))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

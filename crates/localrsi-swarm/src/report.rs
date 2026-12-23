@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, fmt::Write as _, sync::Arc};
 
 use localrsi_types::{
     data::{VaultIsolation, VisibleSchema},
-    error::{StoreError, SwarmError},
+    error::{SqlRejection, StoreError, SwarmError},
     hardware::{Accelerator, BackendInstall, HardwareProfile, HostSample, RdmaStatus},
     id::{ContentHash, RunId},
     inference::{BackendKind, ModelDescriptor},
@@ -14,8 +14,8 @@ use localrsi_types::{
     swarm::{HypothesisStatus, RunConfig, RunReceipt},
     verify::{
         Certification, CertificationSummary, Correction, FalsificationReport, FalsifierKind,
-        FalsifierResult, Finalist, FrozenFinalists, GroundedValue, NumberUnit, TestResult,
-        VaultCertificate, VaultVerdict, Verdict,
+        FalsifierResult, Finalist, FrozenFinalists, GroundedValue, GroundingReport, NumberUnit,
+        TestResult, VaultCertificate, VaultVerdict, Verdict,
     },
 };
 use serde::Serialize;
@@ -352,10 +352,11 @@ struct Facts<'a> {
     columns: &'a str,
 }
 
-/// Values that a statement about this finding may cite.
+/// Values that a text about this finding may cite.
 fn values(
     finalist: &Finalist,
     certificate: &VaultCertificate,
+    summary: &CertificationSummary,
 ) -> Result<Vec<GroundedValue>, StoreError> {
     let mut all = Vec::new();
     let mut add = |label: &str, value: f64, unit: NumberUnit, receipt: ContentHash| {
@@ -378,6 +379,12 @@ fn values(
         add(
             &format!("{side}_n"),
             result.n as f64,
+            NumberUnit::Plain,
+            receipt,
+        );
+        add(
+            &format!("{side}_nulls_dropped"),
+            result.nulls_dropped as f64,
             NumberUnit::Plain,
             receipt,
         );
@@ -413,30 +420,94 @@ fn values(
             }
         }
     }
+    let receipt = receipt_hash(certificate)?;
+    let p_adjusted = certificate.p_adjusted.p();
+    add("p_adjusted", p_adjusted, NumberUnit::PValue, receipt);
+    for (label, value) in [
+        ("rank", certificate.rank as f64),
+        ("finalists", summary.finalists as f64),
+        ("alpha_look", certificate.alpha_look.get()),
+        ("look", f64::from(certificate.look)),
+        ("denominator", certificate.denominator as f64),
+    ] {
+        add(label, value, NumberUnit::Plain, receipt);
+    }
+    for value in &mut all {
+        if value.label == "rank" {
+            value.denominator = Some("finalists".to_owned());
+        }
+    }
     Ok(all)
 }
 
-/// NFR-021: a sentence with a number that no receipt has is left out.
+/// Everything that the report would say about a finding, before the block: the author's words and
+/// the numbers of its tables. A cell is read with its heading.
+fn draft(
+    statement: &str,
+    certificate: &VaultCertificate,
+    summary: &CertificationSummary,
+) -> String {
+    let mut out = format!("{statement}\n");
+    let vault = certificate.vault.as_ref();
+    for (side, result) in [
+        ("Discovery", Some(&certificate.discovery)),
+        ("Vault", vault),
+    ] {
+        let Some(result) = result else { continue };
+        let cells = Cells::of(result);
+        for (heading, cell) in [
+            ("n", &cells.n),
+            ("nulls dropped", &cells.nulls),
+            ("effect", &cells.effect),
+            ("interval", &cells.interval),
+            ("p =", &cells.p),
+        ] {
+            out.push_str(&format!("{side} {heading} {cell}\n"));
+        }
+    }
+    out.push_str(&adjusted(certificate, summary));
+    out
+}
+
+/// NFR-021: the author's sentence, unless it has a number that no receipt has, and the count of
+/// all numbers of the finding.
 async fn statement(
     ctx: &RunContext,
     finalist: &Finalist,
     certificate: &VaultCertificate,
-) -> Result<Option<String>, SwarmError> {
+    summary: &CertificationSummary,
+) -> Result<(Option<String>, Option<GroundingReport>), SwarmError> {
     let (verifier, text) = (
         Arc::clone(&ctx.verifier),
         finalist.claim.statement.get().clone(),
     );
     let (finding, values) = (
         finalist.registration.hypothesis_id,
-        values(finalist, certificate)?,
+        values(finalist, certificate, summary)?,
     );
+    let draft = draft(&text, certificate, summary);
     let checked = tokio::task::spawn_blocking(move || {
-        let grounded = verifier
-            .ground(&text, Some(finding), &values)
-            .is_ok_and(|report| report.is_fully_grounded());
-        grounded.then_some(text)
+        let ground = |text: &str| verifier.ground(text, Some(finding), &values).ok();
+        let grounded = ground(&text).is_some_and(|report| report.is_fully_grounded());
+        (grounded.then_some(text), ground(&draft))
     });
     Ok(checked.await.map_err(backend)?)
+}
+
+/// The receipt behind the grounding rate. A repeat of the report stores the same one.
+async fn keep(
+    ctx: &RunContext,
+    finalist: &Finalist,
+    report: &GroundingReport,
+) -> Result<(), SwarmError> {
+    let stored = StoredReceipt {
+        receipt_hash: receipt_hash(report)?,
+        kind: ReceiptKind::Grounding,
+        subject: Some(finalist.registration.hypothesis_id),
+        schema_version: report.schema_version,
+        body_json: serde_json::to_string(report).map_err(StoreError::from)?,
+    };
+    Ok(ctx.stores.runs.put_receipt(&ctx.lease, &stored).await?)
 }
 
 pub(crate) async fn render(
@@ -454,12 +525,16 @@ pub(crate) async fn render(
                 .await?
                 .2,
         );
-        let certified = certificate.verdict == VaultVerdict::Certified;
-        statements.push(if certified {
-            statement(ctx, finalist, certificate).await?
-        } else {
-            None
-        });
+        if certificate.verdict != VaultVerdict::Certified {
+            statements.push(None);
+            continue;
+        }
+        let summary = &certification.summary;
+        let (words, grounding) = statement(ctx, finalist, certificate, summary).await?;
+        if let Some(grounding) = grounding {
+            keep(ctx, finalist, &grounding).await?;
+        }
+        statements.push(words);
     }
     let host = sample(ctx).await?;
     let known = [
@@ -600,31 +675,67 @@ fn overview(out: &mut String, facts: &Facts<'_>) {
     }
 }
 
+/// The numbers of one side as the report prints them.
+struct Cells {
+    n: String,
+    nulls: String,
+    effect: String,
+    interval: String,
+    p: String,
+}
+
+impl Cells {
+    fn of(result: &TestResult) -> Self {
+        let effect = result.effect.as_ref();
+        let interval = effect.map(|effect| {
+            format!(
+                "{} to {}",
+                number(effect.ci95_low.get()),
+                number(effect.ci95_high.get())
+            )
+        });
+        let kind = effect.map(|effect| {
+            format!(
+                "{} ({})",
+                number(effect.value.get()),
+                code_name(&effect.kind)
+            )
+        });
+        let none = || "undefined".to_owned();
+        Self {
+            n: count(result.n),
+            nulls: count(result.nulls_dropped),
+            effect: kind.unwrap_or_else(none),
+            interval: interval.unwrap_or_else(none),
+            p: p_value(result.p),
+        }
+    }
+}
+
 fn result_row(out: &mut String, side: &str, result: &TestResult) {
-    let effect = result.effect.as_ref();
-    let interval = effect.map(|effect| {
-        format!(
-            "{} to {}",
-            number(effect.ci95_low.get()),
-            number(effect.ci95_high.get())
-        )
-    });
-    let kind = effect.map(|effect| {
-        format!(
-            "{} ({})",
-            number(effect.value.get()),
-            code_name(&effect.kind)
-        )
-    });
-    let none = || "undefined".to_owned();
+    let Cells {
+        n,
+        nulls,
+        effect,
+        interval,
+        p,
+    } = Cells::of(result);
     out.push_str(&format!(
-        "| {side} | {} | {} | {} | {} | {} |\n",
-        count(result.n),
-        count(result.nulls_dropped),
-        kind.unwrap_or_else(none),
-        interval.unwrap_or_else(none),
-        p_value(result.p),
+        "| {side} | {n} | {nulls} | {effect} | {interval} | {p} |\n"
     ));
+}
+
+fn adjusted(certificate: &VaultCertificate, summary: &CertificationSummary) -> String {
+    format!(
+        "Adjusted p {} at rank {} of {}, compared with {} ({}, look {}, denominator {})",
+        p_value(certificate.p_adjusted),
+        certificate.rank,
+        count(summary.finalists),
+        number(certificate.alpha_look.get()),
+        method(certificate.correction),
+        certificate.look,
+        count(certificate.denominator),
+    )
 }
 
 fn claim_text(finalist: &Finalist) -> String {
@@ -681,14 +792,8 @@ fn findings(out: &mut String, facts: &Facts<'_>) {
             result_row(out, "Vault", vault);
         }
         out.push_str(&format!(
-            "\nAdjusted p {} at rank {} of {}, compared with {} ({}, look {}, denominator {}). Vault isolation: {}.\n\n",
-            p_value(certificate.p_adjusted),
-            certificate.rank,
-            count(summary.finalists),
-            number(certificate.alpha_look.get()),
-            method(certificate.correction),
-            certificate.look,
-            count(certificate.denominator),
+            "\n{}. Vault isolation: {}.\n\n",
+            adjusted(certificate, summary),
             isolation(certificate.isolation),
         ));
         for warning in &certificate.discovery.warnings {
@@ -840,6 +945,34 @@ fn run(out: &mut String, facts: &Facts<'_>) {
             count(receipt.usage_total_tokens)
         ),
     );
+    if !totals.refused.is_empty() {
+        let all: u64 = totals.refused.iter().map(|(_, turns)| turns).sum();
+        let by_cause: Vec<String> = totals
+            .refused
+            .iter()
+            .map(|(cause, turns)| {
+                let cause = cause.map_or("no valid action".to_owned(), |code| code_name(&code));
+                format!("{cause} {}", count(*turns))
+            })
+            .collect();
+        let hint = totals
+            .refused
+            .iter()
+            .any(|(cause, _)| *cause == Some(SqlRejection::UnknownColumn))
+            .then_some(
+                ". An unknown column does not exist or is withheld from agents. `clear:` in the \
+                 ontology file releases a withheld one",
+            );
+        row(
+            "Refused turns",
+            format!(
+                "{} ({}){}",
+                count(all),
+                by_cause.join(", "),
+                hint.unwrap_or_default()
+            ),
+        );
+    }
     row("Cost", format!("{:.4} USD", receipt.spend.0 as f64 / 1e6));
     let steered = match totals.steered {
         0 => "no".to_owned(),

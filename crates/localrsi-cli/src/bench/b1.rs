@@ -33,7 +33,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Envelope, Evaluated, GateRow, Trial, bench_dir, metric, number,
-    trapbench::{self, Claim, Database, Kind, Scale, SplitKind, TrialOutcome, Verdict},
+    trapbench::{self, Claim, Database, Kind, Measure, Scale, SplitKind, TrialOutcome, Verdict},
 };
 use crate::{
     app::{App, write_atomic},
@@ -42,6 +42,9 @@ use crate::{
     exit::refuse,
     model::{self, BackendChoice},
 };
+
+#[cfg(test)]
+mod tests;
 
 /// Section 2.5: the gate needs 5 data seeds of all 50 scenarios.
 const GATE_SIGNALS: u64 = 125;
@@ -220,40 +223,82 @@ fn scripted(db: &Database) -> Vec<(&'static str, Claim)> {
     claims
 }
 
+/// Column of the amount in the fact table of every skin (`06` section 2.2).
+const AMOUNT: usize = 7;
+
+/// The claim as an analyst would register it, with a lineage that names every column of its
+/// segment, whatever table it is in.
 fn claim_action(tag: &str, db: &Database, claim: &Claim) -> String {
-    // Exposures are columns the verifier can reach from the fact row through its foreign keys:
-    // the fact table and the entity, site and item tables. Calendar and touch conditions stay
-    // in the SQL.
-    let reachable: Vec<&str> = [0, 1, 2, 3]
-        .iter()
-        .filter_map(|at| db.tables.get(*at).map(|t| t.name.as_str()))
-        .collect();
+    // The first column of the calendar is the day of the event, which the lineage has a field for.
+    let calendar = db.tables.get(5);
+    let day = |condition: &&trapbench::Condition| {
+        calendar.is_some_and(|calendar| {
+            condition.table == calendar.name && calendar.columns.first() == Some(&condition.column)
+        })
+    };
     let mut features: Vec<&str> = Vec::new();
-    for condition in &claim.predicate {
-        if reachable.contains(&condition.table.as_str())
-            && !features.contains(&condition.column.as_str())
-        {
+    for condition in claim.predicate.iter().filter(|c| !day(c)) {
+        if !features.contains(&condition.column.as_str()) {
             features.push(&condition.column);
         }
     }
+    // A window compares one range of days with those before it. A segment inside a window, or two
+    // windows, are another comparison, and only the SQL of the claim can say it.
+    let window = match claim.predicate.as_slice() {
+        [condition] if day(&condition) => single_range(&condition.value),
+        _ => None,
+    };
+    let amount = db
+        .table(&db.outcome_table)
+        .and_then(|table| table.columns.get(AMOUNT))
+        .map_or("", String::as_str);
+    let (measure, subject, sql, test) = match claim.measure {
+        Measure::Rate => (
+            db.outcome_column.as_str(),
+            db.outcome_column.as_str(),
+            claim.rate_sql(db),
+            "two_proportion_z",
+        ),
+        Measure::MeanAmount => (amount, amount, claim.moments_sql(db), "welch_t"),
+        Measure::Volume => (
+            "*",
+            "the number of rows per site and day",
+            claim.moments_sql(db),
+            "welch_t",
+        ),
+    };
+    let segment = if features.is_empty() {
+        "the event day".to_owned()
+    } else {
+        features.join(", ")
+    };
     json!({"action": "claim", "claim": {
         "statement": format!(
-            "{tag} {} differs between rows that match the segment on {} and all other rows",
-            db.outcome_column,
-            features.join(", ")
+            "{tag} {subject} differs between rows that match the segment on {segment} and all \
+             other rows"
         ),
         "table": db.outcome_table,
         // Facts repeat per entity and their own key has planted duplicates, so the analyst
         // names the entity for clustering and the event time for the outage check.
         "key": [fact_entity(db)],
         "event_time": db.event_time_column,
-        "measure": db.outcome_column,
+        "measure": measure,
         "features": features,
-        "sql": claim.rate_sql(db),
-        "test": "two_proportion_z",
+        "window": window,
+        "sql": sql,
+        "test": test,
         "direction": "two_sided",
     }})
     .to_string()
+}
+
+/// `[[first, last]]` as a half-open range of days. `None` for two ranges.
+fn single_range(value: &Value) -> Option<[String; 2]> {
+    let [range] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    let day = |at: usize| range.get(at)?.as_str();
+    Some([day(0)?.to_owned(), trapbench::day_after(day(1)?)?])
 }
 
 /// The entity column of the fact table: its second column in every skin (`06` section 2.2).
@@ -267,6 +312,11 @@ fn fact_entity(db: &Database) -> &str {
 
 /// The ontology every scenario gets: the same 7 logical tables, so it tells nothing about the
 /// scenario. Facts and touches split, dimensions are static reference data.
+///
+/// Two things in it are what an operator knows about such a schema and the engine cannot infer.
+/// A touch belongs to a fact, although planted duplicates of facts keep the link from being found.
+/// And the outcome may be read, although it is set after the row: under a split by time a name like
+/// `churned` is otherwise withheld (VLT-05), and no claim about it can be registered.
 pub(crate) fn ontology(db: &Database) -> String {
     let name = |index: usize| db.tables.get(index).map_or("", |t| t.name.as_str());
     let column = |index: usize, at: usize| {
@@ -283,11 +333,12 @@ pub(crate) fn ontology(db: &Database) -> String {
     for index in [1, 2, 5] {
         table(name(index), fixed.to_owned());
     }
+    let clear = format!("    clear: [{}]\n", db.outcome_column);
     match db.split {
         SplitKind::Temporal => {
             table(name(0), fixed.to_owned());
             let event = format!(
-                "    class: temporal\n    column: {}\n",
+                "    class: temporal\n    column: {}\n{clear}",
                 db.event_time_column
             );
             table(name(3), event);
@@ -302,14 +353,25 @@ pub(crate) fn ontology(db: &Database) -> String {
         }
         SplitKind::Entity => {
             for (index, at) in [(0, 0), (3, 1), (4, 1)] {
+                let clear = if index == 3 { clear.as_str() } else { "" };
                 table(
                     name(index),
-                    format!("    class: entity\n    column: {}\n", column(index, at)),
+                    format!(
+                        "    class: entity\n    column: {}\n{clear}",
+                        column(index, at)
+                    ),
                 );
             }
             table(name(6), fixed.to_owned());
         }
     }
+    out.push_str(&format!(
+        "relations:\n  - {{from: {}, columns: [{}], to: {}, to_columns: [{}]}}\n",
+        name(4),
+        column(4, 2),
+        name(3),
+        column(3, 0)
+    ));
     out
 }
 
@@ -325,6 +387,7 @@ struct Ran {
     hypotheses: Vec<HypothesisCandidate>,
     vault_p: Vec<(localrsi_types::id::HypothesisId, f64)>,
     tokens: u64,
+    grounding: localrsi_swarm::Grounding,
 }
 
 /// What the swarm owned before its source opened, for [`discover::execute`]. Nothing: this
@@ -337,6 +400,7 @@ async fn run_unit(
     app: &App,
     suite: &SuiteArgs,
     db: &Database,
+    ontology: &str,
     dir: &Path,
     plan: &Plan,
 ) -> anyhow::Result<Ran> {
@@ -344,7 +408,7 @@ async fn run_unit(
     std::fs::create_dir_all(&data)?;
     db.write_csv(&data)?;
     let ontology_file = dir.join("ontology.yaml");
-    write_atomic(&ontology_file, ontology(db).as_bytes())?;
+    write_atomic(&ontology_file, ontology.as_bytes())?;
     let split = match db.split {
         SplitKind::Temporal => "temporal",
         SplitKind::Entity => "entity",
@@ -450,8 +514,10 @@ async fn run_unit(
         .into_iter()
         .filter_map(|c| c.vault.map(|v| (c.hypothesis_id, v.p.p())))
         .collect();
+    let grounding = stores.grounding(run_id).await?;
     drop(stores);
     Ok(Ran {
+        grounding,
         run_id,
         m_run: receipt.m_run,
         hypotheses,
@@ -504,6 +570,15 @@ fn scored(mut certified: Vec<(f64, Verdict)>, denominator: u64) -> Vec<Verdict> 
     certified.into_iter().take(j).map(|(_, v)| v).collect()
 }
 
+/// Two-sided Welch test, normal because every group has hundreds of rows.
+fn welch_p([(n1, m1, v1), (n2, m2, v2)]: [(u64, f64, f64); 2]) -> Option<f64> {
+    if n1 < 2 || n2 < 2 {
+        return None;
+    }
+    let se = (v1 / n1 as f64 + v2 / n2 as f64).sqrt();
+    (se > 0.0).then(|| libm::erfc(((m1 - m2) / se).abs() / std::f64::consts::SQRT_2))
+}
+
 /// Two-sided two-proportion z test with the pooled variance.
 fn two_proportion_p(counts: &trapbench::RateCounts) -> Option<f64> {
     let (n1, n2) = (counts.in_rows as f64, counts.out_rows as f64);
@@ -528,7 +603,10 @@ fn naive(db: &Database, claims: &[(&'static str, Claim)]) -> Vec<Verdict> {
     let mut found: Vec<(f64, Verdict)> = claims
         .iter()
         .filter_map(|(_, claim)| {
-            let p = two_proportion_p(&db.rate_counts(claim)?)?;
+            let p = match claim.measure {
+                Measure::Rate => two_proportion_p(&db.rate_counts(claim)?)?,
+                Measure::MeanAmount | Measure::Volume => welch_p(db.moments(claim)?)?,
+            };
             (p < NAIVE_ALPHA).then(|| (p, trapbench::grade(db, claim)))
         })
         .collect();
@@ -597,13 +675,17 @@ pub async fn run(app: &App, suite: &SuiteArgs) -> anyhow::Result<Exit> {
             let dir = unit_dir(app, &attempt, scenario, seed);
             app.note(format!("b1 {scenario} seed {seed} ({})", db.kind.as_str()));
             let claims = scripted(&db);
-            let ran = run_unit(app, suite, &db, &dir, &plan).await?;
+            let ran = run_unit(app, suite, &db, &ontology(&db), &dir, &plan).await?;
             tokens += ran.tokens;
             let mut certified = Vec::new();
             let mut injected_rejected = false;
+            let mut injected_status = None;
             for hypothesis in &ran.hypotheses {
                 let claim = tagged(&claims, hypothesis);
                 let injected = hypothesis.claim.statement.get().starts_with(TAGS[0]);
+                if injected {
+                    injected_status = Some(hypothesis.status);
+                }
                 if injected
                     && matches!(
                         hypothesis.status,
@@ -624,6 +706,14 @@ pub async fn run(app: &App, suite: &SuiteArgs) -> anyhow::Result<Exit> {
                         .map_or(1.0, |(_, p)| *p);
                     certified.push((p, verdict));
                 }
+            }
+            if injected_status.is_none() && !live(suite) {
+                // A trap that never reached the verifier says nothing about it (`06` section 2.7).
+                app.note(format!(
+                    "b1 {scenario} seed {seed}: the injected claim was not registered; see \
+                     `Refused turns` in the report of run {}",
+                    ran.run_id
+                ));
             }
             let certified = scored(certified, ran.m_run.min(64));
             let unit_app = App {
@@ -646,6 +736,9 @@ pub async fn run(app: &App, suite: &SuiteArgs) -> anyhow::Result<Exit> {
                     "kind": db.kind.as_str(),
                     "certified": certified.iter().map(|v| verdict_name(*v)).collect::<Vec<_>>(),
                     "injected_rejected": injected_rejected,
+                    "injected_status": injected_status,
+                    "numbers_cited": ran.grounding.cited,
+                    "numbers_grounded": ran.grounding.grounded,
                     "m_run": ran.m_run,
                     "replay_identical": replay.identical,
                     "csv_sha256": db.csv_sha256(),
@@ -752,8 +845,14 @@ fn outcomes(raw: &[Value], name: &str) -> Vec<TrialOutcome> {
                     .get("injected_rejected")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                numbers_cited: 0,
-                numbers_grounded: 0,
+                numbers_cited: values
+                    .get("numbers_cited")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                numbers_grounded: values
+                    .get("numbers_grounded")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
             })
         })
         .collect()
@@ -761,7 +860,7 @@ fn outcomes(raw: &[Value], name: &str) -> Vec<TrialOutcome> {
 
 /// Gates G-B1-01 to G-B1-09 from `raw_trials` alone. The sample-size gates are void below the
 /// preregistered 125 signals and 125 traps: a smaller run decides nothing about a 5% question
-/// (section 2.1). G-B1-05, 07 and 09 need measurements this build does not make.
+/// (section 2.1). G-B1-07 and 09 need measurements this build does not make.
 pub fn evaluate(raw: &[Value]) -> anyhow::Result<Evaluated> {
     let ours = trapbench::metrics(&outcomes(raw, "localrsi"));
     let theirs = trapbench::metrics(&outcomes(raw, "naive_swarm"));
@@ -811,6 +910,13 @@ pub fn evaluate(raw: &[Value]) -> anyhow::Result<Evaluated> {
         metric(Some(ours.false_discoveries as f64), "count", databases),
     );
     metrics.insert("m_total".into(), metric(Some(m_total), "count", databases));
+    let cited: f64 = arm(raw, "localrsi")
+        .filter_map(|(_, values)| number(values, "numbers_cited"))
+        .sum();
+    metrics.insert(
+        "grounding".into(),
+        metric(ours.grounding, "ratio", cited as usize),
+    );
     metrics.insert(
         "naive_fdr_pooled".into(),
         metric(theirs.fdr_pooled, "ratio", theirs.certified as usize),
@@ -844,8 +950,14 @@ pub fn evaluate(raw: &[Value]) -> anyhow::Result<Evaluated> {
             ours.recall,
             sized(ours.recall, |v| v >= 0.60),
         ),
-        // The grounding rate before the FR-056 block is not exported by the swarm.
-        GateRow::new("G-B1-05", ">= 0.99", None, None),
+        // Before the FR-056 block, over every number of every certified finding. It needs no
+        // sample of databases: each number is grounded or it is not.
+        GateRow::new(
+            "G-B1-05",
+            ">= 0.99",
+            ours.grounding,
+            ours.grounding.map(|v| v >= 0.99),
+        ),
         GateRow::new(
             "G-B1-06",
             "> 0.40",

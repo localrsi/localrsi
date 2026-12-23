@@ -7005,6 +7005,17 @@ pub struct Stores {
     pub project: Arc<dyn ProjectStore>,
 }
 
+impl Stores {
+    /// Numbers that the report cites about certified findings, before the FR-056 block (`G-B1-05`).
+    pub async fn grounding(&self, run_id: RunId) -> Result<Grounding, StoreError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Grounding {
+    pub cited: u64,
+    pub grounded: u64,
+}
+
 /// Opens `runs/<run_id>/state.db`, `vault-ledger.db`, `memo.db` and `project.db` below
 /// `project_dir`, running migrations and taking the file lock on the run.
 pub async fn open_sqlite(

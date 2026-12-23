@@ -14,7 +14,6 @@ template cannot depend on a feature this parser would read differently from a fu
 """
 
 import copy
-import itertools
 import json
 import math
 import pathlib
@@ -459,7 +458,8 @@ def semantic_errors(doc, name):
     else:
         key = keys.pop()
         budgets = [r[key] for r in rungs]
-        if any(b <= a for a, b in itertools.pairwise(budgets)):
+        # Not `itertools.pairwise`, which the Python 3.9 of macOS does not have.
+        if any(b <= a for a, b in zip(budgets, budgets[1:])):
             errors.append(f"TPL-12 rung budgets {budgets} must strictly increase")
         cloud = [r.get(key + "_cloud") for r in rungs]
         for r, c in zip(rungs, cloud):

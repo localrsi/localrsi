@@ -201,13 +201,16 @@ pub(super) fn contrast(a: Cell, b: Cell) -> Option<Welch> {
 pub(super) type Levels = (String, String);
 
 /// A condition on one exposure column. Levels are written by the planner: `=text` for a category,
-/// `#10` to `#19` for a decile, `!` for null.
+/// `#10` to `#19` for a decile, `!` for null. Of the child rows of a row, `&5` says that the levels
+/// 0 and 2 are among them, and `#00` that there are none.
 #[derive(Debug, Clone, PartialEq)]
 enum Condition {
     Any,
     Is(String),
     AtLeast(String),
     Below(String),
+    /// At least one child row has this level.
+    Has(u32),
 }
 
 impl Condition {
@@ -217,6 +220,7 @@ impl Condition {
             Self::Is(wanted) => level == wanted,
             Self::AtLeast(cut) => level.starts_with('#') && level >= cut.as_str(),
             Self::Below(cut) => level.starts_with('#') && level < cut.as_str(),
+            Self::Has(bit) => set(level).is_some_and(|set| set >> bit & 1 == 1),
         }
     }
 
@@ -227,6 +231,13 @@ impl Condition {
         levels.dedup();
         if levels.len() < 2 {
             return vec![Self::Any];
+        }
+        if let Some(sets) = levels.iter().map(|l| set(l)).collect::<Option<Vec<_>>>() {
+            let any = sets.iter().fold(0, |all, set| all | set);
+            let all = sets.iter().fold(u64::MAX, |all, set| all & set);
+            // A level that every row has tells no rows apart.
+            let bits = (0..u64::BITS).filter(|bit| (any & !all) >> bit & 1 == 1);
+            return bits.map(Self::Has).collect();
         }
         if levels.iter().all(|level| level.starts_with('#')) {
             return levels[1..]
@@ -239,6 +250,11 @@ impl Condition {
         }
         levels.into_iter().cloned().map(Self::Is).collect()
     }
+}
+
+/// The levels in a set, as bits.
+fn set(level: &str) -> Option<u64> {
+    level.strip_prefix('&')?.parse().ok()
 }
 
 /// The exposed rows: a conjunction of one condition per exposure column.

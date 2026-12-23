@@ -26,6 +26,7 @@ use localrsi_types::{
     verify::*,
 };
 pub use program::{complete_program, program_from_yaml, program_to_yaml};
+pub use store::control::Grounding;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -58,6 +59,14 @@ pub struct Stores {
     pub project: Arc<dyn ProjectStore>,
     /// The coordinator's own view of `runs`.
     control: Arc<dyn store::control::ControlStore>,
+}
+
+impl Stores {
+    /// How many numbers the report of a run cites, and how many of them have a receipt, before a
+    /// sentence is left out for a number without one (FR-056, NFR-021).
+    pub async fn grounding(&self, run: RunId) -> Result<Grounding, StoreError> {
+        self.control.grounding(run).await
+    }
 }
 
 /// Opens `runs/<run_id>/state.db`, `vault-ledger.db`, `memo.db` and `project.db` below

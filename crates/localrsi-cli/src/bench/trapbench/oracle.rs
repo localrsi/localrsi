@@ -5,12 +5,13 @@
 //! resolution renders the claim as one read-only SQL query.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use serde_json::Value;
 
 use super::skin::{CALENDAR_COLS, DOW, Skin};
+use super::stats::Moments;
 use super::world::{DAY, DAYS, Facts, Touch, World, date_string, parse_time, ts_string};
 use super::{Claim, Condition, Direction, Measure, Op, RateCounts, Verdict};
 
@@ -621,6 +622,39 @@ pub(super) fn rate_counts(world: &World, claim: &Claim) -> Option<RateCounts> {
     Some(counts)
 }
 
+/// What [`moments_sql`] returns on the published tables: rows that match, and the rest.
+pub(super) fn moments(world: &World, claim: &Claim) -> Option<[Moments; 2]> {
+    let conditions = resolve_all(world, claim)?;
+    let facts = &world.published;
+    let inside = mask(world, facts, &conditions);
+    let mut sides = [Moments::default(), Moments::default()];
+    if claim.measure == Measure::Volume {
+        let mut counts: BTreeMap<(bool, u32, i64), u32> = BTreeMap::new();
+        for (row, (member, site)) in inside.iter().zip(&facts.site).enumerate() {
+            let key = (*member, *site, facts.day(row));
+            *counts.entry(key).or_default() += 1;
+        }
+        for ((member, _, _), rows) in counts {
+            sides[usize::from(!member)].add(f64::from(rows));
+        }
+    } else {
+        for (row, member) in inside.iter().enumerate() {
+            let value = match claim.measure {
+                Measure::MeanAmount => facts.amount.get(row).map(|v| *v as f64),
+                _ => facts
+                    .outcome
+                    .get(row)
+                    .filter(|v| **v >= 0)
+                    .map(|v| f64::from(*v)),
+            };
+            if let Some(value) = value {
+                sides[usize::from(!*member)].add(value);
+            }
+        }
+    }
+    Some(sides)
+}
+
 fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -706,8 +740,8 @@ fn sql_term(condition: &Resolved) -> String {
     }
 }
 
-/// See [`Claim::rate_sql`](super::Claim::rate_sql).
-pub(super) fn rate_sql(world: &World, claim: &Claim) -> String {
+/// The predicate as SQL, with the tables that it needs. The fact table is `f`.
+fn segment(world: &World, claim: &Claim) -> (String, String) {
     let skin = world.skin;
     let tables = &skin.tables;
     let fact_col = |index: usize| quote_ident(skin.fact_cols.get(index).copied().unwrap_or(""));
@@ -743,7 +777,6 @@ pub(super) fn rate_sql(world: &World, claim: &Claim) -> String {
     } else {
         row_terms.join(" AND ")
     };
-    let outcome = fact_col(8);
     let mut from = format!("{} AS f", quote_ident(tables.fact));
     if entity {
         let _ = write!(
@@ -798,6 +831,13 @@ pub(super) fn rate_sql(world: &World, claim: &Claim) -> String {
             fact_col(0)
         );
     }
+    (predicate, from)
+}
+
+/// See [`Claim::rate_sql`](super::Claim::rate_sql).
+pub(super) fn rate_sql(world: &World, claim: &Claim) -> String {
+    let (predicate, from) = segment(world, claim);
+    let outcome = quote_ident(world.skin.fact_cols[8]);
     let inner = format!(
         "SELECT CASE WHEN {predicate} THEN 1 ELSE 0 END AS \"hit\", f.{outcome} AS \"y\" \
          FROM {from} WHERE f.{outcome} IS NOT NULL"
@@ -806,6 +846,43 @@ pub(super) fn rate_sql(world: &World, claim: &Claim) -> String {
         format!(
             "SELECT '{label}' AS \"grp\", COUNT(*) AS \"n\", COALESCE(SUM(q.\"y\"), 0) AS \
              \"successes\" FROM ({inner}) AS q WHERE q.\"hit\" = {hit}"
+        )
+    };
+    format!(
+        "{} UNION ALL {} ORDER BY \"grp\"",
+        side("a_in", 1),
+        side("b_out", 0)
+    )
+}
+
+/// See [`Claim::moments_sql`](super::Claim::moments_sql).
+pub(super) fn moments_sql(world: &World, claim: &Claim) -> String {
+    let (predicate, from) = segment(world, claim);
+    let column = |index: usize| format!("f.{}", quote_ident(world.skin.fact_cols[index]));
+    let hit = format!("CASE WHEN {predicate} THEN 1 ELSE 0 END AS \"hit\"");
+    let inner = if claim.measure == Measure::Volume {
+        format!(
+            "SELECT r.\"hit\" AS \"hit\", CAST(COUNT(*) AS DOUBLE PRECISION) AS \"y\" FROM \
+             (SELECT {hit}, {} AS \"site\", CAST({} AS DATE) AS \"day\" FROM {from}) AS r \
+             GROUP BY r.\"hit\", r.\"site\", r.\"day\"",
+            column(2),
+            column(4)
+        )
+    } else {
+        let value = column(if claim.measure == Measure::MeanAmount {
+            7
+        } else {
+            8
+        });
+        format!(
+            "SELECT {hit}, CAST({value} AS DOUBLE PRECISION) AS \"y\" FROM {from} \
+             WHERE {value} IS NOT NULL"
+        )
+    };
+    let side = |label: &str, hit: u8| {
+        format!(
+            "SELECT '{label}' AS \"grp\", COUNT(*) AS \"n\", AVG(q.\"y\") AS \"mean\", \
+             VAR_SAMP(q.\"y\") AS \"variance\" FROM ({inner}) AS q WHERE q.\"hit\" = {hit}"
         )
     };
     format!(
