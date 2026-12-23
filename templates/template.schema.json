@@ -7,7 +7,7 @@
   "required": ["schema_version", "name", "version", "status", "summary", "spec", "requirements",
                "genome", "action_lane", "descriptor", "verifier", "receipts"],
   "properties": {
-    "schema_version": {"const": 1},
+    "schema_version": {"type": "integer", "const": 1},
     "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,40}$"},
     "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
     "status": {"enum": ["executable", "contract"]},
@@ -30,8 +30,16 @@
   },
   "$defs": {
     "number_or_null": {"type": ["number", "null"]},
+    "reward_part": {
+      "type": "object", "additionalProperties": false, "required": ["weight", "combine", "components"],
+      "properties": {
+        "weight": {"type": "number", "minimum": 0, "maximum": 1},
+        "combine": {"enum": ["mean", "product"]},
+        "components": {"type": "array", "minItems": 1, "items": {"type": "string"}}
+      }
+    },
     "field": {
-      "type": "object", "additionalProperties": false, "required": ["type"],
+      "type": "object", "additionalProperties": false, "required": ["type", "default"],
       "properties": {
         "type": {"enum": ["int", "float", "bool", "enum", "enum_list", "weights", "ref"]},
         "min": {"type": "number"},
@@ -152,6 +160,19 @@
             "inner_folds": {"type": "integer", "minimum": 1, "maximum": 8}
           }
         },
+        "derived": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false, "required": ["name", "from", "share", "holder"],
+            "properties": {
+              "name": {"enum": ["fit", "calibration", "validation", "inner_holdout", "dev_fast"]},
+              "from": {"enum": ["discovery", "fit", "calibration", "validation", "inner_holdout", "dev_fast"]},
+              "share": {"type": "integer", "minimum": 1, "maximum": 100},
+              "holder": {"enum": ["agents", "reward", "verifier"]},
+              "note": {"type": "string"}
+            }
+          }
+        },
         "partitions": {
           "type": "array", "minItems": 2,
           "items": {
@@ -179,9 +200,11 @@
           "type": "object", "additionalProperties": false,
           "required": ["form", "partition", "formula", "components", "penalties"],
           "properties": {
-            "form": {"const": "multiplicative"},
+            "form": {"enum": ["multiplicative", "composite"]},
             "partition": {"enum": ["inner_holdout", "dev_fast", "synthetic", "validation"]},
             "formula": {"type": "string"},
+            "process": {"$ref": "#/$defs/reward_part"},
+            "outcome": {"$ref": "#/$defs/reward_part"},
             "components": {
               "type": "array", "minItems": 1,
               "items": {"type": "object", "additionalProperties": false, "required": ["name", "range"],

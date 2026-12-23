@@ -102,7 +102,7 @@ verifier:
     alpha: 0.05
     screen_cap: 64
     look_spending: "alpha / 2^k"
-    confirm_test: "one-sided paired bootstrap over sealed chunks vs baseline recipe, 10,000 replicates"
+    confirm_test: "cluster_sign_flip.v1: one-sided paired sign-flip test of baseline minus finalist bits over independent sealed document-content clusters; exact up to 16 clusters, else 10,000 replicates; fewer than 8 clusters is p = 1"
 
 receipts:
   schema_version: 1
