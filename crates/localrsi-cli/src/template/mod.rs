@@ -736,6 +736,12 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
     // The Vault Gate: charge first, durably, then open the Sealed partition once, in a worker
     // that has never served a search request.
     let stores = localrsi_swarm::open_sqlite(&app.project, run_id, app.clock.clone()).await?;
+    // The corpus, not the path it was read from: a copy elsewhere is the same Vault. The first
+    // version charged under the name of the corpus, and those charges count too (`11`, H-2).
+    let lineage = ContentHash::of_parts("localrsi.pretrain.lineage.v2", &[&dataset]);
+    let former_name = args.source.as_deref().unwrap_or("synthetic");
+    let former = ContentHash::of_parts("localrsi.pretrain.lineage.v1", &[former_name.as_bytes()]);
+    stores.inherit_lineages(lineage, &[former]).await?;
     let charge = stores
         .vault_ledger
         .charge(&VaultClaim {
@@ -745,8 +751,7 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
                 "localrsi.pretrain.vault.v2",
                 &[sealed_lock.hash.as_bytes()],
             ),
-            // The corpus, not the path it was read from: a copy elsewhere is the same Vault.
-            lineage: ContentHash::of_parts("localrsi.pretrain.lineage.v2", &[&dataset]),
+            lineage,
             time_range: None,
             m_run: population as u64,
             finalists: frozen.len() as u64,

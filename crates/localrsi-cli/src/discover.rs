@@ -638,6 +638,9 @@ pub async fn execute(
     let catalog = open.catalog().clone();
     let sealed = open.seal(split.clone(), false).await?;
     let report = sealed.report.clone();
+    stores
+        .inherit_lineages(report.lineage, &sealed.former_lineages)
+        .await?;
     // Strongest level first in the ordering.
     if report.isolation > config.min_isolation {
         return Err(refuse(

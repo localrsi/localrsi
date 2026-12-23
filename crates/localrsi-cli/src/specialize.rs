@@ -202,6 +202,9 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
         })
         .collect::<Vec<_>>();
     let sealed = open.seal(split, false).await?;
+    stores
+        .inherit_lineages(sealed.report.lineage, &sealed.former_lineages)
+        .await?;
     app.note(format!(
         "vault isolation: {:?}; {} Discovery rows, {} Vault rows, {} quarantined",
         sealed.report.isolation,

@@ -218,6 +218,24 @@ fn structure(tables: &[TableSchema]) -> Result<ContentHash, DataError> {
         .map_err(|_| connect("the schema cannot be hashed"))
 }
 
+/// What a source is to the vault ledger (VLT-51): the column names of every table, whatever order
+/// they come in. No name of a source, directory, file or table is part of it, because the operator
+/// can change one without changing the data (`11`, H-2). No type is either: the type of a CSV column
+/// can change with one more row.
+fn lineage(tables: &[TableSchema]) -> Result<ContentHash, DataError> {
+    let mut tables: Vec<Vec<&str>> = tables
+        .iter()
+        .map(|table| {
+            let mut names: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+            names.sort_unstable();
+            names
+        })
+        .collect();
+    tables.sort_unstable();
+    ContentHash::of_json("localrsi.lineage.v2", &tables)
+        .map_err(|_| connect("the schema cannot be hashed"))
+}
+
 /// Withholds by name, by configuration and by the ontology file. A name in the configuration
 /// wins over a release in the file.
 fn mask_by_name(
@@ -343,13 +361,15 @@ pub async fn open_pinned_with(
             .collect(),
         dataset_fingerprint: ContentHash::of_parts("localrsi.dataset.v1", &parts),
     };
-    let lineage = ContentHash::of_parts(
+    let lineage = lineage(&catalog.tables)?;
+    let former_lineage = ContentHash::of_parts(
         "localrsi.lineage.v1",
         &[config.name.as_bytes(), &structure.0],
     );
     Ok(OpenSource {
         catalog,
         lineage,
+        former_lineage,
         survey,
         overrides,
         raw,
@@ -369,6 +389,8 @@ pub fn split_hash(split: &VaultSplitSpec) -> Result<ContentHash, DataError> {
 pub struct OpenSource {
     catalog: SchemaCatalog,
     lineage: ContentHash,
+    /// Up to version 0.1: the source name and the schema.
+    former_lineage: ContentHash,
     survey: Survey,
     overrides: Overrides,
     raw: Raw,
@@ -381,6 +403,37 @@ impl OpenSource {
     #[must_use]
     pub fn catalog(&self) -> &SchemaCatalog {
         &self.catalog
+    }
+
+    /// Which data this is, for the ID of a run (`11`, H-1): the dataset fingerprint, the reviewed
+    /// ontology, whether a server is copied first, and for a server its address and database. It
+    /// has no path, user, password or connection string, only a hash of the rest.
+    #[must_use]
+    pub fn identity(&self) -> ContentHash {
+        let place = match &self.config.location {
+            SourceLocation::Postgres(dsn) => format!("{:?}/{}", dsn.hosts, dsn.database),
+            SourceLocation::Files(_) | SourceLocation::S3(_) => String::new(),
+        };
+        let ontology = self.config.ontology_yaml.as_deref();
+        ContentHash::of_parts(
+            "localrsi.source.v1",
+            &[
+                &self.catalog.dataset_fingerprint.0,
+                place.as_bytes(),
+                &[u8::from(self.config.snapshot), u8::from(ontology.is_some())],
+                ontology.unwrap_or_default().as_bytes(),
+            ],
+        )
+    }
+
+    /// Gives the source to a run that was named after it was opened. Partition files then go to
+    /// `<run_dir>/partitions`, and Discovery results to `memo`.
+    #[must_use]
+    pub fn into_run(self, run_dir: &Path, memo: Arc<dyn MemoStore>) -> Self {
+        let mut source = self;
+        source.config.run_dir = run_dir.to_owned();
+        source.deps.memo = Some(memo);
+        source
     }
 
     /// Row counts per input file, with the records that could not be read (FR-007). Empty for
@@ -454,6 +507,7 @@ impl OpenSource {
             raw,
             config,
             lineage,
+            former_lineage,
             ..
         } = self;
         drop(raw);
@@ -540,6 +594,7 @@ impl OpenSource {
         });
         Ok(SealedSource {
             report,
+            former_lineages: vec![former_lineage],
             discovery: handle,
             folds,
             vault: Box::new(vault),
@@ -875,6 +930,10 @@ async fn write_ontology(
 
 pub struct SealedSource {
     pub report: VaultSplitReport,
+    /// Lineages that earlier versions gave to this data under its present name. Their charges
+    /// count against [`VaultSplitReport::lineage`] once the caller has handed them to the ledger
+    /// (`11`, H-2).
+    pub former_lineages: Vec<ContentHash>,
     pub discovery: DiscoveryHandle,
     /// Four entries when `with_inner_folds` was set, else empty.
     pub folds: Vec<FoldSources>,

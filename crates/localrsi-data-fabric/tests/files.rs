@@ -306,6 +306,82 @@ async fn vault_rows_do_not_change_any_answer_under_a_temporal_split() {
     non_interference(SplitPreference::Temporal, Some(STATIC_CUSTOMERS), 150).await;
 }
 
+/// `a.csv` in a new directory, opened under `name`.
+async fn named(rows: &str, file: &str, name: &str, ontology: Option<&str>) -> OpenSource {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join(file), rows).unwrap();
+    let location = SourceLocation::Files(vec![dir.path().to_owned()]);
+    let mut config = config(location, dir.path().join("run"), ontology);
+    name.clone_into(&mut config.name);
+    open(config, deps(None)).await.unwrap()
+}
+
+fn people(rows: i64, columns: &str) -> String {
+    let rows = (0..rows).map(|id| format!("{id},{}\n", 20 + id % 50));
+    format!("{columns}\n{}", rows.collect::<String>())
+}
+
+/// Audit H-2: no name that the operator gives is in the lineage. The lineage of version 0.1 is
+/// handed on beside it, so its charges still count.
+#[tokio::test]
+async fn h2_the_lineage_follows_the_data_and_names_the_former_one() {
+    let seal = async |source: OpenSource| {
+        let split = source.propose_split(1, SplitPreference::Entity).unwrap();
+        let sealed = source.seal(split, false).await.unwrap();
+        (sealed.report.lineage, sealed.former_lineages)
+    };
+    let rows = people(300, "person_id,age");
+    let (lineage, former) = seal(named(&rows, "people.csv", "a", None).await).await;
+    // Another directory, another file name, more rows, another column order.
+    let (other, renamed) = seal(named(&rows, "staff.csv", "b", None).await).await;
+    assert_eq!((other, renamed == former), (lineage, false));
+    let more = people(301, "person_id,age");
+    assert_eq!(
+        seal(named(&more, "people.csv", "a", None).await).await,
+        (lineage, former.clone())
+    );
+    // Other columns are other data.
+    let wages = people(300, "person_id,wage");
+    assert_ne!(
+        seal(named(&wages, "people.csv", "a", None).await).await.0,
+        lineage
+    );
+    // Read from the `vault-ledger.db` that a build of version 0.1 wrote for a directory `data`.
+    let dir = tempfile::tempdir().unwrap();
+    let customers = (0..300).map(|c| format!("{c},north\n"));
+    let customers = format!("customer_id,region\n{}", customers.collect::<String>());
+    fs::write(dir.path().join("customers.csv"), customers).unwrap();
+    let orders = (0..300).map(|o| format!("{o},{o},2026-01-02T12:00:00Z,app,{o}.00,0\n"));
+    let header = "order_id,customer_id,event_ts,channel,amount,refunded";
+    let orders = format!("{header}\n{}", orders.collect::<String>());
+    fs::write(dir.path().join("orders.csv"), orders).unwrap();
+    let location = SourceLocation::Files(vec![dir.path().to_owned()]);
+    let mut config = config(location, dir.path().join("run"), None);
+    "data".clone_into(&mut config.name);
+    let (_, former) = seal(open(config, deps(None)).await.unwrap()).await;
+    assert_eq!(
+        former.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["6ad3aec2c44ffa27639c4fddb170761240084eafa75ebf4542366ab4ce0667b6"]
+    );
+}
+
+/// Audit H-1: the identity in a run ID changes with the content and the reviewed ontology, and
+/// with nothing else.
+#[tokio::test]
+async fn h1_the_identity_of_a_source_is_its_content() {
+    let rows = people(300, "person_id,age");
+    let identity = async |rows: &str, name: &str, ontology: Option<&str>| {
+        named(rows, "people.csv", name, ontology).await.identity()
+    };
+    let first = identity(&rows, "a", None).await;
+    assert_eq!(identity(&rows, "b", None).await, first);
+    let changed = rows.replace("299,69", "299,70");
+    assert_ne!(changed, rows);
+    assert_ne!(identity(&changed, "a", None).await, first);
+    let reviewed = "version: 1\ntables:\n  - {name: people, class: static, reason: reviewed}\n";
+    assert_ne!(identity(&rows, "a", Some(reviewed)).await, first);
+}
+
 #[tokio::test]
 async fn a_resumed_run_uses_the_files_it_wrote() {
     let dir = tempfile::tempdir().unwrap();

@@ -13,7 +13,7 @@ use localrsi_types::{
     data::*,
     error::*,
     hardware::HostPort,
-    id::RunId,
+    id::{ContentHash, RunId},
     inference::{InferenceBackend, LoraAdapterRef},
     num::MicroUsd,
     program::*,
@@ -66,6 +66,17 @@ impl Stores {
     /// sentence is left out for a number without one (FR-056, NFR-021).
     pub async fn grounding(&self, run: RunId) -> Result<Grounding, StoreError> {
         self.control.grounding(run).await
+    }
+
+    /// Records in `vault-ledger.db` which lineages an earlier version gave to the data that
+    /// `lineage` now names. Their charges then count in `M` and in the looks. No charge is
+    /// rewritten. Call it before the Vault Gate charges (VLT-51; `11`, H-2).
+    pub async fn inherit_lineages(
+        &self,
+        lineage: ContentHash,
+        former: &[ContentHash],
+    ) -> Result<(), StoreError> {
+        self.control.inherit_lineages(lineage, former).await
     }
 }
 

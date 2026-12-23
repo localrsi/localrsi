@@ -62,7 +62,9 @@ impl Fixture {
     /// The database a recipe belongs to.
     fn pool(&self, recipe: Recipe) -> &SqlitePool {
         match recipe {
-            Recipe::ListTest | Recipe::ChargeVault | Recipe::ReadCharge => &self.db.vault_ledger,
+            Recipe::ListTest | Recipe::LinkLineage | Recipe::ChargeVault | Recipe::ReadCharge => {
+                &self.db.vault_ledger
+            }
             Recipe::EvictMemo => &self.db.memo,
             Recipe::Calibration | Recipe::PromoteAdapter => &self.db.project,
             _ => &self.db.state,
@@ -293,7 +295,7 @@ async fn files_are_migrated_and_have_the_specified_settings() {
     let db = &fixture.db;
     for (pool, migrations, synchronous, cache) in [
         (&db.state, 2, 1, -2048),
-        (&db.vault_ledger, 2, 2, -512),
+        (&db.vault_ledger, 3, 2, -512),
         (&db.memo, 1, 1, -512),
         (&db.project, 1, 1, -512),
     ] {
@@ -458,6 +460,11 @@ async fn every_recipe_runs_through_the_life_of_a_run() {
     ] {
         assert!(f.run(recipe, &train).await.unwrap().is_none());
     }
+    let lineage = [
+        ("lineage", Value::Blob(&chain)),
+        ("former", Value::Blob(&chain)),
+    ];
+    f.run(Recipe::LinkLineage, &lineage).await.unwrap();
     let all: BTreeSet<&str> = Recipe::ALL.iter().map(|recipe| recipe.name()).collect();
     assert_eq!(f.used, all);
 }

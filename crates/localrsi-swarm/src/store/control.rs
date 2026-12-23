@@ -20,7 +20,7 @@ use sqlx::sqlite::SqliteRow;
 
 use super::{
     access::{Packed, Write, conflict, db, get, hash, int, key, missing, tag, unsigned},
-    export, private,
+    export, ledger, private,
     recipes::Recipe,
     sqlite::{Databases, Value, backend},
     state::{
@@ -119,6 +119,13 @@ pub struct Grounding {
 
 #[async_trait]
 pub(crate) trait ControlStore: Send + Sync {
+    /// See [`crate::Stores::inherit_lineages`].
+    async fn inherit_lineages(
+        &self,
+        lineage: ContentHash,
+        former: &[ContentHash],
+    ) -> Result<(), StoreError>;
+
     /// Writes one batch in one transaction, after the fence. Returns what observers may see.
     async fn commit(
         &self,
@@ -748,6 +755,14 @@ fn stamped(row: &SqliteRow) -> Result<(Stamped, ContentHash, String), StoreError
 
 #[async_trait]
 impl ControlStore for Databases {
+    async fn inherit_lineages(
+        &self,
+        lineage: ContentHash,
+        former: &[ContentHash],
+    ) -> Result<(), StoreError> {
+        ledger::link(self, lineage, former).await
+    }
+
     async fn commit(
         &self,
         lease: &Lease,

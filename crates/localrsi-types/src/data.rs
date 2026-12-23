@@ -289,7 +289,8 @@ pub struct VaultSplitReport {
     pub split_hash: ContentHash,
     /// Schema, split policy, salt, and content hash or boundaries (VLT-51).
     pub vault_fingerprint: ContentHash,
-    /// Dataset identity that does not change with seed or cutoff: source name and schema.
+    /// Dataset identity that does not change with the seed, the cutoff or any name that the
+    /// operator chose: the column names of every table (VLT-51).
     pub lineage: ContentHash,
     pub isolation: VaultIsolation,
     pub discovery_rows: u64,

@@ -43,15 +43,16 @@ impl VaultLedger for Databases {
             .await
             .map_err(db)?;
         if let Some(charge) = read(&mut tx, claim.freeze_hash).await? {
-            let sql = "SELECT run_id, vault_fingerprint, lineage FROM vault_charges WHERE freeze_hash = ?1";
+            let sql = "SELECT run_id, vault_fingerprint FROM vault_charges WHERE freeze_hash = ?1";
             let row = sqlx::query(sql)
                 .bind(claim.freeze_hash.0.as_slice())
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(db)?;
+            // Not the lineage: one vault has one, and a charge of an earlier version keeps the
+            // name-derived one it was written with (H-2).
             let same = key(&row, "run_id")? == claim.run_id.0
                 && hash(&row, "vault_fingerprint")? == claim.vault_fingerprint
-                && hash(&row, "lineage")? == claim.lineage
                 && charge.m_run == claim.m_run;
             return if same {
                 Ok(charge)
@@ -93,6 +94,30 @@ impl VaultLedger for Databases {
         let mut connection = self.vault_ledger.acquire().await.map_err(db)?;
         read(&mut connection, freeze_hash).await
     }
+}
+
+/// `former_lineages`: `former` were lineages of the same data under an earlier version, so their
+/// charges count against `lineage` too (`11`, H-2). No charge is changed.
+pub(super) async fn link(
+    store: &Databases,
+    lineage: ContentHash,
+    former: &[ContentHash],
+) -> Result<(), StoreError> {
+    let mut tx = store
+        .vault_ledger
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db)?;
+    for former in former {
+        let values = [
+            ("lineage", Value::Blob(&lineage.0)),
+            ("former", Value::Blob(&former.0)),
+        ];
+        execute(&mut tx, Recipe::LinkLineage, &values)
+            .await
+            .map_err(db)?;
+    }
+    tx.commit().await.map_err(db)
 }
 
 #[cfg(test)]
@@ -174,25 +199,98 @@ mod tests {
         assert!(charge(dir.path(), &other).await.is_err());
     }
 
+    /// Audit H-2: a charge on the same vault counts whatever lineage it was written with, and so
+    /// does every charge that hangs on it.
+    #[tokio::test]
+    async fn h2_a_new_name_keeps_m_and_the_looks() {
+        let dir = tempfile::tempdir().unwrap();
+        let under = |run: u8, vault: u8, lineage: u8| VaultClaim {
+            vault_fingerprint: ContentHash([vault; 32]),
+            lineage: ContentHash([lineage; 32]),
+            ..claim(run, 10, 1)
+        };
+        // Written by an earlier version: `a` and its renamed copy `b`, and `b` with another seed.
+        charge(dir.path(), &under(1, 1, 0xa)).await.unwrap();
+        let renamed = charge(dir.path(), &under(2, 1, 0xb)).await.unwrap();
+        assert_eq!((renamed.m_prior, renamed.uses_prior), (10, 1));
+        assert!(!renamed.ledger_new);
+        charge(dir.path(), &under(3, 2, 0xb)).await.unwrap();
+
+        // The lineage of today shares the vault of the first two, and through `b` finds the third.
+        let now = charge(dir.path(), &under(4, 1, 0xc)).await.unwrap();
+        assert_eq!((now.m_prior, now.uses_prior), (30, 3));
+        // The first charge is found again under the lineage of today (`--resume`, `--replay`).
+        let again = charge(dir.path(), &under(1, 1, 0xc)).await.unwrap();
+        assert_eq!((again.m_prior, again.ledger_new), (0, true));
+        // Other data.
+        let other = charge(dir.path(), &under(5, 9, 0xd)).await.unwrap();
+        assert_eq!((other.m_prior, other.ledger_new), (0, true));
+    }
+
+    /// Audit H-2: with another split the vault is another one, and only the link says that the
+    /// charges of an earlier version belong to this data.
+    #[tokio::test]
+    async fn h2_a_linked_lineage_counts_and_nothing_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (ContentHash([8; 32]), ContentHash([7; 32]));
+        charge(dir.path(), &claim(1, 10, 1)).await.unwrap();
+        let today = VaultClaim {
+            vault_fingerprint: ContentHash([3; 32]),
+            lineage: new,
+            ..claim(2, 5, 1)
+        };
+        let db = Databases::open(dir.path(), today.run_id).await.unwrap();
+        for _ in 0..2 {
+            link(&db, new, &[old]).await.unwrap();
+        }
+        let found = db.charge(&today).await.unwrap();
+        assert_eq!((found.m_prior, found.uses_prior), (10, 1));
+        assert!(!found.ledger_new);
+        let kept: Vec<(Vec<u8>,)> =
+            sqlx::query_as("SELECT lineage FROM vault_charges ORDER BY charge_id")
+                .fetch_all(&db.vault_ledger)
+                .await
+                .unwrap();
+        assert_eq!(kept, [(old.0.to_vec(),), (new.0.to_vec(),)]);
+        for change in [
+            "DELETE FROM former_lineages",
+            "UPDATE former_lineages SET former = lineage",
+        ] {
+            let refused = sqlx::query(change).execute(&db.vault_ledger).await;
+            assert!(refused.unwrap_err().to_string().contains("append-only"));
+        }
+    }
+
     #[tokio::test]
     async fn disjoint_time_ranges_do_not_add_up() {
         let dir = tempfile::tempdir().unwrap();
         let range = |from, to| Some((UnixMillis(from), UnixMillis(to)));
         let old = VaultClaim {
+            vault_fingerprint: ContentHash([1; 32]),
             time_range: range(0, 99),
             ..claim(1, 10, 1)
         };
         let later = VaultClaim {
+            vault_fingerprint: ContentHash([2; 32]),
             time_range: range(100, 200),
             ..claim(2, 10, 1)
         };
         let overlapping = VaultClaim {
+            vault_fingerprint: ContentHash([3; 32]),
             time_range: range(150, 300),
             ..claim(3, 10, 1)
         };
         charge(dir.path(), &old).await.unwrap();
         assert_eq!(charge(dir.path(), &later).await.unwrap().m_prior, 0);
         let last = charge(dir.path(), &overlapping).await.unwrap();
+        assert_eq!((last.m_prior, last.uses_prior), (10, 1));
+        // The very same vault again: whatever ranges are stated, it is the same data.
+        let same = VaultClaim {
+            time_range: range(500, 600),
+            vault_fingerprint: ContentHash([1; 32]),
+            ..claim(4, 10, 1)
+        };
+        let last = charge(dir.path(), &same).await.unwrap();
         assert_eq!((last.m_prior, last.uses_prior), (10, 1));
     }
 
