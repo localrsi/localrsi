@@ -24,21 +24,24 @@ macro_rules! statuses {
     };
 }
 
-/// The best rows come from the index `hypotheses_by_status`, so the JSON is parsed only for rows
-/// that are returned.
+/// `$from` is where the rows are looked for, with what it needs in `$with`. The best rows are found
+/// without their JSON, which is parsed only for rows that are returned.
 ///
 /// `checks` has one `falsifier=mark` per result of the first report, the one the run report shows
 /// too, and one per later rejection: a Skeptic's check can only refute (CP-74).
 macro_rules! findings {
-    ($and:literal) => {
+    ($with:expr, $from:literal) => {
         concat!(
-            "WITH best AS ( \
+            "WITH ",
+            $with,
+            "best AS ( \
                  SELECT hypothesis_id AS id, p_log10, CASE status \
                      WHEN 'certified' THEN 0 WHEN 'finalist' THEN 1 WHEN 'vault_rejected' THEN 2 \
                      WHEN 'survived' THEN 3 WHEN 'candidate' THEN 4 ELSE 5 END AS place \
-                 FROM hypotheses WHERE run_id = ?1 AND status IN ",
+                 FROM ",
+            $from,
+            " WHERE run_id = ?1 AND status IN ",
             statuses!(),
-            $and,
             " ORDER BY place, p_log10 IS NULL, p_log10, hypothesis_id LIMIT ?2) \
              SELECT h.hypothesis_id, h.island, h.status, h.effect, \
                  h.claim_json -> '$.test' AS test, \
@@ -61,16 +64,35 @@ macro_rules! findings {
     };
 }
 
-const BEST: &str = findings!("");
 /// Every change of a finding has an event with its ID, except the freeze, which has one for all
 /// finalists.
+macro_rules! named {
+    () => {
+        "SELECT unhex(body_json ->> '$.hypothesis_id') FROM run_events \
+         WHERE run_id = ?1 AND seq > ?3 AND event IN ('hypothesis_status_changed', 'certified')"
+    };
+}
+
+/// From the index `hypotheses_by_status`.
+const BEST: &str = findings!("", "hypotheses");
+/// `CROSS JOIN` keeps the order: the few changed IDs first, and each row by its primary key. So the
+/// cost is that of the changes and not that of the run (`11f`, P2-H7).
 const CHANGED: &str = findings!(
-    " AND (hypothesis_id IN ( \
-           SELECT unhex(body_json ->> '$.hypothesis_id') FROM run_events \
-           WHERE run_id = ?1 AND seq > ?3 AND event IN ('hypothesis_status_changed', 'certified')) \
-       OR status IN ('certified', 'finalist', 'vault_rejected') AND EXISTS ( \
-           SELECT 1 FROM run_events WHERE run_id = ?1 AND seq > ?3 AND event = 'finalists_frozen'))"
+    concat!("changed (changed_id) AS (", named!(), " GROUP BY 1), "),
+    "changed CROSS JOIN hypotheses ON hypothesis_id = changed_id"
 );
+/// The same after a freeze. There are at most 64 finalists, and the index has them together.
+const CHANGED_AND_FROZEN: &str = findings!(
+    concat!(
+        "changed (changed_id) AS (",
+        named!(),
+        " UNION SELECT hypothesis_id FROM hypotheses \
+           WHERE run_id = ?1 AND status IN ('certified', 'finalist', 'vault_rejected')), "
+    ),
+    "changed CROSS JOIN hypotheses ON hypothesis_id = changed_id"
+);
+const FROZEN: &str = "SELECT EXISTS (SELECT 1 FROM run_events \
+     WHERE run_id = ?1 AND seq > ?2 AND event = 'finalists_frozen')";
 
 /// `RunStore::findings`. Rows are converted one by one, so their JSON is never held together.
 pub(crate) async fn findings(
@@ -83,10 +105,20 @@ pub(crate) async fn findings(
         None => sqlx::query(BEST)
             .bind(run.0.as_slice())
             .bind(i64::from(limit)),
-        Some(seq) => sqlx::query(CHANGED)
-            .bind(run.0.as_slice())
-            .bind(i64::from(limit))
-            .bind(int(seq)?),
+        Some(seq) => {
+            let seq = int(seq)?;
+            // A freeze after this read has a later number, so the next call sees it.
+            let frozen: bool = sqlx::query_scalar(FROZEN)
+                .bind(run.0.as_slice())
+                .bind(seq)
+                .fetch_one(&store.readers)
+                .await
+                .map_err(db)?;
+            sqlx::query(if frozen { CHANGED_AND_FROZEN } else { CHANGED })
+                .bind(run.0.as_slice())
+                .bind(i64::from(limit))
+                .bind(seq)
+        }
     };
     let mut rows = query.fetch(&store.readers);
     let mut found = Vec::new();
@@ -403,6 +435,53 @@ mod tests {
         event(&db, 5, "certified", &body).await;
         assert_eq!(read(4).await, ids(&[0]));
         assert_eq!(read(5).await, []);
+    }
+
+    /// `11f`, P2-H7: what one call reads does not grow with the findings of the run.
+    #[tokio::test]
+    async fn p2_h7_a_change_is_found_by_its_key_and_not_by_a_scan() {
+        let (_dir, db) = seeded(600).await;
+        let plan = async |sql: &str| {
+            let rows = sqlx::query(AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .bind(RUN.0.as_slice())
+                .bind(100i64)
+                .bind(0i64)
+                .fetch_all(&db.readers)
+                .await
+                .unwrap();
+            let lines = rows.iter().map(|row| get::<String>(row, "detail").unwrap());
+            lines.collect::<Vec<_>>()
+        };
+        let of_findings = |lines: &[String]| {
+            let named = lines.iter().filter(|line| {
+                line.contains(" hypotheses ")
+                    || line.contains(" h ")
+                    || line.ends_with("hypotheses")
+            });
+            named.cloned().collect::<Vec<_>>()
+        };
+        let lines = plan(CHANGED).await;
+        let found = of_findings(&lines);
+        assert!(found.len() >= 2, "{lines:#?}");
+        for line in &found {
+            assert!(line.contains("(hypothesis_id=?)"), "{lines:#?}");
+        }
+        let events = lines.iter().find(|line| line.contains("run_events"));
+        assert!(
+            events.unwrap().contains("(run_id=? AND seq>?)"),
+            "{lines:#?}"
+        );
+        // The finalists come from the index of the statuses, and only when there was a freeze.
+        let lines = plan(CHANGED_AND_FROZEN).await;
+        let by_status = |line: &&String| line.contains("hypotheses_by_status");
+        let found = lines.iter().filter(by_status).collect::<Vec<_>>();
+        assert_eq!(found.len(), 1, "{lines:#?}");
+        assert!(found[0].contains("(run_id=? AND status=?)"), "{lines:#?}");
+        let others = of_findings(&lines);
+        let keyed = others
+            .iter()
+            .filter(|line| line.contains("(hypothesis_id=?)"));
+        assert_eq!(keyed.count() + 1, others.len(), "{lines:#?}");
     }
 
     #[tokio::test]
