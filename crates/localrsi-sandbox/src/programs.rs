@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use localrsi_types::id::ContentHash;
 
 pub(crate) const CRASHES_UNTIL_BLOCKED: u8 = 2;
-/// Programs that are remembered without being blocked. About half a megabyte.
+/// Programs that are remembered although they never crashed. About half a megabyte.
 const MAX_OPEN: usize = 4_096;
 /// Forgotten at once, so that the search for them is paid for once in so many programs.
 const BATCH: usize = MAX_OPEN / 8;
@@ -23,15 +23,15 @@ impl Program {
     }
 }
 
-/// The programs that were used last, and every blocked one (FR-032).
+/// The programs that were used last, and every one that has crashed (FR-032).
 ///
 /// A program that is forgotten is compared with itself once more when it comes back. One that has
-/// crashed goes after all that have not, because its next crash has to block it. A blocked one
-/// has cost two workers, which bounds how many there can be.
+/// crashed is never forgotten: its next crash has to block it, however many others crashed in
+/// between (`11f`, P2-L2). Each has cost a worker process, which bounds how many there can be.
 #[derive(Debug, Default)]
 pub(crate) struct Programs {
     known: HashMap<ContentHash, (Program, u64)>,
-    blocked: usize,
+    crashed: usize,
     /// Counts uses. The larger, the later.
     clock: u64,
 }
@@ -53,29 +53,27 @@ impl Programs {
     ) -> Program {
         self.clock += 1;
         let (program, used) = self.known.entry(code).or_default();
-        let before = program.is_blocked();
+        let before = program.crashes > 0;
         change(program);
         *used = self.clock;
         let program = *program;
-        self.blocked += usize::from(program.is_blocked());
-        self.blocked -= usize::from(before);
-        if self.known.len() - self.blocked > MAX_OPEN {
+        self.crashed += usize::from(program.crashes > 0);
+        self.crashed -= usize::from(before);
+        if self.known.len() - self.crashed > MAX_OPEN {
             self.forget();
         }
         program
     }
 
     fn forget(&mut self) {
-        let open = self.known.iter().filter(|(_, (p, _))| !p.is_blocked());
-        let mut open: Vec<_> = open
-            .map(|(code, (p, used))| (p.crashes, *used, *code))
-            .collect();
+        let open = self.known.iter().filter(|(_, (p, _))| p.crashes == 0);
+        let mut open: Vec<_> = open.map(|(code, (_, used))| (*used, *code)).collect();
         if open.len() > BATCH {
             // Uses are counted, so no two are equal, and the hash decides nothing.
-            open.select_nth_unstable_by_key(BATCH, |(crashes, used, _)| (*crashes, *used));
+            open.select_nth_unstable_by_key(BATCH, |(used, _)| *used);
             open.truncate(BATCH);
         }
-        for (_, _, code) in open {
+        for (_, code) in open {
             self.known.remove(&code);
         }
     }
@@ -103,10 +101,10 @@ mod tests {
         for n in 100..100 + 5 * MAX_OPEN {
             programs.change(code(n), |p| p.deterministic = Some(true));
             assert_eq!(programs.get(favourite).deterministic, Some(true), "in use");
-            assert!(programs.known.len() <= MAX_OPEN + 10);
+            assert!(programs.known.len() <= MAX_OPEN + 11);
         }
         assert!(programs.known.len() > MAX_OPEN - BATCH);
-        assert_eq!(programs.blocked, 10);
+        assert_eq!(programs.crashed, 11);
         assert!((0..10).all(|n| programs.get(code(n)).is_blocked()));
         // Its first crash was long ago. The second one blocks it.
         assert!(programs.change(code(10), crash).is_blocked());
@@ -115,5 +113,26 @@ mod tests {
             programs.get(code(99 + 5 * MAX_OPEN)).deterministic,
             Some(true)
         );
+    }
+    /// `11f`, P2-L2: more first crashes than there is place for programs without one. Every
+    /// second crash still blocks.
+    #[test]
+    fn p2_l2_no_first_crash_is_forgotten() {
+        let mut programs = Programs::default();
+        let crash = |p: &mut Program| p.crashes += 1;
+        let many = MAX_OPEN + 1;
+        for n in 0..many {
+            assert!(!programs.change(code(n), crash).is_blocked());
+        }
+        // Programs that work push none of them out either.
+        for n in many..3 * many {
+            programs.change(code(n), |p| p.deterministic = Some(true));
+        }
+        assert_eq!(programs.crashed, many);
+        assert!(programs.known.len() <= many + MAX_OPEN);
+        for n in 0..many {
+            assert!(programs.change(code(n), crash).is_blocked(), "{n}");
+        }
+        assert_eq!(programs.crashed, many);
     }
 }
