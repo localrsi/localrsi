@@ -2482,7 +2482,11 @@ pub struct LiveView {
     pub events: broadcast::Receiver<SwarmEvent>,
     pub snapshots: Arc<dyn SnapshotSource>,
     pub control: Arc<dyn ControlPort>,
+    pub shutdown: Shutdown,
 }
+
+/// Completes when the run was cancelled or has failed: the view then gives the terminal back.
+pub type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// With `live = None` it follows a run of another process from the store, read-only.
 pub async fn run(
@@ -2922,6 +2926,7 @@ let tui = tokio::spawn(localrsi_tui::run(
         events: observer,
         snapshots: snapshot_source,
         control,
+        shutdown: Box::pin(cancel.child_token().cancelled_owned()),
     }),
 ));
 

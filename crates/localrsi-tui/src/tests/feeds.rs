@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use localrsi_types::{
     control::{CommandAck, SnapshotSource},
@@ -7,18 +13,19 @@ use localrsi_types::{
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
 
 use super::support::{self, FakeStore, Latest, Recorder, Sim};
 use crate::{
-    LiveView,
+    HANDOVER, LiveView, ScreenThread, Shutdown,
     app::{App, Machine},
     attach,
     feed::{Batch, Follower},
     meter::Meter,
+    until_over,
 };
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -135,6 +142,7 @@ async fn commands_go_through_the_port_and_come_back() {
         events: receiver,
         snapshots: source.clone(),
         control: control.clone(),
+        shutdown: Box::pin(std::future::pending()),
     };
     let mut tasks = JoinSet::new();
     let meter = Arc::default();
@@ -199,4 +207,45 @@ async fn a_full_command_queue_is_busy() {
         inlets.submit(&mut app, envelope);
         assert_eq!(app.waiting_commands(), waiting);
     }
+}
+
+/// `11f`: a run that is cancelled or fails ends its view, without a key and without a signal.
+#[tokio::test]
+async fn the_view_ends_when_its_owner_says_so() {
+    // Draws until it is told to stop, like the real one, and counts as restored after that.
+    let restored = Arc::new(AtomicBool::new(false));
+    let screen = |ends: bool| {
+        let restored = Arc::clone(&restored);
+        ScreenThread::start(move |stop| {
+            while !(ends && stop.load(Ordering::SeqCst)) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            restored.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap()
+    };
+    let (cancel, cancelled) = oneshot::channel::<()>();
+    let leave: Shutdown = Box::pin(async move {
+        let _ = cancelled.await;
+    });
+    let (thread, finished) = screen(true);
+    let view = tokio::spawn(until_over(thread, finished, leave));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!view.is_finished(), "it draws until somebody ends it");
+    let asked = Instant::now();
+    cancel.send(()).unwrap();
+    timeout(PATIENCE, view).await.unwrap().unwrap().unwrap();
+    assert!(asked.elapsed() < HANDOVER);
+    assert!(
+        restored.load(Ordering::SeqCst),
+        "the thread has ended first"
+    );
+
+    // It was over before the view began, and a terminal that is stalled does not hold it.
+    let (thread, finished) = screen(false);
+    let asked = Instant::now();
+    let over = until_over(thread, finished, std::future::ready(()));
+    timeout(PATIENCE, over).await.unwrap().unwrap();
+    assert!(asked.elapsed() >= HANDOVER);
 }

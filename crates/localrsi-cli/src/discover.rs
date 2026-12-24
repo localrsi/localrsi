@@ -771,7 +771,12 @@ pub async fn execute(
         let _ = observer.send(Arc::clone(&snapshot_source));
     }
     let (control, commands) = localrsi_swarm::command_channel();
-    let live = std::io::stdout().is_terminal() && !app.json;
+    // A test of this crate that runs in a terminal must not wait for somebody to press a key.
+    let live = !cfg!(test) && std::io::stdout().is_terminal() && !app.json;
+    // The view follows the run, not only the keyboard. The guard also ends it when this future is
+    // dropped.
+    let shutdown = app.cancel.child_token();
+    let _closed = shutdown.clone().drop_guard();
     let progress = tokio::spawn(progress(events.subscribe(), app.json || live));
     let view = live.then(|| {
         tokio::spawn(localrsi_tui::run_with(
@@ -781,6 +786,7 @@ pub async fn execute(
                 events: observer,
                 snapshots: snapshot_source,
                 control,
+                shutdown: Box::pin(shutdown.clone().cancelled_owned()),
             }),
             fleet,
         ))
@@ -810,6 +816,11 @@ pub async fn execute(
     .await;
     progress.abort();
     if let Some(view) = view {
+        // A finished run stays on the screen until the operator leaves it. One that was cancelled
+        // or has failed gives the terminal back, so that its message can be read.
+        if result.is_err() {
+            shutdown.cancel();
+        }
         view.await??;
     }
     match result {

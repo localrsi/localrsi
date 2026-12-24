@@ -9,7 +9,9 @@
 )]
 
 use std::{
+    future::Future,
     io::{self, IsTerminal},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -78,7 +80,13 @@ pub struct LiveView {
     pub events: broadcast::Receiver<SwarmEvent>,
     pub snapshots: Arc<dyn SnapshotSource>,
     pub control: Arc<dyn ControlPort>,
+    pub shutdown: Shutdown,
 }
+
+/// Completes when the owner of the run wants the terminal back, for example because the run was
+/// cancelled or has failed: `CancellationToken::cancelled_owned`. The view then ends as after a
+/// signal. Without it nothing but a key or a signal would end it (`11f`).
+pub type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// What the training view shows beyond the run store. Every part is optional, and the view
 /// names the parts it did not get.
@@ -95,9 +103,9 @@ pub struct FleetContext {
 /// never slows the swarm. With `live = None` it follows a run of another process from the store,
 /// read-only.
 ///
-/// `SIGINT`, `SIGTERM` and `SIGHUP` end the view and restore the terminal, nothing else. The owner
-/// of the run has its own handler, which drains it (CP-164). Without a terminal, a live view
-/// returns at once, so a run in the background is not affected.
+/// `SIGINT`, `SIGTERM`, `SIGHUP` and [`LiveView::shutdown`] end the view and restore the terminal,
+/// nothing else. The owner of the run has its own handler, which drains it (CP-164). Without a
+/// terminal, a live view returns at once, so a run in the background is not affected.
 pub async fn run(run_id: RunId, runs: Arc<dyn RunStore>, live: Option<LiveView>) -> io::Result<()> {
     run_with(run_id, runs, live, FleetContext::default()).await
 }
@@ -106,9 +114,13 @@ pub async fn run(run_id: RunId, runs: Arc<dyn RunStore>, live: Option<LiveView>)
 pub async fn run_with(
     run_id: RunId,
     runs: Arc<dyn RunStore>,
-    live: Option<LiveView>,
+    mut live: Option<LiveView>,
     fleet: FleetContext,
 ) -> io::Result<()> {
+    let shutdown: Shutdown = match &mut live {
+        Some(live) => std::mem::replace(&mut live.shutdown, Box::pin(std::future::pending())),
+        None => Box::pin(std::future::pending()),
+    };
     let has_terminal = io::stdout().is_terminal();
     let is_live = live.is_some();
     if !is_live {
@@ -141,11 +153,26 @@ pub async fn run_with(
     );
 
     let mut signals = Signals::listen()?;
-    let (done, mut finished) = oneshot::channel();
-    let screen = ScreenThread::start(app, inlets, done)?;
+    let (screen, finished) = ScreenThread::start(move |stop| draw_until_quit(app, inlets, stop))?;
+    let leave = async {
+        tokio::select! {
+            () = signals.any() => {}
+            () = shutdown => {}
+        }
+    };
+    until_over(screen, finished, leave).await
+}
+
+/// Waits until the thread has ended by itself, or until `leave`. Then it has [`HANDOVER`] to give
+/// the terminal back.
+async fn until_over(
+    screen: ScreenThread,
+    mut finished: oneshot::Receiver<io::Result<()>>,
+    leave: impl Future<Output = ()>,
+) -> io::Result<()> {
     let result = tokio::select! {
         result = &mut finished => result,
-        () = signals.any() => {
+        () = leave => {
             screen.stop.store(true, Ordering::SeqCst);
             match tokio::time::timeout(HANDOVER, finished).await {
                 Ok(result) => result,
@@ -254,18 +281,23 @@ struct ScreenThread {
 }
 
 impl ScreenThread {
-    fn start(app: App, inlets: Inlets, done: oneshot::Sender<io::Result<()>>) -> io::Result<Self> {
+    /// `draw` returns soon after its flag is set. The receiver gets what it returned.
+    fn start(
+        draw: impl FnOnce(&AtomicBool) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<(Self, oneshot::Receiver<io::Result<()>>)> {
+        let (done, finished) = oneshot::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("localrsi-tui".to_owned())
             .spawn(move || {
-                let _ = done.send(draw_until_quit(app, inlets, &flag));
+                let _ = done.send(draw(&flag));
             })?;
-        Ok(Self {
+        let screen = Self {
             stop,
             thread: Some(thread),
-        })
+        };
+        Ok((screen, finished))
     }
 
     /// Lets the thread end by itself.

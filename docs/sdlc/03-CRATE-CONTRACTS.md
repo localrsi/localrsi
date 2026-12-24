@@ -7699,7 +7699,12 @@ pub struct LiveView {
     pub events: broadcast::Receiver<SwarmEvent>,
     pub snapshots: Arc<dyn SnapshotSource>,
     pub control: Arc<dyn ControlPort>,
+    pub shutdown: Shutdown,
 }
+
+/// Completes when the owner of the run wants the terminal back, because the run was cancelled or
+/// has failed. The view then ends as after a signal.
+pub type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Draws until the user quits. Catches up from `runs.events` after a `Lagged` receive, so it
 /// never slows the swarm. With `live = None` it follows a run of another process from the store, read-only.
@@ -8366,6 +8371,7 @@ pub async fn discover(
             events: observer,
             snapshots: snapshot_source,
             control,
+            shutdown: Box::pin(cancel.child_token().cancelled_owned()),
         }),
     ));
     let receipt = localrsi_swarm::discover(
