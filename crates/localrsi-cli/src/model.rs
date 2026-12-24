@@ -143,17 +143,27 @@ fn is_here(endpoint: &str) -> bool {
     host == "localhost" || address.is_ok_and(|ip| classify(ip) == AddressClass::Loopback)
 }
 
-/// `--price-in` and `--price-out`.
-fn stated_price(args: &BackendArgs) -> anyhow::Result<Option<ModelPricing>> {
+/// Whether `model` runs on a machine of somebody else, as far as the flags tell: a cloud preset, a
+/// model that `ollama` runs on its own servers, or an endpoint that is not on this machine. The
+/// one rule for every price, so that no two of them can disagree (`11f`, H-3).
+fn is_remote_or_hosted(args: &BackendArgs, model: &str) -> bool {
+    preset(args.provider).is_cloud()
+        || is_ollama_cloud_model(model)
+        || !args.endpoint.as_deref().is_none_or(is_here)
+}
+
+/// `--price-in` and `--price-out`, the price of `model`.
+fn stated_price(args: &BackendArgs, model: &str) -> anyhow::Result<Option<ModelPricing>> {
     let (Some(prompt), Some(completion)) = (args.price_in, args.price_out) else {
         return Ok(None);
     };
     let pricing = ModelPricing::per_million(prompt, None, completion)
         .map_err(|_| refuse(Exit::Usage, "--price-in or --price-out is out of range"))?;
-    if pricing.is_free() && preset(args.provider).is_cloud() {
+    if pricing.is_free() && is_remote_or_hosted(args, model) {
         return Err(refuse(
             Exit::Usage,
-            "a price of 0 is accepted only for a server of your own",
+            "a price of 0 is accepted only for a model on this machine: not for a cloud provider, \
+             a `:cloud` model of Ollama or an `--endpoint` that is not on loopback",
         ));
     }
     Ok(Some(pricing))
@@ -161,12 +171,8 @@ fn stated_price(args: &BackendArgs) -> anyhow::Result<Option<ModelPricing>> {
 
 /// What `name` costs, or `None` if nobody knows, which is not a price of zero (`11`, H-3).
 fn listed_price(args: &BackendArgs, name: &str) -> Option<ModelPricing> {
-    let preset = preset(args.provider);
-    let remote = preset != ProviderPreset::Local
-        || is_ollama_cloud_model(name)
-        || !args.endpoint.as_deref().is_none_or(is_here);
-    match preset {
-        ProviderPreset::Local if remote => None,
+    match preset(args.provider) {
+        ProviderPreset::Local if is_remote_or_hosted(args, name) => None,
         preset => catalog_price(preset, name).map(|(pricing, _)| pricing),
     }
 }
@@ -180,7 +186,7 @@ pub fn check_spend(args: &BackendArgs, model: &str) -> anyhow::Result<bool> {
             format!("the price of `{name}` is not known, and unknown is not free: {hint} (ARC-40)"),
         )
     };
-    let price = stated_price(args)?.or_else(|| listed_price(args, model));
+    let price = stated_price(args, model)?.or_else(|| listed_price(args, model));
     let price = price.ok_or_else(|| {
         unknown(
             model,
@@ -293,7 +299,7 @@ pub async fn connect_base(
         pricing,
         tier: None,
     };
-    let stated = cost(stated_price(args)?);
+    let stated = cost(stated_price(args, &name)?);
     let cheap = one(app, args, &name, hardware, slots, stated, weights).await?;
     let routes = match &args.hybrid_frontier {
         None => vec![route(&cheap, slots, 1_000, true)],
@@ -629,6 +635,43 @@ mod tests {
         }
         for url in ["https://203.0.113.9/v1", "https://models.example/v1"] {
             assert!(check(&at(url), "qwen").is_err(), "{url}");
+        }
+    }
+
+    /// `11f`, H-3: nobody can state that a model on a foreign machine is free. The server that a
+    /// hosted model of Ollama is asked through is on loopback, and its name is what tells.
+    #[test]
+    fn h3_a_hosted_model_is_not_free_because_somebody_says_so() {
+        use ProviderArg::{Custom, Local, Openrouter};
+        let here = Some("http://127.0.0.1:11434");
+        let foreign = Some("https://models.example/v1");
+        let check = |provider, endpoint: Option<&str>, prices, model: &str| {
+            let args = BackendArgs {
+                endpoint: endpoint.map(str::to_owned),
+                ..args(provider, Some(prices), Some(5.0))
+            };
+            check_spend(&args, model).map_err(|error| exit_of(&error))
+        };
+        let refused = [
+            (Local, None, "gpt-oss:120b-cloud"),
+            (Local, here, "glm:cloud"),
+            (Custom, here, "glm:cloud"),
+            (Local, foreign, "qwen"),
+            (Local, Some("http://192.0.2.7:8080"), "qwen"),
+            (Custom, foreign, "qwen"),
+            (Openrouter, None, "a/new-model"),
+            (Openrouter, here, "a/new-model"),
+        ];
+        for (provider, endpoint, model) in refused {
+            let free = check(provider, endpoint, (0.0, 0.0), model);
+            assert_eq!(free, Err(Exit::Usage), "{endpoint:?} {model}");
+            // A price that is not zero is the operator's word, and the run has a cap.
+            let priced = check(provider, endpoint, (0.0, 1.5), model);
+            assert_eq!(priced, Ok(true), "{endpoint:?} {model}");
+        }
+        for (provider, endpoint) in [(Local, None), (Local, here), (Custom, here)] {
+            let free = check(provider, endpoint, (0.0, 0.0), "qwen");
+            assert_eq!(free, Ok(false), "{endpoint:?}");
         }
     }
 
