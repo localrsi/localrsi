@@ -120,6 +120,7 @@ impl LocalRollouts {
                 adapter,
                 deadline_ms: DEADLINE_MS,
                 hint: None,
+                guard: Default::default(),
             })
             .await?;
         let (mut tokens, mut logprobs, mut finish) = (vec![], vec![], None);

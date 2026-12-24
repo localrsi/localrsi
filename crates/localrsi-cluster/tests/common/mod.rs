@@ -232,6 +232,7 @@ pub fn request(n: u32, adapter: Option<LoraAdapterRef>) -> CompletionRequest {
         adapter,
         deadline_ms: 30_000,
         hint: None,
+        guard: Default::default(),
     }
 }
 

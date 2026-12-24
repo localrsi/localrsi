@@ -562,6 +562,7 @@ pub fn request(n: u32) -> CompletionRequest {
         deadline_ms: 20_000,
         hint: None,
     }
+        guard: Default::default(),
 }
 
 pub type Item = Result<CompletionChunk, InferenceError>;

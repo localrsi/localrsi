@@ -418,6 +418,7 @@ async fn build(
             prefix: job.prefix,
             warm: job.warm,
         }),
+        guard: Default::default(),
     })
 }
 

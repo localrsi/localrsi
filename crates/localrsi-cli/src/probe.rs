@@ -196,6 +196,7 @@ async fn decode(app: &App, hardware: &HardwareProfile, plan: &TierPlan) -> anyho
         adapter: None,
         deadline_ms: 120_000,
         hint: None,
+        guard: Default::default(),
     };
     let started = Instant::now();
     let mut stream = backend.complete(request).await?;

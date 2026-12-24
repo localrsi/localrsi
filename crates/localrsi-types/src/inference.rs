@@ -1,6 +1,6 @@
 //! One interface over every local and remote OpenAI-compatible backend.
 
-use std::pin::Pin;
+use std::{fmt, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
 use futures_core::Stream;
@@ -161,6 +161,32 @@ pub struct PlacementHint {
     pub warm: bool,
 }
 
+/// Shared by all copies of one prompt: the request, its clones and the body that a backend sends.
+/// What it holds is dropped with the last of them, so its owner learns when the prompt has left the
+/// memory (ARC-20). It never leaves the process.
+#[derive(Clone, Default)]
+pub struct PromptGuard(Option<Arc<dyn Send + Sync>>);
+
+impl PromptGuard {
+    #[must_use]
+    pub fn new(held: Arc<dyn Send + Sync>) -> Self {
+        Self(Some(held))
+    }
+}
+
+impl fmt::Debug for PromptGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() { "held" } else { "none" })
+    }
+}
+
+/// Two requests that ask for the same are equal, whoever waits for their end.
+impl PartialEq for PromptGuard {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompletionRequest {
     pub schema_version: u32,
@@ -177,6 +203,9 @@ pub struct CompletionRequest {
     pub deadline_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<PlacementHint>,
+    /// The last field, so it is dropped after the messages.
+    #[serde(skip)]
+    pub guard: PromptGuard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -166,6 +166,7 @@ fn request(step_id: StepId) -> CompletionRequest {
         adapter: None,
         deadline_ms: 60_000,
         hint: None,
+        guard: Default::default(),
     }
 }
 

@@ -217,6 +217,7 @@ async fn chat(State(state): State<Shared>, body: Json<ChatBody>) -> Response {
         adapter: None,
         deadline_ms: 300_000,
         hint: None,
+        guard: Default::default(),
     };
     let mut stream = match backend.complete(request).await {
         Ok(stream) => stream,

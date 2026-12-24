@@ -305,6 +305,7 @@ fn request(prompt: &str, seed: Option<u64>) -> CompletionRequest {
         adapter: None,
         deadline_ms: 0,
         hint: None,
+        guard: Default::default(),
     }
 }
 

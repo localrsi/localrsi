@@ -280,6 +280,7 @@ impl TextModel {
                 adapter: self.adapter.clone(),
                 deadline_ms: DEADLINE_MS,
                 hint: None,
+                guard: Default::default(),
             })
             .await?;
         let (mut text, mut logprob, mut used, mut finished) = (String::new(), None, 0, false);
