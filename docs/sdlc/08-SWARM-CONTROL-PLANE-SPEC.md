@@ -1394,17 +1394,19 @@ The store writer needs none of them. A cycle would need a request against this o
 ```text
 governed = max( ledger,  rss - data_plane )
 ledger      sum of the bounded structures of section 2.3 at their current size, updated by their owners
-data_plane  held + min( given_back,  idle ) + opened
+data_plane  held + credit + opened
 held        memo cache + DataFusion caches and pools + Arrow results + in-process model
             + rows, events and screen of a TUI in this process, reported by their owners
-given_back  the most that was ever held, less what is held now
+credit      idle pages that opening the source left, or that appeared since the last sample while
+            the data plane gave memory back, at most as many as it gave back; never more than idle,
+            and what is lost to that limit does not come back
 idle        rss - live allocations, less the same value before the source was opened
 opened      live allocations that opening and sealing the source left behind
 ```
 
-The first term catches growth early. The second catches what nobody accounted for. `rss` and `data_plane` come from `HostPort`, once per second, and four times per second from level Soft on. A sample that fails keeps the last level.
+The first term catches growth early. The second catches what nobody accounted for. `rss` and `data_plane` come from `HostPort`, once per second, and four times per second from level Soft on. A sample that fails keeps the last value of `rss - data_plane`, so it lowers no level, and the ledger is still the least.
 
-`given_back` is there because an allocator keeps pages. When the memo is emptied at Soft, `held` falls by up to 64 MiB and the resident set does not. Without the term the governed value would rise by as much, past Emergency, because of a measure that was meant to help. The credit never exceeds the idle pages that the process really has: once the swarm allocates in them, or the system takes them back, it is gone. Live allocations come from the counting allocator of the binary. In an unoptimized build they also stand for `rss`, because code and stack are several times larger there and the marks are for release builds. `SYS-1` and `SYS-8` measure the resident set of the release build.
+`credit` is there because an allocator keeps pages. When the memo is emptied at Soft, `held` falls by up to 64 MiB and the resident set does not. Without the term the governed value would rise by as much, past Emergency, because of a measure that was meant to help. The credit never exceeds the idle pages that the process really has: once the swarm allocates in them, or the system takes them back, it is gone for good. Idle pages that appear while the data plane gives nothing back are growth, however much it once held. Live allocations come from the counting allocator of the binary. In an unoptimized build they also stand for `rss`, because code and stack are several times larger there and the marks are for release builds. `SYS-1` and `SYS-8` measure the resident set of the release build.
 
 | Level | Enter at | Leave below | Actions, in this order |
 | :--- | :--- | :--- | :--- |

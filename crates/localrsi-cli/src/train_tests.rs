@@ -289,10 +289,13 @@ struct World {
     trainer: Arc<Trainer>,
     /// A sealed discovery run.
     run: String,
+    /// Until the test is over: its training is in this process too.
+    _alone: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl World {
     async fn new(policy: Policy) -> Self {
+        let alone = crate::host::SWARM_TEST_LOCK.lock().await;
         let _ = crate::install_crypto_provider();
         let dir = tempfile::tempdir().unwrap();
         let (project, data) = (dir.path().join("project"), dir.path().join("data"));
@@ -307,6 +310,7 @@ impl World {
             }),
             run: String::new(),
             dir,
+            _alone: alone,
         };
         let line = format!(
             "discover {} --model {MODEL} --endpoint {} --trajectories 4 --split entity \

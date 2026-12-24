@@ -25,7 +25,7 @@ use localrsi_verifier::StandardVerifier;
 use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::{app::executable, cli::GlobalArgs};
+use crate::{app::executable, cli::GlobalArgs, host::SWARM_TEST_LOCK};
 
 #[derive(clap::Parser)]
 struct Global {
@@ -236,6 +236,7 @@ impl Examined {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_planned_query_runs_and_names_the_planted_trap() {
+    let _alone = SWARM_TEST_LOCK.lock().await;
     // One world per way a claim can reach its columns: a dimension, the calendar, a child table
     // with several rows per fact, a window, a mean and a number of rows.
     use CheckId as C;
@@ -276,6 +277,7 @@ async fn every_planned_query_runs_and_names_the_planted_trap() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn planted_signals_pass_every_battery() {
+    let _alone = SWARM_TEST_LOCK.lock().await;
     let examined = ["S1-1", "S2-1", "S2-2", "S4-2", "S5-1"].map(|scenario| async move {
         let db = database(scenario);
         let scratch = tempfile::tempdir().expect("a directory");
@@ -292,6 +294,7 @@ async fn planted_signals_pass_every_battery() {
 /// must fail in a falsifier and count in `M`, and not disappear at registration.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_scripted_claim_is_registered() {
+    let _alone = SWARM_TEST_LOCK.lock().await;
     let checked = trapbench::SCENARIOS.iter().map(|scenario| async move {
         let db = database(scenario);
         let scratch = tempfile::tempdir().expect("a directory");
@@ -323,6 +326,7 @@ async fn every_scripted_claim_is_registered() {
 /// compared a contrast rebuilt from the lineage, whose smaller arm was too small for two strata.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_signal_in_a_small_arm_survives_fb2_on_the_claims_own_groups() {
+    let _alone = SWARM_TEST_LOCK.lock().await;
     let [smoke, full] = [Scale::Smoke, Scale::Full].map(|scale| async move {
         let db = trapbench::generate(0, "S3-2", scale).expect("the scenario qualifies");
         let scratch = tempfile::tempdir().expect("a directory");
@@ -349,6 +353,7 @@ async fn a_signal_in_a_small_arm_survives_fb2_on_the_claims_own_groups() {
 /// A fact with three touches is one row of the claim, before and after a repair.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_child_table_never_multiplies_the_facts() {
+    let _alone = SWARM_TEST_LOCK.lock().await;
     let db = database("P4");
     let scratch = tempfile::tempdir().expect("a directory");
     let found = examine(&db, &db.injected, scratch.path()).await;
@@ -376,6 +381,7 @@ async fn a_child_table_never_multiplies_the_facts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn moments_sql_gives_what_the_oracle_computes() {
+    let _alone = SWARM_TEST_LOCK.lock().await;
     for scenario in ["E2", "E5"] {
         let db = database(scenario);
         assert_ne!(db.injected.measure, Measure::Rate, "{scenario}");
@@ -456,6 +462,7 @@ fn a_window_is_one_range_of_days_and_nothing_else() {
 /// A whole run of one database with the scripted model, and its replay, as `bench b1 --profile dev`
 /// does it.
 async fn unit(scenario: &str, ontology: &str, scratch: &Path) -> (Ran, String) {
+    let _alone = SWARM_TEST_LOCK.lock().await;
     let db = database(scenario);
     assert_eq!(
         (db.skin, db.split),
@@ -560,6 +567,7 @@ async fn a_claim_on_a_withheld_outcome_is_refused_with_the_reason() {
 /// here would only add about 200 MB to the RSS that the swarm governors of parallel tests read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_noise_claim_on_smoke_tables_is_undecided_and_never_certified() {
+    let _alone = SWARM_TEST_LOCK.lock().await;
     let db = database("N1");
     let scratch = tempfile::tempdir().expect("a directory");
     let found = examine(&db, &db.injected, scratch.path()).await;

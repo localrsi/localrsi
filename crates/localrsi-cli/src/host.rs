@@ -14,6 +14,12 @@ use std::sync::{Mutex, PoisonError};
 use localrsi_data_fabric::DataPlane;
 use localrsi_types::hardware::{HostPort, HostSample};
 
+/// Held by every test of this crate that runs a swarm, or that holds as much memory as one. The
+/// governor measures the process, and in a test process that is all tests at once: two swarms side
+/// by side charge each other's allocations to themselves, and both stop.
+#[cfg(test)]
+pub(crate) static SWARM_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Memory of this process at one moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Footprint {
@@ -62,38 +68,59 @@ impl Footprint {
 struct Account {
     /// Idle bytes that were there before the source was opened. Never data plane.
     own_idle: u64,
-    /// What opening and sealing left behind beyond what the fabric reports: live allocations, such
-    /// as the context of DataFusion, and idle pages.
+    /// Live allocations that opening and sealing left behind beyond what the fabric reports, such
+    /// as the context of `DataFusion`.
     opened_heap: u64,
-    opened_idle: u64,
-    /// The most that the data plane has ever held.
-    high: u64,
+    /// Idle pages that the data plane is known to have left: those of the opening, and those that
+    /// appeared when it gave memory back. The rest of the idle pages is the swarm's.
+    credit: u64,
+    /// What the data plane gave back at the last call without idle pages to show for it.
+    pending: u64,
+    /// Idle pages beyond `own_idle`, live allocations and `held` at the last call.
+    idle: u64,
+    heap: u64,
+    held: u64,
 }
 
 impl Account {
     const fn open(before: Footprint, after: Footprint, data_plane: u64) -> Self {
+        let idle = after.idle().saturating_sub(before.idle());
         Self {
             own_idle: before.idle(),
             opened_heap: after
                 .heap
                 .saturating_sub(before.heap)
                 .saturating_sub(data_plane),
-            opened_idle: after.idle().saturating_sub(before.idle()),
-            high: data_plane,
+            credit: idle,
+            pending: 0,
+            idle,
+            heap: after.heap,
+            held: data_plane,
         }
     }
 
     /// Data-plane part of `now`. `held` is what the fabric holds, `peak` the most it held since
     /// the last call.
     ///
-    /// What the data plane once held and gave back is credited only as far as the process really
-    /// has idle pages for it. When the system gets the pages back, or the swarm allocates in them,
-    /// the credit goes down by as much.
+    /// Idle pages are credited when they appear while the data plane gives memory back, and only as
+    /// many as it gave back. When the system takes pages back, or somebody allocates in them, the
+    /// credit for them is gone for good: idle pages that appear later are not those of the data
+    /// plane, however much it once held (`11f`, P2-M2).
     fn settle(&mut self, now: Footprint, held: u64, peak: u64) -> u64 {
-        self.high = self.high.max(peak).max(held);
-        let given_back = self.opened_idle + (self.high - held);
         let idle = now.idle().saturating_sub(self.own_idle);
-        self.opened_heap + held + given_back.min(idle)
+        self.credit = self.credit.min(idle);
+        let new = idle.saturating_sub(self.idle);
+        let given_back = self.held.max(peak).max(held) - held;
+        let matched = new.min(given_back);
+        // `now` is read before `held`. What was given back in between shows as a drop of the live
+        // allocations at the next call.
+        let late = (new - matched)
+            .min(self.pending)
+            .min(self.heap.saturating_sub(now.heap));
+        self.credit += matched + late;
+        self.pending = given_back - matched;
+        (self.idle, self.heap, self.held) = (idle, now.heap, held);
+        self.opened_heap + held + self.credit
     }
 }
 
@@ -102,6 +129,9 @@ impl Account {
 pub struct HostMonitor {
     data_plane: DataPlane,
     account: Mutex<Option<Account>>,
+    /// What the tests before this one left in the process, such as the databases that all tests of
+    /// TrapBench share. Always 0 outside of `cargo test`.
+    of_other_tests: u64,
 }
 
 impl HostMonitor {
@@ -112,9 +142,11 @@ impl HostMonitor {
             tracing::debug!(?before, ?after, ?account, "memory of the opened source");
             account
         });
+        let of_other_tests = before.filter(|_| cfg!(test)).map_or(0, |b| b.resident);
         Self {
             data_plane,
             account: Mutex::new(account),
+            of_other_tests,
         }
     }
 }
@@ -133,7 +165,7 @@ impl HostPort for HostMonitor {
         };
         tracing::trace!(?now, held, peak, data_plane_bytes, "host sample");
         without_battery_in_tests(HostSample {
-            rss_bytes: now.map(|now| now.resident),
+            rss_bytes: now.map(|now| now.resident.saturating_sub(self.of_other_tests)),
             data_plane_bytes,
             ..sample
         })
@@ -223,6 +255,43 @@ mod tests {
         assert_eq!(process.governed(at(75, 11), 0, 40), 20);
         // Idle pages beyond everything the data plane ever held are somebody else's.
         assert_eq!(process.governed(at(85, 11), 0, 0), 30);
+    }
+
+    /// `11f`, P2-M2: the memo is emptied and the system takes the pages back. That is no growth.
+    /// What the swarm then takes without telling the allocator is, at once and in full, although
+    /// the data plane once held more than that.
+    #[test]
+    fn p2_m2_a_credit_that_was_used_up_does_not_come_back() {
+        let mut process = Process::new();
+        assert_eq!(process.governed(at(110, 86), 60, 60), 35);
+        assert_eq!(process.governed(at(60, 26), 0, 60), 35, "emptied");
+        assert_eq!(process.governed(at(60, 26), 0, 0), 35);
+        assert_eq!(process.governed(at(85, 26), 0, 0), 60, "native growth");
+        assert_eq!(process.governed(at(85, 26), 0, 0), 60, "and it stays");
+        // The same after the pages were there for a while.
+        let mut process = Process::new();
+        process.governed(at(110, 86), 60, 60);
+        assert_eq!(process.governed(at(110, 26), 0, 60), 35);
+        assert_eq!(process.governed(at(60, 26), 0, 0), 35, "taken back later");
+        assert_eq!(process.governed(at(85, 26), 0, 0), 60);
+        // A query that runs meanwhile is credited for its own pages only.
+        assert_eq!(process.governed(at(105, 26), 0, 10), 70);
+    }
+
+    /// The memory was given back between the two readings of one sample: `held` knows it already,
+    /// the resident set does not.
+    #[test]
+    fn p2_m2_a_sample_in_the_middle_of_an_eviction_is_corrected_by_the_next() {
+        let mut process = Process::new();
+        assert_eq!(process.governed(at(110, 86), 60, 60), 35);
+        process.governed(at(110, 86), 0, 60);
+        assert_eq!(process.governed(at(110, 26), 0, 0), 35);
+        // Only the next one, and only for allocations that are gone.
+        let mut process = Process::new();
+        process.governed(at(110, 86), 60, 60);
+        process.governed(at(60, 26), 0, 60);
+        assert_eq!(process.governed(at(80, 26), 0, 0), 55);
+        assert_eq!(process.governed(at(80, 16), 0, 0), 55);
     }
 
     #[test]
