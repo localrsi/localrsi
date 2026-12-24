@@ -352,6 +352,7 @@ pub async fn serve_axum(model: Arc<Model>) -> String {
                 body: serde_json::from_slice(&body).unwrap_or_default(),
             };
             let (reply, engine) = model.answer(seen).await;
+            sleep(Duration::from_millis(reply.delay_ms)).await;
             let mut response = Response::builder().status(reply.status);
             for (name, value) in reply.headers {
                 response = response.header(name, value);
@@ -561,8 +562,8 @@ pub fn request(n: u32) -> CompletionRequest {
         adapter: None,
         deadline_ms: 20_000,
         hint: None,
-    }
         guard: Default::default(),
+    }
 }
 
 pub type Item = Result<CompletionChunk, InferenceError>;

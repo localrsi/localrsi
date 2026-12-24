@@ -135,7 +135,13 @@ impl Transport {
                     value.set_sensitive(matches!(name, "Authorization" | "api-subscription-key"));
                     builder = builder.header(name, value);
                 }
-                let response = builder.body(request.body).send().await.map_err(tls_error)?;
+                if !request.body.is_empty() {
+                    // A stream has no length of its own, and not every server reads chunks.
+                    builder = builder
+                        .header(reqwest::header::CONTENT_LENGTH, request.body.len())
+                        .body(once(request.body));
+                }
+                let response = builder.send().await.map_err(tls_error)?;
                 let mut headers = Headers::default();
                 for (name, value) in response.headers() {
                     headers.add(name.as_str(), &String::from_utf8_lossy(value.as_bytes()));
@@ -148,6 +154,14 @@ impl Transport {
             }
         }
     }
+}
+
+/// A body that is read once, and freed as soon as it is written (ARC-20). `reqwest` would keep a
+/// copy of a plain one until the answer comes, for a second try of its own, and only a router may
+/// send a prompt again.
+fn once(body: Bytes) -> reqwest::Body {
+    let body = std::future::ready(Ok::<_, std::convert::Infallible>(body));
+    reqwest::Body::wrap_stream(futures_util::stream::once(body))
 }
 
 /// `reqwest` prints "error sending request" and hides the reason in its sources.
@@ -165,5 +179,33 @@ fn tls_error(error: reqwest::Error) -> HttpError {
         HttpError::Connect(text)
     } else {
         HttpError::Reset(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use localrsi_types::inference::PromptGuard;
+
+    use super::*;
+    use crate::router::Prompt;
+
+    /// `11f`, P2-M2: `reqwest` can keep a body for later only if it can copy it. This one is read
+    /// once, and then the prompt is gone, whenever the answer comes.
+    #[tokio::test]
+    async fn p2_m2_a_body_is_read_once_and_then_freed() {
+        let prompt = Arc::new(());
+        let guard = PromptGuard::new(prompt.clone());
+        let body = Bytes::from_owner(Prompt::new(b"{}".to_vec(), guard));
+        let url = "https://example.org/v1".parse().unwrap();
+        let mut request = reqwest::Request::new(reqwest::Method::POST, url);
+        *request.body_mut() = Some(once(body));
+        assert!(request.try_clone().is_none());
+        let body = axum::body::Body::new(request.body_mut().take().unwrap());
+        let sent = axum::body::to_bytes(body, 1_024).await.unwrap();
+        assert_eq!((&*sent, Arc::strong_count(&prompt)), (&b"{}"[..], 2));
+        drop(sent);
+        assert_eq!(Arc::strong_count(&prompt), 1);
     }
 }

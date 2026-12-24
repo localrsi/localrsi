@@ -9,7 +9,7 @@ use localrsi_types::{
     id::{AgentId, ContentHash},
     inference::{
         BackendKind, CompletionRequest, CompletionStream, EgressClass, InferenceBackend,
-        LoraAdapterRef, ModelDescriptor,
+        LoraAdapterRef, ModelDescriptor, PromptGuard,
     },
 };
 use serde_json::json;
@@ -75,6 +75,28 @@ fn fp16_slots(planned: u32, model: &ModelDescriptor) -> u32 {
     let four_bit = (kv / 32 * 9).saturating_add(shape.fixed_bytes_per_slot);
     let slots = u128::from(planned) * u128::from(four_bit) / u128::from(fp16.max(1));
     u32::try_from(slots).unwrap_or(planned).clamp(1, planned)
+}
+
+/// The serialized prompt. It has the guard of its request, because the network may hold it longer
+/// than the router does.
+pub(crate) struct Prompt {
+    body: Vec<u8>,
+    _guard: PromptGuard,
+}
+
+impl Prompt {
+    pub(crate) const fn new(body: Vec<u8>, guard: PromptGuard) -> Self {
+        Self {
+            body,
+            _guard: guard,
+        }
+    }
+}
+
+impl AsRef<[u8]> for Prompt {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
 }
 
 impl Router {
@@ -337,8 +359,9 @@ impl Router {
         let body = chat_body(&request, &target).map_err(Failure::Refused)?;
         let (max_tokens, trace) = (request.sampling.max_tokens, request.token_logprobs);
         let prompt_bytes: usize = request.messages.iter().map(|m| m.content.get().len()).sum();
+        let guard = request.guard.clone();
         drop(request);
-        let mut body = Some(Bytes::from(body));
+        let mut body = Some(Bytes::from_owner(Prompt::new(body, guard)));
         let headers = self.affinity_headers(agent, prefix);
 
         let mut attempts = 0;

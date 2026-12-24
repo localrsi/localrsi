@@ -212,10 +212,10 @@ hydrate(agent):                               runs in a prompt-builder permit (8
   2  require rolling_hash(hashes) == slot.transcript_head      else StoreError, quarantine agent
   3  for each hash: warm cache, else SELECT body FROM blobs
   4  decompress into one buffer of exactly Σ raw_bytes, then serialize the request
-  5  send the body, drop both buffers, post TurnStarted        permit is released here
+  5  send the body; the drop of the last copy posts TurnStarted  permit is released here
 ```
 
-`TurnStarted` comes when `InferenceBackend::complete` has returned, or 1 s after the request, whichever is first. Some servers hold their headers back until the first token, and by then a backend has dropped the body (ARC-20). It never waits for the first token: with a slow prefill, 8 permits would be 8 calls in flight, however many lanes there are. How long the output took is a field of `TurnEnded`, and the rest of the turn counts as prefill.
+`TurnStarted` comes when the last copy of the prompt is dropped: the request, the copy that a hybrid route keeps for its fallback, or the body on its way to the server. They share `CompletionRequest::guard`, whose end posts the event. A backend drops the body once it is written and the 1 s for a retry are over (ARC-20), so this does not wait for the first token, even if a server holds its headers back until then. With a slow prefill, 8 permits would otherwise be 8 calls in flight, however many lanes there are. The exception is a hybrid route: while the frontier model has not answered, the copy for the fallback is in memory and counts, so at most 8 such calls wait at a time. If the turn ends first, `TurnEnded` gives the permit back. How long the output took is a field of `TurnEnded`, and the rest of the turn counts as prefill.
 
 | Rule | Requirement |
 | :--- | :--- |

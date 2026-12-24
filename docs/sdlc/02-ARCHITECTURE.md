@@ -272,7 +272,7 @@ The harness runs the real `localrsi-types` structs, the real `state.db` schema, 
 
 | Rule | Requirement |
 | :--- | :--- |
-| ARC-20 | At most 8 full prompts exist at once. A prompt is built from blobs, sent and dropped before generation is awaited. Backends MUST NOT keep `CompletionRequest` after the body is written |
+| ARC-20 | At most 8 full prompts exist at once. A prompt is built from blobs, sent and dropped before generation is awaited. Backends MUST NOT keep `CompletionRequest` after the body is written. Two exceptions are bounded: a router keeps the body for a retry for at most 1 s, and a hybrid route keeps the request for its fallback until the frontier model answers. `CompletionRequest::guard` is shared by all copies and by the body, so the permit of the prompt is given back when the last of them is dropped, not after a fixed time |
 | ARC-21 | Transcripts live in memory as 32-byte hashes. Text is stored once in `blobs`, compressed with `zstd` level 1. Decompression allocates exactly `raw_bytes` |
 | ARC-22 | No unbounded channel, `Vec` or map in a loop that runs for the life of a swarm. Archive size, recent-event history and calibration windows have fixed capacities |
 | ARC-23 | DataFusion is initialized on the first query. Each query gets a `GreedyMemoryPool` of 512 MiB. Results over `max_result_bytes` fail instead of truncating silently |

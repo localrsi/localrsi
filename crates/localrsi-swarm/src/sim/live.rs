@@ -281,6 +281,8 @@ struct Crowd {
     /// The headers of the answer come with the first token, as some servers do it.
     late_headers: bool,
     here: tokio::sync::watch::Sender<u32>,
+    /// Keeps the prompts of its calls until this is `false`, as a hybrid route does for a fallback.
+    keeps: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl Crowd {
@@ -413,7 +415,14 @@ impl InferenceBackend for FakeModel {
         let Some(crowd) = &self.crowd else {
             return Ok(chunks.boxed());
         };
+        let kept = crowd.keeps.clone().map(|keeps| (request.clone(), keeps));
+        // ARC-20: no backend keeps a prompt while it generates.
+        drop(request);
         crowd.here.send_modify(|here| *here += 1);
+        if let Some((copy, mut keeps)) = kept {
+            drop(keeps.wait_for(|keeps| !keeps).await);
+            drop(copy);
+        }
         if crowd.late_headers {
             crowd.wait().await;
             return Ok(chunks.boxed());
@@ -891,6 +900,7 @@ async fn p2_h6_a_slow_first_token_does_not_hold_the_other_lanes() {
                 size: 24,
                 late_headers,
                 here,
+                keeps: None,
             }),
             ..FakeModel::new(descriptor(), false)
         };
@@ -910,6 +920,50 @@ async fn p2_h6_a_slow_first_token_does_not_hold_the_other_lanes() {
         let stopped = run.await.unwrap();
         assert!(matches!(stopped, Err(SwarmError::Cancelled)), "{stopped:?}");
     }
+}
+
+/// `11f`, P2-M2: the permit of a prompt builder went back after 1 s, although a hybrid route kept the
+/// prompt for its fallback. It goes back with the last copy, however long that takes, and then at
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p2_m2_a_kept_prompt_keeps_its_permit() {
+    let here = tokio::sync::watch::Sender::new(0);
+    let mut calls = here.subscribe();
+    let (kept, keeps) = tokio::sync::watch::channel(true);
+    let model = FakeModel {
+        crowd: Some(Crowd {
+            size: 25,
+            late_headers: true,
+            here,
+            keeps: Some(keeps),
+        }),
+        ..FakeModel::new(descriptor(), false)
+    };
+    let site = Site {
+        model: Arc::new(model),
+        lanes: 24,
+        ..Site::new(64)
+    };
+    let Started { deps, gate, .. } = site.start().await;
+    let cancel = CancellationToken::new();
+    let run = tokio::spawn(drive(site.config.clone(), deps, gate, cancel.clone()));
+    let seconds = std::time::Duration::from_secs;
+    let mut wait_for = async |count: u32| {
+        let all = calls.wait_for(|calls| *calls >= count);
+        tokio::time::timeout(seconds(25), all)
+            .await
+            .unwrap()
+            .map(|calls| *calls)
+    };
+    assert_eq!(wait_for(8).await.unwrap(), 8);
+    tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+    assert_eq!(wait_for(8).await.unwrap(), 8, "eight prompts are in memory");
+    // No call has an answer yet, and none gets one: only 24 lanes are there for a crowd of 25.
+    kept.send_replace(false);
+    assert_eq!(wait_for(24).await.unwrap(), 24);
+    cancel.cancel();
+    let stopped = run.await.unwrap();
+    assert!(matches!(stopped, Err(SwarmError::Cancelled)), "{stopped:?}");
 }
 
 /// `10b`: the reducer kept 64 answers and forgot the oldest, so an old boost that was sent again

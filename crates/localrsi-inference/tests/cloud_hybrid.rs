@@ -610,3 +610,48 @@ async fn the_bandit_learns_reward_per_dollar_from_real_costs() {
         assert!(!pair.hybrid.reward(step(999), FiniteF64::ZERO));
     }
 }
+
+/// `11f`, P2-M2: whoever limits the prompts in memory hears of the end of one when its last copy is
+/// dropped: neither after a fixed time while a hybrid route keeps one for its fallback, nor later
+/// than that.
+#[tokio::test]
+async fn p2_m2_the_copy_for_the_fallback_holds_the_guard() {
+    let pair = pair(100.0, HybridPolicy::default()).await;
+    let guarded = |n| {
+        let held = Arc::new(());
+        let copies = Arc::downgrade(&held);
+        let request = CompletionRequest {
+            guard: PromptGuard::new(held),
+            ..request(n)
+        };
+        (request, move || copies.strong_count() > 0)
+    };
+    let freed = async |held: &(dyn Fn() -> bool + Sync)| {
+        while held() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let arrived = async |model: &Model| {
+        while model.take_chats().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+
+    // The frontier needs 2.5 s to say that it is busy. The router lets go of its body after 1 s.
+    let (first, held) = guarded(1);
+    pair.cloud
+        .push(Reply::json(503, &json!({ "error": "busy" })).after(2_500));
+    pair.local.push(Reply::say("late").after(4_000));
+    let hybrid = pair.hybrid.clone();
+    let turn = tokio::spawn(async move { hybrid.complete(Work::skeptic(), first).await });
+    arrived(&pair.cloud).await;
+    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    assert!(held(), "the copy for the fallback is still here");
+    arrived(&pair.local).await;
+    assert!(held(), "and so is the body for a retry of the cheap model");
+    let limit = Duration::from_secs(2);
+    tokio::time::timeout(limit, freed(&held)).await.unwrap();
+    assert!(!turn.is_finished(), "nobody has waited for the answer");
+    let routed = turn.await.unwrap().unwrap();
+    assert_eq!(routed.reason, RouteReason::Fallback);
+}

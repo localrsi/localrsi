@@ -1,7 +1,10 @@
 //! One model call: build the prompt, read the stream, decide what the agent asked for (spec
 //! `08`, sections 2.3 and 3.7).
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use futures_util::StreamExt;
 use localrsi_types::{
@@ -9,8 +12,8 @@ use localrsi_types::{
     error::{Classify, DataError, ErrorClass, InferenceError, SqlRejection},
     id::{AgentId, ContentHash, HypothesisId, RunId, StepId},
     inference::{
-        CompletionChunk, CompletionRequest, CompletionStream, PlacementHint, SamplingParams,
-        TokenUsage,
+        CompletionChunk, CompletionRequest, CompletionStream, PlacementHint, PromptGuard,
+        SamplingParams, TokenUsage,
     },
     num::FiniteF64,
     redact::Redacted,
@@ -44,8 +47,6 @@ const OUTPUT_BYTES: usize = 32 * 1_024;
 const SHOWN_BYTES: usize = 1_024;
 /// Section 8.3: between two tokens.
 const GAP: Duration = Duration::from_secs(10);
-/// A backend keeps the body that it has sent for a retry, but no longer than this (ARC-20).
-const BODY_KEPT: Duration = Duration::from_secs(1);
 /// The estimate of the reducer (section 3.4).
 const BYTES_PER_TOKEN: u32 = 3;
 
@@ -99,7 +100,7 @@ pub(crate) async fn run(
     engines: &Arc<Engines>,
     job: &TurnJob,
     cancel: &CancellationToken,
-    started: impl FnOnce(ControlEvent),
+    started: impl FnOnce(ControlEvent) + Send + 'static,
 ) -> Completion {
     let none = |outcome| (outcome, Box::default());
     let Some(served) = engines.served.get(usize::from(job.route)) else {
@@ -110,6 +111,8 @@ pub(crate) async fn run(
         ));
     };
     let start = Instant::now();
+    let key = job.key;
+    let permit = Permit::new(move || started(ControlEvent::TurnStarted { key }));
     let (whole, first) = served.patience();
     let request = tokio::select! {
         biased;
@@ -117,7 +120,10 @@ pub(crate) async fn run(
         request = build(engines, job, whole) => request,
     };
     let request = match request {
-        Ok(request) => request,
+        Ok(mut request) => {
+            request.guard = PromptGuard::new(permit.guard());
+            request
+        }
         Err(failed) => {
             return none(TurnOutcome::failed(
                 failed.class,
@@ -133,10 +139,10 @@ pub(crate) async fn run(
     let ended = tokio::select! {
         biased;
         () = cancel.cancelled() => Err(Broken::Cancelled),
-        ended = timeout_at(deadline, listen(served, request, Duration::from_millis(first), &mut heard, || {
-            started(ControlEvent::TurnStarted { key: job.key });
-        })) => ended.unwrap_or(Err(Broken::Failed(ErrorClass::Transient, Fault::Deadline, 0))),
+        ended = timeout_at(deadline, listen(served, request, Duration::from_millis(first), &mut heard)) =>
+            ended.unwrap_or(Err(Broken::Failed(ErrorClass::Transient, Fault::Deadline, 0))),
     };
+    permit.end();
     let usage = heard.usage(job.prompt_tokens);
     let decode_ms = heard.first.map_or(0, millis_since);
     // The stream is gone by now, and with it the reservation of a turn that broke off.
@@ -174,6 +180,41 @@ pub(crate) async fn run(
                 ..outcome
             };
             (outcome, side)
+        }
+    }
+}
+
+/// The permit of the prompt builder, given back when the last copy of the prompt is dropped: the
+/// request, the copy that a hybrid route keeps for its fallback, or the body on its way to the
+/// server. Only a few prompts exist at a time, and any number of calls can wait for their answer
+/// (ARC-20). A timer cannot know that (`11f`, P2-M2).
+struct Permit(Arc<Mutex<Option<GiveBack>>>);
+
+type GiveBack = Box<dyn FnOnce() + Send>;
+
+impl Permit {
+    fn new(give_back: impl FnOnce() + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Some(Box::new(give_back)))))
+    }
+
+    fn guard(&self) -> Arc<dyn Send + Sync> {
+        Arc::new(LastCopy(Arc::clone(&self.0)))
+    }
+
+    /// The end of the turn gives the permit back too, so nothing may do it after that.
+    fn end(self) {
+        drop(self.0.lock().unwrap_or_else(PoisonError::into_inner).take());
+    }
+}
+
+struct LastCopy(Arc<Mutex<Option<GiveBack>>>);
+
+impl Drop for LastCopy {
+    fn drop(&mut self) {
+        // Called under the lock, so that it comes before the end of the turn or not at all.
+        let mut permit = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(give_back) = permit.take() {
+            give_back();
         }
     }
 }
@@ -246,15 +287,11 @@ impl Heard {
     }
 }
 
-/// Calls `started` as soon as the prompt has left the memory, which is long before the first token.
-/// The permit of the prompt builder waits for that, so only a few prompts exist at a time and any
-/// number of calls can be in flight.
 async fn listen(
     served: &super::engine::Served,
     request: CompletionRequest,
     first: Duration,
     heard: &mut Heard,
-    started: impl FnOnce(),
 ) -> Result<(), Broken> {
     let failed = |error: &InferenceError| {
         let (fault, wait) = fault(error);
@@ -263,27 +300,12 @@ async fn listen(
     let stalled = || Broken::Failed(ErrorClass::Transient, Fault::Stall, 0);
     heard.sent = true;
     let start = Instant::now();
-    let mut answer = std::pin::pin!(timeout(first, served.backend.complete(request)));
-    let mut started = Some(started);
-    let mut sent = || {
-        if let Some(started) = started.take() {
-            started();
-        }
-    };
-    let answered = match timeout(BODY_KEPT, &mut answer).await {
-        Ok(answered) => answered,
-        // Some servers send their headers together with the first token.
-        Err(_) => {
-            sent();
-            answer.await
-        }
-    };
+    let answered = timeout(first, served.backend.complete(request)).await;
     let mut stream: CompletionStream = match answered {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => return Err(failed(&error)),
         Err(_) => return Err(stalled()),
     };
-    sent();
     heard.taken = true;
     loop {
         // The wait for the first token began with the request.
@@ -418,7 +440,7 @@ async fn build(
             prefix: job.prefix,
             warm: job.warm,
         }),
-        guard: Default::default(),
+        guard: PromptGuard::default(),
     })
 }
 
