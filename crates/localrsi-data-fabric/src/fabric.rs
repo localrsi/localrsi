@@ -407,8 +407,9 @@ impl OpenSource {
     }
 
     /// Which data this is, for the ID of a run (`11`, H-1): the dataset fingerprint, the reviewed
-    /// ontology, whether a server is copied first, and for a server its address and database. It
-    /// has no path, user, password or connection string, only a hash of the rest.
+    /// ontology, the columns that the configuration withholds, whether a server is copied first,
+    /// and for a server its address and database. It has no path, user, password or connection
+    /// string, only a hash of the rest.
     #[must_use]
     pub fn identity(&self) -> ContentHash {
         let place = match &self.config.location {
@@ -416,15 +417,19 @@ impl OpenSource {
             SourceLocation::Files(_) | SourceLocation::S3(_) => String::new(),
         };
         let ontology = self.config.ontology_yaml.as_deref();
-        ContentHash::of_parts(
-            "localrsi.source.v1",
-            &[
-                &self.catalog.dataset_fingerprint.0,
-                place.as_bytes(),
-                &[u8::from(self.config.snapshot), u8::from(ontology.is_some())],
-                ontology.unwrap_or_default().as_bytes(),
-            ],
-        )
+        let withheld = self.config.withheld.iter();
+        let mut withheld: Vec<String> = withheld.map(|(t, c)| format!("{t}.{c}")).collect();
+        withheld.sort_unstable();
+        let flags = [u8::from(self.config.snapshot), u8::from(ontology.is_some())];
+        let mut parts = vec![
+            self.catalog.dataset_fingerprint.0.as_slice(),
+            place.as_bytes(),
+            &flags,
+            ontology.unwrap_or_default().as_bytes(),
+        ];
+        // Only if there are any, so that every earlier run keeps its ID.
+        parts.extend(withheld.iter().map(String::as_bytes));
+        ContentHash::of_parts("localrsi.source.v1", &parts)
     }
 
     /// Gives the source to a run that was named after it was opened. Partition files then go to

@@ -161,7 +161,12 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
         .await?;
     let (open, slot) = opened.enter(&run_dir, stores.memo.clone());
     let dataset = open.catalog().dataset_fingerprint;
-    if let Some(receipt) = opening::finished(&run_dir, &record, dataset)? {
+    let asked = opening::Asked {
+        run_id,
+        config_hash,
+        dataset,
+    };
+    if let Some(receipt) = opening::finished(&run_dir, &record, &asked)? {
         app.note(format!(
             "run {run_id} is complete; its receipt is unchanged"
         ));

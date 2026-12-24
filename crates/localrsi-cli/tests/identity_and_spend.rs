@@ -309,6 +309,80 @@ fn h1_the_run_id_binds_the_data() {
     );
 }
 
+/// `11f`, H-1: the receipt of a completed run comes back only while everything that named the run
+/// is what it was, and only its own.
+#[test]
+fn h1_a_completed_run_answers_only_for_itself() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let (project, data) = (dir.path().join("p"), dir.path().join("data"));
+    write_data(&data, 1);
+    let ontology = dir.path().join("ontology.yaml");
+    let reviewed = "version: 1\ntables:\n  - {name: orders, withheld: [amount]}\n";
+    std::fs::write(&ontology, reviewed).unwrap();
+    let completed = |seed: &str| {
+        let output = run(discover(&project, &data, &mock)
+            .arg("--ontology")
+            .arg(&ontology)
+            .args(["--seed", seed]));
+        assert_eq!(code(&output), 0, "{}", said(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let id = stdout.lines().find_map(|line| line.strip_prefix("Run "));
+        id.expect("a run ID").trim().to_owned()
+    };
+    // Two runs on the same data. Only the seed differs.
+    let (first, second) = (completed("1"), completed("2"));
+    assert_ne!(first, second);
+    let file = |id: &str, name: &str| project.join("runs").join(id).join(name);
+    let turns = mock.turns();
+    let resume = || {
+        let output = run(localrsi(&project).args(["discover", "--resume", &first]));
+        (code(&output), said(&output))
+    };
+    let refused = |why: &str| {
+        let (exit, text) = resume();
+        assert_eq!(exit, 3, "{why}: {text}");
+        assert!(text.contains(why), "{text}");
+    };
+    assert_eq!(resume().0, 0, "nothing has changed");
+
+    // (a) Another ontology, on the same data and with the same flags.
+    std::fs::write(&ontology, reviewed.replace("amount", "channel")).unwrap();
+    refused("the reviewed ontology");
+    std::fs::write(&ontology, reviewed).unwrap();
+    assert_eq!(resume().0, 0);
+
+    // (b) The receipt of the other run, which speaks about the same dataset.
+    let own = std::fs::read(file(&first, "receipt.json")).unwrap();
+    let other = std::fs::read(file(&second, "receipt.json")).unwrap();
+    std::fs::write(file(&first, "receipt.json"), &other).unwrap();
+    refused("that of another run");
+    // Also when it claims the ID, or another split.
+    for (name, taken) in [("run_id", &other), ("split_hash", &own)] {
+        let mut forged: Value = serde_json::from_slice(taken).unwrap();
+        forged[name] = match name {
+            "run_id" => json!(first),
+            _ => json!("0".repeat(64)),
+        };
+        std::fs::write(
+            file(&first, "receipt.json"),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+        refused("that of another run");
+    }
+    std::fs::write(file(&first, "receipt.json"), &own).unwrap();
+    assert_eq!(resume().0, 0);
+
+    // (c) Another split than the one that was sealed.
+    let split = std::fs::read(file(&first, "split.json")).unwrap();
+    std::fs::copy(file(&second, "split.json"), file(&first, "split.json")).unwrap();
+    refused("no longer gives the split");
+    std::fs::write(file(&first, "split.json"), split).unwrap();
+    assert_eq!(resume().0, 0);
+    assert_eq!(mock.turns(), turns, "none of this asked a model");
+}
+
 /// H-1 for `specialize`: the same file name with other rows is another run.
 #[test]
 fn h1_specialize_binds_the_rows_too() {

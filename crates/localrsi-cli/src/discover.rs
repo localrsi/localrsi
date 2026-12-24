@@ -607,6 +607,7 @@ pub async fn execute(
     );
 
     let stores = localrsi_swarm::open_sqlite(&project, run_id, clock.clone()).await?;
+    let launched = config_hash(&config)?;
     let record = stores
         .runs
         .create_run(&NewRun {
@@ -614,7 +615,7 @@ pub async fn execute(
             config: RunConfig::Discover {
                 config: Box::new(config.clone()),
             },
-            config_hash: config_hash(&config)?,
+            config_hash: launched,
             code_version: env!("CARGO_PKG_VERSION").to_owned(),
         })
         .await?;
@@ -631,7 +632,14 @@ pub async fn execute(
         }
     };
     let dataset = open.catalog().dataset_fingerprint;
-    if let Some(receipt) = opening::finished(&run_dir, &record, dataset)? {
+    let asked = opening::Asked {
+        run_id: opening::run_id(launched, config.seed, 0, open.identity()),
+        config_hash: launched,
+        dataset,
+    };
+    if let Some(receipt) = opening::finished(&run_dir, &record, &asked)? {
+        // Refused if the split in the directory, or that of the source, is not the sealed one.
+        split_for(&open, &run_dir, &config, &record)?;
         app.note(format!(
             "run {run_id} is complete; its receipt is unchanged"
         ));

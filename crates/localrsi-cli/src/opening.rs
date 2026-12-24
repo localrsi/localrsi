@@ -121,25 +121,57 @@ pub fn run_id(config_hash: ContentHash, seed: u64, command: u32, source: Content
     ])
 }
 
-/// The stored receipt of a run that is complete. Refused with the policy exit when the source that
-/// is open now is not the data the receipt speaks about (`11`, H-1).
+/// What a command that would return a stored receipt has in front of it.
+pub struct Asked {
+    /// Of the configuration and of the source as it is open now ([`run_id`]).
+    pub run_id: RunId,
+    pub config_hash: ContentHash,
+    pub dataset: ContentHash,
+}
+
+/// The stored receipt of a run that is complete. Refused with the policy exit unless everything
+/// that names the run is what it was (`11`, H-1): the configuration, the data, the ontology, the
+/// server and `--snapshot`. The receipt in the directory has to be the one of this run and of the
+/// split that it sealed, for the same data under another ontology or seed has other results.
 pub fn finished(
     run_dir: &Path,
     record: &RunRecord,
-    dataset: ContentHash,
+    asked: &Asked,
 ) -> anyhow::Result<Option<RunReceipt>> {
     if record.status != RunStatus::Completed || !run_dir.join("receipt.json").exists() {
         return Ok(None);
     }
-    let receipt = read_receipt(run_dir)?;
-    if record.dataset_fingerprint != Some(dataset) || receipt.dataset_fingerprint != dataset {
-        return Err(refuse(
+    let run = &record.run;
+    let changed = |why: &str| {
+        refuse(
             Exit::Policy,
             format!(
-                "run {} is complete, and the source is no longer the data it was made from. Its \
-                 receipt is not a result for this data; start a new run",
-                record.run.run_id
+                "run {} is complete, and {why}. Its receipt is not a result for this; start a new \
+                 run",
+                run.run_id
             ),
+        )
+    };
+    if record.dataset_fingerprint != Some(asked.dataset) {
+        return Err(changed("the source is no longer the data it was made from"));
+    }
+    if run.config_hash != asked.config_hash {
+        return Err(changed("this command has another configuration"));
+    }
+    if run.run_id != asked.run_id {
+        return Err(changed(
+            "the reviewed ontology, the server or `--snapshot` is not what it was made with",
+        ));
+    }
+    let receipt = read_receipt(run_dir)?;
+    let own = receipt.run_id == run.run_id
+        && receipt.config_hash == run.config_hash
+        && receipt.config == run.config
+        && receipt.dataset_fingerprint == asked.dataset
+        && record.split_hash == Some(receipt.split_hash);
+    if !own {
+        return Err(changed(
+            "the receipt in its directory is that of another run",
         ));
     }
     Ok(Some(receipt))
