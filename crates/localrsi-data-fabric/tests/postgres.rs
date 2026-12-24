@@ -13,7 +13,9 @@ use std::{
 };
 
 use common::*;
-use localrsi_data_fabric::{Dsn, OpenSource, SourceLocation, open, open_production};
+use localrsi_data_fabric::{
+    Dsn, OpenSource, SourceLocation, open, open_production, same_population,
+};
 use localrsi_sql_vault::entity_bucket;
 use localrsi_types::{data::*, error::*, swarm::SplitPreference};
 
@@ -295,6 +297,70 @@ async fn vault_rows_do_not_change_any_answer_under_an_entity_split() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn vault_rows_do_not_change_any_answer_under_a_temporal_split() {
     non_interference(SplitPreference::Temporal, Some(STATIC_CUSTOMERS)).await;
+}
+
+/// `11f`, H-2: one more column is another lineage of the same rows, on a live server, in a snapshot
+/// and in an export. Other rows under the same columns and keys are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_the_same_rows_are_found_on_a_server_and_in_an_export() {
+    let Some(server) = Server::start() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut shop = Shop::new();
+    server.database("shop", &shop.sql());
+    let sealed = async |source: OpenSource| {
+        let split = source.propose_split(7, SplitPreference::Entity).unwrap();
+        let sealed = source.seal(split, false).await.unwrap();
+        assert!(!sealed.populations.is_empty());
+        (sealed.report.lineage, sealed.populations)
+    };
+    let served = async |database: &str, run: &str, snapshot: bool| {
+        let dsn = server.dsn("reader", database);
+        sealed(opened(dsn, &dir.path().join(run), snapshot, None).await).await
+    };
+    let related = |one: &[Vec<u8>], other: &[Vec<u8>]| {
+        one.iter()
+            .any(|one| other.iter().any(|other| same_population(one, other)))
+    };
+    let (lineage, first) = served("shop", "first", false).await;
+
+    let export = dir.path().join("export");
+    fs::create_dir(&export).unwrap();
+    let orders = "COPY (SELECT id, customer_id, event_ts, amount, status, id % 7 AS weekday \
+                  FROM orders) TO STDOUT WITH (FORMAT csv, HEADER)";
+    fs::write(export.join("orders.csv"), server.psql("shop", orders)).unwrap();
+    let files = SourceLocation::Files(vec![export]);
+    let files = config(files, dir.path().join("files"), None);
+    let (exported, found) = sealed(open(files, deps(None)).await.unwrap()).await;
+    assert!(exported != lineage && related(&first, &found));
+
+    server.psql(
+        "shop",
+        "ALTER TABLE orders ADD COLUMN weather int DEFAULT 1",
+    );
+    for (run, snapshot) in [("live", false), ("copy", true)] {
+        let (other, found) = served("shop", run, snapshot).await;
+        assert!(other != lineage && related(&first, &found), "{run}");
+    }
+
+    for order in &mut shop.orders {
+        order.amount = (order.amount * 7_919 + 13) % 49_999 + 1;
+        order.status = ["paid", "open", "void"][(order.amount % 3) as usize].to_owned();
+        order.customer = CUSTOMERS + 1 - order.customer;
+        order.micros += i64::try_from(order.amount).unwrap() * 1_000_000;
+    }
+    for (id, region, score, _) in &mut shop.customers {
+        *score = (*score * 31 + *id) % 9_973;
+        *region = format!("area {}", *score % 7);
+    }
+    for (_, order, quantity) in &mut shop.items {
+        *order = *order % 977 + 1;
+        *quantity = *order % 11;
+    }
+    server.database("other", &shop.sql());
+    let (_, found) = served("other", "other", false).await;
+    assert!(!related(&first, &found), "another shop");
 }
 
 const KINDS: &str = "CREATE TYPE mood AS ENUM ('calm', 'loud');

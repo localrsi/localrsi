@@ -664,6 +664,10 @@ pub async fn execute(
     stores
         .inherit_lineages(report.lineage, &sealed.former_lineages)
         .await?;
+    let rows = &sealed.populations;
+    stores
+        .inherit_populations(report.lineage, rows, fabric::same_population)
+        .await?;
     // Strongest level first in the ordering.
     if report.isolation > config.min_isolation {
         return Err(refuse(

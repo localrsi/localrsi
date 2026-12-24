@@ -7240,6 +7240,8 @@ pub struct SealedSource {
     pub report: VaultSplitReport,
     /// Lineages of this data under the rule of version 0.1, for `Stores::inherit_lineages` (VLT-54).
     pub former_lineages: Vec<ContentHash>,
+    /// Samples of the rows, hashes only, for `Stores::inherit_populations` (VLT-51).
+    pub populations: Vec<Vec<u8>>,
     /// Shared values of the `--group` column: `Some(0)`, or `None` without one.
     pub groups_shared: Option<u64>,
     pub discovery: DiscoveryHandle,
@@ -7249,6 +7251,10 @@ pub struct SealedSource {
     pub vault: Box<dyn VaultTicket>,
     pub data_plane: DataPlane,
 }
+
+/// Whether two entries of `SealedSource::populations` were taken from the same rows (VLT-51).
+#[must_use]
+pub fn same_population(one: &[u8], other: &[u8]) -> bool;
 
 /// Memory account of queries and the memo cache.
 #[derive(Clone)]
@@ -7391,7 +7397,20 @@ impl Stores {
         lineage: ContentHash,
         former: &[ContentHash],
     ) -> Result<(), StoreError>;
+    /// Joins `lineage` to every other lineage that `same` finds to have the same rows, in both
+    /// directions, and keeps `sketches` for the ones to come. Returns how many there are. Called
+    /// before the Vault Gate charges (VLT-51).
+    pub async fn inherit_populations(
+        &self,
+        lineage: ContentHash,
+        sketches: &[Vec<u8>],
+        same: SamePopulation,
+    ) -> Result<u32, StoreError>;
 }
+
+/// `localrsi_data_fabric::same_population`. The CLI hands it over, since `swarm` does not depend on
+/// `data-fabric`.
+pub type SamePopulation = fn(&[u8], &[u8]) -> bool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Grounding {
@@ -8512,7 +8531,8 @@ Because `specialize` and `cluster` see stores, sidecars and backends only as tra
 | `training_checkpoints`, `rollout_batches` | `state.db` | Checkpoint; batch | Insert only; state |
 | `vault_charges` | `vault-ledger.db` | Charge against a Vault | **Append-only** |
 | `vault_tests` | `vault-ledger.db` | Hypothesis that a charge stands for | **Append-only** |
-| `former_lineages` | `vault-ledger.db` | Lineage that an earlier version gave to the same data | **Append-only** |
+| `former_lineages` | `vault-ledger.db` | Lineage that an earlier version gave to the same data, or that the same rows have under other columns | **Append-only** |
+| `populations` | `vault-ledger.db` | Sample of the rows behind a lineage, as hashes | **Append-only** |
 | `sql_memo` | `memo.db` | Cached Discovery result | Disposable |
 | `programs`, `adapters`, `cluster_nodes` | `project.db` | Program; adapter; paired node | Yes |
 | `predictions`, `prediction_outcomes` | `project.db` | Prediction; outcome | **Append-only** |
@@ -8974,6 +8994,27 @@ CREATE TRIGGER former_lineages_no_update BEFORE UPDATE ON former_lineages
 BEGIN SELECT RAISE(ABORT, 'former_lineages is append-only'); END;
 CREATE TRIGGER former_lineages_no_delete BEFORE DELETE ON former_lineages
 BEGIN SELECT RAISE(ABORT, 'former_lineages is append-only'); END;
+```
+
+**`crates/localrsi-swarm/migrations/vault_ledger/0004_populations.sql`**
+
+```sql
+-- `11f`, H-2: a lineage is made of column names, so a new column began a new one, with M and the looks
+-- at zero. A sketch is a sample of the rows behind a lineage, as hashes. When a source is sealed, its
+-- sketches are compared with these, and `former_lineages` gets a row in both directions for each
+-- lineage with the same rows.
+CREATE TABLE populations (
+    population_id  INTEGER PRIMARY KEY,
+    lineage        BLOB    NOT NULL CHECK (length(lineage) = 32),
+    sketch_hash    BLOB    NOT NULL CHECK (length(sketch_hash) = 32),
+    sketch         BLOB    NOT NULL,
+    UNIQUE (lineage, sketch_hash)
+) STRICT;
+
+CREATE TRIGGER populations_no_update BEFORE UPDATE ON populations
+BEGIN SELECT RAISE(ABORT, 'populations is append-only'); END;
+CREATE TRIGGER populations_no_delete BEFORE DELETE ON populations
+BEGIN SELECT RAISE(ABORT, 'populations is append-only'); END;
 ```
 
 **`crates/localrsi-swarm/migrations/memo/0001_init.sql`**
@@ -9656,6 +9697,26 @@ CREATE TABLE step_attempts (
 );
 ```
 
+**`crates/localrsi-swarm/migrations/postgres/0006_populations.sql`**
+
+```sql
+-- `vault_ledger/0004_populations.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE populations (
+    population_id  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    lineage        BYTEA    NOT NULL CHECK (octet_length(lineage) = 32),
+    sketch_hash    BYTEA    NOT NULL CHECK (octet_length(sketch_hash) = 32),
+    sketch         BYTEA    NOT NULL,
+    UNIQUE (lineage, sketch_hash)
+);
+
+CREATE TRIGGER populations_no_update BEFORE UPDATE ON populations
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER populations_no_delete BEFORE DELETE ON populations
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+```
+
 ### 7.4 Transactions
 
 These statements carry the guarantees of `02`, section 6. `localrsi-swarm` keeps them as named constants. Parameters are written `:name`; `sqlx` binds them by position.
@@ -9817,6 +9878,11 @@ INSERT INTO vault_tests (freeze_hash, hypothesis_id) VALUES (:freeze, :hypothesi
 -- vault-ledger.db. Before charge_vault, once per lineage that earlier versions gave to this data.
 INSERT INTO former_lineages (lineage, former) VALUES (:lineage, :former) ON CONFLICT (lineage, former) DO NOTHING;
 
+-- name: add_population
+-- vault-ledger.db. After the sketches of all other lineages were compared with it, in one transaction.
+INSERT INTO populations (lineage, sketch_hash, sketch) VALUES (:lineage, :sketch_hash, :sketch)
+ON CONFLICT (lineage, sketch_hash) DO NOTHING;
+
 -- name: charge_vault
 -- Its own transaction, taken with BEGIN IMMEDIATE. Durable before the first vault read.
 -- An earlier charge counts if it was for this very vault, or for one of its kin: the same lineage, a
@@ -9890,6 +9956,7 @@ WHERE batch_id = :batch AND state = 'accepted' RETURNING rollouts;
 | Close of an epoch | Archive and card rows, agent rows, `close_epoch`; barrier |
 | `VaultLedger::charge` | `read_charge`. Without a row: `list_test` per hypothesis, `charge_vault`, `read_charge` |
 | `Stores::inherit_lineages` | `link_lineage` per former lineage, before the Vault Gate charges |
+| `Stores::inherit_populations` | Reads the newest 64 sketches of every other lineage, `link_lineage` in both directions per lineage with the same rows, `add_population` per sketch |
 | `put_checkpoint` after a GRPO step | Insert checkpoint, `consume_batch` per batch |
 | `promote_adapter` | `promote_adapter` |
 

@@ -30,6 +30,7 @@ pub mod net;
 mod ontology;
 mod partition;
 mod plan;
+mod population;
 mod postgres;
 mod private;
 mod profile;
@@ -49,6 +50,7 @@ pub use fabric::{
 pub use files::{DuckDb, TableIntake};
 pub use isolate::EntityOverlap;
 pub use ontology::{Neighborhood, neighborhoods, pack_schema};
+pub use population::same_population;
 pub use profile::{ColumnProfile, TableProfile};
 pub use sidecar::ProcessSidecarHost;
 pub use source::DataPlane;

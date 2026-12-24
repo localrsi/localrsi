@@ -208,6 +208,10 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
     stores
         .inherit_lineages(sealed.report.lineage, &sealed.former_lineages)
         .await?;
+    let rows = &sealed.populations;
+    stores
+        .inherit_populations(sealed.report.lineage, rows, fabric::same_population)
+        .await?;
     app.note(format!(
         "vault isolation: {:?}; {} Discovery rows, {} Vault rows, {} quarantined",
         sealed.report.isolation,

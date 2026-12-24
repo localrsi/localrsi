@@ -78,7 +78,24 @@ impl Stores {
     ) -> Result<(), StoreError> {
         self.control.inherit_lineages(lineage, former).await
     }
+
+    /// Joins `lineage` to every other lineage in `vault-ledger.db` that `same` finds to have the
+    /// same rows, in both directions, and keeps `sketches` for the ones to come. A lineage is made
+    /// of column names, so without this a new column would start `M` and the looks again (VLT-51;
+    /// `11f`, H-2). Returns how many there are. Call it before the Vault Gate charges.
+    pub async fn inherit_populations(
+        &self,
+        lineage: ContentHash,
+        sketches: &[Vec<u8>],
+        same: SamePopulation,
+    ) -> Result<u32, StoreError> {
+        let control = &self.control;
+        control.inherit_populations(lineage, sketches, same).await
+    }
 }
+
+/// Whether two sketches were taken from the same rows. Whoever makes the sketches knows.
+pub type SamePopulation = fn(&[u8], &[u8]) -> bool;
 
 /// Opens `runs/<run_id>/state.db`, `vault-ledger.db`, `memo.db` and `project.db` below
 /// `project_dir`, running migrations and taking the file lock on the run.

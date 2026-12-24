@@ -12,7 +12,7 @@ use common::*;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use localrsi_data_fabric::{
     DuckDb, OpenSource, Outside, SourceLocation, SplitPins, open, open_pinned, open_production,
-    open_with,
+    open_with, same_population,
 };
 use localrsi_sql_vault::entity_bucket;
 use localrsi_types::{data::*, error::DataError, swarm::SplitPreference, verify::*};
@@ -306,9 +306,19 @@ async fn vault_rows_do_not_change_any_answer_under_a_temporal_split() {
     non_interference(SplitPreference::Temporal, Some(STATIC_CUSTOMERS), 150).await;
 }
 
-/// `a.csv` in a new directory, opened under `name`.
+/// `rows` in a file of a new directory, opened under `name`. The directory is gone afterwards.
 async fn named(rows: &str, file: &str, name: &str, ontology: Option<&str>) -> OpenSource {
     let dir = tempfile::tempdir().unwrap();
+    named_in(&dir, rows, file, name, ontology).await
+}
+
+async fn named_in(
+    dir: &tempfile::TempDir,
+    rows: &str,
+    file: &str,
+    name: &str,
+    ontology: Option<&str>,
+) -> OpenSource {
     fs::write(dir.path().join(file), rows).unwrap();
     let location = SourceLocation::Files(vec![dir.path().to_owned()]);
     let mut config = config(location, dir.path().join("run"), ontology);
@@ -363,6 +373,56 @@ async fn h2_the_lineage_follows_the_data_and_names_the_former_one() {
         former.iter().map(ToString::to_string).collect::<Vec<_>>(),
         ["6ad3aec2c44ffa27639c4fddb170761240084eafa75ebf4542366ab4ce0667b6"]
     );
+}
+
+/// `11f`, H-2: the sketches of a source find the same rows under other columns, other names and with
+/// more rows, and nothing else, whatever keys the other source has.
+#[tokio::test]
+async fn h2_the_same_rows_are_found_under_other_columns() {
+    let rows = |header: &str, ids: std::ops::Range<i64>, row: &dyn Fn(i64) -> String| {
+        let rows = ids.map(|id| format!("{id},{}\n", row(id)));
+        format!("{header}\n{}", rows.collect::<String>())
+    };
+    // Looks random, and is not the same for two tables.
+    let draw =
+        |table: i64, id: i64, below: i64| (id * 7_919 + table * 104_729).pow(2) % 1_009 % below;
+    let sealed = async |text: String, file: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let source = named_in(&dir, &text, file, "a", None).await;
+        let split = source.propose_split(1, SplitPreference::Entity).unwrap();
+        let sealed = source.seal(split, false).await.unwrap();
+        (sealed.report.lineage, sealed.populations)
+    };
+    let related = |one: &[Vec<u8>], other: &[Vec<u8>]| {
+        one.iter()
+            .any(|one| other.iter().any(|other| same_population(one, other)))
+    };
+    let person = |id| format!("{},{}", draw(1, id, 80), draw(2, id, 2));
+    let (lineage, first) =
+        sealed(rows("person_id,age,churned", 0..900, &person), "people.csv").await;
+    assert!(!first.is_empty());
+    let wider = |id| format!("{},{}", person(id), draw(3, id, 5));
+    let fewer = |id: i64| draw(2, id, 2).to_string();
+    for (what, text) in [
+        (
+            "a new column",
+            rows("person_id,age,churned,weather", 0..900, &wider),
+        ),
+        (
+            "and new rows",
+            rows("person_id,age,churned,weather", 0..1_300, &wider),
+        ),
+        ("and new names", rows("id,years,gone,w", 0..900, &wider)),
+        ("a column less", rows("person_id,churned", 0..900, &fewer)),
+    ] {
+        let (other, found) = sealed(text, "export.csv").await;
+        assert_ne!(other, lineage, "{what}");
+        assert!(related(&first, &found) && related(&found, &first), "{what}");
+    }
+    // Machines have the numbers of people, and also a column with two values.
+    let machine = |id| format!("{},{}", draw(4, id, 80), draw(5, id, 2));
+    let (_, others) = sealed(rows("machine_id,hours,failed", 0..900, &machine), "m.csv").await;
+    assert!(!others.is_empty() && !related(&first, &others));
 }
 
 /// Audit H-1: the identity in a run ID changes with the content and the reviewed ontology, and

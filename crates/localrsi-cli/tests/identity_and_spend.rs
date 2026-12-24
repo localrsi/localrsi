@@ -476,6 +476,61 @@ fn h2_a_renamed_directory_keeps_m_and_the_looks() {
     );
 }
 
+/// `11f`, H-2: a new column does not start M and the looks again, whatever else has another name.
+/// Other rows start at zero, also with the same keys.
+#[test]
+fn h2_an_added_column_keeps_m_and_the_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let project = dir.path().join("p");
+    let extend = |file: &Path, name: &str, value: &dyn Fn(usize) -> String| {
+        let text = std::fs::read_to_string(file).unwrap();
+        let lines = text.lines().enumerate().map(|(row, line)| match row {
+            0 => format!("{line},{name}\n"),
+            _ => format!("{line},{}\n", value(row)),
+        });
+        std::fs::write(file, lines.collect::<String>()).unwrap();
+    };
+    let data = dir.path().join("orders");
+    write_data(&data, 1);
+    let (first, receipt) = discovered(&project, &data, &mock);
+    assert_eq!(receipt["certification"]["look"], 1);
+    let m = receipt["m_run"].as_u64().unwrap();
+    assert!(m >= 1);
+
+    let wider = dir.path().join("wider");
+    write_data(&wider, 1);
+    extend(&wider.join("orders.csv"), "weather", &|row| {
+        (row * 7 % 5).to_string()
+    });
+    let output = run(&mut discover(&project, &wider, &mock));
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    assert!(
+        said(&output).contains(&format!("(prior M on this Vault: {m}, look 2)")),
+        "{}",
+        said(&output)
+    );
+
+    // Another shop with the same order numbers and customer numbers.
+    let other = dir.path().join("other");
+    write_data(&other, 99);
+    let mut draw = draws(5);
+    let mut customers = String::from("customer_id,region\n");
+    for c in 1..=1000 {
+        customers.push_str(&format!(
+            "{c},{}\n",
+            ["north", "south", "east"][draw(3) as usize]
+        ));
+    }
+    std::fs::write(other.join("customers.csv"), customers).unwrap();
+    extend(&other.join("orders.csv"), "weather_code", &|row| {
+        (row * 11 % 6).to_string()
+    });
+    let (run_dir, receipt) = discovered(&project, &other, &mock);
+    assert_ne!(run_dir, first);
+    assert_eq!(receipt["certification"]["look"], 1);
+}
+
 /// H-3: a remote model without a known price is refused before a key is read or a file is opened,
 /// with and without a cap.
 #[test]

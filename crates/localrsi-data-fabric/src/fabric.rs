@@ -33,7 +33,7 @@ use crate::{
     net::{Resolve, SystemResolver},
     ontology::{self, Contained, Overrides},
     partition::{Expected, Partitions, root_of},
-    plan,
+    plan, population,
     postgres::{Declared, DeclaredLink, Frozen, Live, Server},
     private::{PrivateDir, create_dir, replace_file},
     profile::{Profiler, TableProfile, binary_columns},
@@ -222,7 +222,8 @@ fn structure(tables: &[TableSchema]) -> Result<ContentHash, DataError> {
 /// What a source is to the vault ledger (VLT-51): the column names of every table, whatever order
 /// they come in. No name of a source, directory, file or table is part of it, because the operator
 /// can change one without changing the data (`11`, H-2). No type is either: the type of a CSV column
-/// can change with one more row.
+/// can change with one more row. Another set of columns is another lineage, which the ledger joins to
+/// this one if it has the same rows (`population`).
 fn lineage(tables: &[TableSchema]) -> Result<ContentHash, DataError> {
     let mut tables: Vec<Vec<&str>> = tables
         .iter()
@@ -506,6 +507,8 @@ impl OpenSource {
         } else {
             self.seal_files(&split, isolation, with_inner_folds).await?
         };
+        let backend = &self.raw.backend;
+        let populations = population::sample(backend, &self.survey, &catalog, &split).await?;
         // Nothing can read the raw source from here on, except the vault ticket of a live server.
         let Self {
             survey,
@@ -602,6 +605,7 @@ impl OpenSource {
         Ok(SealedSource {
             report,
             former_lineages: vec![former_lineage],
+            populations,
             discovery: handle,
             folds,
             vault: Box::new(vault),
@@ -941,6 +945,10 @@ pub struct SealedSource {
     /// count against [`VaultSplitReport::lineage`] once the caller has handed them to the ledger
     /// (`11`, H-2).
     pub former_lineages: Vec<ContentHash>,
+    /// Samples of the rows behind the lineage, hashes only, from both sides of the split. The
+    /// ledger finds earlier lineages of the same rows with them and [`crate::same_population`],
+    /// when a column was added or left out (`11f`, H-2).
+    pub populations: Vec<Vec<u8>>,
     pub discovery: DiscoveryHandle,
     /// Four entries when `with_inner_folds` was set, else empty.
     pub folds: Vec<FoldSources>,

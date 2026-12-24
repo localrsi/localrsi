@@ -1,5 +1,7 @@
 //! `VaultLedger` on `vault-ledger.db`, shared by every run of the project.
 
+use std::collections::BTreeSet;
+
 use async_trait::async_trait;
 use localrsi_types::{
     error::StoreError,
@@ -9,10 +11,11 @@ use localrsi_types::{
 use sqlx::SqliteConnection;
 
 use super::{
-    access::{conflict, db, hash, int, key, unsigned},
+    access::{conflict, db, get, hash, int, key, unsigned},
     recipes::Recipe,
-    sqlite::{Databases, Value, execute},
+    sqlite::{Databases, Value, backend, execute},
 };
+use crate::SamePopulation;
 
 async fn read(
     connection: &mut SqliteConnection,
@@ -118,6 +121,68 @@ pub(super) async fn link(
             .map_err(db)?;
     }
     tx.commit().await.map_err(db)
+}
+
+/// Sketches of one lineage that are compared, the newest ones. Rows come and go, so an old sample
+/// has little in common with the rows of today.
+const NEWEST: i64 = 64;
+
+/// `populations`: finds the lineages with the same rows and links them in both directions, because a
+/// charge under either name counts for the other from now on. No charge is changed.
+pub(super) async fn relate(
+    store: &Databases,
+    lineage: ContentHash,
+    sketches: &[Vec<u8>],
+    same: SamePopulation,
+) -> Result<u32, StoreError> {
+    // Two runs that seal at the same time must not miss each other, so this is one transaction.
+    let mut tx = store
+        .vault_ledger
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(db)?;
+    let sql = "SELECT lineage, sketch FROM ( \
+                   SELECT lineage, sketch, ROW_NUMBER() OVER \
+                          (PARTITION BY lineage ORDER BY population_id DESC) AS age \
+                   FROM populations WHERE lineage <> ?1) WHERE age <= ?2";
+    let known = sqlx::query(sql)
+        .bind(lineage.0.as_slice())
+        .bind(NEWEST)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+    let known = known
+        .iter()
+        .map(|row| Ok((key(row, "lineage")?, get(row, "sketch")?)));
+    let known: Vec<([u8; 32], Vec<u8>)> = known.collect::<Result<_, StoreError>>()?;
+    let own = sketches.to_vec();
+    let kin = tokio::task::spawn_blocking(move || {
+        let is_kin = |theirs: &Vec<u8>| own.iter().any(|mine| same(mine, theirs));
+        let kin = known.into_iter().filter(|(_, sketch)| is_kin(sketch));
+        kin.map(|(lineage, _)| lineage).collect::<BTreeSet<_>>()
+    });
+    let kin = kin.await.map_err(backend)?;
+    for other in &kin {
+        for (one, two) in [(&lineage.0, other), (other, &lineage.0)] {
+            let values = [("lineage", Value::Blob(one)), ("former", Value::Blob(two))];
+            execute(&mut tx, Recipe::LinkLineage, &values)
+                .await
+                .map_err(db)?;
+        }
+    }
+    for sketch in sketches {
+        let hash = ContentHash::of_parts("localrsi.population.v1", &[sketch]);
+        let values = [
+            ("lineage", Value::Blob(&lineage.0)),
+            ("sketch_hash", Value::Blob(&hash.0)),
+            ("sketch", Value::Blob(sketch)),
+        ];
+        execute(&mut tx, Recipe::AddPopulation, &values)
+            .await
+            .map_err(db)?;
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(kin.len() as u32)
 }
 
 #[cfg(test)]
@@ -255,6 +320,49 @@ mod tests {
         for change in [
             "DELETE FROM former_lineages",
             "UPDATE former_lineages SET former = lineage",
+        ] {
+            let refused = sqlx::query(change).execute(&db.vault_ledger).await;
+            assert!(refused.unwrap_err().to_string().contains("append-only"));
+        }
+    }
+
+    /// `11f`, H-2: a lineage with other columns and the same rows counts what the first one has
+    /// charged, and the first one counts what the new one adds. Other rows stay apart.
+    #[tokio::test]
+    async fn h2_lineages_with_the_same_rows_count_together() {
+        // The first byte stands for the rows.
+        let same: SamePopulation = |one, other| one.first() == other.first();
+        let dir = tempfile::tempdir().unwrap();
+        let under = |run: u8, lineage: u8| VaultClaim {
+            vault_fingerprint: ContentHash([0x40 + run; 32]),
+            lineage: ContentHash([lineage; 32]),
+            ..claim(run, 10, 1)
+        };
+        let run = async |number: u8, lineage: u8, sketches: &[&[u8]]| {
+            let claim = under(number, lineage);
+            let db = Databases::open(dir.path(), claim.run_id).await.unwrap();
+            let sketches: Vec<Vec<u8>> = sketches.iter().map(|s| s.to_vec()).collect();
+            let kin = relate(&db, claim.lineage, &sketches, same).await.unwrap();
+            let charge = db.charge(&claim).await.unwrap();
+            (kin, charge.m_prior, charge.uses_prior, charge.ledger_new)
+        };
+        assert_eq!(
+            run(1, 0xa, &[b"orders 1", b"customers"]).await,
+            (0, 0, 0, true)
+        );
+        // A column more.
+        assert_eq!(run(2, 0xb, &[b"orders 2"]).await, (1, 10, 1, false));
+        // Unrelated data, also when nothing is known about its rows.
+        assert_eq!(run(3, 0xc, &[b"patients"]).await, (0, 0, 0, true));
+        assert_eq!(run(4, 0xd, &[]).await, (0, 0, 0, true));
+        // Back to the first columns, and then to a third set that only knows the second.
+        assert_eq!(run(5, 0xa, &[b"orders 1"]).await, (1, 20, 2, false));
+        assert_eq!(run(6, 0xe, &[b"orders 3"]).await, (2, 30, 3, false));
+
+        let db = Databases::open(dir.path(), RunId([9; 16])).await.unwrap();
+        for change in [
+            "DELETE FROM populations",
+            "UPDATE populations SET sketch = x'00'",
         ] {
             let refused = sqlx::query(change).execute(&db.vault_ledger).await;
             assert!(refused.unwrap_err().to_string().contains("append-only"));

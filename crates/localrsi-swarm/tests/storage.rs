@@ -127,7 +127,7 @@ async fn the_ledger_is_copied_whole_while_others_open_and_close_it() {
             .fetch_one(&pool)
             .await
             .unwrap();
-        assert_eq!(migrated, 3);
+        assert_eq!(migrated, 4);
         let known = "SELECT COUNT(*) FROM sqlite_master WHERE name = 'pairs'";
         let known: i64 = sqlx::query_scalar(known).fetch_one(&pool).await.unwrap();
         if known == 1 {
@@ -188,9 +188,11 @@ impl Fixture {
     /// The database a recipe belongs to.
     fn pool(&self, recipe: Recipe) -> &SqlitePool {
         match recipe {
-            Recipe::ListTest | Recipe::LinkLineage | Recipe::ChargeVault | Recipe::ReadCharge => {
-                &self.db.vault_ledger
-            }
+            Recipe::ListTest
+            | Recipe::LinkLineage
+            | Recipe::AddPopulation
+            | Recipe::ChargeVault
+            | Recipe::ReadCharge => &self.db.vault_ledger,
             Recipe::EvictMemo => &self.db.memo,
             Recipe::Calibration | Recipe::PromoteAdapter => &self.db.project,
             _ => &self.db.state,
@@ -421,7 +423,7 @@ async fn files_are_migrated_and_have_the_specified_settings() {
     let db = &fixture.db;
     for (pool, migrations, synchronous, cache) in [
         (&db.state, 4, 1, -2048),
-        (&db.vault_ledger, 3, 2, -512),
+        (&db.vault_ledger, 4, 2, -512),
         (&db.memo, 1, 1, -512),
         (&db.project, 1, 1, -512),
     ] {
@@ -605,6 +607,14 @@ async fn every_recipe_runs_through_the_life_of_a_run() {
         ("former", Value::Blob(&chain)),
     ];
     f.run(Recipe::LinkLineage, &lineage).await.unwrap();
+    let sketch = [
+        ("lineage", Value::Blob(&chain)),
+        ("sketch_hash", Value::Blob(&chain)),
+        ("sketch", Value::Blob(b"rows")),
+    ];
+    for _ in 0..2 {
+        f.run(Recipe::AddPopulation, &sketch).await.unwrap();
+    }
     let all: BTreeSet<&str> = Recipe::ALL.iter().map(|recipe| recipe.name()).collect();
     assert_eq!(f.used, all);
 }

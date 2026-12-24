@@ -152,6 +152,11 @@ INSERT INTO vault_tests (freeze_hash, hypothesis_id) VALUES (:freeze, :hypothesi
 -- vault-ledger.db. Before charge_vault, once per lineage that earlier versions gave to this data.
 INSERT INTO former_lineages (lineage, former) VALUES (:lineage, :former) ON CONFLICT (lineage, former) DO NOTHING;
 
+-- name: add_population
+-- vault-ledger.db. After the sketches of all other lineages were compared with it, in one transaction.
+INSERT INTO populations (lineage, sketch_hash, sketch) VALUES (:lineage, :sketch_hash, :sketch)
+ON CONFLICT (lineage, sketch_hash) DO NOTHING;
+
 -- name: charge_vault
 -- Its own transaction, taken with BEGIN IMMEDIATE. Durable before the first vault read.
 -- An earlier charge counts if it was for this very vault, or for one of its kin: the same lineage, a
