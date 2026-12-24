@@ -44,7 +44,7 @@ enum Scalar<'t> {
 
 /// Sees the tokens of a document in order. The brackets it is told about are balanced.
 trait Visitor {
-    fn open(&mut self, at: usize, object: bool);
+    fn open(&mut self, object: bool);
     fn close(&mut self);
     fn key(&mut self, from: usize, end: usize, key: &str);
     fn scalar(&mut self, from: usize, end: usize, value: Scalar);
@@ -63,13 +63,11 @@ pub fn redact(raw: &str) -> Result<(String, Hits), RedactError> {
 fn rewrite<'a>(raw: &'a str, level: u8, hits: &mut Hits) -> Result<Cow<'a, str>, Invalid> {
     let mut pairs = Pairs::default();
     walk(raw, &mut pairs)?;
-    let mut found = pairs.found;
-    found.sort_unstable_by_key(|(at, _)| *at);
     let mut writer = Writer {
         raw,
         level,
         hits,
-        pairs: found.into_iter().peekable(),
+        pairs: pairs.found.into_iter(),
         stack: Vec::new(),
         member: None,
         out: String::new(),
@@ -103,7 +101,7 @@ fn walk(raw: &str, visitor: &mut dyn Visitor) -> Result<(), Invalid> {
         match (expect, b) {
             (Expect::Value | Expect::ValueOrEnd, b'{' | b'[') => {
                 let object = b == b'{';
-                visitor.open(i, object);
+                visitor.open(object);
                 stack.push(object);
                 expect = if object {
                     Expect::KeyOrEnd
@@ -178,12 +176,14 @@ fn walk(raw: &str, visitor: &mut dyn Visitor) -> Result<(), Invalid> {
 #[derive(Default)]
 struct Pairs {
     stack: Vec<PairFrame>,
-    /// Where such a container starts, and the class of the secret in it.
-    found: Vec<(usize, SecretClass)>,
+    /// One entry per container in the order in which they open, which is the order of the second
+    /// pass: the class of the secret in it, once it is closed. So nothing has to be sorted.
+    found: Vec<Option<SecretClass>>,
 }
 
 struct PairFrame {
-    at: usize,
+    /// Its entry in `found`.
+    place: usize,
     object: bool,
     /// The next value of this object is a name.
     names: bool,
@@ -196,27 +196,28 @@ struct PairFrame {
 const NO_TUPLE: u8 = 3;
 
 impl Visitor for Pairs {
-    fn open(&mut self, at: usize, object: bool) {
+    fn open(&mut self, object: bool) {
         if let Some(frame) = self.stack.last_mut() {
             frame.elements = NO_TUPLE;
         }
         self.stack.push(PairFrame {
-            at,
+            place: self.found.len(),
             object,
             names: false,
             elements: 0,
             class: None,
         });
+        self.found.push(None);
     }
 
     fn close(&mut self) {
         let Some(frame) = self.stack.pop() else {
             return;
         };
-        if let Some(class) = frame.class
-            && (frame.object || frame.elements == 2)
+        if (frame.object || frame.elements == 2)
+            && let Some(found) = self.found.get_mut(frame.place)
         {
-            self.found.push((frame.at, class));
+            *found = frame.class;
         }
     }
 
@@ -253,8 +254,8 @@ struct Writer<'a, 'h> {
     raw: &'a str,
     level: u8,
     hits: &'h mut Hits,
-    /// From [`Pairs`], in the order of the document.
-    pairs: std::iter::Peekable<std::vec::IntoIter<(usize, SecretClass)>>,
+    /// From [`Pairs`], one per container in the order of the document.
+    pairs: std::vec::IntoIter<Option<SecretClass>>,
     stack: Vec<Frame>,
     /// Class of the member whose value comes next.
     member: Option<SecretClass>,
@@ -300,13 +301,12 @@ impl Writer<'_, '_> {
 }
 
 impl Visitor for Writer<'_, '_> {
-    fn open(&mut self, at: usize, object: bool) {
+    fn open(&mut self, object: bool) {
         let class = self.class();
-        let pair = self.pairs.next_if(|(start, _)| *start == at);
         self.stack.push(Frame {
             object,
             class,
-            pair: pair.map(|(_, class)| class),
+            pair: self.pairs.next().flatten(),
             started: false,
             flag: false,
         });
@@ -513,4 +513,102 @@ fn number(bytes: &[u8], start: usize) -> Result<usize, Invalid> {
         i = digits(i)?;
     }
     Ok(i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A document of `count` containers, its clean form, and which containers hold a secret that
+    /// another member or element names. They are nested `depth` deep, and the name comes last, so
+    /// they close in the opposite order of their opening.
+    fn document(count: usize, depth: usize) -> (String, String, Vec<bool>) {
+        let (mut raw, mut clean) = (String::from("["), String::from("["));
+        let mut named = vec![false];
+        for tower in 0..count.div_ceil(depth) {
+            let mut ends = Vec::new();
+            for level in 0..depth {
+                let (head, hidden, tail, secret) = match (tower + level) % 4 {
+                    0 => ("{\"value\":\"", "S3CRET", "\",\"child\":", Some("password")),
+                    1 => ("{\"value\":\"", "blue", "\",\"child\":", Some("colour")),
+                    2 => ("{\"value\":\"", "S3CRET", "\",\"child\":", Some("db_token")),
+                    _ => ("[\"", "Authorization", "\",", None),
+                };
+                named.push(hidden == "S3CRET");
+                raw.extend([head, hidden, tail]);
+                clean.extend([head, &hidden.replace("S3CRET", "[REDACTED:kv]"), tail]);
+                ends.push(secret.map_or("]".to_owned(), |name| format!(",\"name\":\"{name}\"}}")));
+            }
+            // The innermost value, and a tuple beside the tower.
+            raw.push_str("[\"X-Api-Key\",\"S3CRET\"]");
+            clean.push_str("[\"X-Api-Key\",\"[REDACTED:kv]\"]");
+            named.push(true);
+            for end in ends.iter().rev() {
+                raw.push_str(end);
+                clean.push_str(end);
+            }
+            raw.push(',');
+            clean.push(',');
+        }
+        raw.push_str("0]");
+        clean.push_str("0]");
+        (raw, clean, named)
+    }
+
+    /// Counts what the first pass is told, and passes it on.
+    #[derive(Default)]
+    struct Counted {
+        pairs: Pairs,
+        tokens: usize,
+        most_open: usize,
+    }
+
+    impl Visitor for Counted {
+        fn open(&mut self, object: bool) {
+            self.tokens += 1;
+            self.pairs.open(object);
+            self.most_open = self.most_open.max(self.pairs.stack.len());
+        }
+
+        fn close(&mut self) {
+            self.tokens += 1;
+            self.pairs.close();
+        }
+
+        fn key(&mut self, from: usize, end: usize, key: &str) {
+            self.tokens += 1;
+            self.pairs.key(from, end, key);
+        }
+
+        fn scalar(&mut self, from: usize, end: usize, value: Scalar) {
+            self.tokens += 1;
+            self.pairs.scalar(from, end, value);
+        }
+    }
+
+    /// `11f`, RED-02: the containers used to be found in the order in which they close and then
+    /// sorted. Now each has its entry from the moment it opens, whatever closes first, and both
+    /// passes see every token once.
+    #[test]
+    fn red_02_containers_are_found_in_the_order_in_which_they_open() {
+        for (count, depth) in [(12, 3), (4_000, 1), (4_000, 40), (40_000, 40_000)] {
+            let (raw, clean, named) = document(count, depth);
+            let mut seen = Counted::default();
+            assert!(walk(&raw, &mut seen).is_ok());
+            let found: Vec<bool> = seen.pairs.found.iter().map(Option::is_some).collect();
+            assert!(found == named, "{count} containers, {depth} deep");
+            assert_eq!(seen.most_open, depth + 2);
+            let (text, hits) = redact(&raw).unwrap();
+            assert!(text == clean, "{count} containers, {depth} deep");
+            let secrets = named.iter().filter(|named| **named).count() as u64;
+            assert_eq!(hits.report(0).hits[0].count, secrets);
+            // Twice the towers are twice the tokens and twice the entries, to the last one.
+            let (twice, _, _) = document(2 * count, depth);
+            let mut more = Counted::default();
+            assert!(walk(&twice, &mut more).is_ok());
+            let work = |of: &Counted| (of.tokens - 3, of.pairs.found.len() - 1);
+            let (tokens, entries) = work(&seen);
+            assert_eq!(work(&more), (2 * tokens, 2 * entries));
+        }
+    }
 }

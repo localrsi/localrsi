@@ -15,8 +15,8 @@ use crate::{
     value::{Key, after_name, at_separator, at_value},
 };
 
-/// What a recognizer looks for behind a long run of blanks. Blanks hold no anchor and no secret,
-/// so the engine lets them through, whatever their number, and then calls [`resume`].
+/// What a recognizer looks for behind a long run of blanks, or of markers. They hold no secret, so
+/// the engine lets them through, whatever their number, and then calls [`resume`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
     Separator(Key),

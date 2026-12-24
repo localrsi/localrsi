@@ -423,6 +423,10 @@ const SCHEMES: [&[u8]; 7] = [
     b"aws4-hmac-sha256",
 ];
 
+/// Markers in a row that are looked at together. After them the engine lets them through and asks
+/// again, so a run of any length needs no memory and no byte of it is read twice (RED-02, RED-03).
+const MARKERS: usize = 8;
+
 fn word(v: &View, value: usize, key: Key) -> Outcome {
     let secret = |resume| {
         Ok(Verdict::Secret {
@@ -440,8 +444,16 @@ fn word(v: &View, value: usize, key: Key) -> Outcome {
         return Ok(Verdict::Clean);
     }
     let mut known = value;
+    let mut markers = 0;
     while let Some(n) = v.marker(known)? {
+        if markers == MARKERS {
+            return Ok(Verdict::Wait {
+                resume: known,
+                wait: Wait::Value(key),
+            });
+        }
         known += n;
+        markers += 1;
     }
     if known > value {
         if word_ends(v, known)? {
