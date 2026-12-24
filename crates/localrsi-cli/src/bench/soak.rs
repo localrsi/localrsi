@@ -19,7 +19,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, anyhow};
@@ -28,13 +28,16 @@ use clap::Parser;
 use futures_util::{StreamExt, stream};
 use localrsi_swarm::{Route, store::private};
 use localrsi_types::{
+    control::{MemoryLevel, SwarmSnapshot},
     error::InferenceError,
+    hardware::{HostSample, ThermalState},
     id::ContentHash,
     inference::{
         BackendKind, ChatRole, CompletionChunk, CompletionRequest, CompletionStream, FinishReason,
         InferenceBackend, LoraAdapterRef, ModelDescriptor, TokenUsage,
     },
     redact::{Redacted, Redactor},
+    swarm::RunStatus,
     verify::FalsifierKind,
 };
 use serde::{Deserialize, Serialize};
@@ -55,6 +58,14 @@ use crate::{
 };
 
 const SAMPLE_SECONDS: u64 = 5;
+/// A line through fewer samples than these says nothing, and neither does one over a window of
+/// which a fifth was not seen, or a minute in a row (`11f`, P2-H6).
+const MIN_SAMPLES: u64 = 10;
+const MAX_GAP_SECONDS: f64 = if 6 * SAMPLE_SECONDS > 60 {
+    (6 * SAMPLE_SECONDS) as f64
+} else {
+    60.0
+};
 /// `08` section 2.5: 128 lanes with turns of 6 s, which is more than one Mac can serve.
 const LANES: u32 = 128;
 const TURNS_PER_SECOND: f64 = 21.0;
@@ -230,11 +241,16 @@ async fn swarm(dir: &Path, load: Load) -> anyhow::Result<Value> {
         falsify: true,
         price: None,
     };
+    let (observer, snapshots) = tokio::sync::oneshot::channel();
     let mode = Mode::Given {
         routes: vec![route],
         meter: None,
         nonce_key: None,
+        observer: Some(observer),
     };
+    let watch = Arc::new(Mutex::new(Watch::default()));
+    let begins = model.gaps().started + Duration::from_secs(load.warmup_seconds);
+    let watcher = tokio::spawn(keep_watch(snapshots, begins, Arc::clone(&watch)));
     let memory = Memory {
         memo_bytes: MEMO_BYTES,
         ..Memory::default()
@@ -246,13 +262,115 @@ async fn swarm(dir: &Path, load: Load) -> anyhow::Result<Value> {
         &app, run_id, config, launch, mode, source, memory,
     ))
     .await;
+    watcher.abort();
     match ended {
         // Paused, because the window is over.
         Err(error) if cancel.is_cancelled() && exit_of(&error) == Exit::Failure => {
-            Ok(model.gaps().report())
+            let mut report = model.gaps().report();
+            let watch = watch.lock().unwrap_or_else(PoisonError::into_inner);
+            report["diagnostics"] = serde_json::to_value(&*watch)?;
+            Ok(report)
         }
         Err(error) => Err(error),
         Ok(_) => Err(anyhow!("the run ended before its window")),
+    }
+}
+
+// ---------------------------------------------------------------- why it stood still
+
+/// What the governor and the machine did to the load in the window. A soak whose load was missing
+/// proves nothing, and only this tells why it was (`11f`, P2-H6).
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+struct Watch {
+    /// Seconds of the window that were watched.
+    seconds: f64,
+    pauses: u32,
+    paused_seconds: f64,
+    /// Seconds at each level of the memory governor.
+    memory_seconds: Levels,
+    peak_governed_bytes: u64,
+    on_battery_seconds: f64,
+    /// At 20% the run pauses, and at 30% it goes on.
+    min_battery_percent: Option<u8>,
+    hottest: Option<ThermalState>,
+    min_free_disk_bytes: Option<u64>,
+    #[serde(skip)]
+    paused: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+struct Levels {
+    normal: f64,
+    soft: f64,
+    hard: f64,
+    emergency: f64,
+}
+
+impl Watch {
+    /// The state of the swarm for the last `seconds`.
+    fn swarm(&mut self, seconds: f64, now: &SwarmSnapshot) {
+        self.seconds += seconds;
+        let paused = now.status == RunStatus::Paused;
+        self.pauses += u32::from(paused && !self.paused);
+        self.paused = paused;
+        if paused {
+            self.paused_seconds += seconds;
+        }
+        let levels = &mut self.memory_seconds;
+        *match now.memory {
+            MemoryLevel::Normal => &mut levels.normal,
+            MemoryLevel::Soft => &mut levels.soft,
+            MemoryLevel::Hard => &mut levels.hard,
+            MemoryLevel::Emergency => &mut levels.emergency,
+        } += seconds;
+        self.peak_governed_bytes = self.peak_governed_bytes.max(now.governed_bytes);
+    }
+
+    fn host(&mut self, seconds: f64, now: &HostSample) {
+        if now.on_battery == Some(true) {
+            self.on_battery_seconds += seconds;
+        }
+        let free = self.min_free_disk_bytes.into_iter();
+        self.min_free_disk_bytes = free.chain(now.free_disk_bytes).min();
+        let percent = self.min_battery_percent.into_iter();
+        self.min_battery_percent = percent.chain(now.battery_percent).min();
+        let heat = |state: &ThermalState| *state as u8;
+        let states = self.hottest.into_iter().chain(now.thermal);
+        self.hottest = states.max_by_key(heat);
+    }
+}
+
+type Snapshots = Arc<dyn localrsi_types::control::SnapshotSource>;
+
+/// Looks at the swarm once per second, and at the machine as often as the parent does.
+async fn keep_watch(
+    snapshots: tokio::sync::oneshot::Receiver<Snapshots>,
+    begins: Instant,
+    watch: Arc<Mutex<Watch>>,
+) {
+    let Ok(snapshots) = snapshots.await else {
+        return;
+    };
+    tokio::time::sleep_until(begins.into()).await;
+    let mut every = tokio::time::interval(Duration::from_secs(1));
+    let (mut before, mut host_before) = (Instant::now(), Instant::now());
+    let seen = |change: &dyn Fn(&mut Watch)| {
+        change(&mut watch.lock().unwrap_or_else(PoisonError::into_inner));
+    };
+    for tick in 0u64.. {
+        every.tick().await;
+        let now = Instant::now();
+        let seconds = now.duration_since(before).as_secs_f64();
+        before = now;
+        seen(&|watch| watch.swarm(seconds, &snapshots.latest()));
+        if tick.is_multiple_of(SAMPLE_SECONDS) {
+            let sample = tokio::task::spawn_blocking(localrsi_probe::sample_host).await;
+            let seconds = now.duration_since(host_before).as_secs_f64();
+            host_before = now;
+            if let Ok(sample) = sample {
+                seen(&|watch| watch.host(seconds, &sample));
+            }
+        }
     }
 }
 
@@ -530,19 +648,25 @@ pub(super) async fn measure(exe: &Path, scratch: &Path, load: Load) -> anyhow::R
     let dir = scratch.join("swarm");
     private::build(&dir)?;
     let log = dir.join("stderr.log");
+    // It can quote whatever the process says, so nobody else reads it, whatever the umask (M-1).
+    let stderr = private::create(&log)?;
     let mut child = tokio::process::Command::new(exe)
         .arg("__swarm-soak")
         .arg(&dir)
         .arg(serde_json::to_string(&load)?)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(std::fs::File::create(&log)?)
+        .stderr(stderr)
         .kill_on_drop(true)
         .spawn()?;
     let started = Instant::now();
+    let by_the_wall = SystemTime::now();
     let pid = child.id().context("the soak has ended at once")?;
     let mut samples: Vec<(f64, u64)> = Vec::new();
+    let mut unread = 0u64;
     let mut every = tokio::time::interval(Duration::from_secs(SAMPLE_SECONDS));
+    // Samples that are made up for all at once would be no samples of the time that was missed.
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let early = loop {
         every.tick().await;
         if let Some(status) = child.try_wait()? {
@@ -550,11 +674,15 @@ pub(super) async fn measure(exe: &Path, scratch: &Path, load: Load) -> anyhow::R
         }
         let now = started.elapsed().as_secs_f64();
         let rss = tokio::task::spawn_blocking(move || super::rss_of(pid)).await?;
+        unread += u64::from(rss.is_none());
         samples.extend(rss.map(|rss| (now, rss)));
         if now >= load.seconds() as f64 {
             break None;
         }
     };
+    // The clock of the samples stands still while the machine sleeps. The other one does not.
+    let suspended = by_the_wall.elapsed().unwrap_or_default();
+    let suspended = suspended.saturating_sub(started.elapsed()).as_secs_f64();
     drop(child.stdin.take());
     let output = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await;
     let trace = output
@@ -569,12 +697,24 @@ pub(super) async fn measure(exe: &Path, scratch: &Path, load: Load) -> anyhow::R
     }
     let status = if trace.is_some() { "ok" } else { "failed" };
     let buckets = trace.as_ref().map(|trace| trace["buckets"].clone());
-    let calls = trace.as_ref().map(|trace| trace["calls"].clone());
     let overhead = Overhead::read(buckets.as_ref());
-    let fit = Fit::of(&samples, load.warmup_seconds as f64);
-    let trial = |unit: &str, values: Value| Trial {
-        status,
-        ..Trial::ok("localrsi", unit, load.seed, values)
+    let (warmup, window) = (load.warmup_seconds as f64, load.window_seconds as f64);
+    let fit = Fit::of(&samples, warmup, window);
+    // Both trials say what the load was and how well it was seen.
+    let conditions = conditions(
+        trace.as_ref(),
+        Coverage::of(&samples, warmup, window),
+        unread,
+        suspended,
+    );
+    let trial = |unit: &str, mut values: Value| {
+        if let Some(values) = values.as_object_mut() {
+            values.extend(conditions.clone());
+        }
+        Trial {
+            status,
+            ..Trial::ok("localrsi", unit, load.seed, values)
+        }
     };
     Ok(vec![
         trial(
@@ -593,7 +733,6 @@ pub(super) async fn measure(exe: &Path, scratch: &Path, load: Load) -> anyhow::R
             json!({
                 "agents": load.agents,
                 "lanes": LANES,
-                "model_calls": calls,
                 "memo_bytes": MEMO_BYTES,
                 "warmup_seconds": load.warmup_seconds,
                 "window_seconds": load.window_seconds,
@@ -605,6 +744,77 @@ pub(super) async fn measure(exe: &Path, scratch: &Path, load: Load) -> anyhow::R
             }),
         ),
     ])
+}
+
+/// What the receipt has to say about a soak whatever its result, in the trials of SYS-7 and SYS-8
+/// alike. `trace` is the report of the process, if it came to its end.
+fn conditions(
+    trace: Option<&Value>,
+    coverage: Coverage,
+    unread: u64,
+    suspended: f64,
+) -> Map<String, Value> {
+    let of_trace = |name: &str| trace.map_or(Value::Null, |trace| trace[name].clone());
+    let entries = [
+        ("model_calls", of_trace("calls")),
+        ("expected_samples", json!(coverage.expected)),
+        ("missing_samples", json!(coverage.missing())),
+        ("unread_samples", json!(unread)),
+        ("max_gap_seconds", json!(coverage.max_gap_seconds)),
+        ("suspended_seconds", json!(suspended)),
+        ("diagnostics", of_trace("diagnostics")),
+    ];
+    let entries = entries.map(|(name, value)| (name.to_owned(), value));
+    entries.into_iter().collect()
+}
+
+/// How much of a window the samples show.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Coverage {
+    /// Intervals of [`SAMPLE_SECONDS`] with a sample. Several in one of them count once.
+    seen: u64,
+    expected: u64,
+    /// The longest time without a sample, also before the first one and after the last one.
+    max_gap_seconds: f64,
+    /// Each sample is later than the one before, also in the warm-up.
+    ordered: bool,
+}
+
+impl Coverage {
+    /// `samples` are seconds and bytes. The window begins with the end of the warm-up.
+    fn of(samples: &[(f64, u64)], warmup_seconds: f64, window_seconds: f64) -> Self {
+        let every = SAMPLE_SECONDS as f64;
+        let end = warmup_seconds + window_seconds;
+        let (mut seen, mut slot) = (0, None);
+        let (mut last, mut gap) = (warmup_seconds, 0.0f64);
+        for (at, _) in samples.iter().filter(|(at, _)| *at >= warmup_seconds) {
+            gap = gap.max(at - last);
+            last = *at;
+            let this = ((at - warmup_seconds) / every) as u64;
+            seen += u64::from(slot != Some(this));
+            slot = Some(this);
+        }
+        Self {
+            seen,
+            expected: (window_seconds / every) as u64,
+            max_gap_seconds: gap.max(end - last),
+            ordered: samples.iter().all(|(at, _)| at.is_finite())
+                && samples.is_sorted_by(|a, b| a.0 < b.0),
+        }
+    }
+
+    const fn missing(&self) -> u64 {
+        self.expected.saturating_sub(self.seen)
+    }
+
+    /// Whether a line through the samples says something about the window. The same rule holds for
+    /// every profile: a short run may show less, but not from fewer samples than it planned.
+    fn holds(&self) -> bool {
+        self.ordered
+            && self.seen >= MIN_SAMPLES
+            && self.seen * 5 >= self.expected * 4
+            && self.max_gap_seconds <= MAX_GAP_SECONDS
+    }
 }
 
 /// The overhead of a step, from the gaps of a trace.
@@ -658,24 +868,28 @@ pub(super) struct Fit {
 }
 
 impl Fit {
-    /// `samples` are seconds and bytes.
+    /// `samples` are seconds and bytes. `None` if they do not cover the window ([`Coverage`]).
     ///
     /// Successive samples are not independent: memory that was taken stays taken. The usual
     /// standard error would be far too small, so this one is Newey and West's, with Bartlett
     /// weights over `1.3 sqrt(n)` lags. An estimate over so many lags varies itself, and the wider
     /// quantile of Kiefer and Vogelsang (2005) allows for that. The resident set moves in pages,
     /// which is an error of its own.
-    pub(super) fn of(samples: &[(f64, u64)], warmup_seconds: f64) -> Option<Self> {
+    pub(super) fn of(
+        samples: &[(f64, u64)],
+        warmup_seconds: f64,
+        window_seconds: f64,
+    ) -> Option<Self> {
         const PAGE_MB: f64 = 16_384.0 / 1e6;
+        if !Coverage::of(samples, warmup_seconds, window_seconds).holds() {
+            return None;
+        }
         let points: Vec<(f64, f64)> = samples
             .iter()
             .filter(|(at, _)| *at >= warmup_seconds)
             .map(|(at, rss)| (at / 3_600.0, *rss as f64 / 1e6))
             .collect();
         let n = points.len() as f64;
-        if n < 4.0 {
-            return None;
-        }
         let mean = |of: fn(&(f64, f64)) -> f64| points.iter().map(of).sum::<f64>() / n;
         let (x, y) = (mean(|p| p.0), mean(|p| p.1));
         let sxx: f64 = points.iter().map(|p| (p.0 - x).powi(2)).sum();
@@ -713,7 +927,11 @@ impl Fit {
         let read = |sample: &Value| Some((sample.get(0)?.as_f64()?, sample.get(1)?.as_u64()?));
         let samples = values.get("samples")?.as_array()?;
         let samples: Vec<(f64, u64)> = samples.iter().map(read).collect::<Option<_>>()?;
-        Self::of(&samples, super::number(values, "warmup_seconds")?)
+        Self::of(
+            &samples,
+            super::number(values, "warmup_seconds")?,
+            super::number(values, "window_seconds")?,
+        )
     }
 
     /// `None` if the window is too short to tell. One page of 16 KiB in a minute is 1 MB per hour,
@@ -749,15 +967,24 @@ fn student_975(freedom: f64) -> f64 {
 /// Why the trials cannot carry the release gate G-B4-10, if they cannot.
 pub(super) fn too_short_for_a_release(raw: &[Value]) -> Option<String> {
     let soak = super::values(raw, "sys8/soak").next();
-    let covered = soak.and_then(|(_, values)| {
+    let planned = soak.and_then(|(_, values)| {
         let warmup = super::number(values, "warmup_seconds")?;
-        Some((warmup, Fit::read(values)?.hours * 3_600.0))
+        Some((warmup, super::number(values, "window_seconds")?))
     });
-    let (warmup, window) = covered.unwrap_or_default();
+    let (warmup, window) = planned.unwrap_or_default();
+    if warmup < RELEASE_WARMUP as f64 || window < RELEASE_WINDOW as f64 {
+        return Some("SYS-8 needs 8 hours, the first of them as warm-up".to_owned());
+    }
     // A sample may come late.
     let slack = 2.0 * SAMPLE_SECONDS as f64;
-    let enough = warmup >= RELEASE_WARMUP as f64 && window + slack >= RELEASE_WINDOW as f64;
-    (!enough).then(|| "SYS-8 needs 8 hours, the first of them as warm-up".to_owned())
+    let fit = soak.and_then(|(_, values)| Fit::read(values));
+    let seen = fit.is_some_and(|fit| fit.hours * 3_600.0 + slack >= RELEASE_WINDOW as f64);
+    (!seen).then(|| {
+        format!(
+            "SYS-8 needs a sample every {SAMPLE_SECONDS} s of its window: in order, at most a \
+             fifth missing, and none for more than {MAX_GAP_SECONDS} s"
+        )
+    })
 }
 
 #[cfg(test)]
@@ -788,8 +1015,8 @@ mod tests {
             // 20 MB in the first quarter of an hour, and nothing after it.
             *rss += (20e6 * (*at).min(900.0) / 900.0) as u64;
         }
-        assert!(Fit::of(&grown, 0.0).unwrap().low > MAX_MB_PER_HOUR);
-        let fit = Fit::of(&grown, 900.0).unwrap();
+        assert!(Fit::of(&grown, 0.0, 3_600.0).unwrap().low > MAX_MB_PER_HOUR);
+        let fit = Fit::of(&grown, 900.0, 2_700.0).unwrap();
         assert!(fit.mb_per_hour.abs() < 0.5 && (fit.hours - 0.75).abs() < 0.01);
         assert!(fit.low < 0.0 && 0.0 < fit.high && fit.high < 1.0, "{fit:?}");
         assert_eq!(fit.verdict(), Some(true));
@@ -798,19 +1025,153 @@ mod tests {
     #[test]
     fn sys8_a_leak_fails_and_a_short_window_does_not_pretend() {
         // The nightly window: 3 MB per hour, under noise of 1 MB.
-        let leak = Fit::of(&samples(1_800, 3.0, wobble), 0.0).unwrap();
+        let leak = Fit::of(&samples(1_800, 3.0, wobble), 0.0, 1_800.0).unwrap();
         assert!((leak.mb_per_hour - 3.0).abs() < 1.0, "{leak:?}");
         assert_eq!(leak.verdict(), Some(false));
         // The same in a minute is lost in the noise, and that is no pass.
-        let short = Fit::of(&samples(60, 3.0, wobble), 0.0).unwrap();
+        let short = Fit::of(&samples(60, 3.0, wobble), 0.0, 60.0).unwrap();
         assert_eq!(short.verdict(), None, "{short:?}");
         // A gross leak shows in a minute too: 2 MB of it.
-        let gross = Fit::of(&samples(60, 120.0, |n| wobble(n) / 10.0), 0.0).unwrap();
+        let gross = Fit::of(&samples(60, 120.0, |n| wobble(n) / 10.0), 0.0, 60.0).unwrap();
         assert_eq!(gross.verdict(), Some(false), "{gross:?}");
         // The interval never gets narrower than the pages of the resident set.
-        let flat = Fit::of(&samples(60, 0.0, |_| 0.0), 0.0).unwrap();
+        let flat = Fit::of(&samples(60, 0.0, |_| 0.0), 0.0, 60.0).unwrap();
         assert!(flat.high > 0.2 && flat.verdict() == Some(true), "{flat:?}");
-        assert_eq!(Fit::of(&samples(10, 0.0, |_| 0.0), 0.0), None);
+        assert_eq!(Fit::of(&samples(10, 0.0, |_| 0.0), 0.0, 10.0), None);
+    }
+
+    /// `11f`, P2-H6: a flat line through a few samples is no proof that memory was flat.
+    #[test]
+    fn p2_h6_samples_that_do_not_cover_the_window_are_no_measurement() {
+        const HOURS_7: f64 = 7.0 * 3_600.0;
+        let flat = |at: &[f64]| at.iter().map(|at| (*at, 40_000_000)).collect::<Vec<_>>();
+        let every = |seconds: u64| (0..=seconds / 5).map(|n| (n * 5) as f64);
+        let read = |samples: &[(f64, u64)], window: f64| {
+            let values = json!({"warmup_seconds": 0, "window_seconds": window, "samples": samples});
+            Fit::read(values.as_object().unwrap())
+        };
+        let refused = |samples: &[(f64, u64)], window: f64| {
+            assert_eq!(Fit::of(samples, 0.0, window), None);
+            assert_eq!(read(samples, window), None);
+        };
+        let whole = flat(&every(7 * 3_600).collect::<Vec<_>>());
+        assert_eq!(read(&whole, HOURS_7).unwrap().verdict(), Some(true));
+
+        // Four of 5,040, at the ends and in between.
+        refused(&flat(&[0.0, 8_400.0, 16_800.0, HOURS_7]), HOURS_7);
+        // As many as were planned, but all at the ends.
+        let ends = (0..5_040).map(|n| {
+            if n < 2_520 {
+                n as f64 / 1e3
+            } else {
+                HOURS_7 + n as f64
+            }
+        });
+        refused(&flat(&ends.collect::<Vec<_>>()), HOURS_7);
+        // Not in order, twice at the same time, and no time at all. In the warm-up as well.
+        for (at, seconds) in [(700, 3_490.0), (700, 3_495.0), (700, f64::NAN)] {
+            let mut samples = whole.clone();
+            samples[at].0 = seconds;
+            assert_eq!(Fit::of(&samples, 0.0, HOURS_7), None, "{seconds}");
+            assert_eq!(Fit::of(&samples, 3_600.0, HOURS_7 - 3_600.0), None);
+        }
+        // Without a minute in the middle, at the beginning or at the end, although 99% are there.
+        for hole in [600.0..665.0, -1.0..65.0, HOURS_7 - 65.0..HOURS_7 + 1.0] {
+            let mut samples = whole.clone();
+            samples.retain(|(at, _)| !hole.contains(at));
+            refused(&samples, HOURS_7);
+        }
+        // Three of four are too few, and five of six are enough, without any long gap.
+        let some = |n: usize| {
+            let kept = whole.iter().enumerate().filter(|(at, _)| at % n != 0);
+            kept.map(|(_, sample)| *sample).collect::<Vec<_>>()
+        };
+        refused(&some(4), HOURS_7);
+        assert!(read(&some(6), HOURS_7).is_some());
+        // The same rule holds for a run of a minute.
+        let minute = flat(&every(60).collect::<Vec<_>>());
+        assert!(read(&minute, 60.0).is_some());
+        refused(&minute[..9], 60.0);
+
+        let coverage = Coverage::of(&some(4), 0.0, HOURS_7);
+        assert_eq!((coverage.expected, coverage.missing()), (5_040, 1_260));
+        assert!(
+            (coverage.max_gap_seconds - 10.0).abs() < 1e-9,
+            "{coverage:?}"
+        );
+    }
+
+    /// `11f`, P2-H6: a receipt without a verdict says why the load was missing.
+    #[test]
+    fn p2_h6_the_receipt_has_calls_gaps_and_pauses() {
+        let run = localrsi_types::id::RunId([1; 16]);
+        let mut now = (*localrsi_swarm::snapshot_channel(run).1.latest()).clone();
+        let mut watch = Watch::default();
+        for (status, memory, governed) in [
+            (RunStatus::Running, MemoryLevel::Normal, 20),
+            (RunStatus::Paused, MemoryLevel::Emergency, 50),
+            (RunStatus::Paused, MemoryLevel::Emergency, 49),
+            (RunStatus::Running, MemoryLevel::Soft, 36),
+            (RunStatus::Paused, MemoryLevel::Soft, 36),
+        ] {
+            (now.status, now.memory, now.governed_bytes) = (status, memory, governed);
+            watch.swarm(2.0, &now);
+        }
+        let host = |percent: Option<u8>, thermal| HostSample {
+            on_battery: percent.map(|percent| percent < 50),
+            battery_percent: percent,
+            thermal,
+            free_disk_bytes: Some(7),
+            ..HostSample::default()
+        };
+        watch.host(5.0, &host(Some(60), Some(ThermalState::Fair)));
+        watch.host(5.0, &host(Some(13), Some(ThermalState::Serious)));
+        watch.host(5.0, &host(None, None));
+        let trace = json!({"calls": 77, "buckets": [], "diagnostics": watch});
+        let samples = samples(60, 0.0, |_| 0.0);
+        let coverage = Coverage::of(&samples[..11], 0.0, 60.0);
+        let said = Value::Object(conditions(Some(&trace), coverage, 2, 0.5));
+        assert_eq!(
+            said,
+            json!({
+                "model_calls": 77, "expected_samples": 12, "missing_samples": 1,
+                "unread_samples": 2, "max_gap_seconds": 10.0, "suspended_seconds": 0.5,
+                "diagnostics": {
+                    "seconds": 10.0, "pauses": 2, "paused_seconds": 6.0,
+                    "memory_seconds": {"normal": 2.0, "soft": 4.0, "hard": 0.0, "emergency": 4.0},
+                    "peak_governed_bytes": 50, "on_battery_seconds": 5.0,
+                    "min_battery_percent": 13, "hottest": "serious", "min_free_disk_bytes": 7,
+                },
+            })
+        );
+        // Also when the process died: then only the parent knows something.
+        let said = conditions(None, coverage, 0, 0.0);
+        assert_eq!(said["model_calls"], Value::Null);
+        assert_eq!(said["missing_samples"], json!(1));
+    }
+
+    /// M-1: what the process says on its standard error is for its owner alone, whatever the umask
+    /// is and whoever made the file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m1_the_log_of_the_soak_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = tempfile::tempdir().unwrap();
+        let log = scratch.path().join("swarm/stderr.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "older").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o666)).unwrap();
+        // A process that ends at once. Its trials have failed, and its log is there.
+        let load = Load::of(ProfileArg::Smoke, 1);
+        let ended = measure(Path::new("/usr/bin/false"), scratch.path(), load).await;
+        let trials = ended.unwrap();
+        assert!(trials.iter().all(|trial| trial.status == "failed"));
+        for trial in &trials {
+            assert_eq!(trial.values["missing_samples"], json!(4), "{}", trial.unit);
+        }
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(std::fs::read(&log).unwrap(), b"");
     }
 
     /// Memory that was taken stays taken, so neighbours are alike. With the usual standard error
@@ -827,7 +1188,7 @@ mod tests {
                     ((n * 5) as f64, ((40.0 + level) * 1e6) as u64)
                 })
                 .collect();
-            let fit = Fit::of(&points, 0.0).unwrap();
+            let fit = Fit::of(&points, 0.0, 1_800.0).unwrap();
             alarms += u32::from(fit.low > 0.0 || fit.high < 0.0);
         }
         // In 3,000 walks of this length it is 8.5%, and 5.8% at the length of a release.
@@ -908,15 +1269,20 @@ mod tests {
 
     #[test]
     fn a_release_needs_the_whole_soak() {
-        let raw = |warmup: u64, seconds: u64| {
-            let samples = samples(seconds, 0.0, |_| 0.0);
+        let of = |warmup: u64, seconds: u64, samples: &[(f64, u64)]| {
             vec![json!({"unit": "sys8/soak", "status": "ok",
-                "values": {"warmup_seconds": warmup, "samples": samples}})]
+                "values": {"warmup_seconds": warmup, "samples": samples,
+                    "window_seconds": seconds.saturating_sub(warmup)}})]
         };
+        let raw = |warmup: u64, seconds: u64| of(warmup, seconds, &samples(seconds, 0.0, |_| 0.0));
         assert_eq!(too_short_for_a_release(&raw(3_600, 8 * 3_600)), None);
         assert!(too_short_for_a_release(&raw(3_600, 600)).is_some());
         assert!(too_short_for_a_release(&raw(900, 2_700)).is_some());
         assert!(too_short_for_a_release(&raw(0, 8 * 3_600)).is_some());
+        // The first and the last sample alone do not make 8 hours.
+        let few = [3_600.0, 12_000.0, 20_400.0, 28_800.0].map(|at| (at, 40_000_000));
+        let refused = too_short_for_a_release(&of(3_600, 8 * 3_600, &few));
+        assert!(refused.unwrap().contains("every 5 s"));
         assert!(too_short_for_a_release(&[]).is_some());
         let gate = Load::of(ProfileArg::Gate, 1);
         assert_eq!(gate.seconds(), 8 * 3_600);

@@ -13,6 +13,7 @@ use localrsi_data_fabric as fabric;
 use localrsi_sandbox::WorkerSandbox;
 use localrsi_swarm::{Route, SpendMeter};
 use localrsi_types::{
+    control::SnapshotSource,
     data::{SchemaCatalog, VaultIsolation, VaultSplitSpec, VisibleSchema},
     hardware::{HardwareProfile, TierPlan},
     id::{ContentHash, RunId, StepId},
@@ -30,7 +31,7 @@ use localrsi_types::{
     verify::{Correction, Verifier},
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::{
     app::{App, executable, write_atomic},
@@ -520,6 +521,8 @@ pub enum Mode {
         routes: Vec<Route>,
         meter: Option<Arc<dyn SpendMeter>>,
         nonce_key: Option<[u8; 32]>,
+        /// Gets the snapshots of the swarm before it starts. For a harness that watches it.
+        observer: Option<oneshot::Sender<Arc<dyn SnapshotSource>>>,
     },
 }
 
@@ -714,12 +717,15 @@ pub async fn execute(
     }
 
     let mut nonce_key = [0u8; 32];
+    let mut watched_by = None;
     let (routes, meter, fleet) = match mode {
         Mode::Given {
             routes,
             meter,
             nonce_key: recorded,
+            observer,
         } => {
+            watched_by = observer;
             match recorded {
                 Some(recorded) => nonce_key = recorded,
                 None => getrandom::fill(&mut nonce_key)?,
@@ -761,6 +767,9 @@ pub async fn execute(
     );
     let (events, observer) = broadcast::channel::<SwarmEvent>(1024);
     let (snapshots, snapshot_source) = localrsi_swarm::snapshot_channel(run_id);
+    if let Some(observer) = watched_by {
+        let _ = observer.send(Arc::clone(&snapshot_source));
+    }
     let (control, commands) = localrsi_swarm::command_channel();
     let live = std::io::stdout().is_terminal() && !app.json;
     let progress = tokio::spawn(progress(events.subscribe(), app.json || live));
@@ -1067,6 +1076,7 @@ pub async fn replay_run(app: &App, run_id: RunId, memory: Memory) -> anyhow::Res
             routes,
             meter: metered.then_some(spend as Arc<dyn SpendMeter>),
             nonce_key: Some(nonce_key),
+            observer: None,
         },
         Source::Launch(dsn),
         memory,

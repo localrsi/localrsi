@@ -512,6 +512,7 @@ async fn run_unit(
                 routes: vec![route],
                 meter: None,
                 nonce_key: None,
+                observer: None,
             },
             "trapbench-scripted".to_owned(),
         )
