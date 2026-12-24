@@ -644,23 +644,22 @@ fn e2e_pretrain_research_refuses_a_linked_corpus() {
 }
 
 fn http(addr: SocketAddr, path: &str, token: Option<&str>) -> u16 {
-    let mut stream = TcpStream::connect(addr).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    try_http(addr, path, token).unwrap()
+}
+
+/// The status, 0 for an answer without one, or why there is no connection.
+fn try_http(addr: SocketAddr, path: &str, token: Option<&str>) -> std::io::Result<u16> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Connection: close\r\n\r\n"
-    )
-    .unwrap();
+    )?;
     let mut answer = String::new();
     let _ = stream.read_to_string(&mut answer);
-    answer
-        .split_whitespace()
-        .nth(1)
-        .and_then(|status| status.parse().ok())
-        .unwrap_or(0)
+    let status = answer.split_whitespace().nth(1);
+    Ok(status.and_then(|status| status.parse().ok()).unwrap_or(0))
 }
 
 #[test]
@@ -679,11 +678,16 @@ fn e2e_serve_bearer_auth() {
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(60);
-    while TcpStream::connect(port).is_err() {
-        assert!(Instant::now() < deadline, "serve did not start");
-        std::thread::sleep(Duration::from_millis(100));
+    // An open port is not an answer yet, and another process may have taken the port meanwhile.
+    while !try_http(port, "/healthz", None).is_ok_and(|status| status == 200) {
+        let ended = server.try_wait().unwrap();
+        assert!(ended.is_none(), "serve ended: {ended:?}");
+        if Instant::now() >= deadline {
+            let _ = server.kill();
+            panic!("serve did not answer in time");
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    assert_eq!(http(port, "/healthz", None), 200);
     assert_eq!(http(port, "/api/runs", None), 401);
     assert_eq!(http(port, "/v1/models", None), 401);
     assert_eq!(http(port, "/api/runs", Some("wrong-token")), 401);
