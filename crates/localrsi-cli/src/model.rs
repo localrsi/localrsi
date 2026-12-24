@@ -8,12 +8,12 @@ use std::{
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use localrsi_inference::{
-    ApiKey, ConnectOptions, CostPolicy, DollarBudgetGovernor, HybridPolicy, HybridRouter,
-    ModelPricing, NanoUsd, ProviderConfig, ProviderPreset, Router, RouterConfig, Work,
-    catalog_price, is_ollama_cloud_model,
+    ApiKey, AttemptJournal, ConnectOptions, CostPolicy, DollarBudgetGovernor, HybridPolicy,
+    HybridRouter, ModelPricing, NanoUsd, ProviderConfig, ProviderPreset, Router, RouterConfig,
+    Work, catalog_price, is_ollama_cloud_model,
 };
 use localrsi_redact::net::{AddressClass, classify};
-use localrsi_swarm::{Route, SpendMeter};
+use localrsi_swarm::{AttemptLedger, Route, SpendMeter};
 use localrsi_types::{
     error::InferenceError,
     hardware::{HardwareProfile, TierPlan},
@@ -253,8 +253,48 @@ impl SpendMeter for GovernorMeter {
         self.0.carry_over(NanoUsd(spent.0.saturating_mul(1_000)));
     }
 
+    fn record_in(&self, attempts: AttemptLedger) {
+        self.0.record_in(Arc::new(Journal(attempts)));
+    }
+
+    fn open_step(&self, step: StepId) -> MicroUsd {
+        micros(self.0.open_step(step).unwrap_or_default())
+    }
+
     fn step_cost(&self, step: StepId) -> MicroUsd {
-        MicroUsd(self.0.step_cost(step).unwrap_or_default().0.div_ceil(1_000))
+        micros(self.0.step_cost(step).unwrap_or_default())
+    }
+
+    fn settle_step(&self, step: StepId) {
+        self.0.settle_step(step);
+    }
+}
+
+/// Rounded up, as every amount that is charged.
+const fn micros(amount: NanoUsd) -> MicroUsd {
+    MicroUsd(amount.0.div_ceil(1_000))
+}
+
+/// The tries of the routers, in the state of the run (`11f`, H-4).
+struct Journal(AttemptLedger);
+
+#[async_trait]
+impl AttemptJournal for Journal {
+    async fn reserve(
+        &self,
+        step: StepId,
+        most: NanoUsd,
+    ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.0.reserve(step, micros(most)).await?)
+    }
+
+    async fn settle(
+        &self,
+        step: StepId,
+        attempt: u32,
+        cost: NanoUsd,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(self.0.settle(step, attempt, micros(cost)).await?)
     }
 }
 
@@ -487,6 +527,15 @@ impl RecordedSpend {
 impl SpendMeter for RecordedSpend {
     fn carry_over(&self, _: MicroUsd) {}
 
+    // A replay sends nothing that could be billed.
+    fn record_in(&self, _: AttemptLedger) {}
+
+    fn open_step(&self, step: StepId) -> MicroUsd {
+        self.step_cost(step)
+    }
+
+    fn settle_step(&self, _: StepId) {}
+
     fn step_cost(&self, step: StepId) -> MicroUsd {
         let cost = self
             .steps
@@ -574,6 +623,10 @@ impl InferenceBackend for Recorded {
         self.inner.unload_adapter(adapter).await
     }
 }
+
+#[cfg(test)]
+#[path = "attempt_tests.rs"]
+mod attempts;
 
 #[cfg(test)]
 mod tests {

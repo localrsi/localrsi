@@ -45,7 +45,7 @@ use crate::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Section 2.5: the gate needs 5 data seeds of all 50 scenarios.
 const GATE_SIGNALS: u64 = 125;

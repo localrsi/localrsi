@@ -18,6 +18,10 @@ pub enum Recipe {
     SettleRun,
     FinishStep,
     FailStep,
+    ReserveAttempt,
+    SettleAttempt,
+    LoseAttempts,
+    ForgetAttempts,
     ApplyTurn,
     AppendEvent,
     AppendControl,
@@ -54,7 +58,7 @@ static STATEMENTS: LazyLock<Vec<Vec<Statement>>> = LazyLock::new(|| {
 });
 
 impl Recipe {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 33] = [
         Self::AcquireLease,
         Self::Fence,
         Self::AdvancePhase,
@@ -66,6 +70,10 @@ impl Recipe {
         Self::SettleRun,
         Self::FinishStep,
         Self::FailStep,
+        Self::ReserveAttempt,
+        Self::SettleAttempt,
+        Self::LoseAttempts,
+        Self::ForgetAttempts,
         Self::ApplyTurn,
         Self::AppendEvent,
         Self::AppendControl,
@@ -100,6 +108,10 @@ impl Recipe {
             Self::SettleRun => "settle_run",
             Self::FinishStep => "finish_step",
             Self::FailStep => "fail_step",
+            Self::ReserveAttempt => "reserve_attempt",
+            Self::SettleAttempt => "settle_attempt",
+            Self::LoseAttempts => "lose_attempts",
+            Self::ForgetAttempts => "forget_attempts",
             Self::ApplyTurn => "apply_turn",
             Self::AppendEvent => "append_event",
             Self::AppendControl => "append_control",

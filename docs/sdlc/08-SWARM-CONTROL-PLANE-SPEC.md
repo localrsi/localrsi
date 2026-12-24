@@ -349,7 +349,8 @@ pub(crate) enum ControlEvent {
     Stop { scope: StopScope, reason: StopReason },
     EpochClosed { epoch: u32, trigger: CloseTrigger },
     PhaseAdvanced { to: RunPhase },
-    Recovered { run_epoch: u64, orphans: u32 },
+    /// `attempts`: what the tries of each open model step can have cost (ARC-41b). Left out if empty.
+    Recovered { run_epoch: u64, attempts: Vec<(StepId, u64)> },
 }
 ```
 
@@ -380,7 +381,7 @@ An event is **gating** when an effect waits for it: grants, registrations, outco
 | CP-12 | With an idle writer, a gating event is committed at once. Under load, events that arrive during a commit form the next batch, so batching needs no delay |
 | CP-13 | A failed commit is fatal for the process. It stops, exits with 1, and the next start recovers from disk. The state in memory is never rolled back |
 | CP-14 | The writer sets `wal_autocheckpoint = 0`. Otherwise an unlucky commit pays for the checkpoint and its `fsync`, about 5 ms in `02` A-2. A separate connection runs a `PASSIVE` checkpoint after each epoch close, and `TRUNCATE` when the WAL exceeds 64 MiB and the writer is idle. It reads the answer `(busy, log, checkpointed)`: after 3 epoch closes in a row that a reader has blocked, it logs a warning with the size of the WAL and closes the idle readers |
-| CP-15 | Phase changes, freezes, certifications, epoch closes and grants with a price above zero are barrier commits (ARC-31) |
+| CP-15 | Phase changes, freezes, certifications, epoch closes and grants with a price above zero are barrier commits (ARC-31). So is the entry of each request that may be billed, which a router writes through `AttemptLedger` before it sends it (ARC-41b) |
 | CP-16 | The coordinator never awaits a channel send. It submits only against a credit it already holds (section 7.2) |
 
 **Load.** 128 lanes with 6 s turns give 21 turns/s. At about 9 events per turn that is 190 events/s [derived], so the coordinator is idle most of the time. NFR-011 depends on commit latency, not on the reducer.
@@ -1468,7 +1469,7 @@ A finding shows `✓` for a falsifier only if the stored falsification report sa
 2  check       reducer_version of the log = this binary's, else stop with a clear error
 3  replay      apply every control_log row to an empty state; compare state_hash at each epoch row
 4  cross-check m_run, hypothesis count, agent rows against the tables
-5  recover     append Recovered { run_epoch, orphans }; clear kv stamps; put timers back
+5  recover     append Recovered { run_epoch, attempts }; clear kv stamps; put timers back
 6  orphans     treat each agent with an open effect as in section 8.2
 7  resume      phase from `runs`; grants start
 ```
@@ -1485,7 +1486,7 @@ The log of a full run has about 77,000 rows. At 10 µs each, replay takes under 
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `Parked`, `AtRung`, `Held` | Agent row | Nothing | Same state | Unchanged | No reservation |
 | `Ready` | Agent row | Nothing | Same state, same `ready_lsn`, not warm | Unchanged | No reservation |
-| `Leased` | Intent, step `started` | The request may or may not have been sent | **Orphan.** The connection died with the process, so the backend stops by itself. Attempt + 1, same `StepId`, same prompt | Unchanged | The old reservation counts as spent |
+| `Leased` | Intent, step `started` | The request may or may not have been sent | **Orphan.** The connection died with the process, so the backend stops by itself. Attempt + 1, same `StepId`, same prompt | Unchanged | The old reservation counts as spent, or the sum of the tries in `step_attempts` if that is more (ARC-41b) |
 | `Generating` | Same as `Leased` | Part of the answer was generated and is lost | Same as `Leased` | Unchanged: a claim in the lost text was never registered | Same |
 | `AwaitSql`, exploring | Model outcome, open query step | The query may have run. It only reads | Attempt + 1. The memo may answer | Unchanged | Queries are free |
 | `AwaitSql`, measuring a claim | Also the registration | Same | Same. `register` finds the row | Counted once | |
@@ -1497,7 +1498,7 @@ The log of a full run has about 77,000 rows. At 10 µs each, replay takes under 
 | Epoch closing | `epochs` row or not | Nothing | One transaction: either closed, or closed again from the same turns with the same result | Unchanged | |
 | `Freeze` to `Report` | As in `02` section 6.7 | | As there | Fixed by the freeze | |
 
-**After power loss**, ordinary commits since the last barrier may be missing. The log is then shorter but still consistent, and the same table applies to the earlier state. A priced step cannot vanish, because its intent was a barrier.
+**After power loss**, ordinary commits since the last barrier may be missing. The log is then shorter but still consistent, and the same table applies to the earlier state. A priced step cannot vanish, because its intent was a barrier, and so was the entry of each of its requests.
 
 | Rule | Requirement |
 | :--- | :--- |
@@ -2846,7 +2847,8 @@ message Cancel {
 ```text
 crates/localrsi-swarm/
 ├── migrations/
-│   ├── state/          0001_init.sql, 0002_control_plane.sql, 0003_control_commands.sql
+│   ├── state/          0001_init.sql, 0002_control_plane.sql, 0003_control_commands.sql,
+│   │                   0004_step_attempts.sql
 │   ├── vault_ledger/   0001_init.sql, 0002_manifest.sql
 │   ├── memo/, project/, postgres/                                      as in 03
 ├── src/

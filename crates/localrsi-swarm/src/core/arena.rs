@@ -116,6 +116,21 @@ pub(crate) struct AgentSlot {
 const _: () = assert!(size_of::<AgentSlot>() == 512 && align_of::<AgentSlot>() == 64);
 
 impl AgentSlot {
+    /// Adds a try that failed to what the open step pays when it ends.
+    pub(crate) fn waste(&mut self, spend: u64, tokens: u64) {
+        let add = |sum: u32, more: u64| sum.saturating_add(more.min(u64::from(u32::MAX)) as u32);
+        self.wasted_spend = add(self.wasted_spend, spend);
+        self.wasted_tokens = add(self.wasted_tokens, tokens);
+    }
+
+    /// What the tries of a turn whose end nobody saw can have cost beyond the reservation of the
+    /// step. `attempts` has their sums by step (`11f`, H-4).
+    pub(crate) fn lost(&self, attempts: &[(StepId, u64)]) -> u64 {
+        let mut of_step = attempts.iter().filter(|(step, _)| *step == self.step_id);
+        let billable = of_step.next().map_or(0, |(_, sum)| *sum);
+        billable.saturating_sub(self.reserved_spend)
+    }
+
     pub(crate) fn vacant() -> Self {
         let zero = ContentHash([0; 32]);
         Self {

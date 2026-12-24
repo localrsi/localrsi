@@ -340,6 +340,8 @@ impl HybridRouter {
     ) -> Result<Routed, InferenceError> {
         let begun = Instant::now();
         let step = request.step_id;
+        // What the frontier has billed stays known until the cheap model is done.
+        let _open = self.governor.hold_step(step);
         let (arm, mut reason) = self.choose(work, &request);
         if arm == Arm::Frontier {
             // The one place that keeps a second copy of a prompt, until the response starts.

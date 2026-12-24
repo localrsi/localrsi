@@ -18,7 +18,7 @@ use localrsi_types::{
         Classify, DataError, ErrorClass, QueryFailure, SandboxError, SqlGuardError, StoreError,
         VerifyError,
     },
-    id::{AgentId, ContentHash, StepId},
+    id::{AgentId, ContentHash},
     inference::{InferenceBackend, LoraAdapterRef},
     redact::{Redacted, Redactor},
     sandbox::SandboxLimits,
@@ -276,11 +276,6 @@ pub(crate) struct Answer {
 }
 
 impl Engines {
-    /// Micro-dollars that `step` has cost in this process. `None` if nobody counts them.
-    pub(crate) fn metered(&self, step: StepId) -> Option<u64> {
-        self.meter.as_ref().map(|meter| meter.step_cost(step).0)
-    }
-
     pub(crate) fn request(&self, sql: &Redacted<String>) -> SqlRequest {
         SqlRequest {
             sql: sql.clone(),

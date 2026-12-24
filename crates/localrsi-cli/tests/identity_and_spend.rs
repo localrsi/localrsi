@@ -6,11 +6,12 @@ use std::{
     net::SocketAddr,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -21,6 +22,7 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
+use sqlx::Connection as _;
 
 fn localrsi(project: &Path) -> Command {
     let binary = std::env::var_os("LOCALRSI_BIN");
@@ -54,10 +56,25 @@ const CLAIM: &str = r#"{"action": "claim", "claim": {"statement": "Orders placed
 /// Dollars per answer, as the server reports them.
 const COST: f64 = 0.0123;
 
+/// What the server does with the turns of the Scouts until it recovers: it breaks off as many as
+/// this, then answers none of the others.
+#[derive(Default)]
+struct Outage {
+    on: AtomicBool,
+    breaks: AtomicU64,
+    hanging: AtomicU64,
+}
+
+#[derive(Clone, Default)]
+struct Counts {
+    turns: Arc<AtomicU64>,
+    outage: Arc<Outage>,
+}
+
 /// Answers every Scout with one claim and every Skeptic with no objection. Counts its answers.
 struct Mock {
     addr: SocketAddr,
-    turns: Arc<AtomicU64>,
+    counts: Counts,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -68,7 +85,7 @@ impl Mock {
             .enable_all()
             .build()
             .unwrap();
-        let turns = Arc::new(AtomicU64::new(0));
+        let counts = Counts::default();
         let app = Router::new()
             .route(
                 "/v1/models",
@@ -89,7 +106,7 @@ impl Mock {
             )
             .route("/lora-adapters", get(|| async { Json(json!([])) }))
             .route("/v1/chat/completions", post(chat))
-            .with_state(turns.clone());
+            .with_state(counts.clone());
         let listener = runtime
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
@@ -97,20 +114,34 @@ impl Mock {
         runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
             addr,
-            turns,
+            counts,
             _runtime: runtime,
         }
     }
 
     fn turns(&self) -> u64 {
-        self.turns.load(Ordering::Relaxed)
+        self.counts.turns.load(Ordering::Relaxed)
     }
 }
 
-async fn chat(State(turns): State<Arc<AtomicU64>>, Json(body): Json<Value>) -> Response {
-    turns.fetch_add(1, Ordering::Relaxed);
+async fn chat(State(counts): State<Counts>, Json(body): Json<Value>) -> Response {
     let messages = body["messages"].as_array().cloned().unwrap_or_default();
     let system = messages[0]["content"].as_str().unwrap_or_default();
+    let outage = &counts.outage;
+    if outage.on.load(Ordering::SeqCst) && system.contains("You are one of many analysts") {
+        let left = |left: u64| left.checked_sub(1);
+        let breaks = &outage.breaks;
+        if breaks
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, left)
+            .is_ok()
+        {
+            // Closes the connection without an answer, and without a word on stderr.
+            std::panic::resume_unwind(Box::new(()));
+        }
+        outage.hanging.fetch_add(1, Ordering::SeqCst);
+        return std::future::pending().await;
+    }
+    counts.turns.fetch_add(1, Ordering::Relaxed);
     let first = !messages.iter().any(|m| m["role"] == "assistant");
     let text = if system.contains("You are one of many analysts") && first {
         CLAIM.to_owned()
@@ -478,6 +509,27 @@ fn h3_an_unpriced_remote_model_is_refused() {
     assert!(!project.join("runs").exists(), "nothing was started");
 }
 
+/// A discovery with a remote provider that has a price.
+fn priced(project: &Path, data: &Path, mock: &Mock) -> Command {
+    let mut command = localrsi(project);
+    command
+        .args(["--allow-egress", "transcripts", "discover"])
+        .arg(data)
+        .args(["--model", "mock-model", "--provider", "custom"])
+        .arg("--endpoint")
+        .arg(format!("http://{}", mock.addr))
+        .args("--price-in 0.5 --price-out 1.5 --max-dollars 5".split(' '))
+        .args("--trajectories 4 --split entity --accept-split --max-hours 0.05".split(' '));
+    command
+}
+
+fn only_run(project: &Path) -> PathBuf {
+    let mut runs = std::fs::read_dir(project.join("runs")).unwrap();
+    let run = runs.next().unwrap().unwrap().path();
+    assert!(runs.next().is_none(), "one run");
+    run
+}
+
 /// H-4: the run store and the receipt hold what the provider billed, and a replay, which calls
 /// nobody, comes to the same amount.
 #[test]
@@ -486,22 +538,9 @@ fn h4_the_receipt_has_what_the_provider_billed() {
     let mock = Mock::start();
     let (project, data) = (dir.path().join("p"), dir.path().join("data"));
     write_data(&data, 1);
-    let output = run(localrsi(&project)
-        .args(["--allow-egress", "transcripts", "discover"])
-        .arg(&data)
-        .args([
-            "--model",
-            "mock-model",
-            "--provider",
-            "custom",
-            "--endpoint",
-        ])
-        .arg(format!("http://{}", mock.addr))
-        .args("--price-in 0.5 --price-out 1.5 --max-dollars 5".split(' '))
-        .args("--trajectories 4 --split entity --accept-split --max-hours 0.05".split(' ')));
+    let output = run(&mut priced(&project, &data, &mock));
     assert_eq!(code(&output), 0, "{}", said(&output));
-    let run_dir = std::fs::read_dir(project.join("runs")).unwrap().next();
-    let run_dir = run_dir.unwrap().unwrap().path();
+    let run_dir = only_run(&project);
     let receipt = |dir: &Path| -> Value {
         serde_json::from_slice(&std::fs::read(dir.join("receipt.json")).unwrap()).unwrap()
     };
@@ -515,4 +554,65 @@ fn h4_the_receipt_has_what_the_provider_billed() {
     assert_eq!(code(&replay), 0, "{}", said(&replay));
     let scratch = project.join("replays").join(id).join("runs").join(id);
     assert_eq!(receipt(&scratch)["spend"].as_u64(), Some(billed));
+}
+
+/// `11f`, H-4: the first try of every turn is lost, and the process is killed during a second one.
+/// No turn has ended, so only the entries of the tries know what the provider may bill, and the
+/// same command counts all of them against the cap.
+#[test]
+fn h4_a_killed_process_leaves_no_try_unpaid() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let (project, data) = (dir.path().join("p"), dir.path().join("data"));
+    write_data(&data, 1);
+    let outage = &mock.counts.outage;
+    outage.breaks.store(4, Ordering::SeqCst);
+    outage.on.store(true, Ordering::SeqCst);
+    let mut process = priced(&project, &data, &mock)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while outage.hanging.load(Ordering::SeqCst) == 0 {
+        let ended = process.try_wait().unwrap();
+        assert!(ended.is_none() && Instant::now() < deadline, "{ended:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    process.kill().unwrap();
+    process.wait().unwrap();
+    outage.on.store(false, Ordering::SeqCst);
+
+    let run_dir = only_run(&project);
+    let state = format!("sqlite://{}", run_dir.join("state.db").display());
+    let reader = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let steps: Vec<(i64, i64, i64)> = reader.block_on(async {
+        let mut db = sqlx::SqliteConnection::connect(&state).await.unwrap();
+        let steps = "SELECT s.reserved_spend, COUNT(*), \
+                            SUM(COALESCE(a.billed_micro_usd, a.reserved_micro_usd)) \
+                     FROM steps AS s JOIN step_attempts AS a USING (step_id) \
+                     WHERE s.state = 'started' GROUP BY s.step_id";
+        let steps = sqlx::query_as(steps).fetch_all(&mut db).await.unwrap();
+        db.close().await.unwrap();
+        steps
+    });
+    let tries: i64 = steps.iter().map(|(_, tries, _)| tries).sum();
+    assert!(steps.len() == 4 && tries >= 5, "{steps:?}");
+    // What a restart would know without them.
+    let known: i64 = steps.iter().map(|(reserved, ..)| reserved).sum();
+    let lost: i64 = steps.iter().map(|(one, _, all)| one.max(all)).sum();
+    assert!(lost > known, "{steps:?}");
+
+    let answers = mock.turns();
+    let output = run(&mut priced(&project, &data, &mock));
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    assert_eq!(only_run(&project), run_dir, "the same run");
+    let receipt = std::fs::read(run_dir.join("receipt.json")).unwrap();
+    let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+    let billed = ((mock.turns() - answers) as f64 * COST * 1e6).round() as i64;
+    assert!(billed > 0);
+    assert_eq!(receipt["spend"].as_i64(), Some(lost + billed), "{steps:?}");
 }

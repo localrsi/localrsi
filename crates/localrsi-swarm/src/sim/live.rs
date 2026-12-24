@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::content::Dice;
 use crate::{
-    Gate, Route, SpendMeter, Stores, command_channel, compile_program,
+    AttemptLedger, Gate, Route, SpendMeter, Stores, command_channel, compile_program,
     discover::{Deps, check, drive},
     frame::{
         Batches, Cell, Frame,
@@ -1570,6 +1570,153 @@ impl SpendMeter for FakeMeter {
     fn step_cost(&self, step: localrsi_types::id::StepId) -> MicroUsd {
         let tries = self.model.seen.lock().unwrap().get(&step).copied();
         MicroUsd(u64::from(tries.unwrap_or(0)) * CALL)
+    }
+
+    fn record_in(&self, _: AttemptLedger) {}
+
+    fn open_step(&self, step: localrsi_types::id::StepId) -> MicroUsd {
+        self.step_cost(step)
+    }
+
+    fn settle_step(&self, _: localrsi_types::id::StepId) {}
+}
+
+/// The most that one try can cost, and more than the reservation of a step.
+const MOST: u64 = 1_000_000;
+
+/// A router inside of a process that dies. Each request is tried twice, and the second try is
+/// still in flight when that happens. Counts nothing itself.
+struct Dying {
+    model: Arc<FakeModel>,
+    /// What the first try did cost, if that is known.
+    first: Option<MicroUsd>,
+    attempts: std::sync::OnceLock<AttemptLedger>,
+    in_flight: tokio::sync::watch::Sender<usize>,
+    carried: Mutex<Vec<MicroUsd>>,
+}
+
+#[async_trait]
+impl InferenceBackend for Dying {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.model.descriptor()
+    }
+
+    fn slots(&self) -> u32 {
+        self.model.slots()
+    }
+
+    async fn health(&self) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionStream, InferenceError> {
+        let (ledger, step) = (self.attempts.get().unwrap(), request.step_id);
+        assert_eq!(ledger.reserve(step, MicroUsd(MOST)).await.unwrap(), 1);
+        if let Some(cost) = self.first {
+            ledger.settle(step, 1, cost).await.unwrap();
+        }
+        assert_eq!(ledger.reserve(step, MicroUsd(MOST)).await.unwrap(), 2);
+        self.in_flight.send_modify(|count| *count += 1);
+        std::future::pending().await
+    }
+
+    async fn load_adapter(&self, _: &LoraAdapterRef) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    async fn unload_adapter(&self, _: ContentHash) -> Result<(), InferenceError> {
+        Ok(())
+    }
+}
+
+impl SpendMeter for Dying {
+    fn carry_over(&self, spent: MicroUsd) {
+        self.carried.lock().unwrap().push(spent);
+    }
+
+    fn record_in(&self, attempts: AttemptLedger) {
+        assert!(self.attempts.set(attempts).is_ok(), "once per process");
+    }
+
+    fn open_step(&self, _: localrsi_types::id::StepId) -> MicroUsd {
+        MicroUsd(0)
+    }
+
+    fn step_cost(&self, _: localrsi_types::id::StepId) -> MicroUsd {
+        MicroUsd(0)
+    }
+
+    fn settle_step(&self, _: localrsi_types::id::StepId) {}
+}
+
+/// `11f`, H-4: SQLite had one reservation per step, and a router can bill a step several times. A
+/// billed try, its retry and a crash before the end of the turn then left one of them unpaid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h4_every_try_of_a_lost_turn_counts_against_the_cap() {
+    // The first try was billed, or it was refused without a bill.
+    for (first, per_turn) in [(None, 2 * MOST), (Some(MicroUsd(0)), MOST)] {
+        let mut site = Site::new(24);
+        site.config.budget.max_spend = Some(MicroUsd(1_000 * MOST));
+        let mut priced = descriptor();
+        priced.price.completion = MicroUsd(1);
+        site.model = Arc::new(FakeModel::new(priced, false));
+        let dying = || {
+            Arc::new(Dying {
+                model: site.model.clone(),
+                first,
+                attempts: std::sync::OnceLock::new(),
+                in_flight: tokio::sync::watch::channel(0).0,
+                carried: Mutex::default(),
+            })
+        };
+        let mut spent = 0;
+        // All lanes are busy. After a crash the steps that were open run one at a time (CP-122).
+        for lanes in [8, 1] {
+            let router = dying();
+            let mut started = site.start().await;
+            started.deps.meter = Some(router.clone());
+            started.deps.routes[0].backend = router.clone();
+            let run = tokio::spawn(drive(
+                site.config.clone(),
+                started.deps,
+                started.gate,
+                CancellationToken::new(),
+            ));
+            let mut busy = router.in_flight.subscribe();
+            busy.wait_for(|count| *count == lanes).await.unwrap();
+            let carried = router.carried.lock().unwrap().clone();
+            let before = (spent > 0).then_some(MicroUsd(spent));
+            assert_eq!(carried, Vec::from_iter(before));
+            // The process dies.
+            run.abort();
+            assert!(run.await.unwrap_err().is_cancelled());
+            let open = started.stores.control.attempts(started.run).await.unwrap();
+            assert_eq!(open.len(), lanes);
+            assert!(open.iter().all(|(_, most)| *most == per_turn), "{open:?}");
+            spent += lanes as u64 * per_turn;
+        }
+        // The next one counts all of it before its first call, and pays it.
+        let meter = dying();
+        let mut started = site.start().await;
+        started.deps.meter = Some(meter.clone());
+        let receipt = drive(
+            site.config.clone(),
+            started.deps,
+            started.gate,
+            CancellationToken::new(),
+        );
+        let receipt = receipt.await.unwrap();
+        assert_eq!(*meter.carried.lock().unwrap(), [MicroUsd(spent)]);
+        // These calls were free, so nothing is added and nothing is counted twice.
+        assert_eq!(receipt.spend, MicroUsd(spent));
+        let record = started.stores.runs.run(started.run).await.unwrap();
+        assert_eq!(record.spend.settled, MicroUsd(spent));
+        assert_eq!(record.spend.reserved, MicroUsd(0));
+        let open = started.stores.control.attempts(started.run).await.unwrap();
+        assert_eq!(open, []);
     }
 }
 

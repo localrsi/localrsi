@@ -294,6 +294,8 @@ impl Router {
         let broke = |reason: BudgetExhausted| Failure::Refused(reason.into_error(redactor));
         let most = self.billing.upper_bound(&request);
         self.billing.governor.check(most).map_err(broke)?;
+        // Between two tries nothing is in flight, and what the first one cost must stay known.
+        let _open = self.billing.governor.hold_step(step);
         // Slot first: a waiting request must not hold a second copy of its prompt.
         let permit = timeout_at(deadline, shared.admission.acquire(step));
         let mut permit = Some(permit.await.map_err(late)?);
@@ -361,7 +363,21 @@ impl Router {
                 }
             }
             // Last, so that no failure above holds or costs anything.
-            let bill = self.billing.reserve(step, most).map_err(broke)?;
+            let mut bill = self.billing.reserve(step, most).map_err(broke)?;
+            // `11f`, H-4: this try is on disk before a byte of it leaves.
+            let recorded = timeout_at(deadline, self.billing.record(step, most)).await;
+            let entry = match recorded {
+                Ok(Ok(entry)) => entry,
+                failed => {
+                    let failure = match failed {
+                        Ok(Err(error)) => Failure::Refused(error),
+                        _ => Failure::Deadline,
+                    };
+                    shared.settle(&failure, &held, pass);
+                    return Err(failure);
+                }
+            };
+            bill.sent();
             attempts += 1;
             let kv_clock = shared.telemetry(|telemetry| telemetry.kv_clock());
             let first_token = if stream {
@@ -414,6 +430,7 @@ impl Router {
                         slot: slot.take(),
                         adapter,
                         bill,
+                        entry,
                     };
                     let assembler = Assembler::new(
                         &shared.connection.scrubber,
@@ -443,6 +460,9 @@ impl Router {
             shared.settle(&failure, &held, pass);
             // Others may use the slot during the wait.
             drop(held);
+            if let Some(entry) = entry.filter(|_| source == CostSource::Nothing) {
+                entry.settle(NanoUsd::ZERO).await;
+            }
             let wait = retry::delay(
                 &config.retry,
                 config.seed,

@@ -68,6 +68,27 @@ UPDATE steps SET state = 'error', error_json = :error, prompt_tokens = :prompt_t
 WHERE step_id = :step AND state = 'started'
 RETURNING step_id;
 
+-- name: reserve_attempt
+-- Before a request leaves that may be billed. No row means that its step does not run any more.
+INSERT INTO step_attempts (step_id, attempt, run_id, reserved_micro_usd, started_ms)
+SELECT s.step_id, 1 + COALESCE((SELECT MAX(known.attempt) FROM step_attempts AS known WHERE known.step_id = s.step_id), 0),
+       s.run_id, :spend, :now
+FROM steps AS s WHERE s.step_id = :step AND s.run_id = :run AND s.state = 'started'
+RETURNING attempt;
+
+-- name: settle_attempt
+-- What the try did cost. No row means that the end of its turn is on disk already.
+UPDATE step_attempts SET billed_micro_usd = :actual_spend WHERE step_id = :step AND attempt = :attempt
+RETURNING attempt;
+
+-- name: lose_attempts
+-- After charge_abandoned. :lost is what the tries of the step can have cost beyond its reservation.
+UPDATE runs SET spend_settled = spend_settled + :lost WHERE run_id = :run;
+
+-- name: forget_attempts
+-- In the transaction that records the real cost of the turn.
+DELETE FROM step_attempts WHERE step_id = :step;
+
 -- name: apply_turn
 -- A turn may end long after its model step, so the epoch is written separately, once.
 UPDATE steps SET applied_epoch = :epoch

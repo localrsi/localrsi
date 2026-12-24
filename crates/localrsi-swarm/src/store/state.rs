@@ -541,6 +541,12 @@ impl RunStore for Databases {
                 None if get::<&str>(&row, "state")? == "quarantined" => StepStart::Quarantined,
                 None => {
                     // The process died during the step.
+                    lose_attempts(
+                        &mut write,
+                        intent.step_id,
+                        unsigned(&row, "reserved_spend")?,
+                    )
+                    .await?;
                     write.run(Recipe::ChargeAbandoned, &step).await?;
                     if unsigned(&row, "attempt")? >= u64::from(limits.max_step_attempts) {
                         write.run(Recipe::QuarantineStep, &amounts).await?;
@@ -1131,6 +1137,34 @@ pub(crate) async fn offer(
     key(&row.ok_or_else(|| missing("archive cell"))?, "elite")
 }
 
+/// The process died during `step`. What its tries can have cost beyond `reserved` counts as spent,
+/// like the reservation itself (`11f`, H-4).
+async fn lose_attempts(
+    write: &mut Write<'_>,
+    step: StepId,
+    reserved: u64,
+) -> Result<(), StoreError> {
+    let sql = "SELECT COALESCE(SUM(COALESCE(billed_micro_usd, reserved_micro_usd)), 0) AS most \
+               FROM step_attempts WHERE step_id = ?1";
+    let row = sqlx::query(sql)
+        .bind(step.0.as_slice())
+        .fetch_one(&mut *write.tx)
+        .await
+        .map_err(db)?;
+    let lost = unsigned(&row, "most")?.saturating_sub(reserved);
+    if lost > 0 {
+        let values = [("lost", Value::Int(int(lost)?))];
+        write.run(Recipe::LoseAttempts, &values).await?;
+    }
+    forget_attempts(write, step).await
+}
+
+/// The cost of the turn of `step` is in the same transaction.
+pub(crate) async fn forget_attempts(write: &mut Write<'_>, step: StepId) -> Result<(), StoreError> {
+    let values = [("step", Value::Blob(&step.0))];
+    write.run(Recipe::ForgetAttempts, &values).await.map(drop)
+}
+
 /// Settles the reservation and closes the step. `charged` is what the budget pays when that
 /// differs from the usage of the last try.
 pub(crate) async fn finish_step(
@@ -1181,7 +1215,10 @@ pub(crate) async fn finish_step(
         Recipe::FailStep
     };
     let closed = write.run(close, &values).await?;
-    closed.map(drop).ok_or(StoreError::ReplayMismatch { step })
+    closed
+        .map(drop)
+        .ok_or(StoreError::ReplayMismatch { step })?;
+    forget_attempts(write, step).await
 }
 
 async fn put_certificate(

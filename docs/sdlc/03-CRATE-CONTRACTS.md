@@ -7416,12 +7416,38 @@ pub struct Route {
 /// Counts the real dollars of a run, over all of its routes (ARC-40). The run store records what
 /// the meter says, and tells it on a resume.
 pub trait SpendMeter: Send + Sync {
-    /// Called once, before the first turn: what the run has spent, and what it had reserved for
-    /// turns whose end nobody saw.
+    /// Called once, before the first turn: what the run has spent, and what the turns whose end
+    /// nobody saw can have cost.
     fn carry_over(&self, spent: MicroUsd);
+    /// Called once, before the first turn. From then on every try that a provider may bill has to
+    /// be in `attempts` before its request is sent: a retry inside of a router, and a fallback to
+    /// another model too (`11f`, H-4).
+    fn record_in(&self, attempts: AttemptLedger);
+    /// A turn of `step` begins. Returns [`Self::step_cost`], which the meter must not forget from
+    /// here to [`Self::settle_step`], however many other steps there are.
+    fn open_step(&self, step: StepId) -> MicroUsd;
     /// What `step` has cost in this process, over all tries and models. A turn that broke off
     /// counts with all that was reserved for it.
     fn step_cost(&self, step: StepId) -> MicroUsd;
+    /// The cost of `step` is on disk. Nobody asks for it again.
+    fn settle_step(&self, step: StepId);
+}
+
+/// The durable tries of the model turns of one run, in micro-dollars. A run that is resumed counts
+/// the ones whose turn has no end in the log against its cap.
+#[derive(Clone)]
+pub struct AttemptLedger {
+    /* private */
+}
+
+impl AttemptLedger {
+    #[must_use]
+    pub fn new(stores: &Stores, lease: Lease) -> Self;
+    /// Returns the number of the try once it survives a crash. After an error nothing may be sent.
+    pub async fn reserve(&self, step: StepId, most: MicroUsd) -> Result<u32, StoreError>;
+    /// What the try did cost, and 0 if it was not billed. Without this it counts with `most`.
+    pub async fn settle(&self, step: StepId, attempt: u32, cost: MicroUsd)
+    -> Result<(), StoreError>;
 }
 
 pub struct SwarmDeps {
@@ -8446,6 +8472,7 @@ Because `specialize` and `cluster` see stores, sidecars and backends only as tra
 | `blobs` | `state.db` | Distinct redacted content | Insert only |
 | `agents`, `agent_messages` | `state.db` | Trajectory; message | State; insert only |
 | `steps` | `state.db` | Effect: intent, attempt, outcome, cost | Until finished |
+| `step_attempts` | `state.db` | Request of an open model step that a provider may bill | Cost, once; deleted with the end of the step |
 | `run_events` | `state.db` | Event | **Append-only** |
 | `hypotheses` | `state.db` | Counted hypothesis | Status; **no delete** |
 | `archive_cells` | `state.db` | MAP-Elites cell | Yes |
@@ -8826,6 +8853,25 @@ CREATE TRIGGER control_commands_no_update BEFORE UPDATE ON control_commands
 BEGIN SELECT RAISE(ABORT, 'control_commands is append-only'); END;
 CREATE TRIGGER control_commands_no_delete BEFORE DELETE ON control_commands
 BEGIN SELECT RAISE(ABORT, 'control_commands is append-only'); END;
+```
+
+**`crates/localrsi-swarm/migrations/state/0004_step_attempts.sql`**
+
+```sql
+-- `11f`, H-4: the tries of a model turn that a provider may bill. A row is on disk before the
+-- request leaves, so a crash cannot hide a try behind the single reservation of its step. The
+-- batch that records the end of the turn deletes the rows, because it has the real cost.
+CREATE TABLE step_attempts (
+    step_id             BLOB    NOT NULL REFERENCES steps (step_id),
+    attempt             INTEGER NOT NULL CHECK (attempt >= 1),
+    run_id              BLOB    NOT NULL REFERENCES runs (run_id),
+    -- The most that the try can cost.
+    reserved_micro_usd  INTEGER NOT NULL CHECK (reserved_micro_usd >= 0),
+    -- What it did cost. NULL while nobody knows, and then the reservation counts.
+    billed_micro_usd    INTEGER CHECK (billed_micro_usd >= 0),
+    started_ms          INTEGER NOT NULL,
+    PRIMARY KEY (step_id, attempt)
+) STRICT, WITHOUT ROWID;
 ```
 
 **`crates/localrsi-swarm/migrations/vault_ledger/0001_init.sql`**
@@ -9564,6 +9610,23 @@ CREATE TRIGGER former_lineages_no_delete BEFORE DELETE ON former_lineages
 FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 ```
 
+**`crates/localrsi-swarm/migrations/postgres/0005_step_attempts.sql`**
+
+```sql
+-- `state/0004_step_attempts.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE step_attempts (
+    step_id             BYTEA  NOT NULL REFERENCES steps (step_id),
+    attempt             BIGINT NOT NULL CHECK (attempt >= 1),
+    run_id              BYTEA  NOT NULL REFERENCES runs (run_id),
+    reserved_micro_usd  BIGINT NOT NULL CHECK (reserved_micro_usd >= 0),
+    billed_micro_usd    BIGINT CHECK (billed_micro_usd >= 0),
+    started_ms          BIGINT NOT NULL,
+    PRIMARY KEY (step_id, attempt)
+);
+```
+
 ### 7.4 Transactions
 
 These statements carry the guarantees of `02`, section 6. `localrsi-swarm` keeps them as named constants. Parameters are written `:name`; `sqlx` binds them by position.
@@ -9640,6 +9703,27 @@ UPDATE steps SET state = 'error', error_json = :error, prompt_tokens = :prompt_t
                  finished_ms = :now
 WHERE step_id = :step AND state = 'started'
 RETURNING step_id;
+
+-- name: reserve_attempt
+-- Before a request leaves that may be billed. No row means that its step does not run any more.
+INSERT INTO step_attempts (step_id, attempt, run_id, reserved_micro_usd, started_ms)
+SELECT s.step_id, 1 + COALESCE((SELECT MAX(known.attempt) FROM step_attempts AS known WHERE known.step_id = s.step_id), 0),
+       s.run_id, :spend, :now
+FROM steps AS s WHERE s.step_id = :step AND s.run_id = :run AND s.state = 'started'
+RETURNING attempt;
+
+-- name: settle_attempt
+-- What the try did cost. No row means that the end of its turn is on disk already.
+UPDATE step_attempts SET billed_micro_usd = :actual_spend WHERE step_id = :step AND attempt = :attempt
+RETURNING attempt;
+
+-- name: lose_attempts
+-- After charge_abandoned. :lost is what the tries of the step can have cost beyond its reservation.
+UPDATE runs SET spend_settled = spend_settled + :lost WHERE run_id = :run;
+
+-- name: forget_attempts
+-- In the transaction that records the real cost of the turn.
+DELETE FROM step_attempts WHERE step_id = :step;
 
 -- name: apply_turn
 -- A turn may end long after its model step, so the epoch is written separately, once.
@@ -9768,8 +9852,10 @@ WHERE batch_id = :batch AND state = 'accepted' RETURNING rollouts;
 | :--- | :--- |
 | Any write | `fence` first |
 | `begin_step`, new | `reserve`, `open_step` |
-| `begin_step`, found `started` | `charge_abandoned`, then `reserve` and `retry_step`; or `quarantine_step` at the attempt limit |
-| `commit_step` | Blobs, `settle_run`, `finish_step` for `StepOutcome::Ok` or `fail_step` for `StepOutcome::Err`, agent row, `agent_messages`, `append_event` per event |
+| `begin_step`, found `started` | `charge_abandoned`, `lose_attempts` and `forget_attempts`, then `reserve` and `retry_step`; or `quarantine_step` at the attempt limit |
+| `AttemptLedger::reserve` | `reserve_attempt`; barrier |
+| `AttemptLedger::settle` | `settle_attempt` |
+| `commit_step` | Blobs, `settle_run`, `finish_step` for `StepOutcome::Ok` or `fail_step` for `StepOutcome::Err`, `forget_attempts`, agent row, `agent_messages`, `append_event` per event |
 | `register_hypothesis` | `register_hypothesis`, `count_hypothesis`, then `register_implicit` and `count_hypothesis` per new group |
 | `ControlStore::commit` (internal to `localrsi-swarm`) | `append_control` per event, then the rows, then `append_event` per event |
 | Close of an epoch | Archive and card rows, agent rows, `close_epoch`; barrier |

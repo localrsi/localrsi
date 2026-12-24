@@ -24,6 +24,7 @@ use crate::{
     config::RouterConfig,
     connection::Connection,
     failure::{Failure, millis},
+    journal::Recorded,
     sse,
     telemetry::{StopCause, Telemetry, TurnReport, since_ms},
     transport::Body,
@@ -123,6 +124,15 @@ pub(crate) struct Lease {
     pub slot: Option<SlotLease>,
     pub adapter: Option<AdapterLease>,
     pub bill: Bill,
+    /// The same call in the journal of the run.
+    pub entry: Option<Recorded>,
+}
+
+/// Records what a call did cost. The most that it can cost is on disk already.
+fn settle(entry: Option<Recorded>, (cost, source): (NanoUsd, CostSource)) {
+    if let Some(entry) = entry.filter(|_| source != CostSource::UpperBound) {
+        entry.settle_later(cost);
+    }
 }
 
 pub(crate) enum Mode {
@@ -308,6 +318,7 @@ impl Turn {
             slot,
             adapter,
             bill,
+            entry,
         }) = self.lease.take()
         else {
             return;
@@ -337,6 +348,7 @@ impl Turn {
                 };
                 let usage = (!conclusion.estimated).then_some(conclusion.usage);
                 let cost = bill.settle(usage, self.assembler.cost);
+                settle(entry, cost);
                 self.report(&held, stop, Some(&conclusion), cost);
                 shared.admission.succeeded();
                 pass.record(Verdict::Success);
@@ -353,6 +365,7 @@ impl Turn {
                 } else {
                     bill.release()
                 };
+                settle(entry, cost);
                 self.report(&held, StopCause::Failed, None, cost);
                 shared.settle(&failure, &permit, pass);
                 self.ready.push_back(Err(failure.into_error(scrubber)));
@@ -400,6 +413,7 @@ impl Drop for Turn {
         if let Some(lease) = self.lease.take() {
             // The provider may go on generating.
             let cost = lease.bill.settle(None, self.assembler.cost);
+            settle(lease.entry, cost);
             self.report(
                 &(lease.slot, lease.adapter),
                 StopCause::Cancelled,

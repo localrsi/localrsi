@@ -189,7 +189,10 @@ pub(crate) fn apply_event(
             epoch::close(&mut reduce, *epoch, *trigger, inputs)?;
         }
         ControlEvent::PhaseAdvanced { to } => reduce.advance(*to)?,
-        ControlEvent::Recovered { run_epoch } => reduce.recovered(*run_epoch)?,
+        ControlEvent::Recovered {
+            run_epoch,
+            attempts,
+        } => reduce.recovered(*run_epoch, attempts)?,
     }
     Ok(reduce.out)
 }
@@ -675,13 +678,12 @@ impl Reduce<'_> {
             Fault::Refused | Fault::OutOfMemory | Fault::RateLimited | Fault::Deadline
         );
         if (class == ErrorClass::Transient || elsewhere) && slot.retries < MAX_TRIES {
-            slot.wasted_spend = slot
-                .wasted_spend
-                .saturating_add(outcome.spend.min(u64::from(u32::MAX)) as u32);
-            slot.wasted_tokens = slot
-                .wasted_tokens
-                .saturating_add(outcome.usage.total().min(u64::from(u32::MAX)) as u32);
+            slot.waste(outcome.spend, outcome.usage.total());
+            let (step, billable) = (slot.step_id, slot.reserved_spend > 0);
             self.state.counters.wasted_tokens += outcome.usage.total();
+            if billable {
+                self.record(Record::TurnFailed { step });
+            }
             return self.back_off(index, i64::from(retry_after_ms));
         }
         self.keep_output(index, outcome, Some((class, "swarm.model_failed")));
@@ -2216,7 +2218,11 @@ impl Reduce<'_> {
     // ------------------------------------------------------------------------ recovery
 
     /// Section 8.2. Only what is in the log exists; everything outside it is gone.
-    fn recovered(&mut self, run_epoch: u64) -> Result<(), ReducerError> {
+    fn recovered(
+        &mut self,
+        run_epoch: u64,
+        attempts: &[(StepId, u64)],
+    ) -> Result<(), ReducerError> {
         if run_epoch <= self.state.run_epoch {
             return Err(invalid("a recovery needs a newer lease"));
         }
@@ -2252,18 +2258,29 @@ impl Reduce<'_> {
                     let key = slot.key(index);
                     self.timer(TimerKey::WarmExpired { key })?;
                 }
-                state if fsm::in_flight(state) => self.orphan(index, state, limit)?,
+                state if fsm::in_flight(state) => {
+                    let lost = slot.lost(attempts);
+                    self.orphan(index, state, limit, lost)?;
+                }
                 _ => {}
             }
         }
         Ok(())
     }
 
-    fn orphan(&mut self, index: u32, state: SlotState, limit: u8) -> Result<(), ReducerError> {
+    /// `lost` is what the tries of the turn can have cost beyond the reservation of its step.
+    fn orphan(
+        &mut self,
+        index: u32,
+        state: SlotState,
+        limit: u8,
+        lost: u64,
+    ) -> Result<(), ReducerError> {
         let model = matches!(state, SlotState::Leased | SlotState::Generating);
         let slot = &mut self.state.slots[index as usize];
         slot.turn = slot.turn.wrapping_add(1);
         if let Some(reason) = fsm::stop_reason(slot.stop).filter(|_| slot.has(flag::STOPPING)) {
+            slot.waste(lost, 0);
             self.close_open_steps(index, (ErrorClass::Cancelled, "swarm.interrupted"));
             return self.end_stopped(index, reason);
         }
@@ -2281,9 +2298,11 @@ impl Reduce<'_> {
             let slot = &mut self.state.slots[index as usize];
             (slot.reserved_spend, slot.reserved_tokens) = (0, 0);
             slot.tokens_used += reserved.1;
-            slot.spend_used += reserved.0;
-            self.state.budget.settle(reserved, reserved);
-            self.record(Record::ChargeStep { step });
+            slot.spend_used += reserved.0 + lost;
+            self.state
+                .budget
+                .settle(reserved, (reserved.0 + lost, reserved.1));
+            self.record(Record::ChargeStep { step, lost });
         }
         if attempt >= limit {
             self.record(Record::QuarantineStep { step });

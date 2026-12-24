@@ -28,7 +28,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CommandInbox, Gate, Route, SnapshotWriter, SpendMeter, Stores, SwarmDeps,
+    AttemptLedger, CommandInbox, Gate, Route, SnapshotWriter, SpendMeter, Stores, SwarmDeps,
     core::{
         arena::flag,
         hyps::mark,
@@ -560,17 +560,22 @@ impl Stage<Scout> {
                 let reason = "the run was started with other models".to_owned();
                 return Err(SwarmError::Config { reason });
             }
+            let attempts = store.attempts(ctx.lease.run_id).await?;
             if let Some(meter) = &meter {
-                // `11`, H-4: the failed tries of an open step are in the store when it ends.
+                // `11`, H-4: the failed turns of an open step are in the store when it ends. Of
+                // the turn in flight, the store has every try (`11f`, H-4).
                 let open = state.slots.iter().filter(|slot| slot.has(flag::STEP_OPEN));
-                let tries: u64 = open.map(|slot| u64::from(slot.wasted_spend)).sum();
+                let tries: u64 = open
+                    .map(|slot| u64::from(slot.wasted_spend) + slot.lost(&attempts))
+                    .sum();
                 let SpendSummary {
                     settled, reserved, ..
                 } = run.spend;
                 meter.carry_over(MicroUsd(settled.0 + reserved.0 + tries));
             }
             let levels = Levels::load(&*store, &header.levels).await?;
-            (header, levels, Kernel::resume(state, ctx.lease.epoch, now)?)
+            let kernel = Kernel::resume(state, ctx.lease.epoch, attempts, now)?;
+            (header, levels, kernel)
         } else {
             let config = &ctx.config;
             let islands = island_count(config.islands, config.trajectories);
@@ -601,6 +606,9 @@ impl Stage<Scout> {
             let kernel = Kernel::open(header.clone(), now, Some(Box::new(side)))?;
             (header, levels, kernel)
         };
+        if let Some(meter) = &meter {
+            meter.record_in(AttemptLedger::new(&ctx.stores, ctx.lease.clone()));
+        }
         let engines = Engines {
             store,
             header: Arc::new(header),

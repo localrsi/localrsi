@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use localrsi_types::{
     control::CommandActor,
     error::{ErrorReport, SqlRejection, StoreError},
-    id::{AgentId, ContentHash, HypothesisId, RunId},
+    id::{AgentId, ContentHash, HypothesisId, RunId, StepId},
     inference::TokenUsage,
     num::{FiniteF64, MicroUsd},
     redact::Redacted,
@@ -25,8 +25,8 @@ use super::{
     recipes::Recipe,
     sqlite::{Databases, Value, backend},
     state::{
-        self, cell_values, exhausted, finish_step, put_message, put_receipt, register,
-        register_implicit,
+        self, cell_values, exhausted, finish_step, forget_attempts, put_message, put_receipt,
+        register, register_implicit,
     },
 };
 use crate::{
@@ -151,6 +151,27 @@ pub(crate) trait ControlStore: Send + Sync {
     ) -> Result<Vec<(u32, u64, ContentHash, ContentHash)>, StoreError>;
 
     async fn tally(&self, run: RunId) -> Result<Tally, StoreError>;
+
+    /// Writes down that a try of `step` may cost `most`, and returns its number. It survives power
+    /// loss once this returns.
+    async fn reserve_attempt(
+        &self,
+        lease: &Lease,
+        step: StepId,
+        most: MicroUsd,
+    ) -> Result<u32, StoreError>;
+
+    /// What that try did cost. Does nothing once the end of its turn is on disk.
+    async fn settle_attempt(
+        &self,
+        lease: &Lease,
+        step: StepId,
+        attempt: u32,
+        cost: MicroUsd,
+    ) -> Result<(), StoreError>;
+
+    /// What the tries of each turn can have cost whose end is not on disk, in micro-dollars.
+    async fn attempts(&self, run: RunId) -> Result<Vec<(StepId, u64)>, StoreError>;
 
     /// The hashes of an agent's messages, in order.
     async fn transcript(&self, agent: AgentId) -> Result<Vec<ContentHash>, StoreError>;
@@ -339,10 +360,14 @@ impl Commit<'_, '_> {
                 hash,
             } => put_message(write, *agent, *position, *hash).await,
             Record::OpenStep(row) => self.open_step(row).await,
-            Record::ChargeStep { step } => {
-                write
-                    .run(Recipe::ChargeAbandoned, &[("step", Value::Blob(&step.0))])
-                    .await?;
+            Record::ChargeStep { step, lost } => {
+                let id = [("step", Value::Blob(&step.0))];
+                write.run(Recipe::ChargeAbandoned, &id).await?;
+                if *lost > 0 {
+                    let values = [("lost", Value::Int(int(*lost)?))];
+                    write.run(Recipe::LoseAttempts, &values).await?;
+                }
+                forget_attempts(write, *step).await?;
                 // The reservation is spent. Whatever ends the step later must not return it.
                 sqlx::query(
                     "UPDATE steps SET reserved_spend = 0, reserved_tokens = 0 WHERE step_id = ?1",
@@ -353,6 +378,7 @@ impl Commit<'_, '_> {
                 .map(drop)
                 .map_err(db)
             }
+            Record::TurnFailed { step } => forget_attempts(write, *step).await,
             Record::RetryStep {
                 step,
                 spend,
@@ -973,6 +999,55 @@ impl ControlStore for Databases {
 
     async fn certification(&self, run: RunId) -> Result<Option<Certification>, StoreError> {
         state::certification(self, run).await
+    }
+
+    async fn reserve_attempt(
+        &self,
+        lease: &Lease,
+        step: StepId,
+        most: MicroUsd,
+    ) -> Result<u32, StoreError> {
+        let mut write = self.write(lease, true).await?;
+        let values = [
+            ("step", Value::Blob(&step.0)),
+            ("spend", Value::Int(int(most.0)?)),
+        ];
+        let row = write.run(Recipe::ReserveAttempt, &values).await?;
+        let row = row.ok_or_else(|| conflict("a step that is not running", "sent to a model"))?;
+        let attempt = u32::try_from(unsigned(&row, "attempt")?).map_err(backend)?;
+        write.commit().await?;
+        Ok(attempt)
+    }
+
+    async fn settle_attempt(
+        &self,
+        lease: &Lease,
+        step: StepId,
+        attempt: u32,
+        cost: MicroUsd,
+    ) -> Result<(), StoreError> {
+        // If this is lost, the try counts with the most that it could cost.
+        let mut write = self.write(lease, false).await?;
+        let values = [
+            ("step", Value::Blob(&step.0)),
+            ("attempt", Value::Int(i64::from(attempt))),
+            ("actual_spend", Value::Int(int(cost.0)?)),
+        ];
+        write.run(Recipe::SettleAttempt, &values).await?;
+        write.commit().await
+    }
+
+    async fn attempts(&self, run: RunId) -> Result<Vec<(StepId, u64)>, StoreError> {
+        let sql = "SELECT step_id, SUM(COALESCE(billed_micro_usd, reserved_micro_usd)) AS most \
+                   FROM step_attempts WHERE run_id = ?1 GROUP BY step_id ORDER BY step_id";
+        let rows = sqlx::query(sql)
+            .bind(run.0.as_slice())
+            .fetch_all(&self.readers)
+            .await
+            .map_err(db)?;
+        rows.iter()
+            .map(|row| Ok((StepId(key(row, "step_id")?), unsigned(row, "most")?)))
+            .collect()
     }
 
     async fn others(&self, run: RunId) -> Result<Vec<Other>, StoreError> {

@@ -131,12 +131,57 @@ pub(crate) const fn is_free(price: TokenPrice) -> bool {
 /// Counts the real dollars of a run, over all of its routes (ARC-40). The run store records what
 /// the meter says, and tells it on a resume.
 pub trait SpendMeter: Send + Sync {
-    /// Called once, before the first turn: what the run has spent, and what it had reserved for
-    /// turns whose end nobody saw.
+    /// Called once, before the first turn: what the run has spent, and what the turns whose end
+    /// nobody saw can have cost.
     fn carry_over(&self, spent: MicroUsd);
+    /// Called once, before the first turn. From then on every try that a provider may bill has to
+    /// be in `attempts` before its request is sent: a retry inside of a router, and a fallback to
+    /// another model too (`11f`, H-4).
+    fn record_in(&self, attempts: AttemptLedger);
+    /// A turn of `step` begins. Returns [`Self::step_cost`], which the meter must not forget from
+    /// here to [`Self::settle_step`], however many other steps there are.
+    fn open_step(&self, step: StepId) -> MicroUsd;
     /// What `step` has cost in this process, over all tries and models. A turn that broke off
     /// counts with all that was reserved for it.
     fn step_cost(&self, step: StepId) -> MicroUsd;
+    /// The cost of `step` is on disk. Nobody asks for it again.
+    fn settle_step(&self, step: StepId);
+}
+
+/// The durable tries of the model turns of one run, in micro-dollars. A run that is resumed counts
+/// the ones whose turn has no end in the log against its cap.
+#[derive(Clone)]
+pub struct AttemptLedger {
+    store: Arc<dyn store::control::ControlStore>,
+    lease: Lease,
+}
+
+impl AttemptLedger {
+    #[must_use]
+    pub fn new(stores: &Stores, lease: Lease) -> Self {
+        Self {
+            store: Arc::clone(&stores.control),
+            lease,
+        }
+    }
+
+    /// Returns the number of the try once it survives a crash. After an error nothing may be sent.
+    pub async fn reserve(&self, step: StepId, most: MicroUsd) -> Result<u32, StoreError> {
+        self.store.reserve_attempt(&self.lease, step, most).await
+    }
+
+    /// What the try did cost, and 0 if it was not billed. Without this it counts with `most`.
+    pub async fn settle(
+        &self,
+        step: StepId,
+        attempt: u32,
+        cost: MicroUsd,
+    ) -> Result<(), StoreError> {
+        let ledger = &self.store;
+        ledger
+            .settle_attempt(&self.lease, step, attempt, cost)
+            .await
+    }
 }
 
 pub struct SwarmDeps {

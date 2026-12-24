@@ -4,7 +4,8 @@
 //! time, writes batches, and carries out actions once their batch is durable (CP-11).
 
 use localrsi_types::{
-    swarm::{AgentRole, RunPhase, StopReason},
+    id::StepId,
+    swarm::{AgentRole, RunPhase, StepKind, StopReason},
     time::UnixMillis,
 };
 
@@ -54,6 +55,15 @@ impl Batch {
     pub(crate) fn last_lsn(&self) -> u64 {
         self.entries.last().map_or(0, |entry| entry.event.lsn)
     }
+
+    /// The model steps that end in it, with their cost.
+    pub(crate) fn settled(&self) -> impl Iterator<Item = StepId> {
+        let records = self.entries.iter().flat_map(|entry| &entry.records);
+        records.filter_map(|record| match record {
+            Record::EndStep(end) if end.kind == StepKind::Model => Some(end.step),
+            _ => None,
+        })
+    }
 }
 
 pub(crate) struct Kernel {
@@ -82,15 +92,21 @@ impl Kernel {
         Ok(kernel)
     }
 
-    /// Continues a log that [`replay`] has read, with a newer lease (section 8.1).
+    /// Continues a log that [`replay`] has read, with a newer lease (section 8.1). `attempts` is
+    /// what the store knows of the tries of turns whose end is not in the log.
     pub(crate) fn resume(
         state: SwarmState,
         run_epoch: u64,
+        attempts: Vec<(StepId, u64)>,
         now: i64,
     ) -> Result<Self, ReducerError> {
         let mut kernel = Self::around(state);
         kernel.durable = kernel.state.lsn;
-        kernel.ingest(ControlEvent::Recovered { run_epoch }, now, None)?;
+        let event = ControlEvent::Recovered {
+            run_epoch,
+            attempts,
+        };
+        kernel.ingest(event, now, None)?;
         Ok(kernel)
     }
 

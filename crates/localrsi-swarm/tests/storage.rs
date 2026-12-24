@@ -420,7 +420,7 @@ async fn files_are_migrated_and_have_the_specified_settings() {
     let fixture = Fixture::new().await;
     let db = &fixture.db;
     for (pool, migrations, synchronous, cache) in [
-        (&db.state, 3, 1, -2048),
+        (&db.state, 4, 1, -2048),
         (&db.vault_ledger, 3, 2, -512),
         (&db.memo, 1, 1, -512),
         (&db.project, 1, 1, -512),
@@ -504,6 +504,16 @@ async fn every_recipe_runs_through_the_life_of_a_run() {
     assert!(f.close_step(&id(11), Some("{}")).await);
     f.open_step(&id(12), "model").await.unwrap();
     let step = id(12);
+    let first = [
+        ("step", Value::Blob(&step)),
+        ("spend", Value::Int(300)),
+        ("actual_spend", Value::Int(250)),
+        ("attempt", Value::Int(1)),
+        ("lost", Value::Int(30)),
+    ];
+    assert_eq!(f.int(Recipe::ReserveAttempt, &first).await, Some(1));
+    assert_eq!(f.int(Recipe::ReserveAttempt, &first).await, Some(2));
+    assert_eq!(f.int(Recipe::SettleAttempt, &first).await, Some(1));
     let retry = [
         ("step", Value::Blob(&step)),
         ("spend", Value::Int(0)),
@@ -511,6 +521,9 @@ async fn every_recipe_runs_through_the_life_of_a_run() {
         ("max_attempts", Value::Int(2)),
     ];
     assert_eq!(f.int(Recipe::ChargeAbandoned, &retry).await, Some(220));
+    f.run(Recipe::LoseAttempts, &first).await.unwrap();
+    f.run(Recipe::ForgetAttempts, &first).await.unwrap();
+    assert_eq!(f.int(Recipe::SettleAttempt, &first).await, None);
     assert_eq!(f.int(Recipe::RetryStep, &retry).await, Some(2));
     assert_eq!(f.int(Recipe::RetryStep, &retry).await, None);
     assert!(
@@ -519,6 +532,7 @@ async fn every_recipe_runs_through_the_life_of_a_run() {
             .unwrap()
             .is_some()
     );
+    assert_eq!(f.int(Recipe::ReserveAttempt, &first).await, None);
     let step = id(10);
     let turn = [("step", Value::Blob(&step)), ("epoch", Value::Int(1))];
     assert!(f.run(Recipe::ApplyTurn, &turn).await.unwrap().is_some());

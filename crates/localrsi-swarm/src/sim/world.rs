@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     core::{
-        arena::SlotState,
+        arena::{AgentSlot, SlotState},
         event::{
             Action, BackendChange, Cause, ControlEvent, Fault, HostReading, Stamped, StopScope,
             TimerKey, ToolOutcome, ToolResult, TurnKey, TurnOutcome, TurnResult, Usage,
@@ -827,10 +827,14 @@ impl World {
         }
         self.oracle.recovered(&state);
         self.run_epoch += 1;
+        // Every turn in flight was on its second try, and the first one may be billed too.
+        let twice = |slot: &AgentSlot| (slot.step_id, 2 * slot.reserved_spend);
+        let in_flight = state.slots.iter().filter(|slot| slot.reserved_spend > 0);
+        let attempts = in_flight.map(twice).collect();
         let kernel = if self.disk.log.is_empty() {
             Kernel::open(self.setup.header(), self.now, None)
         } else {
-            Kernel::resume(state, self.run_epoch, self.now)
+            Kernel::resume(state, self.run_epoch, attempts, self.now)
         };
         let mut kernel = kernel.map_err(|error| (Inv::Recovery, error.to_string()))?;
         kernel.state.mutant = self.setup.mutant;

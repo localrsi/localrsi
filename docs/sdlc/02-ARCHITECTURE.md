@@ -345,7 +345,7 @@ Files are `0600`, databases with their `-wal` and `-shm` files included. A direc
 | Class | Survives | Used for |
 | :--- | :--- | :--- |
 | Ordinary commit | `kill -9`, panic, out-of-memory kill (NFR-025) | Steps, events, archive, receipts |
-| **Barrier** commit (synced) | The above, plus power loss and kernel panic | Phase changes, epoch closes, freeze, certification, adapter promotion, checkpoints, and `begin_step` with a price above zero |
+| **Barrier** commit (synced) | The above, plus power loss and kernel panic | Phase changes, epoch closes, freeze, certification, adapter promotion, checkpoints, `begin_step` with a price above zero, and the entry of a try that may be billed (ARC-41b) |
 | Vault ledger commit (`FULL`, plus `fullfsync` on macOS) | The above, plus loss of the drive cache | Every charge, before the first Vault read |
 
 | Rule | Requirement |
@@ -353,7 +353,7 @@ Files are `0600`, databases with their `-wal` and `-shm` files included. A direc
 | ARC-30 | The store writer commits up to 64 events or 50 ms of them together, and at once when it is idle and something waits. An effect starts only after the commit that announces it |
 | ARC-31 | If any operation in the group is a barrier, the writer sets `synchronous = FULL` for that transaction. A sync of the WAL also makes all earlier ordinary commits durable. The close of an epoch is a barrier too (ARC-42) |
 
-After power loss, the database is consistent and may miss the last ordinary steps. They run again. Money is still safe: a paid step's reservation was a barrier, so the lost attempt is charged in full.
+After power loss, the database is consistent and may miss the last ordinary steps. They run again. Money is still safe: the reservation of a paid step and the entry of each of its tries were barriers, so all that was lost is charged in full.
 
 ### 6.4 Run state machine
 
@@ -473,7 +473,8 @@ interrupted:  reserved -= reservation;  settled += reservation
 | ARC-40a | A model that is not on this machine has a price only if the built-in table or the operator (`--price-in`, `--price-out`) says so. Without one the run is refused, with and without a limit: unknown is not zero. `localrsi_swarm::discover` refuses a `RemoteApi` route with price 0 unless `Route::price` states it |
 | ARC-40b | A route is reserved at the price of the dearest model that may serve it, so Skeptics of a hybrid run are reserved at the frontier price. A step is settled at what the governor counted for it: the cost the provider reports, else its tokens at the price of the model that answered, else, for a turn that broke off, the whole reservation |
 | ARC-41 | Provider usage above the reservation is recorded as reported, and the run pauses if that crosses the limit. `max_tokens` is always sent, so this happens only if a provider ignores it |
-| ARC-41a | The spend of a run is in `state.db`. Before the first call of a resumed run, the dollar governor of the new process is given what is settled, what was reserved for steps whose end nobody saw, and the failed tries of open steps. `specialize` and `train` record no spend per call, so with a priced model they refuse to go on after an interruption (exit 3) |
+| ARC-41a | The spend of a run is in `state.db`. Before the first call of a resumed run, the dollar governor of the new process is given what is settled, and for each step whose end nobody saw the larger of its reservation and the sum of its tries (ARC-41b). `specialize` and `train` record no spend per call, so with a priced model they refuse to go on after an interruption (exit 3) |
+| ARC-41b | **One entry per request.** A router may send several requests for one step: a retry after a failure that is billed, and a fallback from the frontier model to the cheap one. Before each request that may be billed, its largest cost is in `step_attempts`, and that commit is a barrier. If the entry cannot be written, the request is not sent. A try that was not billed is settled at 0 before the next one begins, and the commit with the end of the step deletes its entries. So a crash during the second try charges both. The governor keeps the cost of an open step until that commit, however many other steps end meanwhile |
 
 ### 6.10 Replay
 

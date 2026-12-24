@@ -126,7 +126,8 @@ pub(crate) async fn run(
             ));
         }
     };
-    let before = engines.metered(job.step);
+    let meter = engines.meter.as_ref();
+    let before = meter.map(|meter| meter.open_step(job.step).0);
     let mut heard = Heard::default();
     let deadline = start + Duration::from_millis(whole);
     let ended = tokio::select! {
@@ -139,7 +140,8 @@ pub(crate) async fn run(
     let usage = heard.usage(job.prompt_tokens);
     let decode_ms = heard.first.map_or(0, millis_since);
     // The stream is gone by now, and with it the reservation of a turn that broke off.
-    let spend = match (engines.metered(job.step), before) {
+    let after = meter.map(|meter| meter.step_cost(job.step).0);
+    let spend = match (after, before) {
         (Some(after), Some(before)) => after.saturating_sub(before),
         _ => {
             let route = engines.header.routes.get(usize::from(job.route));

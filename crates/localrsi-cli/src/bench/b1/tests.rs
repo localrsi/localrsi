@@ -33,7 +33,7 @@ struct Global {
     args: GlobalArgs,
 }
 
-fn app(project: &Path) -> App {
+pub(crate) fn app(project: &Path) -> App {
     let project = project.to_str().expect("a plain path");
     let global = Global::try_parse_from(["localrsi", "--json", "--project", project]);
     App::new(global.expect("valid").args, CancellationToken::new())

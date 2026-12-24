@@ -536,6 +536,11 @@ impl Coordinator {
     fn durable(&mut self, batch: &Batch, events: Vec<SwarmEvent>) -> Result<(), SwarmError> {
         let actions = self.kernel.committed();
         debug_assert_eq!(self.kernel.durable, batch.last_lsn());
+        if let Some(meter) = &self.engines.meter {
+            for step in batch.settled() {
+                meter.settle_step(step);
+            }
+        }
         for event in events {
             self.seq = event.seq;
             // Nobody has to listen.

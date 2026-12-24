@@ -102,6 +102,9 @@ pub(crate) enum ControlEvent {
     /// First event of a process that continues an existing log.
     Recovered {
         run_epoch: u64,
+        /// What the tries of a turn can have cost whose end nobody saw, by step (`11f`, H-4).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attempts: Vec<(StepId, u64)>,
     },
 }
 
@@ -598,8 +601,15 @@ pub(crate) enum Record {
         hash: ContentHash,
     },
     OpenStep(Box<StepRow>),
-    /// The process died during the step, so its reservation counts as spent.
+    /// The process died during the step, so its reservation counts as spent, and so does what its
+    /// tries can have cost beyond that.
     ChargeStep {
+        step: StepId,
+        lost: u64,
+    },
+    /// A turn that can be billed has failed, and the step waits for its next one. The cost is in
+    /// the event, so the tries of the turn need not be known any more.
+    TurnFailed {
         step: StepId,
     },
     /// Same step, next attempt after a death (CP-121).
