@@ -168,10 +168,22 @@ pub(crate) struct Coordinator {
     snapshot_at: i64,
     host_at: i64,
     logged: (i64, HostReading),
+    /// What the process held when the host last knew it.
+    held: Option<u64>,
     renew_at: i64,
     draining_since: Option<i64>,
     /// Wall and monotonic time of the last sample. They part when the machine sleeps.
     clocks: (i64, Instant),
+}
+
+/// What the levels are measured by: the memory of the process without its data plane, or what the
+/// ledger alone accounts for if that is more. A sample that failed says nothing, least of all that
+/// the memory is free, so the last one that did not keeps its word (`11f`, P2-M2).
+fn governed(held: &mut Option<u64>, sample: &HostSample, ledger: u64) -> u64 {
+    if let Some(rss) = sample.rss_bytes {
+        *held = Some(rss.saturating_sub(sample.data_plane_bytes));
+    }
+    held.unwrap_or(0).max(ledger)
 }
 
 fn broken(what: &str) -> SwarmError {
@@ -219,6 +231,7 @@ impl Coordinator {
             snapshot_at: now - SNAPSHOT_MS,
             host_at: now,
             logged: (now - HOST_LOG_MS, HostReading::default()),
+            held: None,
             renew_at: now,
             draining_since: None,
             clocks: (now, Instant::now()),
@@ -632,11 +645,9 @@ impl Coordinator {
             // The next commit checks the lease too. This one also keeps it.
             self.renew_at = now;
         }
-        let of_process = sample
-            .rss_bytes
-            .map(|rss| rss.saturating_sub(sample.data_plane_bytes));
+        let counted = ledger(&self.ledger());
         let reading = HostReading {
-            governed_bytes: Some(of_process.unwrap_or(0).max(ledger(&self.ledger()))),
+            governed_bytes: Some(governed(&mut self.held, sample, counted)),
             free_disk_bytes: sample.free_disk_bytes,
             swap_used_bytes: sample.swap_used_bytes,
             thermal: sample.thermal.map(|thermal| match thermal {
@@ -961,6 +972,29 @@ mod tests {
             },
             least
         ));
+    }
+
+    /// `11f`, P2-M2: a sample without the memory of the process does not end the pressure.
+    #[test]
+    fn p2_m2_a_failed_sample_keeps_the_last_memory() {
+        let sample = |rss: Option<u64>| HostSample {
+            rss_bytes: rss,
+            data_plane_bytes: 30 * MB,
+            ..HostSample::default()
+        };
+        let mut held = None;
+        // Nothing is known yet but what the swarm counted itself.
+        assert_eq!(governed(&mut held, &sample(None), 4 * MB), 4 * MB);
+        assert_eq!(governed(&mut held, &sample(Some(90 * MB)), 4 * MB), 60 * MB);
+        for _ in 0..3 {
+            assert_eq!(governed(&mut held, &sample(None), 4 * MB), 60 * MB);
+        }
+        // The ledger is still the least.
+        assert_eq!(governed(&mut held, &sample(None), 70 * MB), 70 * MB);
+        assert_eq!(governed(&mut held, &sample(None), 5 * MB), 60 * MB);
+        // A sample that works counts at once, also when it is lower.
+        assert_eq!(governed(&mut held, &sample(Some(50 * MB)), 5 * MB), 20 * MB);
+        assert_eq!(governed(&mut held, &sample(None), 5 * MB), 20 * MB);
     }
 
     #[tokio::test]
