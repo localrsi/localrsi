@@ -20,9 +20,10 @@ use localrsi_types::{data::*, error::*, swarm::SplitPreference};
 mod common;
 
 const PASSWORD: &str = "hunter2-hunter2";
-/// Settings that make a throwaway server start and load quickly.
+/// Settings that make a throwaway server start and load quickly. It listens on every address of
+/// `localhost`: a client connects to the first one only (NET-02), and the system orders them.
 const FAST: &str = "-c fsync=off -c full_page_writes=off -c synchronous_commit=off \
-    -c shared_buffers=32MB -c max_connections=60 -c listen_addresses=127.0.0.1";
+    -c shared_buffers=32MB -c max_connections=60 -c listen_addresses=localhost";
 const ROLES: &str = "CREATE ROLE reader LOGIN PASSWORD 'hunter2-hunter2';
     CREATE ROLE writer LOGIN PASSWORD 'hunter2-hunter2';
     CREATE ROLE files LOGIN PASSWORD 'hunter2-hunter2' IN ROLE pg_read_server_files;";
