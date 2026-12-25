@@ -317,25 +317,25 @@ jobs:
           if [ "$bytes" -gt 40000000 ]; then
             echo "::error::localrsi on ${{ matrix.os }} is $bytes bytes, above the 40,000,000-byte limit"
             if command -v readelf >/dev/null 2>&1; then
-              python3 -c '
-import subprocess
-out = subprocess.check_output(["readelf", "-SW", "target/release/localrsi"], text=True)
-rows = []
-for line in out.splitlines():
-    parts = line.split()
-    if len(parts) >= 7 and parts[0].startswith("[") and parts[0].endswith("]"):
-        try:
-            rows.append((int(parts[5], 16), parts[1]))
-        except ValueError:
-            pass
-    elif len(parts) >= 8 and parts[0] == "[" and parts[1].endswith("]"):
-        try:
-            rows.append((int(parts[6], 16), parts[2]))
-        except ValueError:
-            pass
-for sz, name in sorted(rows, reverse=True)[:15]:
-    print(f"::notice::elf-section: {sz:12d} {name}")
-'
+              python3 - <<'PY'
+          import subprocess
+          out = subprocess.check_output(["readelf", "-SW", "target/release/localrsi"], text=True)
+          rows = []
+          for line in out.splitlines():
+              parts = line.split()
+              if len(parts) >= 7 and parts[0].startswith("[") and parts[0].endswith("]"):
+                  try:
+                      rows.append((int(parts[5], 16), parts[1]))
+                  except ValueError:
+                      pass
+              elif len(parts) >= 8 and parts[0] == "[" and parts[1].endswith("]"):
+                  try:
+                      rows.append((int(parts[6], 16), parts[2]))
+                  except ValueError:
+                      pass
+          for sz, name in sorted(rows, reverse=True)[:15]:
+              print(f"::notice::elf-section: {sz:12d} {name}")
+          PY
             fi
           elif [ "$bytes" -gt 35000000 ]; then
             echo "::warning::localrsi on ${{ matrix.os }} is $bytes bytes, above the 35,000,000-byte target (limit 40,000,000)"
