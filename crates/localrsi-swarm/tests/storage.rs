@@ -541,6 +541,9 @@ async fn files_are_migrated_and_have_the_specified_settings() {
         assert_eq!(pragma("cache_size").await, cache);
         assert_eq!(pragma("busy_timeout").await, 5000);
         assert_eq!(pragma("mmap_size").await, 0);
+        // A new connection would have the settings of the start and not those of the writer.
+        assert_eq!(pool.options().get_max_lifetime(), None);
+        assert_eq!(pool.options().get_idle_timeout(), None);
     }
     let full: i64 = sqlx::query_scalar("PRAGMA fullfsync")
         .fetch_one(&db.vault_ledger)

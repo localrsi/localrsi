@@ -334,7 +334,7 @@ Files are `0600`, databases with their `-wal` and `-shm` files included. A direc
 | Setting | Value | Reason |
 | :--- | :--- | :--- |
 | `journal_mode` | `WAL` | Readers and the writer do not block each other |
-| `synchronous` | `NORMAL`; `FULL` for a barrier transaction | Section 6.3 |
+| `synchronous` | `NORMAL`; `FULL` for a barrier transaction | Section 6.3. The setting belongs to the connection, so the pools never replace one because of its age |
 | `fullfsync` | On for `vault-ledger.db` on macOS | Plain `fsync` on macOS does not flush the drive cache |
 | `foreign_keys` | On | Receipts cannot point at missing hypotheses |
 | `busy_timeout` | 5,000 ms | Another process may read or check the lock |

@@ -283,6 +283,10 @@ async fn open(
         .max_connections(connections)
         // The file is on this machine, so a connection that was fine a moment ago is still fine.
         .test_before_acquire(false)
+        // `sqlx` replaces a connection after 30 minutes, or 10 without work. The new one of the
+        // writer would not sync, while [`Writer`] says that it does, so a barrier would not hold.
+        .max_lifetime(None)
+        .idle_timeout(None)
         .connect_with(options)
         .await
         .map_err(backend)?;
