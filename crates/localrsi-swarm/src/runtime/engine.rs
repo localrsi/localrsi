@@ -24,12 +24,13 @@ use localrsi_types::{
     sandbox::SandboxLimits,
     verify::Verifier,
 };
-use tokio::time::Instant;
+use tokio::{sync::Semaphore, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     pool::{Pool, Priority},
     prompt::{Levels, WarmCache},
+    turn::READERS,
 };
 use crate::{
     SpendMeter,
@@ -75,6 +76,8 @@ pub(crate) struct Shared {
     pub(crate) sql: Pool,
     pub(crate) transforms: Pool,
     pub(crate) cpu: Pool,
+    /// For the answers that are read while their lane has a new call already.
+    pub(crate) readers: Semaphore,
     warm: Mutex<WarmCache>,
     flights: Arc<Coalescer<Fetched, DataError>>,
     pub(crate) coalesced: AtomicU64,
@@ -133,6 +136,7 @@ impl Default for Shared {
             sql: Pool::new(SQL_PLACES),
             transforms: Pool::new(SANDBOX_PLACES),
             cpu: Pool::new(cores.saturating_sub(2).max(1)),
+            readers: Semaphore::new(READERS),
             warm: Mutex::default(),
             flights: Arc::default(),
             coalesced: AtomicU64::new(0),

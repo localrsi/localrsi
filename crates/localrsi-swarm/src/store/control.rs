@@ -3,6 +3,8 @@
 //! One batch is one transaction: the log rows, the tables of `03`, the texts that arrived with
 //! the events, and the events for observers.
 
+use std::sync::LazyLock;
+
 use async_trait::async_trait;
 use localrsi_types::{
     control::CommandActor,
@@ -20,13 +22,13 @@ use localrsi_types::{
 use sqlx::sqlite::SqliteRow;
 
 use super::{
-    access::{Packed, Write, conflict, db, get, hash, int, key, missing, tag, unsigned},
+    access::{Need, Packed, Write, conflict, db, get, hash, int, key, missing, tag, unsigned},
     export, ledger, private,
-    recipes::Recipe,
+    recipes::{Recipe, Script},
     sqlite::{Databases, Value, backend},
     state::{
-        self, cell_values, exhausted, finish_step, forget_attempts, put_message, put_receipt,
-        register, register_implicit,
+        self, cell_values, finish_step, forget_attempts, put_message, put_receipts, register,
+        register_implicit,
     },
 };
 use crate::{
@@ -257,11 +259,11 @@ async fn put_command(write: &mut Write<'_>, event: &Event) -> Result<(), StoreEr
             .bind(command_id.cast_signed())
             .bind(payload_digest(command).0.as_slice())
             .bind(serde_json::to_string(ack)?)
-            .execute(&mut *write.tx)
+            .execute(write.connection().await?)
             .await
             .map_err(db)?;
     }
-    write.event(event).await
+    write.event(event)
 }
 
 /// An archive key with the names it stands for.
@@ -299,19 +301,37 @@ struct Commit<'a, 'b> {
 }
 
 impl Commit<'_, '_> {
-    async fn entry(&mut self, entry: &Logged, chain: &mut ContentHash) -> Result<(), StoreError> {
+    fn log(&mut self, entry: &Logged) -> Result<(), StoreError> {
         let event = &entry.event;
+        let ends = &mut self.write.ends;
+        if event.lsn != ends.lsn + 1 {
+            return Err(conflict(
+                "the end of the log",
+                "an event of another position",
+            ));
+        }
         let body = serde_json::to_string(&event.event)?;
-        *chain = link(*chain, event.lsn, event.at.0, event.event.kind(), &body);
+        let kind = event.event.kind();
+        (ends.lsn, ends.chain) = (
+            event.lsn,
+            link(ends.chain, event.lsn, event.at.0, kind, &body),
+        );
+        let chain = ends.chain;
         let values = [
             ("lsn", Value::Int(int(event.lsn)?)),
             ("at", Value::Int(event.at.0)),
             ("epoch", Value::Int(i64::from(entry.epoch))),
-            ("kind", Value::Text(event.event.kind())),
+            ("kind", Value::Text(kind)),
             ("body", Value::Text(&body)),
             ("chain", Value::Blob(&chain.0)),
         ];
-        self.write.run(Recipe::AppendControl, &values).await?;
+        let append = Recipe::AppendControl.script();
+        self.write.later(append, &values, Need::Nothing)
+    }
+
+    /// What `entry` changes, apart from the log.
+    async fn apply(&mut self, entry: &Logged) -> Result<(), StoreError> {
+        let event = &entry.event;
         // A stale event changes nothing, so what came with it is of no use.
         let first = event.lsn == 1;
         let side = entry
@@ -320,11 +340,9 @@ impl Commit<'_, '_> {
             .filter(|_| first || !entry.records.is_empty());
         if let Some(side) = side {
             for blob in &side.blobs {
-                blob.insert(&mut self.write.tx).await?;
+                blob.insert(&mut self.write)?;
             }
-            for receipt in &side.receipts {
-                put_receipt(&mut self.write, self.run, receipt).await?;
-            }
+            put_receipts(&mut self.write, &side.receipts)?;
         }
         for record in &entry.records {
             self.record(record, side, entry.epoch).await?;
@@ -336,7 +354,7 @@ impl Commit<'_, '_> {
         if let Some((hypothesis, result)) =
             side.and_then(|side| side.result.as_ref()).filter(|_| taken)
         {
-            self.result(*hypothesis, result).await?;
+            self.result(*hypothesis, result)?;
         }
         Ok(())
     }
@@ -349,7 +367,7 @@ impl Commit<'_, '_> {
     ) -> Result<(), StoreError> {
         let write = &mut self.write;
         match record {
-            Record::Agent(row) => self.agent(row).await,
+            Record::Agent(row) => self.agent(row),
             Record::Note {
                 agent,
                 position,
@@ -360,15 +378,15 @@ impl Commit<'_, '_> {
                 if blob.hash != *hash {
                     return Err(backend("a note does not match its hash"));
                 }
-                blob.insert(&mut write.tx).await?;
-                put_message(write, *agent, *position, *hash).await
+                blob.insert(write)?;
+                put_message(write, *agent, *position, *hash)
             }
             Record::Message {
                 agent,
                 position,
                 hash,
-            } => put_message(write, *agent, *position, *hash).await,
-            Record::OpenStep(row) => self.open_step(row).await,
+            } => put_message(write, *agent, *position, *hash),
+            Record::OpenStep(row) => self.open_step(row),
             Record::ChargeStep { step, lost } => {
                 let id = [("step", Value::Blob(&step.0))];
                 write.run(Recipe::ChargeAbandoned, &id).await?;
@@ -376,25 +394,25 @@ impl Commit<'_, '_> {
                     let values = [("lost", Value::Int(int(*lost)?))];
                     write.run(Recipe::LoseAttempts, &values).await?;
                 }
-                forget_attempts(write, *step).await?;
+                forget_attempts(write, *step)?;
                 // The reservation is spent. Whatever ends the step later must not return it.
                 sqlx::query(
                     "UPDATE steps SET reserved_spend = 0, reserved_tokens = 0 WHERE step_id = ?1",
                 )
                 .bind(step.0.as_slice())
-                .execute(&mut *write.tx)
+                .execute(write.connection().await?)
                 .await
                 .map(drop)
                 .map_err(db)
             }
-            Record::TurnFailed { step } => forget_attempts(write, *step).await,
+            Record::TurnFailed { step } => forget_attempts(write, *step),
             Record::RetryStep {
                 step,
                 spend,
                 tokens,
                 attempt,
             } => {
-                self.reserve(*spend, *tokens).await?;
+                self.reserve(*spend, *tokens)?;
                 let values = [
                     ("step", Value::Blob(&step.0)),
                     ("spend", Value::Int(int(*spend)?)),
@@ -410,7 +428,7 @@ impl Commit<'_, '_> {
                     Err(conflict("another attempt", "retried"))
                 }
             }
-            Record::EndStep(end) => self.end_step(end).await,
+            Record::EndStep(end) => self.end_step(end),
             Record::QuarantineStep { step } => {
                 let values = [
                     ("step", Value::Blob(&step.0)),
@@ -425,9 +443,8 @@ impl Commit<'_, '_> {
                     ("step", Value::Blob(&step.0)),
                     ("epoch", Value::Int(i64::from(*epoch))),
                 ];
-                let row = write.run(Recipe::ApplyTurn, &values).await?;
-                row.map(drop)
-                    .ok_or_else(|| conflict("a turn that is open or applied", "applied"))
+                let need = Need::State("a turn that is open or applied", "applied");
+                write.later(Recipe::ApplyTurn.script(), &values, need)
             }
             Record::Register {
                 hypothesis,
@@ -440,11 +457,9 @@ impl Commit<'_, '_> {
                     .map(drop)
             }
             Record::Implicit { sealed, count } => {
-                for ordinal in 0..*count {
-                    let hypothesis = implicit_id(self.run, *sealed, ordinal);
-                    register_implicit(&mut self.write, hypothesis).await?;
-                }
-                Ok(())
+                let run = self.run;
+                let groups = (0..*count).map(|ordinal| implicit_id(run, *sealed, ordinal));
+                register_implicit(write, &groups.collect::<Vec<_>>()).await
             }
             Record::Status {
                 hypothesis,
@@ -453,60 +468,58 @@ impl Commit<'_, '_> {
                 author,
                 parent,
             } => {
-                let sql = "UPDATE hypotheses SET status = ?2, island = ?3, author = ?4, candidate_json = CASE \
-                               WHEN ?5 IS NULL THEN candidate_json \
-                               ELSE json_set(COALESCE(candidate_json, '{}'), '$.parents', json_array(?5)) END \
-                           WHERE hypothesis_id = ?1 RETURNING hypothesis_id";
-                let row = sqlx::query(sql)
-                    .bind(hypothesis.0.as_slice())
-                    .bind(tag(status)?)
-                    .bind(i64::from(*island))
-                    .bind(author.map(|author| author.0.to_vec()))
-                    .bind(parent.map(|parent| parent.to_string()))
-                    .fetch_optional(&mut *write.tx)
-                    .await
-                    .map_err(db)?;
-                row.ok_or_else(|| missing("a hypothesis whose status changed"))?;
-                write
-                    .event(&Event::HypothesisStatusChanged {
-                        hypothesis_id: *hypothesis,
-                        status: *status,
-                    })
-                    .await
+                static STATUS: LazyLock<Script> = LazyLock::new(|| {
+                    Script::new(
+                        "UPDATE hypotheses SET status = :status, island = :island, author = :author, \
+                             candidate_json = CASE WHEN :parent IS NULL THEN candidate_json \
+                                 ELSE json_set(COALESCE(candidate_json, '{}'), '$.parents', json_array(:parent)) END \
+                         WHERE hypothesis_id = :hypothesis;",
+                    )
+                });
+                let (tag, parent) = (tag(status)?, parent.map(|parent| parent.to_string()));
+                let author = author.as_ref();
+                let values = [
+                    ("hypothesis", Value::Blob(&hypothesis.0)),
+                    ("status", Value::Text(&tag)),
+                    ("island", Value::Int(i64::from(*island))),
+                    (
+                        "author",
+                        author.map_or(Value::Null, |author| Value::Blob(&author.0)),
+                    ),
+                    ("parent", parent.as_deref().map_or(Value::Null, Value::Text)),
+                ];
+                let need = Need::Entity("a hypothesis whose status changed");
+                write.later(&STATUS, &values, need)?;
+                write.event(&Event::HypothesisStatusChanged {
+                    hypothesis_id: *hypothesis,
+                    status: *status,
+                })
             }
             Record::Elite { key, elite, score } => {
                 let cell = named_cell(&self.header.space, *key);
                 let score = f64::from(*score);
                 state::offer(write, &cell, *elite, score).await?;
                 let score = FiniteF64::new(score).map_err(backend)?;
-                write
-                    .event(&Event::CellImproved {
-                        key: cell,
-                        elite: *elite,
-                        score,
-                    })
-                    .await
+                write.event(&Event::CellImproved {
+                    key: cell,
+                    elite: *elite,
+                    score,
+                })
             }
             Record::Vacate { key, elite } => {
                 let cell = named_cell(&self.header.space, *key);
                 let mut values = cell_values(&cell).to_vec();
                 values.push(("elite", Value::Blob(&elite.0)));
                 write.run(Recipe::VacateCell, &values).await?;
-                write
-                    .event(&Event::CellVacated {
-                        key: cell,
-                        elite: *elite,
-                    })
-                    .await
+                write.event(&Event::CellVacated {
+                    key: cell,
+                    elite: *elite,
+                })
             }
-            Record::Refuted { hypothesis, check } => {
-                write
-                    .event(&Event::Refuted {
-                        hypothesis_id: *hypothesis,
-                        check: *check,
-                    })
-                    .await
-            }
+            Record::Refuted { hypothesis, check } => write.event(&Event::Refuted {
+                hypothesis_id: *hypothesis,
+                check: *check,
+            }),
             Record::Card { card } => self.card(card).await,
             Record::CardEvicted { card, epoch } => sqlx::query(
                 "UPDATE blackboard_cards SET evicted_epoch = ?3 WHERE run_id = ?1 AND card_id = ?2",
@@ -514,7 +527,7 @@ impl Commit<'_, '_> {
             .bind(self.run.0.as_slice())
             .bind(card.as_slice())
             .bind(i64::from(*epoch))
-            .execute(&mut *write.tx)
+            .execute(write.connection().await?)
             .await
             .map(drop)
             .map_err(db),
@@ -524,23 +537,19 @@ impl Commit<'_, '_> {
                     to: u32::from(*to),
                     elites: elites.clone(),
                 };
-                write.event(&event).await
+                write.event(&event)
             }
-            Record::Stopped { agent, reason } => {
-                write
-                    .event(&Event::AgentStopped {
-                        agent_id: *agent,
-                        reason: *reason,
-                    })
-                    .await
-            }
-            Record::Epoch(summary) => self.close_epoch(summary).await,
+            Record::Stopped { agent, reason } => write.event(&Event::AgentStopped {
+                agent_id: *agent,
+                reason: *reason,
+            }),
+            Record::Epoch(summary) => self.close_epoch(summary),
             Record::Phase { from, to } => {
                 let (old, new) = (tag(from)?, tag(to)?);
                 let values = [("from", Value::Text(&old)), ("to", Value::Text(&new))];
                 let row = write.run(Recipe::AdvancePhase, &values).await?;
                 row.ok_or_else(|| conflict(&old, &new))?;
-                self.write.event(&Event::PhaseEntered { phase: *to }).await
+                self.write.event(&Event::PhaseEntered { phase: *to })
             }
             Record::Run { status } => state::set_status(write, self.run, *status).await,
             Record::Breaker {
@@ -553,7 +562,7 @@ impl Commit<'_, '_> {
                     breaker: *breaker,
                     lanes: *lanes,
                 };
-                write.event(&event).await
+                write.event(&event)
             }
             Record::Command {
                 id,
@@ -582,8 +591,10 @@ impl Commit<'_, '_> {
         i64::from(self.header.limits.max_step_attempts.clamp(1, 255))
     }
 
-    /// CP-128: the reducer asked its copy of the totals before. The database decides.
-    async fn reserve(&mut self, spend: u64, tokens: u64) -> Result<(), StoreError> {
+    /// CP-128: the reducer asked its copy of the totals before. The database decides. Without a
+    /// reservation the transaction ends, and with it the step.
+    fn reserve(&mut self, spend: u64, tokens: u64) -> Result<(), StoreError> {
+        // The step of a tool reserves nothing, so no budget can refuse it.
         if (spend, tokens) == (0, 0) {
             return Ok(());
         }
@@ -591,40 +602,42 @@ impl Commit<'_, '_> {
             ("spend", Value::Int(int(spend)?)),
             ("tokens", Value::Int(int(tokens)?)),
         ];
-        if self.write.run(Recipe::Reserve, &values).await?.is_none() {
-            return Err(exhausted(&mut self.write, self.run, spend).await?);
-        }
-        Ok(())
+        let reserve = Recipe::Reserve.script();
+        self.write.later(reserve, &values, Need::Budget(spend))
     }
 
-    async fn agent(&mut self, row: &AgentRow) -> Result<(), StoreError> {
+    fn agent(&mut self, row: &AgentRow) -> Result<(), StoreError> {
         let role = if row.target.is_some() {
             localrsi_types::swarm::AgentRole::Skeptic
         } else {
             localrsi_types::swarm::AgentRole::Scout
         };
-        let sql = "INSERT INTO agents (agent_id, run_id, role, island, phase, next_step, tool_calls, tokens_used, \
-                                       target, archetype, rung, stop_reason) \
-                   VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
-                   ON CONFLICT (agent_id) DO UPDATE SET phase = excluded.phase, next_step = excluded.next_step, \
-                       tool_calls = excluded.tool_calls, tokens_used = excluded.tokens_used, rung = excluded.rung, \
-                       stop_reason = excluded.stop_reason";
-        sqlx::query(sql)
-            .bind(row.agent.0.as_slice())
-            .bind(self.run.0.as_slice())
-            .bind(tag(&role)?)
-            .bind(i64::from(row.island))
-            .bind(tag(&row.phase)?)
-            .bind(i64::from(row.next_step))
-            .bind(i64::from(row.tool_calls))
-            .bind(int(row.tokens)?)
-            .bind(row.target.map(|target| target.0.to_vec()))
-            .bind(tag(&row.archetype)?)
-            .bind(i64::from(row.rung))
-            .bind(row.stop.map(|stop| tag(&stop)).transpose()?)
-            .execute(&mut *self.write.tx)
-            .await
-            .map_err(db)?;
+        let (role_tag, phase, archetype) = (tag(&role)?, tag(&row.phase)?, tag(&row.archetype)?);
+        let stop = row.stop.map(|stop| tag(&stop)).transpose()?;
+        let target = row.target.as_ref();
+        let values = [
+            ("agent", Value::Blob(&row.agent.0)),
+            ("role", Value::Text(&role_tag)),
+            ("island", Value::Int(i64::from(row.island))),
+            ("phase", Value::Text(&phase)),
+            ("next_step", Value::Int(i64::from(row.next_step))),
+            ("tool_calls", Value::Int(i64::from(row.tool_calls))),
+            ("tokens", Value::Int(int(row.tokens)?)),
+            (
+                "target",
+                target.map_or(Value::Null, |target| Value::Blob(&target.0)),
+            ),
+            ("archetype", Value::Text(&archetype)),
+            ("rung", Value::Int(i64::from(row.rung))),
+            ("stop", stop.as_deref().map_or(Value::Null, Value::Text)),
+        ];
+        // Whoever is at a later step has a row since the first one.
+        let (put, need) = if row.next_step > 0 {
+            (Recipe::MoveAgent, Need::Entity("agent"))
+        } else {
+            (Recipe::PutAgent, Need::Nothing)
+        };
+        self.write.later(put.script(), &values, need)?;
         if !row.phase.is_terminal() {
             return Ok(());
         }
@@ -636,11 +649,11 @@ impl Commit<'_, '_> {
             phase: row.phase,
             step: u32::from(row.next_step),
         };
-        self.write.event(&event).await
+        self.write.event(&event)
     }
 
-    async fn open_step(&mut self, row: &StepRow) -> Result<(), StoreError> {
-        self.reserve(row.spend, row.tokens).await?;
+    fn open_step(&mut self, row: &StepRow) -> Result<(), StoreError> {
+        self.reserve(row.spend, row.tokens)?;
         let weights = self
             .header
             .routes
@@ -678,10 +691,11 @@ impl Commit<'_, '_> {
             ),
             ("adapter_version", Value::Int(int(row.adapter_version)?)),
         ];
-        self.write.run(Recipe::OpenStep, &values).await.map(drop)
+        let open = Recipe::OpenStep.script();
+        self.write.later(open, &values, Need::Nothing)
     }
 
-    async fn end_step(&mut self, end: &StepEnd) -> Result<(), StoreError> {
+    fn end_step(&mut self, end: &StepEnd) -> Result<(), StoreError> {
         let usage = TokenUsage {
             prompt_tokens: end.usage.prompt,
             cached_prompt_tokens: end.usage.cached,
@@ -708,34 +722,32 @@ impl Commit<'_, '_> {
             (None, None) => return Err(backend("a step ended without output and error")),
         };
         let charged = Some((end.spend, end.tokens));
-        finish_step(&mut self.write, end.step, &outcome, charged, end.deadline).await?;
-        self.write
-            .event(&Event::StepCompleted {
-                step_id: end.step,
-                step_kind: end.kind,
-                usage,
-                error,
-            })
-            .await
+        finish_step(&mut self.write, end.step, &outcome, charged, end.deadline)?;
+        self.write.event(&Event::StepCompleted {
+            step_id: end.step,
+            step_kind: end.kind,
+            usage,
+            error,
+        })
     }
 
-    async fn result(
-        &mut self,
-        hypothesis: HypothesisId,
-        result: &TestResult,
-    ) -> Result<(), StoreError> {
-        let sql = "UPDATE hypotheses SET p_log10 = ?2, effect = ?3, \
-                       candidate_json = json_set(COALESCE(candidate_json, '{}'), '$.discovery', json(?4)) \
-                   WHERE hypothesis_id = ?1";
-        sqlx::query(sql)
-            .bind(hypothesis.0.as_slice())
-            .bind(result.p.log10_p())
-            .bind(result.effect.map(|effect| effect.value.get()))
-            .bind(serde_json::to_string(result)?)
-            .execute(&mut *self.write.tx)
-            .await
-            .map(drop)
-            .map_err(db)
+    fn result(&mut self, hypothesis: HypothesisId, result: &TestResult) -> Result<(), StoreError> {
+        static PUT: LazyLock<Script> = LazyLock::new(|| {
+            Script::new(
+                "UPDATE hypotheses SET p_log10 = :p, effect = :effect, \
+                     candidate_json = json_set(COALESCE(candidate_json, '{}'), '$.discovery', json(:result)) \
+                 WHERE hypothesis_id = :hypothesis;",
+            )
+        });
+        let effect = result.effect.map(|effect| effect.value.get());
+        let body = serde_json::to_string(result)?;
+        let values = [
+            ("hypothesis", Value::Blob(&hypothesis.0)),
+            ("p", Value::Real(result.p.log10_p())),
+            ("effect", effect.map_or(Value::Null, Value::Real)),
+            ("result", Value::Text(&body)),
+        ];
+        self.write.later(&PUT, &values, Need::Nothing)
     }
 
     async fn card(&mut self, card: &Card) -> Result<(), StoreError> {
@@ -746,7 +758,7 @@ impl Commit<'_, '_> {
                        ORDER BY created_ms, receipt_hash LIMIT 1";
             let query = sqlx::query_scalar(sql).bind(hypothesis.0.as_slice());
             receipt = query
-                .fetch_optional(&mut *self.write.tx)
+                .fetch_optional(self.write.connection().await?)
                 .await
                 .map_err(db)?
                 .ok_or_else(|| missing("a receipt"))?;
@@ -767,13 +779,13 @@ impl Commit<'_, '_> {
             .bind(i64::from(card.support().max(1)))
             .bind(i64::from(card.created))
             .bind(i64::from(card.confirmed))
-            .execute(&mut *self.write.tx)
+            .execute(self.write.connection().await?)
             .await
             .map(drop)
             .map_err(db)
     }
 
-    async fn close_epoch(&mut self, summary: &EpochSummary) -> Result<(), StoreError> {
+    fn close_epoch(&mut self, summary: &EpochSummary) -> Result<(), StoreError> {
         let values = [
             ("epoch", Value::Int(i64::from(summary.epoch))),
             ("lsn", Value::Int(int(summary.lsn)?)),
@@ -791,15 +803,14 @@ impl Commit<'_, '_> {
             ("state_hash", Value::Blob(&summary.state_hash.0)),
             ("search_hash", Value::Blob(&summary.search_hash.0)),
         ];
-        self.write.run(Recipe::CloseEpoch, &values).await?;
+        let close = Recipe::CloseEpoch.script();
+        self.write.later(close, &values, Need::Nothing)?;
         let (epoch, turns, search_hash) = (summary.epoch, summary.turns, summary.search_hash);
-        self.write
-            .event(&Event::EpochClosed {
-                epoch,
-                turns,
-                search_hash,
-            })
-            .await
+        self.write.event(&Event::EpochClosed {
+            epoch,
+            turns,
+            search_hash,
+        })
     }
 }
 
@@ -849,32 +860,17 @@ impl ControlStore for Databases {
         header: &RunHeader,
         batch: &Batch,
     ) -> Result<Vec<SwarmEvent>, StoreError> {
-        let write = self.write(lease, batch.barrier).await?;
         let mut commit = Commit {
-            write,
+            write: self.write(lease, batch.barrier).await?,
             run: lease.run_id,
             header,
         };
-        let last = sqlx::query(
-            "SELECT lsn, chain FROM control_log WHERE run_id = ?1 ORDER BY lsn DESC LIMIT 1",
-        )
-        .bind(lease.run_id.0.as_slice())
-        .fetch_optional(&mut *commit.write.tx)
-        .await
-        .map_err(db)?;
-        let (mut lsn, mut chain) = (0, LOG_START);
-        if let Some(last) = last {
-            (lsn, chain) = (unsigned(&last, "lsn")?, hash(&last, "chain")?);
+        // The log first, so that the statements of all entries come in the same few orders.
+        for entry in &batch.entries {
+            commit.log(entry)?;
         }
         for entry in &batch.entries {
-            if entry.event.lsn != lsn + 1 {
-                return Err(conflict(
-                    "the end of the log",
-                    "an event of another position",
-                ));
-            }
-            lsn += 1;
-            commit.entry(entry, &mut chain).await?;
+            commit.apply(entry).await?;
         }
         let events = std::mem::take(&mut commit.write.events);
         commit.write.commit().await?;
@@ -1137,7 +1133,7 @@ impl ControlStore for Databases {
 
     async fn finish(&self, lease: &Lease, receipt: &StoredReceipt) -> Result<(), StoreError> {
         let mut write = self.write(lease, true).await?;
-        put_receipt(&mut write, lease.run_id, receipt).await?;
+        put_receipts(&mut write, std::slice::from_ref(receipt))?;
         state::set_status(
             &mut write,
             lease.run_id,

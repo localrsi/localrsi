@@ -4,19 +4,26 @@ WHERE run_id = :run AND (lease_expires_ms <= :now OR lease_owner = :owner)
 RETURNING lease_epoch;
 
 -- name: fence
--- First statement of every write transaction. No row means LeaseLost.
-UPDATE runs SET updated_ms = :now WHERE run_id = :run AND lease_epoch = :epoch RETURNING m_run, last_seq;
+-- First statement of every write transaction. No changed row means LeaseLost.
+UPDATE runs SET updated_ms = :now WHERE run_id = :run AND lease_epoch = :epoch;
+
+-- name: read_ends
+-- What the next hypothesis, event and log entry of the run follow. The writer keeps them from one transaction
+-- to the next. lsn and chain are NULL while the log is empty.
+SELECT r.m_run, r.last_seq, c.lsn, c.chain
+FROM runs AS r LEFT JOIN control_log AS c
+    ON c.run_id = r.run_id AND c.lsn = (SELECT MAX(l.lsn) FROM control_log AS l WHERE l.run_id = r.run_id)
+WHERE r.run_id = :run;
 
 -- name: advance_phase
 UPDATE runs SET phase = :to WHERE run_id = :run AND phase = :from RETURNING phase;
 
 -- name: reserve
--- No row means BudgetExhausted.
+-- No changed row means BudgetExhausted.
 UPDATE runs SET spend_reserved = spend_reserved + :spend, tokens_reserved = tokens_reserved + :tokens
 WHERE run_id = :run
   AND (max_spend_microusd IS NULL OR spend_settled + spend_reserved + :spend <= max_spend_microusd)
-  AND (max_tokens IS NULL OR tokens_settled + tokens_reserved + :tokens <= max_tokens)
-RETURNING spend_reserved;
+  AND (max_tokens IS NULL OR tokens_settled + tokens_reserved + :tokens <= max_tokens);
 
 -- name: open_step
 -- the visible epoch and the policy tag. For a tool step the epoch and both hashes are
@@ -45,19 +52,18 @@ WHERE step_id = :step AND state = 'started' AND attempt >= :max_attempts
 RETURNING agent_id;
 
 -- name: settle_run
-UPDATE runs SET spend_settled = spend_settled + :actual_spend, spend_reserved = spend_reserved - s.reserved_spend,
-                tokens_settled = tokens_settled + :actual_tokens, tokens_reserved = tokens_reserved - s.reserved_tokens
-FROM (SELECT run_id AS rid, reserved_spend, reserved_tokens FROM steps WHERE step_id = :step AND state = 'started') AS s
-WHERE runs.run_id = s.rid
-RETURNING spend_settled;
+-- No changed row means that the step does not run any more.
+UPDATE runs SET spend_settled = spend_settled + :actual_spend, tokens_settled = tokens_settled + :actual_tokens,
+                spend_reserved = spend_reserved - (SELECT reserved_spend FROM steps WHERE step_id = :step),
+                tokens_reserved = tokens_reserved - (SELECT reserved_tokens FROM steps WHERE step_id = :step)
+WHERE run_id = (SELECT run_id FROM steps WHERE step_id = :step AND state = 'started');
 
 -- name: finish_step
 -- cached_tokens and tool_deadline are written.
 UPDATE steps SET state = 'ok', output_hash = :output_hash, prompt_tokens = :prompt_tokens, cached_tokens = :cached_tokens,
                  completion_tokens = :completion_tokens, spend = :actual_spend, tool_deadline = :tool_deadline,
                  finished_ms = :now
-WHERE step_id = :step AND state = 'started'
-RETURNING step_id;
+WHERE step_id = :step AND state = 'started';
 
 -- name: fail_step
 -- For StepOutcome::Err. Runs after settle_run, or after charge_abandoned when the usage is
@@ -65,8 +71,7 @@ RETURNING step_id;
 UPDATE steps SET state = 'error', error_json = :error, prompt_tokens = :prompt_tokens, cached_tokens = :cached_tokens,
                  completion_tokens = :completion_tokens, spend = :actual_spend, tool_deadline = :tool_deadline,
                  finished_ms = :now
-WHERE step_id = :step AND state = 'started'
-RETURNING step_id;
+WHERE step_id = :step AND state = 'started';
 
 -- name: reserve_attempt
 -- Before a request leaves that may be billed. No row means that its step does not run any more.
@@ -92,8 +97,7 @@ DELETE FROM step_attempts WHERE step_id = :step;
 -- name: apply_turn
 -- A turn may end long after its model step, so the epoch is written separately, once.
 UPDATE steps SET applied_epoch = :epoch
-WHERE step_id = :step AND kind = 'model' AND state <> 'started' AND applied_epoch IS NULL
-RETURNING step_id;
+WHERE step_id = :step AND kind = 'model' AND state <> 'started' AND applied_epoch IS NULL;
 
 -- name: append_event
 UPDATE runs SET last_seq = last_seq + 1 WHERE run_id = :run;
@@ -110,20 +114,46 @@ VALUES (:run, :epoch, :lsn, :closed_by, :turns, :active_target, :routes_up, :isl
 
 -- name: register_hypothesis
 INSERT INTO hypotheses (hypothesis_id, run_id, ordinal, claim_hash, claim_json, claim_version, status)
-SELECT :hypothesis, run_id, m_run + 1, :claim_hash, :claim, :claim_version, 'registered' FROM runs WHERE run_id = :run
-ON CONFLICT DO NOTHING
-RETURNING ordinal;
+VALUES (:hypothesis, :run, (SELECT m_run + 1 FROM runs WHERE run_id = :run), :claim_hash, :claim, :claim_version, 'registered')
+ON CONFLICT DO NOTHING;
 
 -- name: register_implicit
--- Once per unseen group, after register_hypothesis, in the same transaction.
+-- Once per unseen group, after register_hypothesis, in the same transaction. Many of them run in one text and
+-- are counted together, so the last ordinal comes from the table and not from m_run.
 INSERT INTO hypotheses (hypothesis_id, run_id, ordinal, status)
-SELECT :hypothesis, run_id, m_run + 1, 'implicit' FROM runs WHERE run_id = :run
-ON CONFLICT DO NOTHING
-RETURNING ordinal;
+VALUES (:hypothesis, :run, (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM hypotheses WHERE run_id = :run), 'implicit')
+ON CONFLICT DO NOTHING;
 
 -- name: count_hypothesis
--- After every insert above that returned a row. Otherwise read the existing ordinal.
-UPDATE runs SET m_run = m_run + 1 WHERE run_id = :run RETURNING m_run;
+-- After every insert above that added a row, or once for several with their number.
+UPDATE runs SET m_run = m_run + :new WHERE run_id = :run;
+
+-- name: put_receipt
+-- The hash is that of the body, so a known one is the same receipt.
+INSERT INTO verification_receipts (receipt_hash, run_id, kind, subject, schema_version, body_json, created_ms)
+VALUES (:receipt, :run, :kind, :subject, :version, :body, :now)
+ON CONFLICT (receipt_hash) DO NOTHING;
+
+-- name: put_blob
+INSERT INTO blobs (blob_hash, codec, raw_bytes, body) VALUES (:hash, :codec, :raw_bytes, :body)
+ON CONFLICT (blob_hash) DO NOTHING;
+
+-- name: put_message
+INSERT INTO agent_messages (agent_id, position, blob_hash) VALUES (:agent, :position, :hash);
+
+-- name: put_agent
+INSERT INTO agents (agent_id, run_id, role, island, phase, next_step, tool_calls, tokens_used, target, archetype, rung, stop_reason)
+VALUES (:agent, :run, :role, :island, :phase, :next_step, :tool_calls, :tokens, :target, :archetype, :rung, :stop)
+ON CONFLICT (agent_id) DO UPDATE SET
+    phase = excluded.phase, next_step = excluded.next_step, tool_calls = excluded.tool_calls,
+    tokens_used = excluded.tokens_used, rung = excluded.rung, stop_reason = excluded.stop_reason;
+
+-- name: move_agent
+-- As put_agent, for an agent that has a step and so has a row. That is almost always, and this one takes a
+-- fraction of the time and of the memory.
+UPDATE agents SET phase = :phase, next_step = :next_step, tool_calls = :tool_calls, tokens_used = :tokens,
+                  rung = :rung, stop_reason = :stop
+WHERE agent_id = :agent;
 
 -- name: offer_elite
 -- complexity_band is part of the key.

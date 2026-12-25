@@ -106,7 +106,7 @@ pub(crate) struct LedgerInputs {
 #[must_use]
 pub(crate) const fn ledger(inputs: &LedgerInputs) -> u64 {
     const BASELINE: u64 = 7_200_000;
-    const INGRESS: u64 = 1_184 * 128;
+    const INGRESS: u64 = 1_312 * 128;
     const PAGE_CACHES: u64 = 3 * 2_048 * 1_024 + 3 * 512 * 1_024;
     const OBSERVERS: u64 = 300_000 + 4 * 40_000 + 1_000_000;
     const COMPLETION: u64 = 32 * 1_024;
@@ -119,6 +119,8 @@ pub(crate) const fn ledger(inputs: &LedgerInputs) -> u64 {
         + OBSERVERS
         + inputs.state
         + inputs.lanes * (COMPLETION + HOLD_BACK)
+        // Answers that are read after their lane has a new call.
+        + super::turn::READERS as u64 * COMPLETION
         + inputs.builders * PROMPT
         + inputs.islands * SHARED_PREFIX
         + inputs.warm_cache

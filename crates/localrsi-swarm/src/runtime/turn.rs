@@ -20,7 +20,10 @@ use localrsi_types::{
     schema,
     verify::{Claim, FalsifierKind},
 };
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, timeout, timeout_at},
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -49,6 +52,16 @@ const SHOWN_BYTES: usize = 1_024;
 const GAP: Duration = Duration::from_secs(10);
 /// The estimate of the reducer (section 3.4).
 const BYTES_PER_TOKEN: u32 = 3;
+
+/// How many answers may be read while their lane works on the next call. With more, the lanes wait
+/// for the readers, so there are never many more answers in memory than lanes.
+pub(crate) const READERS: usize = 4;
+
+/// What a turn reports before its end.
+pub(crate) struct Told<S, E> {
+    pub(crate) started: S,
+    pub(crate) call_ended: E,
+}
 
 /// Everything about the agent that a turn needs. Copied from the slot when the turn is released,
 /// so the task holds no reference to the state.
@@ -96,13 +109,20 @@ pub(crate) type Completion = (TurnOutcome, Box<Side>);
 
 /// Runs until the outcome is known. A cancelled call drops its stream, which frees the lane of
 /// the server by contract.
+///
+/// The prompt is put together while the grant is still being written. Nothing leaves this process
+/// before `granted` says that it is durable (CP-11). `None` if that will not happen.
 pub(crate) async fn run(
     engines: &Arc<Engines>,
     job: &TurnJob,
     cancel: &CancellationToken,
-    started: impl FnOnce(ControlEvent) + Send + 'static,
-) -> Completion {
-    let none = |outcome| (outcome, Box::default());
+    mut granted: oneshot::Receiver<()>,
+    told: Told<
+        impl FnOnce(ControlEvent) + Send + 'static,
+        impl FnOnce(ControlEvent) + Send + 'static,
+    >,
+) -> Option<Completion> {
+    let none = |outcome| Some((outcome, Box::default()));
     let Some(served) = engines.served.get(usize::from(job.route)) else {
         return none(TurnOutcome::failed(
             ErrorClass::Permanent,
@@ -110,15 +130,20 @@ pub(crate) async fn run(
             Usage::default(),
         ));
     };
-    let start = Instant::now();
     let key = job.key;
+    let Told {
+        started,
+        call_ended,
+    } = told;
     let permit = Permit::new(move || started(ControlEvent::TurnStarted { key }));
     let (whole, first) = served.patience();
+    let request = by_grant(&mut granted, || build(engines, job, whole));
     let request = tokio::select! {
         biased;
         () = cancel.cancelled() => return none(TurnOutcome::cancelled(Usage::default(), 0)),
-        request = build(engines, job, whole) => request,
+        request = request => request?,
     };
+    let start = Instant::now();
     let request = match request {
         Ok(mut request) => {
             request.guard = PromptGuard::new(permit.guard());
@@ -174,14 +199,44 @@ pub(crate) async fn run(
         }
         Ok(()) => {
             served.took(heard.first_ms, u64::from(millis_since(start)));
+            let route = &engines.header.routes[usize::from(job.route)];
+            let reader = engines.shared.readers.try_acquire();
+            if reader.is_ok() && !route.lane_cache {
+                call_ended(ControlEvent::CallEnded {
+                    key,
+                    usage,
+                    decode_ms,
+                });
+            }
             let (outcome, side) = conclude(engines, job, heard, usage, spend).await;
             let outcome = TurnOutcome {
                 decode_ms,
                 ..outcome
             };
-            (outcome, side)
+            Some((outcome, side))
         }
     }
+}
+
+/// What `make` reads while the grant is still being written, or right after it. `None` if the grant
+/// never becomes durable.
+///
+/// What is read may be in the same batch as the grant. So a failure counts only if the grant was
+/// durable before `make` began: it can become so while `make` fails, and then the reason is gone.
+async fn by_grant<T, E, F: Future<Output = Result<T, E>>>(
+    granted: &mut oneshot::Receiver<()>,
+    make: impl Fn() -> F,
+) -> Option<Result<T, E>> {
+    let durable = granted.try_recv().is_ok();
+    let made = make().await;
+    if durable {
+        return Some(made);
+    }
+    granted.await.ok()?;
+    Some(match made {
+        Err(_) => make().await,
+        made => made,
+    })
 }
 
 /// The permit of the prompt builder, given back when the last copy of the prompt is dropped: the
@@ -724,7 +779,59 @@ fn coarse(fingerprint: &QueryFingerprint, claim: &Claim, method: Method) -> u32 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use super::*;
+
+    /// The grant becomes durable while the prompt fails, because its last message is in that batch.
+    /// The agent used to end as failed, for a message that was there by then.
+    #[tokio::test]
+    async fn cp_11_a_failure_before_the_grant_is_not_the_last_word() {
+        let made = AtomicU32::new(0);
+        // What the first and what the later ones find, and when the grant comes.
+        let run = async |first: Result<u32, ()>, later: Result<u32, ()>, comes: Option<u32>| {
+            let (go, mut granted) = oneshot::channel();
+            let go = Mutex::new(Some(go));
+            let send = || {
+                if let Some(go) = go.lock().unwrap().take() {
+                    go.send(()).unwrap();
+                }
+            };
+            made.store(0, Ordering::SeqCst);
+            if comes == Some(0) {
+                send();
+            }
+            let made = by_grant(&mut granted, async || {
+                let n = made.fetch_add(1, Ordering::SeqCst);
+                match comes {
+                    Some(1) => send(),
+                    None => drop(go.lock().unwrap().take()),
+                    _ => {}
+                }
+                if n == 0 { first } else { later }
+            });
+            made.await
+        };
+        let times = || made.load(Ordering::SeqCst);
+        assert_eq!(
+            (run(Err(()), Ok(7), Some(1)).await, times()),
+            (Some(Ok(7)), 2)
+        );
+        assert_eq!(
+            (run(Err(()), Err(()), Some(1)).await, times()),
+            (Some(Err(())), 2)
+        );
+        assert_eq!(
+            (run(Ok(3), Ok(7), Some(1)).await, times()),
+            (Some(Ok(3)), 1)
+        );
+        // After the grant everything is there, so a failure is one.
+        assert_eq!(
+            (run(Err(()), Ok(7), Some(0)).await, times()),
+            (Some(Err(())), 1)
+        );
+        assert_eq!((run(Ok(3), Ok(7), None).await, times()), (None, 1));
+    }
 
     /// Audit H-4: what a turn cost when no meter counts it.
     #[test]

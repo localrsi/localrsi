@@ -365,6 +365,75 @@ fn cp_140_fenced_result_ignored() {
     );
 }
 
+fn read(key: TurnKey) -> ControlEvent {
+    ControlEvent::CallEnded {
+        key,
+        usage: Usage {
+            prompt: 100,
+            cached: 0,
+            completion: 20,
+        },
+        decode_ms: 5,
+    }
+}
+
+/// NFR-011: a lane goes to the next agent when its call has ended, not when the answer has been read.
+#[test]
+fn nfr_011_a_lane_is_free_while_the_answer_is_read() {
+    let mut header = header(1, 64, 4, 8, 2);
+    header.routes[0].lane_cache = false;
+    let mut rig = Rig::new(header);
+    assert_eq!((rig.calls.len(), rig.state().in_flight()), (2, 2));
+    let key = rig.calls[0];
+    rig.feed(ControlEvent::TurnStarted { key });
+    let learned = |rig: &Rig| rig.state().slots[key.slot as usize].kv_tokens;
+    let before = learned(&rig);
+    rig.feed(read(key));
+    assert_eq!(rig.calls.len(), 3, "the lane has its next call");
+    assert_eq!(rig.state_of(key), SlotState::Generating, "its turn goes on");
+    assert_ne!(learned(&rig), before);
+    // It has no second lane to give back, and what it cost is counted once.
+    let after = (learned(&rig), rig.state().counters.stale);
+    rig.feed(read(key));
+    assert_eq!(rig.calls.len(), 3);
+    assert_eq!(rig.state().counters.stale, after.1 + 1);
+    let spent = rig.state().budget.tokens_settled;
+    rig.calls.retain(|call| *call != key);
+    rig.feed(ControlEvent::TurnEnded {
+        key,
+        outcome: Box::new(TurnOutcome {
+            usage: Usage {
+                prompt: 100,
+                cached: 0,
+                completion: 20,
+            },
+            spend: 0,
+            output: ContentHash([8; 32]),
+            output_bytes: 60,
+            decode_ms: 5,
+            result: claim(1),
+        }),
+    });
+    assert_eq!((rig.calls.len(), rig.tools.len()), (2, 1));
+    assert_eq!(rig.state().budget.tokens_settled, spent + 120);
+    assert_eq!(rig.state().counters.m_run, 1);
+    // Late, for a turn that is over.
+    rig.feed(read(key));
+    assert_eq!(rig.calls.len(), 2);
+    assert_eq!(rig.state().counters.stale, after.1 + 2);
+}
+
+/// Where the cache is in the lane, the lane may wait for its agent, and the answer decides that.
+#[test]
+fn a_lane_with_a_cache_waits_for_the_answer() {
+    let mut rig = Rig::new(header(1, 64, 4, 8, 2));
+    assert!(rig.state().header.routes[0].lane_cache);
+    let key = rig.calls[0];
+    rig.feed(ControlEvent::TurnStarted { key });
+    rig.feed(read(key));
+    assert_eq!((rig.calls.len(), rig.state().counters.stale), (2, 1));
+}
+
 #[test]
 fn cp_161_command_idempotent() {
     let mut rig = Rig::new(header(1, 32, 2, 8, 4));

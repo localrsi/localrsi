@@ -64,6 +64,13 @@ pub(crate) enum ControlEvent {
     TurnStarted {
         key: TurnKey,
     },
+    /// The call of a turn has ended well and its lane is free. Its answer is still being read, which
+    /// can take milliseconds for a claim, and [`Self::TurnEnded`] brings it (NFR-011).
+    CallEnded {
+        key: TurnKey,
+        usage: Usage,
+        decode_ms: u32,
+    },
     TurnEnded {
         key: TurnKey,
         outcome: Box<TurnOutcome>,
@@ -116,6 +123,7 @@ impl ControlEvent {
             Self::Admitted { .. } => "admitted",
             Self::Granted { .. } => "granted",
             Self::TurnStarted { .. } => "turn_started",
+            Self::CallEnded { .. } => "call_ended",
             Self::TurnEnded { .. } => "turn_ended",
             Self::ToolEnded { .. } => "tool_ended",
             Self::TimerFired { .. } => "timer_fired",
@@ -919,7 +927,7 @@ mod tests {
         assert_eq!(huge, (u32::MAX, i32::MIN, 9_999));
     }
 
-    /// 256 bytes stay far below the 1,184 places of the ingress times its 128-byte budget,
+    /// 256 bytes stay far below the 1,312 places of the ingress times its 128-byte budget,
     /// because outcomes are boxed.
     #[test]
     fn an_event_is_small() {

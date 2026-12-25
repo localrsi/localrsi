@@ -88,6 +88,7 @@ const fn named_slot(event: &ControlEvent) -> Option<u32> {
     match event {
         ControlEvent::Granted { key, .. }
         | ControlEvent::TurnStarted { key }
+        | ControlEvent::CallEnded { key, .. }
         | ControlEvent::TurnEnded { key, .. }
         | ControlEvent::ToolEnded { key, .. }
         | ControlEvent::TimerFired {
@@ -152,6 +153,11 @@ pub(crate) fn apply_event(
             Some(_) => drop(reduce.go(key.slot, T::Started)?),
             None => reduce.stale(),
         },
+        ControlEvent::CallEnded {
+            key,
+            usage,
+            decode_ms,
+        } => reduce.call_ended(*key, *usage, *decode_ms),
         ControlEvent::TurnEnded { key, outcome } => reduce.turn_ended(*key, outcome)?,
         ControlEvent::ToolEnded { key, outcome } => reduce.tool_ended(*key, outcome)?,
         ControlEvent::TimerFired { timer } => reduce.timer(*timer)?,
@@ -503,6 +509,25 @@ impl Reduce<'_> {
 
     // ------------------------------------------------------------------------ model outcomes
 
+    /// The next turn does not wait until the answer is judged. The turn itself goes on without a
+    /// lane until [`Self::turn_ended`].
+    fn call_ended(&mut self, key: TurnKey, usage: Usage, decode_ms: u32) {
+        let index = key.slot;
+        let slot = self.state.fresh(key);
+        let slot = slot.filter(|slot| slot.state == SlotState::Generating);
+        // Where the cache is in the lane, the lane may wait for this agent. The answer decides that.
+        let shared = |route: u8| !self.state.header.routes[usize::from(route)].lane_cache;
+        let lane = slot
+            .filter(|slot| shared(slot.backend))
+            .and_then(|_| self.state.lanes.held_by(index));
+        let Some(lane) = lane else {
+            self.stale();
+            return;
+        };
+        self.learn(index, lane, usage, decode_ms);
+        self.state.lanes.set(lane, LaneUse::Free);
+    }
+
     fn turn_ended(&mut self, key: TurnKey, outcome: &TurnOutcome) -> Result<(), ReducerError> {
         let index = key.slot;
         let Some(slot) = self.state.fresh(key) else {
@@ -529,9 +554,10 @@ impl Reduce<'_> {
 
         // A second copy of this outcome is stale from here on.
         self.state.slots[index as usize].turn = key.turn.wrapping_add(1);
+        // Without a lane, the end of the call was told before.
         let lane = self.state.lanes.held_by(index);
-        self.learn(index, lane, outcome);
         if let Some(lane) = lane {
+            self.learn(index, lane, outcome.usage, outcome.decode_ms);
             self.state.lanes.set(lane, LaneUse::Free);
         }
         let counts = self.judge(index, outcome);
@@ -570,17 +596,17 @@ impl Reduce<'_> {
     }
 
     /// Cache clock, scheduler correction and cost of a finished call.
-    fn learn(&mut self, index: u32, lane: Option<u16>, outcome: &TurnOutcome) {
-        let usage = outcome.usage;
+    fn learn(&mut self, index: u32, lane: u16, usage: Usage, decode_ms: u32) {
         let state = &mut *self.state;
         let route = usize::from(state.slots[index as usize].backend);
         let estimated = drr::cost(state, &state.slots[index as usize]);
-        let (granted, dispatched) = lane
-            .and_then(|lane| state.lanes.get(lane))
+        let (granted, dispatched) = state
+            .lanes
+            .get(lane)
             .map_or((state.now, 0), |lane| (lane.since, lane.clock));
         let slot = &state.slots[index as usize];
         let whole_ms = state.now - granted;
-        let decode_ms = i64::from(outcome.decode_ms).min(whole_ms);
+        let decode_ms = i64::from(decode_ms).min(whole_ms);
         if usage.prompt > 0 {
             let finished = Finished {
                 prompt: usage.prompt,

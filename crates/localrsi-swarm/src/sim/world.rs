@@ -77,6 +77,8 @@ impl Setup {
             self.lanes,
         );
         header.routes[0].hot_swap = true;
+        // Both kinds of servers: only the second one frees a lane before the end of its turn.
+        header.routes[0].lane_cache = self.seed.is_multiple_of(2);
         header
     }
 }
@@ -124,6 +126,11 @@ enum SimEvent {
     Flush,
     /// A model call ends on the server, which frees its lane there.
     CallEnds {
+        key: TurnKey,
+        outcome: Box<TurnOutcome>,
+    },
+    /// The answer of a call that has ended is read.
+    Read {
         key: TurnKey,
         outcome: Box<TurnOutcome>,
     },
@@ -499,6 +506,7 @@ impl World {
                 self.flush()
             }
             SimEvent::CallEnds { key, outcome } => self.call_ends(key, *outcome),
+            SimEvent::Read { key, outcome } => self.turn_ends(key, *outcome),
             SimEvent::Landed {
                 generation,
                 cancelled,
@@ -1077,6 +1085,27 @@ impl World {
             return Ok(());
         };
         self.server.lanes.remove(&lane);
+        // The answer of some turns takes a while to read, and the lane does not wait for it.
+        let cached = self.setup.header().routes[0].lane_cache;
+        let well = !matches!(
+            outcome.result,
+            TurnResult::Error { .. } | TurnResult::Cancelled
+        );
+        if !cached && well && key.turn.is_multiple_of(2) {
+            let delay = 1 + i64::from(self.timing.below(40));
+            let (usage, decode_ms) = (outcome.usage, outcome.decode_ms);
+            let outcome = Box::new(outcome);
+            self.after(delay, SimEvent::Read { key, outcome });
+            return self.feed(ControlEvent::CallEnded {
+                key,
+                usage,
+                decode_ms,
+            });
+        }
+        self.turn_ends(key, outcome)
+    }
+
+    fn turn_ends(&mut self, key: TurnKey, outcome: TurnOutcome) -> Check {
         if !self.oracle.answered(key) {
             return Err((Inv::Conservation, format!("{key:?} ended twice")));
         }

@@ -379,9 +379,10 @@ async fn keep_watch(
 /// Time from the end of a model call to the start of the next one.
 ///
 /// There are always more agents ready than lanes, so a lane that becomes free is filled at once,
-/// and what lies between is the scheduler alone: reading the answer, the reducer, two commits, the
-/// grant, the prompt and the dispatch. No model runs on that lane then, and the queries of tools
-/// run beside it. That is the overhead of a step in the sense of NFR-011.
+/// and what lies between is the scheduler alone: the end of the call, the reducer, the grant, the
+/// commit with both, and the dispatch of a prompt that was put together meanwhile. No model runs on
+/// that lane then. Answers are read and queries run beside it. That is the overhead of a step in the
+/// sense of NFR-011.
 struct Gaps {
     load: Load,
     started: Instant,

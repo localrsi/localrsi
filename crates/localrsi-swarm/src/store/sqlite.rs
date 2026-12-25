@@ -16,14 +16,20 @@ use localrsi_types::{
     time::{Clock, UnixMillis},
 };
 use sqlx::{
-    AssertSqlSafe, Connection, SqliteConnection, SqlitePool,
+    Arguments, AssertSqlSafe, Connection, Sqlite, SqliteConnection, SqlitePool,
     migrate::Migrator,
     sqlite::{
-        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
+        SqliteArguments, SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow,
+        SqliteSynchronous,
     },
 };
 
-use super::{private, recipes::Recipe};
+use super::{
+    access::Writer,
+    memo::MemoSize,
+    private,
+    recipes::{Recipe, Statement},
+};
 
 pub static STATE: Migrator = sqlx::migrate!("./migrations/state");
 pub static VAULT_LEDGER: Migrator = sqlx::migrate!("./migrations/vault_ledger");
@@ -42,14 +48,15 @@ pub struct Databases {
     pub(crate) checkpoints: SqlitePool,
     pub vault_ledger: SqlitePool,
     pub memo: SqlitePool,
+    pub(crate) memo_size: tokio::sync::Mutex<MemoSize>,
     pub project: SqlitePool,
     clock: Arc<dyn Clock>,
     /// `runs/<run_id>`.
     pub(crate) dir: PathBuf,
     /// The run that this process holds.
     pub(crate) run: RunId,
-    /// Taken for each write to `state`. Whether its connection syncs every commit.
-    pub(crate) writer: tokio::sync::Mutex<bool>,
+    /// Taken for each write to `state`.
+    pub(crate) writer: tokio::sync::Mutex<Writer>,
     /// `false` in tests that end processes and never cut the power.
     pub(crate) syncs: bool,
     /// Checkpoints in a row that did not copy the whole WAL.
@@ -119,11 +126,12 @@ impl Databases {
             checkpoints: open(settings(&state_file, 512), 1, None).await?,
             vault_ledger: open(ledger, 1, Some(&VAULT_LEDGER)).await?,
             memo: open(settings(&project_dir.join("memo.db"), 512), 1, Some(&MEMO)).await?,
+            memo_size: tokio::sync::Mutex::default(),
             project: open(project, 1, Some(&PROJECT)).await?,
             clock: Arc::new(HostClock),
             dir: run_dir,
             run: run_id,
-            writer: tokio::sync::Mutex::new(false),
+            writer: tokio::sync::Mutex::default(),
             syncs: true,
             blocked: AtomicU32::new(0),
             shrinking: tokio::sync::Mutex::new(()),
@@ -273,6 +281,8 @@ async fn open(
     let pool = SqlitePoolOptions::new()
         .min_connections(connections)
         .max_connections(connections)
+        // The file is on this machine, so a connection that was fine a moment ago is still fine.
+        .test_before_acquire(false)
         .connect_with(options)
         .await
         .map_err(backend)?;
@@ -301,21 +311,77 @@ pub async fn execute(
 ) -> Result<Option<SqliteRow>, sqlx::Error> {
     let mut row = None;
     for statement in recipe.statements() {
-        let mut query = sqlx::query(AssertSqlSafe(statement.sqlite.as_str()));
-        for param in &statement.params {
-            let found = values.iter().find(|(name, _)| name == param);
-            let (_, value) = found.ok_or_else(|| {
-                sqlx::Error::Protocol(format!("{}: `{param}` is not bound", recipe.name()))
-            })?;
-            query = match *value {
-                Value::Null => query.bind(None::<i64>),
-                Value::Int(value) => query.bind(value),
-                Value::Real(value) => query.bind(value),
-                Value::Text(value) => query.bind(value.to_owned()),
-                Value::Blob(value) => query.bind(value.to_vec()),
-            };
-        }
+        let query = prepared(statement, values)?;
         row = query.fetch_optional(&mut *connection).await?;
     }
     Ok(row)
+}
+
+pub(crate) type Bound = sqlx::query::Query<'static, Sqlite, SqliteArguments>;
+
+/// A [`Value`] that waits.
+pub(crate) enum Owned {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl From<Value<'_>> for Owned {
+    fn from(value: Value<'_>) -> Self {
+        match value {
+            Value::Null => Self::Null,
+            Value::Int(value) => Self::Int(value),
+            Value::Real(value) => Self::Real(value),
+            Value::Text(value) => Self::Text(value.to_owned()),
+            Value::Blob(value) => Self::Blob(value.to_vec()),
+        }
+    }
+}
+
+pub(crate) fn of<'a>(values: &[(&str, Value<'a>)], param: &str) -> Result<Value<'a>, sqlx::Error> {
+    let found = values.iter().find(|(name, _)| *name == param);
+    let missing = || sqlx::Error::Protocol(format!("`{param}` is not bound"));
+    found.map(|(_, value)| *value).ok_or_else(missing)
+}
+
+/// One value for each parameter of `sql`.
+pub(crate) fn bound(sql: &str, values: impl Iterator<Item = Owned>) -> Result<Bound, sqlx::Error> {
+    let mut arguments = SqliteArguments::default();
+    for value in values {
+        match value {
+            Owned::Null => arguments.add(None::<i64>),
+            Owned::Int(value) => arguments.add(value),
+            Owned::Real(value) => arguments.add(value),
+            Owned::Text(value) => arguments.add(value),
+            Owned::Blob(value) => arguments.add(value),
+        }
+        .map_err(sqlx::Error::Encode)?;
+    }
+    Ok(sqlx::query_with(AssertSqlSafe(sql), arguments))
+}
+
+fn prepared(statement: &Statement, values: &[(&str, Value<'_>)]) -> Result<Bound, sqlx::Error> {
+    let params = statement.params.iter();
+    let found: Vec<Owned> = params
+        .map(|param| of(values, param).map(Owned::from))
+        .collect::<Result<_, _>>()?;
+    bound(&statement.sqlite, found.into_iter())
+}
+
+/// As [`execute`], for a recipe that returns no row. How many rows it has changed. With `RETURNING`,
+/// SQLite makes a temporary table for the answer, which takes longer than most of these statements.
+/// So the ones that each step needs do without it.
+pub async fn change(
+    connection: &mut SqliteConnection,
+    recipe: Recipe,
+    values: &[(&str, Value<'_>)],
+) -> Result<u64, sqlx::Error> {
+    let mut changed = 0;
+    for statement in recipe.statements() {
+        let query = prepared(statement, values)?;
+        changed = query.execute(&mut *connection).await?.rows_affected();
+    }
+    Ok(changed)
 }

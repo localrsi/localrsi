@@ -61,7 +61,7 @@
 | R-6 | `tokio-postgres` or `sqlx` | `sqlx` only. NET-09 now admits that `sqlx` keeps the password while a pool is open | `04` |
 | R-7 | Transforms on Vault rows inside the Gate | Exception in SBX-13: frozen code, fresh worker, output only to the verifier | `04` `security` |
 | R-8 | When finding codes appear | Only from phase Freeze on | `02` |
-| R-9 | Sync policy against a 5 ms p99 | ARC-31 accepted. `SYS-7` still has to confirm NFR-011 | `02` |
+| R-9 | Sync policy against a 5 ms p99 | ARC-31 accepted. `SYS-7` confirms NFR-011 in the real process (`G-B4-09`) | `02` |
 | R-10 | HiGHS needs a C++ toolchain | Accepted for `cargo install`, stated in NFR-036. Release binaries need nothing | `01` `02` |
 | R-11 | `watch` and `tui` missing from the crate map | Added | `CLAUDE.md` |
 | R-12 | `ring` is deprecated in `rustls` | Keep it for v0.1, revisit afterwards | `02` |

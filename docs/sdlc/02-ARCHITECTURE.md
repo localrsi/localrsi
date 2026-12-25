@@ -236,7 +236,7 @@ Every channel is bounded. A full channel slows its producer or drops data that c
 
 NFR-001 covers the engine with a fake backend, an empty memo cache and no open data source. Query execution, the memo cache and model memory have their own limits (section 5.3).
 
-`08`, section 2.3, replaces the table below with the account of the arena design: 39.82 MB at 128 lanes, without the libraries that this baseline leaves out. This table is the Phase 2 estimate that section 5.2 was measured against.
+`08`, section 2.3, replaces the table below with the account of the arena design: 39.97 MB at 128 lanes, without the libraries that this baseline leaves out. This table is the Phase 2 estimate that section 5.2 was measured against.
 
 | Component | Bound | Worst case (MB) | Basis |
 | :--- | :--- | :--- | :--- |
@@ -876,7 +876,7 @@ Decided in the Phase 3 review. `07-SPEC-REVIEW.md`, section 2, lists every file 
 | R-6 | `04` named `tokio-postgres`, and NET-09 wanted the password cleared on drop | `sqlx` 0.9.1 is the only SQL client. It keeps the password for pool refills, so clearing covers only our own copy. Both rules are reworded |
 | R-7 | `04` SBX-13 allowed only Discovery data in the sandbox | Exception added: the gate runs the frozen code on Vault rows in a worker process, and output goes only to the verifier |
 | R-8 | Finding codes such as `F-0007` | Confirmed: assigned at the freeze, because registration order depends on timing and would break replay. Earlier phases show hypothesis IDs |
-| R-9 | NFR-011 (5 ms p99) was not reachable on a busy machine with a sync per step | ARC-31 accepted: ordinary commits are not synced, barriers are. `SYS-7` still has to confirm the 5 ms on a quiet machine |
+| R-9 | NFR-011 (5 ms p99) was not reachable on a busy machine with a sync per step | ARC-31 accepted: ordinary commits are not synced, barriers are. `SYS-7` confirms the 5 ms in the real process (`G-B4-09`, `06`, section 5.5) |
 | R-10 | HiGHS compiles from C++ source | Accepted for source builds. NFR-036 lists the prerequisites of `cargo install`. Release binaries and Homebrew need none |
 | R-11 | The crate map in `CLAUDE.md` lacked `watch` and `tui` | Added |
 | R-12 | `rustls` 0.23.49 marks its `ring` provider as deprecated, because `ring` has no post-quantum key exchange | Keep `ring` in v0.1, with one documented `#[expect(deprecated)]` in `cli`. Revisit after v0.1: `aws-lc-rs` would change features of `sqlx`, `reqwest`, `tonic`, `rcgen` and `object_store` together, and add to binary size |

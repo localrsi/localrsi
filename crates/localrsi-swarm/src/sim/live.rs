@@ -33,13 +33,13 @@ use localrsi_types::{
     verify::*,
 };
 use tempfile::TempDir;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::content::Dice;
 use crate::{
     AttemptLedger, Gate, Route, SpendMeter, Stores, command_channel, compile_program,
-    core::arena::Archetype,
+    core::arena::{AgentSlot, Archetype},
     discover::{Deps, check, drive},
     frame::{
         Batches, Cell, Frame,
@@ -51,9 +51,10 @@ use crate::{
     runtime::{
         action::{self, Action},
         brief::tests::{redacted, result as test_result},
-        engine::{Engines, Shared},
+        engine::{Engines, Served, Shared},
         pool::Priority,
         prompt::Levels,
+        turn::{self, TurnJob},
     },
     search::island::tests::source,
     snapshot_channel,
@@ -1589,6 +1590,132 @@ async fn cp_102_no_second_execution() {
     }
     assert_eq!(data.queries.load(Ordering::Relaxed), 1);
     assert!(receipts.iter().all(|receipt| *receipt == receipts[0]));
+}
+
+/// CP-11: the prompt is ready before its grant is on the disk, and it waits in this process. Without
+/// the grant nobody ever sees it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cp_11_no_request_leaves_before_its_grant_is_durable() {
+    let (_site, mut engines, _) = engines().await;
+    let model = Arc::new(FakeModel::new(descriptor(), false));
+    let served = Served::new(model.clone(), None);
+    Arc::get_mut(&mut engines).unwrap().served.push(served);
+    let slot = AgentSlot::vacant();
+    let job = TurnJob::new(slot.key(0), &slot);
+    let calls = || model.calls.load(Ordering::SeqCst);
+    let turn = |granted| {
+        let (engines, job) = (engines.clone(), job.clone());
+        let started = Arc::new(AtomicU32::new(0));
+        let count = started.clone();
+        let turn = tokio::spawn(async move {
+            let started = move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            };
+            let told = turn::Told {
+                started,
+                call_ended: drop,
+            };
+            turn::run(&engines, &job, &CancellationToken::new(), granted, told).await
+        });
+        (turn, started)
+    };
+    let long = std::time::Duration::from_millis(100);
+
+    let (go, granted) = oneshot::channel();
+    let (waits, started) = turn(granted);
+    tokio::time::sleep(long).await;
+    assert!(!waits.is_finished());
+    assert_eq!((calls(), started.load(Ordering::SeqCst)), (0, 0));
+    go.send(()).unwrap();
+    let (outcome, _) = waits.await.unwrap().unwrap();
+    assert!(outcome.usage.completion > 0, "{outcome:?}");
+    assert_eq!((calls(), started.load(Ordering::SeqCst)), (1, 1));
+
+    // The agent has ended while its grant was written.
+    let (go, granted) = oneshot::channel();
+    let (gone, started) = turn(granted);
+    tokio::time::sleep(long).await;
+    drop(go);
+    assert!(gone.await.unwrap().is_none());
+    assert_eq!((calls(), started.load(Ordering::SeqCst)), (1, 0));
+}
+
+/// NFR-011: the end of a call is told before its answer is read, so the lane has its next call by
+/// then. Only a few answers wait like that, or their texts would add up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nfr_011_the_end_of_a_call_comes_before_its_answer() {
+    let (_site, mut engines, _) = engines().await;
+    let model = Arc::new(FakeModel::new(descriptor(), false));
+    let set = Arc::get_mut(&mut engines).unwrap();
+    set.served.push(Served::new(model, None));
+    Arc::make_mut(&mut set.header).routes[0].lane_cache = false;
+    let slot = AgentSlot::vacant();
+    let job = TurnJob::new(slot.key(0), &slot);
+    let turn = async || {
+        let (tell, told) = std::sync::mpsc::channel();
+        let ended = turn::Told {
+            started: |_| {},
+            call_ended: move |event| tell.send(event).unwrap(),
+        };
+        let (go, granted) = oneshot::channel();
+        go.send(()).unwrap();
+        let cancel = CancellationToken::new();
+        let turn = turn::run(&engines, &job, &cancel, granted, ended).await;
+        (turn.unwrap().0, told.try_recv().ok())
+    };
+    let (outcome, told) = turn().await;
+    match told {
+        Some(crate::core::event::ControlEvent::CallEnded {
+            key,
+            usage,
+            decode_ms,
+        }) => assert_eq!(
+            (key, usage, decode_ms),
+            (job.key, outcome.usage, outcome.decode_ms)
+        ),
+        other => panic!("{other:?}"),
+    }
+    let places = engines.shared.readers.available_permits() as u32;
+    assert_eq!(places as usize, turn::READERS, "given back");
+    let busy = engines.shared.readers.try_acquire_many(places).unwrap();
+    let (outcome, told) = turn().await;
+    assert!(outcome.usage.completion > 0 && told.is_none(), "{told:?}");
+    drop(busy);
+}
+
+/// MT-04: the groups of one query are written together, and each of them counts once, whatever is
+/// known already and however many there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mt_04_the_groups_of_a_query_count_once_each() {
+    let site = Site::new(8);
+    let Started {
+        deps, stores, run, ..
+    } = site.start().await;
+    let (_other, engines, _) = engines().await;
+    let claim = a_claim(&engines);
+    let group = |n: u32| HypothesisId::derive(&[b"group", &n.to_le_bytes()]);
+    let claims = [b"one", b"two", b"six"].map(|name| HypothesisId::derive(&[name]));
+    // 1, then 5 of which one is new, then 60 of which 53 are new, with one twice and a claim.
+    let mut groups = [
+        (0..1).collect::<Vec<_>>(),
+        (0..2).collect(),
+        (0..55).collect(),
+    ]
+    .map(|numbers| numbers.into_iter().map(group).collect::<Vec<_>>());
+    groups[1].extend([group(0), group(1), group(0)]);
+    groups[2].extend([group(54), claims[0], claims[1]]);
+    for ((hypothesis, groups), m) in claims.iter().zip(&groups).zip([2, 4, 58]) {
+        for _again in 0..2 {
+            let registered =
+                stores
+                    .runs
+                    .register_hypothesis(&deps.lease, *hypothesis, &claim, groups);
+            registered.await.unwrap();
+            let tally = stores.control.tally(run).await.unwrap();
+            assert_eq!((tally.m_run, tally.rows), (m, m));
+        }
+    }
+    assert_eq!(stores.control.tally(run).await.unwrap().claims, 3);
 }
 
 pub(crate) fn a_claim(engines: &Engines) -> Claim {

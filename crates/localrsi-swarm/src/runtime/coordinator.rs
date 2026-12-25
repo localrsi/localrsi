@@ -8,6 +8,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap, VecDeque},
     future::Future,
+    pin::Pin,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -24,7 +25,7 @@ use localrsi_types::{
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     task::{AbortHandle, JoinSet},
-    time::Instant,
+    time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -34,7 +35,7 @@ use super::{
     memory::{LedgerInputs, MB, ledger},
     observe::{self, Meter},
     tool::{self, ToolJob},
-    turn::{self, TurnJob},
+    turn::{self, Told, TurnJob},
 };
 use crate::{
     PendingCommand, SnapshotWriter,
@@ -48,8 +49,8 @@ use crate::{
     store::control::{ControlStore, Side},
 };
 
-/// One place per agent, one per lane for `TurnStarted`, 32 for everything else.
-const INGRESS: usize = 1_184;
+/// One place per agent, one per lane for `TurnStarted` and one for `CallEnded`, 32 for everything else.
+const INGRESS: usize = 1_312;
 /// Events that are read before the kernel decides again.
 const DRAIN: usize = 64;
 const RECENT: usize = 256;
@@ -116,9 +117,22 @@ struct Waiting {
     answer: oneshot::Sender<CommandAck>,
 }
 
+/// The batch at the writer, and what observers get when it is durable.
+type Written = Result<(Batch, Vec<SwarmEvent>), StoreError>;
+type Writing = Pin<Box<dyn Future<Output = Written> + Send>>;
+
+/// Never ends without a batch.
+async fn done(writing: &mut Option<Writing>) -> Written {
+    let Some(batch) = writing else {
+        return std::future::pending().await;
+    };
+    let written = batch.await;
+    *writing = None;
+    written
+}
+
 /// Work of the coordinator itself.
 enum Chore {
-    Written(Result<(Batch, Vec<SwarmEvent>), StoreError>),
     Renewed(Result<Lease, StoreError>),
     Sampled(HostSample),
     Checkpointed(Result<(), StoreError>),
@@ -128,6 +142,8 @@ enum Chore {
 struct Running {
     cancel: CancellationToken,
     task: AbortHandle,
+    /// Of a turn that waits for its grant to be durable.
+    go: Option<oneshot::Sender<()>>,
 }
 
 /// Why [`Coordinator::run_until`] came back.
@@ -148,6 +164,9 @@ pub(crate) struct Coordinator {
     effects: JoinSet<()>,
     running: BTreeMap<TurnKey, Running>,
     chores: JoinSet<Chore>,
+    /// Not a chore: every agent waits for it, and each change of the thread takes longer than a
+    /// statement (NFR-011).
+    writing: Option<Writing>,
     timers: BinaryHeap<Reverse<(i64, TimerKey)>>,
     /// Answers that wait until their command is durable.
     acks: VecDeque<Waiting>,
@@ -217,6 +236,7 @@ impl Coordinator {
             effects: JoinSet::new(),
             running: BTreeMap::new(),
             chores: JoinSet::new(),
+            writing: None,
             timers: BinaryHeap::new(),
             acks: VecDeque::new(),
             view: None,
@@ -257,7 +277,7 @@ impl Coordinator {
             let now = self.now();
             self.fire(now)?;
             self.kernel.drive(now)?;
-            self.write(now);
+            self.write(now)?;
             let written = !self.kernel.is_writing() && self.kernel.durable == self.kernel.state.lsn;
             if written && reached(&self.kernel.state) {
                 return Ok(Halt::Reached);
@@ -283,6 +303,10 @@ impl Coordinator {
                     self.stop_effects().await;
                     let error = self.engines.shared.breach.take();
                     return Err(error.map_or(SwarmError::Cancelled, SwarmError::Data));
+                }
+                written = done(&mut self.writing) => {
+                    let (batch, events) = written?;
+                    self.durable(&batch, events)?;
                 }
                 Some(chore) = self.chores.join_next() => {
                     self.finished(chore.map_err(crate::store::sqlite::backend)?)?;
@@ -312,11 +336,16 @@ impl Coordinator {
         self.closing = true;
         self.stop_effects().await;
         loop {
+            // First, because a chore may wait for the writer.
+            if self.writing.is_some() {
+                let (batch, events) = done(&mut self.writing).await?;
+                self.durable(&batch, events)?;
+            }
             while let Some(chore) = self.chores.join_next().await {
                 self.finished(chore.map_err(crate::store::sqlite::backend)?)?;
             }
             // Everything is due.
-            self.write(self.now() + SNAPSHOT_MS);
+            self.write(self.now() + SNAPSHOT_MS)?;
             if !self.kernel.is_writing() {
                 break;
             }
@@ -329,6 +358,12 @@ impl Coordinator {
     async fn stop_effects(&mut self) {
         for running in self.running.values() {
             running.cancel.cancel();
+        }
+        // Whatever still runs may need the connection that the batch has.
+        if self.writing.is_some()
+            && let Ok(written) = timeout(LAST_WORK, done(&mut self.writing)).await
+        {
+            self.writing = Some(Box::pin(std::future::ready(written)));
         }
         self.effects.shutdown().await;
         self.running.clear();
@@ -395,10 +430,6 @@ impl Coordinator {
 
     fn finished(&mut self, chore: Chore) -> Result<(), SwarmError> {
         match chore {
-            Chore::Written(written) => {
-                let (batch, events) = written?;
-                self.durable(&batch, events)
-            }
             Chore::Renewed(lease) => {
                 self.lease = lease?;
                 Ok(())
@@ -486,9 +517,9 @@ impl Coordinator {
     }
 
     /// Gives the writer its next batch. It has one at a time.
-    fn write(&mut self, now: i64) {
+    fn write(&mut self, now: i64) -> Result<(), SwarmError> {
         let Some(batch) = self.kernel.take(now) else {
-            return;
+            return Ok(());
         };
         for entry in &batch.entries {
             if self.recent.len() == RECENT {
@@ -501,10 +532,17 @@ impl Coordinator {
         }
         let (store, lease) = (Arc::clone(&self.ports.store), self.lease.clone());
         let header = Arc::clone(&self.engines.header);
-        self.chores.spawn(async move {
+        self.writing = Some(Box::pin(async move {
             let written = store.commit(&lease, &header, &batch).await;
-            Chore::Written(written.map(|events| (batch, events)))
-        });
+            written.map(|events| (batch, events))
+        }));
+        // Their prompts can be ready by the time that the batch is durable (NFR-011).
+        if !self.closing {
+            for key in self.kernel.granted() {
+                self.prepare(key)?;
+            }
+        }
+        Ok(())
     }
 
     /// The state of this moment is what the batch at the writer makes durable (CP-114).
@@ -721,40 +759,62 @@ impl Coordinator {
         };
         let cancel = CancellationToken::new();
         let task = self.effects.spawn(work(cancel.clone(), reply));
-        self.running.insert(key, Running { cancel, task });
+        let go = None;
+        self.running.insert(key, Running { cancel, task, go });
+        Ok(())
+    }
+
+    /// Starts a turn that puts its prompt together and then waits for [`Action::Send`].
+    fn prepare(&mut self, key: TurnKey) -> Result<(), SwarmError> {
+        // The agent may have ended since its grant.
+        let Some(slot) = self.kernel.state.fresh(key) else {
+            return Ok(());
+        };
+        let job = TurnJob::new(key, slot);
+        let engines = Arc::clone(&self.engines);
+        let (first, last) = (self.place()?, self.place()?);
+        let outcome = TurnOutcome::failed(ErrorClass::Transient, Fault::Request, Usage::default());
+        let lost = ControlEvent::TurnEnded {
+            key,
+            outcome: Box::new(outcome),
+        };
+        let (go, granted) = oneshot::channel();
+        self.effect(key, lost, |cancel, reply| {
+            Box::pin(async move {
+                let told = Told {
+                    started: |event| drop(first.send((event, None))),
+                    call_ended: |event| drop(last.send((event, None))),
+                };
+                let ended = turn::run(&engines, &job, &cancel, granted, told).await;
+                // The answer frees the agent, and then nothing may still hold the engines for it.
+                drop(engines);
+                if let Some((outcome, side)) = ended {
+                    let outcome = Box::new(outcome);
+                    reply.send(ControlEvent::TurnEnded { key, outcome }, side);
+                }
+            })
+        })?;
+        if let Some(running) = self.running.get_mut(&key) {
+            running.go = Some(go);
+        }
         Ok(())
     }
 
     fn perform(&mut self, action: Action) -> Result<(), SwarmError> {
         match action {
             Action::Send { key, .. } => {
-                // The agent may have ended while its grant was written.
-                let Some(slot) = self.kernel.state.fresh(key) else {
+                let Some(go) = self.running.get_mut(&key).and_then(|turn| turn.go.take()) else {
                     return Ok(());
                 };
-                let job = TurnJob::new(key, slot);
-                let (engines, first) = (Arc::clone(&self.engines), self.place()?);
-                let outcome =
-                    TurnOutcome::failed(ErrorClass::Transient, Fault::Request, Usage::default());
-                let lost = ControlEvent::TurnEnded {
-                    key,
-                    outcome: Box::new(outcome),
-                };
-                self.effect(key, lost, |cancel, reply| {
-                    Box::pin(async move {
-                        let started = |event| drop(first.send((event, None)));
-                        let (outcome, side) = turn::run(&engines, &job, &cancel, started).await;
-                        // The answer frees the agent, and then nothing may still hold the engines for it.
-                        drop(engines);
-                        reply.send(
-                            ControlEvent::TurnEnded {
-                                key,
-                                outcome: Box::new(outcome),
-                            },
-                            side,
-                        );
-                    })
-                })
+                // The agent may have ended while its grant was written. Then the turn ends without
+                // a request, and without an answer that anybody waits for.
+                if self.kernel.state.fresh(key).is_some() {
+                    // It fails if the turn was cancelled in between.
+                    let _cancelled = go.send(());
+                } else {
+                    self.running.remove(&key);
+                }
+                Ok(())
             }
             Action::Query { key, .. }
             | Action::Transform { key, .. }

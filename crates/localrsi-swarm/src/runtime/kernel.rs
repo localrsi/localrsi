@@ -13,7 +13,7 @@ use crate::{
     core::{
         arena::{Archetype, SlotState, flag},
         epoch,
-        event::{Action, ControlEvent, Effect, Record, ReducerError, Stamped, StopScope},
+        event::{Action, ControlEvent, Effect, Record, ReducerError, Stamped, StopScope, TurnKey},
         fsm,
         reducer::{self, agent_id},
         state::{RunHeader, SwarmState},
@@ -225,6 +225,16 @@ impl Kernel {
 
     pub(crate) const fn is_writing(&self) -> bool {
         self.writing.is_some()
+    }
+
+    /// The turns that the batch at the writer grants.
+    pub(crate) fn granted(&self) -> Vec<TurnKey> {
+        let actions = self.writing.iter().flat_map(|(_, actions)| actions);
+        let keys = actions.filter_map(|action| match action {
+            Action::Send { key, .. } => Some(*key),
+            _ => None,
+        });
+        keys.collect()
     }
 
     /// The batch from [`Self::take`] is durable. Its actions may run now.

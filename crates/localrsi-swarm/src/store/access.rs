@@ -1,20 +1,26 @@
 //! Shared by all stores: transactions, conversions, blobs.
 
+use std::collections::VecDeque;
+
+use futures_util::TryStreamExt;
 use localrsi_types::{
-    error::StoreError,
-    id::{ContentHash, RunId},
+    error::{BudgetResource, StoreError},
+    id::{ContentHash, RunId, StepId},
     schema,
     store::Lease,
     swarm::{SwarmEvent, SwarmEventKind},
     time::UnixMillis,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction, sqlite::SqliteRow};
+use sqlx::{
+    Either, Executor, Row, Sqlite, SqliteConnection, SqlitePool, Transaction, sqlite::SqliteRow,
+};
 use tokio::sync::MutexGuard;
 
 use super::{
-    recipes::Recipe,
-    sqlite::{Databases, Value, backend, execute},
+    control::LOG_START,
+    recipes::{Copies, PHRASES, Phrase, Recipe, Script},
+    sqlite::{Bound, Databases, Owned, Value, backend, bound, change, execute, of},
 };
 use crate::core::note::BLOB;
 
@@ -154,18 +160,14 @@ impl Packed {
         self.body.len()
     }
 
-    pub(crate) async fn insert(&self, connection: &mut SqliteConnection) -> Result<(), StoreError> {
-        let sql = "INSERT INTO blobs (blob_hash, codec, raw_bytes, body) VALUES (?1, ?2, ?3, ?4) \
-                   ON CONFLICT DO NOTHING";
-        sqlx::query(sql)
-            .bind(self.hash.0.as_slice())
-            .bind(if self.zstd { "zstd" } else { "raw" })
-            .bind(int(self.raw_bytes as u64)?)
-            .bind(self.body.as_slice())
-            .execute(connection)
-            .await
-            .map(drop)
-            .map_err(db)
+    pub(crate) fn insert(&self, write: &mut Write<'_>) -> Result<(), StoreError> {
+        let values = [
+            ("hash", Value::Blob(&self.hash.0)),
+            ("codec", Value::Text(if self.zstd { "zstd" } else { "raw" })),
+            ("raw_bytes", Value::Int(int(self.raw_bytes as u64)?)),
+            ("body", Value::Blob(&self.body)),
+        ];
+        write.later(Recipe::PutBlob.script(), &values, Need::Nothing)
     }
 
     pub(crate) async fn read(pool: &SqlitePool, hash: ContentHash) -> Result<Self, StoreError> {
@@ -185,15 +187,56 @@ impl Packed {
     }
 }
 
-/// A write transaction on `state.db` that has passed the fence.
-pub(crate) struct Write<'a> {
-    /// Before the guard, so that it is rolled back or committed before the next writer starts.
-    pub(crate) tx: Transaction<'static, Sqlite>,
-    _writer: MutexGuard<'a, bool>,
-    pub(crate) run: RunId,
-    pub(crate) now: i64,
+/// What the connection of the writer is set to, and what it knows from the last transaction.
+#[derive(Debug, Default)]
+pub(crate) struct Writer {
+    synced: bool,
+    /// Nobody else writes to the file ([`Databases::open`] has locked it). `None` after a transaction
+    /// that did not commit.
+    ends: Option<(RunId, Ends)>,
+}
+
+/// What the next hypothesis, event and log entry of a run follow.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ends {
     pub(crate) m_run: u64,
     pub(crate) last_seq: u64,
+    pub(crate) lsn: u64,
+    pub(crate) chain: ContentHash,
+}
+
+/// What it means if a statement changes no row.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Need {
+    Nothing,
+    Lease,
+    /// For so much spend.
+    Budget(u64),
+    /// This step does not run any more.
+    Running(StepId),
+    Entity(&'static str),
+    /// What was expected, and what came.
+    State(&'static str, &'static str),
+}
+
+/// Statements that go to the database before the next one that has an answer, or at the end of the
+/// transaction. Then they are sent in as few texts as possible (see [`Phrase`]).
+#[derive(Default)]
+struct Queue {
+    scripts: Vec<(&'static Script, Need)>,
+    /// Of all scripts, in their order.
+    values: VecDeque<Owned>,
+}
+
+/// A write transaction on `state.db`. The fence is its first statement.
+pub(crate) struct Write<'a> {
+    /// Before the guard, so that it is rolled back or committed before the next writer starts.
+    tx: Transaction<'static, Sqlite>,
+    writer: MutexGuard<'a, Writer>,
+    queue: Queue,
+    pub(crate) run: RunId,
+    pub(crate) now: i64,
+    pub(crate) ends: Ends,
     /// What observers get once the transaction is durable.
     pub(crate) events: Vec<SwarmEvent>,
 }
@@ -231,60 +274,228 @@ impl Databases {
     pub(crate) async fn begin(
         &self,
         synced: bool,
-    ) -> Result<(Transaction<'static, Sqlite>, MutexGuard<'_, bool>), StoreError> {
+    ) -> Result<(Transaction<'static, Sqlite>, MutexGuard<'_, Writer>), StoreError> {
         let synced = synced && self.syncs;
         let mut writer = self.writer.lock().await;
-        if *writer != synced {
+        if writer.synced != synced {
             let level = if synced {
                 "PRAGMA synchronous = FULL"
             } else {
                 "PRAGMA synchronous = NORMAL"
             };
             sqlx::query(level).execute(&self.state).await.map_err(db)?;
-            *writer = synced;
+            writer.synced = synced;
         }
         let tx = self.state.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
         Ok((tx, writer))
     }
 
     pub(crate) async fn write(&self, lease: &Lease, synced: bool) -> Result<Write<'_>, StoreError> {
-        let (mut tx, writer) = self.begin(synced).await?;
-        let now = self.now().0;
-        let values = [
-            ("run", Value::Blob(&lease.run_id.0)),
-            ("epoch", Value::Int(int(lease.epoch)?)),
-            ("now", Value::Int(now)),
-        ];
-        let fence = execute(&mut tx, Recipe::Fence, &values).await.map_err(db)?;
-        let fence = fence.ok_or(StoreError::LeaseLost { run: lease.run_id })?;
-        let (m_run, last_seq) = (unsigned(&fence, "m_run")?, unsigned(&fence, "last_seq")?);
-        Ok(Write {
+        let (tx, mut writer) = self.begin(synced).await?;
+        // They count again once this transaction is committed.
+        let known = writer.ends.take().filter(|(run, _)| *run == lease.run_id);
+        let mut write = Write {
             tx,
-            _writer: writer,
+            writer,
+            queue: Queue::default(),
             run: lease.run_id,
-            now,
-            m_run,
-            last_seq,
+            now: self.now().0,
+            ends: Ends {
+                m_run: 0,
+                last_seq: 0,
+                lsn: 0,
+                chain: LOG_START,
+            },
             events: Vec::new(),
-        })
+        };
+        let epoch = [("epoch", Value::Int(int(lease.epoch)?))];
+        write.later(Recipe::Fence.script(), &epoch, Need::Lease)?;
+        write.ends = match known {
+            Some((_, ends)) => ends,
+            None => write.read_ends().await?,
+        };
+        Ok(write)
     }
 }
 
+fn with_run<'a>(
+    run: &'a RunId,
+    now: i64,
+    values: &[(&'a str, Value<'a>)],
+) -> Vec<(&'a str, Value<'a>)> {
+    let mut all = Vec::with_capacity(values.len() + 2);
+    all.extend_from_slice(values);
+    all.push(("run", Value::Blob(&run.0)));
+    all.push(("now", Value::Int(now)));
+    all
+}
+
 impl Write<'_> {
-    /// `run` and `now` are always bound.
+    async fn read_ends(&mut self) -> Result<Ends, StoreError> {
+        let row = self.run(Recipe::ReadEnds, &[]).await?;
+        let row = row.ok_or_else(|| missing("run"))?;
+        let lsn: Option<i64> = get(&row, "lsn")?;
+        Ok(Ends {
+            m_run: unsigned(&row, "m_run")?,
+            last_seq: unsigned(&row, "last_seq")?,
+            lsn: u64::try_from(lsn.unwrap_or(0)).map_err(backend)?,
+            chain: bytes(&row, "chain")?.map_or(LOG_START, ContentHash),
+        })
+    }
+
+    /// Has done all that came before.
+    pub(crate) async fn connection(&mut self) -> Result<&mut SqliteConnection, StoreError> {
+        self.flush().await?;
+        Ok(&mut self.tx)
+    }
+
+    /// `run` and `now` are always bound, here and in the others.
     pub(crate) async fn run(
         &mut self,
         recipe: Recipe,
         values: &[(&str, Value<'_>)],
     ) -> Result<Option<SqliteRow>, StoreError> {
-        let mut all = Vec::with_capacity(values.len() + 2);
-        all.extend_from_slice(values);
-        all.push(("run", Value::Blob(&self.run.0)));
-        all.push(("now", Value::Int(self.now)));
-        execute(&mut self.tx, recipe, &all).await.map_err(db)
+        let run = self.run;
+        let all = with_run(&run, self.now, values);
+        let connection = self.connection().await?;
+        execute(connection, recipe, &all).await.map_err(db)
     }
 
-    pub(crate) async fn event(&mut self, event: &SwarmEventKind) -> Result<(), StoreError> {
+    /// As [`Self::run`]. How many rows it has changed.
+    pub(crate) async fn change(
+        &mut self,
+        recipe: Recipe,
+        values: &[(&str, Value<'_>)],
+    ) -> Result<u64, StoreError> {
+        let run = self.run;
+        let all = with_run(&run, self.now, values);
+        let connection = self.connection().await?;
+        change(connection, recipe, &all).await.map_err(db)
+    }
+
+    /// Runs `script` with the statements around it. `need` is for the first of its statements.
+    pub(crate) fn later(
+        &mut self,
+        script: &'static Script,
+        values: &[(&str, Value<'_>)],
+        need: Need,
+    ) -> Result<(), StoreError> {
+        let run = self.run;
+        let all = with_run(&run, self.now, values);
+        for param in &script.params {
+            let value = of(&all, param).map_err(db)?;
+            self.queue.values.push_back(value.into());
+        }
+        self.queue.scripts.push((script, need));
+        Ok(())
+    }
+
+    /// As [`Self::later`], for each of `rows`. The last text is filled up with copies of the last row,
+    /// so the recipe must do nothing for a known one.
+    pub(crate) fn copies_later<'a, const N: usize>(
+        &mut self,
+        copies: &'static Copies,
+        rows: &[[(&'a str, Value<'a>); N]],
+    ) -> Result<(), StoreError> {
+        let run = self.run;
+        let mut left = rows;
+        while let Some(last) = left.last() {
+            let (places, script) = copies.fitting(left.len());
+            let (now, later) = left.split_at(places.min(left.len()));
+            let params = script.params.chunks(script.params.len() / places);
+            for (params, row) in params.zip(now.iter().chain(std::iter::repeat(last))) {
+                let all = with_run(&run, self.now, row);
+                for param in params {
+                    let value = of(&all, param).map_err(db)?;
+                    self.queue.values.push_back(value.into());
+                }
+            }
+            self.queue.scripts.push((script, Need::Nothing));
+            left = later;
+        }
+        Ok(())
+    }
+
+    /// As [`Self::copies_later`], but now. Returns how many rows they have changed.
+    pub(crate) async fn copies<'a, const N: usize>(
+        &mut self,
+        copies: &'static Copies,
+        rows: &[[(&'a str, Value<'a>); N]],
+    ) -> Result<u64, StoreError> {
+        self.flush().await?;
+        self.copies_later(copies, rows)?;
+        self.flush().await
+    }
+
+    /// Runs what waits, and returns how many rows it has changed. After an error the transaction can
+    /// only be dropped: statements behind the one that failed may have run.
+    async fn flush(&mut self) -> Result<u64, StoreError> {
+        let Queue {
+            scripts,
+            mut values,
+        } = std::mem::take(&mut self.queue);
+        let mut total = 0;
+        let mut left = scripts.as_slice();
+        while let Some((first, _)) = left.first() {
+            let next = |phrase: &&Phrase| {
+                let mut both = phrase.scripts.iter().zip(left);
+                phrase.scripts.len() <= left.len() && both.all(|(a, (b, _))| std::ptr::eq(*a, *b))
+            };
+            let (sql, count) = match PHRASES.iter().find(next) {
+                Some(phrase) => (phrase.sql.as_str(), phrase.scripts.len()),
+                None => (first.sql.as_str(), 1),
+            };
+            let (now, later) = left.split_at(count);
+            left = later;
+            let places: usize = now.iter().map(|(script, _)| script.params.len()).sum();
+            let query = bound(sql, values.drain(..places)).map_err(db)?;
+            let (changed, unmet) = self.together(query, now).await?;
+            total += changed;
+            if let Some(need) = unmet {
+                return Err(self.refused(need).await?);
+            }
+        }
+        Ok(total)
+    }
+
+    /// Runs one text. How many rows it has changed, and the need that was not met.
+    async fn together(
+        &mut self,
+        query: Bound,
+        scripts: &[(&'static Script, Need)],
+    ) -> Result<(u64, Option<Need>), StoreError> {
+        let mut total = 0;
+        let mut answers = self.tx.fetch_many(query);
+        for (script, need) in scripts {
+            for statement in 0..script.statements {
+                let changed = loop {
+                    match answers.try_next().await.map_err(db)? {
+                        Some(Either::Left(done)) => break done.rows_affected(),
+                        Some(Either::Right(_)) => {}
+                        None => return Err(backend("a statement gave no answer")),
+                    }
+                };
+                total += changed;
+                if (statement, changed) == (0, 0) && !matches!(need, Need::Nothing) {
+                    return Ok((total, Some(*need)));
+                }
+            }
+        }
+        Ok((total, None))
+    }
+
+    async fn refused(&mut self, need: Need) -> Result<StoreError, StoreError> {
+        Ok(match need {
+            Need::Nothing => backend("a statement changed nothing"),
+            Need::Lease => StoreError::LeaseLost { run: self.run },
+            Need::Budget(spend) => exhausted(&mut self.tx, self.run, spend).await?,
+            Need::Running(step) => StoreError::ReplayMismatch { step },
+            Need::Entity(entity) => missing(entity),
+            Need::State(from, to) => conflict(from, to),
+        })
+    }
+
+    pub(crate) fn event(&mut self, event: &SwarmEventKind) -> Result<(), StoreError> {
         let body = serde_json::to_string(event)?;
         // The tag is a field of the body. Reading it back keeps the names in one place.
         let value: serde_json::Value = serde_json::from_str(&body)?;
@@ -292,29 +503,51 @@ impl Write<'_> {
             .get("event")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        self.run(
-            Recipe::AppendEvent,
-            &[("event", Value::Text(name)), ("body", Value::Text(&body))],
-        )
-        .await?;
-        self.last_seq += 1;
+        let values = [("event", Value::Text(name)), ("body", Value::Text(&body))];
+        self.later(Recipe::AppendEvent.script(), &values, Need::Entity("run"))?;
+        self.ends.last_seq += 1;
         self.events.push(SwarmEvent {
             schema_version: schema::SWARM_EVENT,
             run_id: self.run,
-            seq: self.last_seq,
+            seq: self.ends.last_seq,
             at: UnixMillis(self.now),
             kind: event.clone(),
         });
         Ok(())
     }
 
-    pub(crate) async fn commit(self) -> Result<(), StoreError> {
-        self.tx.commit().await.map_err(db)
+    pub(crate) async fn commit(mut self) -> Result<(), StoreError> {
+        self.flush().await?;
+        self.tx.commit().await.map_err(db)?;
+        self.writer.ends = Some((self.run, self.ends));
+        Ok(())
     }
+}
+
+/// Which of the two budgets has no room for `spend`.
+async fn exhausted(
+    connection: &mut SqliteConnection,
+    run: RunId,
+    spend: u64,
+) -> Result<StoreError, StoreError> {
+    let sql = "SELECT max_spend_microusd IS NOT NULL AND spend_settled + spend_reserved + ?2 > max_spend_microusd \
+               FROM runs WHERE run_id = ?1";
+    let query = sqlx::query_scalar::<_, bool>(sql)
+        .bind(run.0.as_slice())
+        .bind(int(spend)?);
+    let by_spend = query.fetch_one(connection).await.map_err(db)?;
+    let resource = if by_spend {
+        BudgetResource::Spend
+    } else {
+        BudgetResource::Tokens
+    };
+    Ok(StoreError::BudgetExhausted { resource })
 }
 
 #[cfg(test)]
 mod tests {
+    use localrsi_types::store::RunStore;
+
     use super::*;
 
     /// P2-L1: one of the two readers and the checkpoint connection kept their page caches.
@@ -332,6 +565,142 @@ mod tests {
             store.shrink_memory()
         );
         assert_eq!((all.0.unwrap(), all.1.unwrap(), all.2.unwrap()), (7, 7, 7));
+    }
+
+    const RUN: RunId = RunId([1; 16]);
+
+    /// A run with 100 micro-dollars to spend and nothing in it.
+    async fn a_run() -> (tempfile::TempDir, Databases, Lease) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Databases::open(dir.path(), RUN).await.unwrap();
+        let db = db.without_sync();
+        let run = "INSERT INTO runs (run_id, command, config_json, config_hash, code_version, phase, status, \
+                                     max_spend_microusd, created_ms, updated_ms) \
+                   VALUES (x'01010101010101010101010101010101', 'discover', '{}', zeroblob(32), 't', 'scout', \
+                           'running', 100, 0, 0)";
+        sqlx::query(run).execute(&db.state).await.unwrap();
+        let lease = db.acquire_lease(RUN, "test", 1).await.unwrap();
+        (dir, db, lease)
+    }
+
+    fn entry(write: &mut Write<'_>) {
+        let phase = localrsi_types::swarm::RunPhase::Scout;
+        let event = SwarmEventKind::PhaseEntered { phase };
+        write.event(&event).unwrap();
+    }
+
+    fn reserve(write: &mut Write<'_>, spend: u64) {
+        let values = [
+            ("spend", Value::Int(spend as i64)),
+            ("tokens", Value::Int(1)),
+        ];
+        let script = Recipe::Reserve.script();
+        write.later(script, &values, Need::Budget(spend)).unwrap();
+    }
+
+    /// Events, last number and reserved spend of the run.
+    async fn stored(db: &Databases) -> (i64, i64, i64) {
+        let sql = "SELECT (SELECT COUNT(*) FROM run_events), last_seq, spend_reserved FROM runs";
+        let query = sqlx::query_as::<_, (i64, i64, i64)>(sql);
+        query.fetch_one(&db.state).await.unwrap()
+    }
+
+    /// Statements wait and go to the database together. The one that changes nothing still gives its
+    /// own error, and nothing around it stays.
+    #[tokio::test]
+    async fn a_queued_statement_reports_its_own_error() {
+        let (_dir, db, lease) = a_run().await;
+        let mut write = db.write(&lease, false).await.unwrap();
+        entry(&mut write);
+        reserve(&mut write, 60);
+        entry(&mut write);
+        assert_eq!(write.events[1].seq, 2, "known before anything is written");
+        write.commit().await.unwrap();
+        assert_eq!(stored(&db).await, (2, 2, 60));
+
+        // The statements after the reservation run in the same text, and go with it.
+        let mut write = db.write(&lease, false).await.unwrap();
+        entry(&mut write);
+        reserve(&mut write, 41);
+        entry(&mut write);
+        let refused = write.commit().await.unwrap_err();
+        let spend = BudgetResource::Spend;
+        assert!(
+            matches!(refused, StoreError::BudgetExhausted { resource } if resource == spend),
+            "{refused:?}"
+        );
+        assert_eq!(stored(&db).await, (2, 2, 60));
+
+        // A step that nobody has opened.
+        let step = StepId([9; 16]);
+        let mut write = db.write(&lease, false).await.unwrap();
+        entry(&mut write);
+        let outcome = localrsi_types::store::StepOutcome::Ok {
+            output_hash: ContentHash([3; 32]),
+            usage: Default::default(),
+            spend: localrsi_types::num::MicroUsd(0),
+        };
+        super::super::state::finish_step(&mut write, step, &outcome, None, false).unwrap();
+        entry(&mut write);
+        let refused = write.commit().await.unwrap_err();
+        assert!(
+            matches!(refused, StoreError::ReplayMismatch { step: found } if found == step),
+            "{refused:?}"
+        );
+        assert_eq!(stored(&db).await, (2, 2, 60));
+
+        // The numbers go on from what is stored, not from what the failed transactions had.
+        let mut write = db.write(&lease, false).await.unwrap();
+        entry(&mut write);
+        assert_eq!(write.events[0].seq, 3);
+        write.commit().await.unwrap();
+        assert_eq!(stored(&db).await, (3, 3, 60));
+    }
+
+    /// The first statement of every transaction is the fence, also when it waits with others.
+    #[tokio::test]
+    async fn inv_12_nothing_of_a_fenced_owner_is_written() {
+        let (_dir, db, old) = a_run().await;
+        let mut write = db.write(&old, false).await.unwrap();
+        entry(&mut write);
+        write.commit().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let new = db.acquire_lease(RUN, "other", 60_000).await.unwrap();
+        assert!(new.epoch > old.epoch);
+        let mut late = db.write(&old, false).await.unwrap();
+        entry(&mut late);
+        reserve(&mut late, 10);
+        let refused = late.commit().await.unwrap_err();
+        assert!(
+            matches!(refused, StoreError::LeaseLost { run } if run == RUN),
+            "{refused:?}"
+        );
+        assert_eq!(stored(&db).await, (1, 1, 0));
+    }
+
+    /// The writer keeps the ends of the run in memory. They are those of the database after every
+    /// commit, and it reads them again after everything else.
+    #[tokio::test]
+    async fn the_writer_knows_the_ends_of_its_run() {
+        let (_dir, db, lease) = a_run().await;
+        let known = |db: &Databases| {
+            let writer = db.writer.try_lock().unwrap();
+            writer.ends.map(|(run, ends)| (run, ends.last_seq))
+        };
+        for seq in 1..=3 {
+            let mut write = db.write(&lease, false).await.unwrap();
+            entry(&mut write);
+            write.commit().await.unwrap();
+            assert_eq!(known(&db), Some((RUN, seq)));
+        }
+        let mut dropped = db.write(&lease, false).await.unwrap();
+        entry(&mut dropped);
+        dropped.connection().await.unwrap();
+        drop(dropped);
+        assert_eq!(known(&db), None, "a transaction without its commit");
+        let mut write = db.write(&lease, false).await.unwrap();
+        let read = write.read_ends().await.unwrap();
+        assert_eq!((read.last_seq, write.ends.last_seq), (3, 3));
     }
 
     #[test]

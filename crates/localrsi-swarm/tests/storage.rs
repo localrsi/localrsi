@@ -7,7 +7,7 @@ use localrsi_swarm::{
     copy_vault_ledger,
     store::{
         recipes::Recipe,
-        sqlite::{Databases, Value, execute, settings},
+        sqlite::{Databases, Value, change, execute, settings},
     },
 };
 use localrsi_types::{error::StoreError, id::RunId};
@@ -17,6 +17,7 @@ use tempfile::TempDir;
 const RUN: [u8; 16] = [1; 16];
 const AGENT: [u8; 16] = [2; 16];
 const NOW: i64 = 1_000;
+const ONE: [(&str, Value<'_>); 1] = [("new", Value::Int(1))];
 
 type Values<'a> = &'a [(&'a str, Value<'a>)];
 
@@ -205,6 +206,23 @@ impl Fixture {
         recipe: Recipe,
         values: Values<'_>,
     ) -> Result<Option<SqliteRow>, sqlx::Error> {
+        let all = self.all(recipe, values);
+        let mut transaction = self.pool(recipe).begin_with("BEGIN IMMEDIATE").await?;
+        let row = execute(&mut transaction, recipe, &all).await?;
+        transaction.commit().await?;
+        Ok(row)
+    }
+
+    /// For the recipes that return no row: how many they changed.
+    async fn change(&mut self, recipe: Recipe, values: Values<'_>) -> Result<u64, sqlx::Error> {
+        let all = self.all(recipe, values);
+        let mut transaction = self.pool(recipe).begin_with("BEGIN IMMEDIATE").await?;
+        let changed = change(&mut transaction, recipe, &all).await?;
+        transaction.commit().await?;
+        Ok(changed)
+    }
+
+    fn all<'a>(&mut self, recipe: Recipe, values: Values<'a>) -> Vec<(&'a str, Value<'a>)> {
         self.used.insert(recipe.name());
         let mut all = values.to_vec();
         all.extend([
@@ -212,16 +230,16 @@ impl Fixture {
             ("agent", Value::Blob(&AGENT)),
             ("now", Value::Int(NOW)),
         ]);
-        let pool = self.pool(recipe);
-        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
-        let row = execute(&mut transaction, recipe, &all).await?;
-        transaction.commit().await?;
-        Ok(row)
+        all
     }
 
     async fn int(&mut self, recipe: Recipe, values: Values<'_>) -> Option<i64> {
         let row = self.run(recipe, values).await.unwrap();
         row.map(|row| row.get(0))
+    }
+
+    async fn counted(&mut self, recipe: Recipe, values: Values<'_>) -> u64 {
+        self.change(recipe, values).await.unwrap()
     }
 
     async fn sql(&self, sql: &str) -> Result<(), sqlx::Error> {
@@ -259,7 +277,7 @@ impl Fixture {
             ("adapter_hash", Value::Null),
             ("adapter_version", Value::Int(0)),
         ];
-        self.run(Recipe::Reserve, &values[4..6]).await?.unwrap();
+        assert_eq!(self.change(Recipe::Reserve, &values[4..6]).await?, 1);
         self.run(Recipe::OpenStep, &values).await.map(drop)
     }
 
@@ -284,15 +302,15 @@ impl Fixture {
             ("completion_tokens", Value::Int(50)),
             ("tool_deadline", Value::Int(i64::from(error.is_some()))),
         ];
-        let settled = self.run(Recipe::SettleRun, &values).await.unwrap();
+        let settled = self.change(Recipe::SettleRun, &values).await.unwrap();
         let close = if error.is_some() {
             Recipe::FailStep
         } else {
             Recipe::FinishStep
         };
-        let closed = self.run(close, &values).await.unwrap();
-        assert_eq!(settled.is_some(), closed.is_some());
-        closed.is_some()
+        let closed = self.change(close, &values).await.unwrap();
+        assert_eq!(settled, closed);
+        closed == 1
     }
 
     async fn register(&mut self, hypothesis: &[u8; 16]) -> Option<i64> {
@@ -303,11 +321,12 @@ impl Fixture {
             ("claim", Value::Text("{}")),
             ("claim_version", Value::Int(1)),
         ];
-        let ordinal = self.int(Recipe::RegisterHypothesis, &values).await;
-        if ordinal.is_some() {
-            self.int(Recipe::CountHypothesis, &[]).await.unwrap();
+        let new = self.change(Recipe::RegisterHypothesis, &values).await;
+        if new.unwrap() == 0 {
+            return None;
         }
-        ordinal
+        assert_eq!(self.counted(Recipe::CountHypothesis, &ONE).await, 1);
+        Some(self.read("SELECT m_run FROM runs").await)
     }
 
     async fn offer(&mut self, elite: &[u8; 16], score: f64) -> Result<Vec<u8>, sqlx::Error> {
@@ -492,7 +511,7 @@ async fn every_recipe_runs_through_the_life_of_a_run() {
     let owner = [("owner", Value::Text("a")), ("expires", Value::Int(2_000))];
     assert_eq!(f.int(Recipe::AcquireLease, &owner).await, Some(1));
     let fence = [("epoch", Value::Int(1))];
-    assert_eq!(f.int(Recipe::Fence, &fence).await, Some(0));
+    assert_eq!(f.counted(Recipe::Fence, &fence).await, 1);
     let phase = [
         ("from", Value::Text("connect")),
         ("to", Value::Text("scout")),
@@ -537,7 +556,7 @@ async fn every_recipe_runs_through_the_life_of_a_run() {
     assert_eq!(f.int(Recipe::ReserveAttempt, &first).await, None);
     let step = id(10);
     let turn = [("step", Value::Blob(&step)), ("epoch", Value::Int(1))];
-    assert!(f.run(Recipe::ApplyTurn, &turn).await.unwrap().is_some());
+    assert_eq!(f.change(Recipe::ApplyTurn, &turn).await.unwrap(), 1);
 
     let chain = hash(5);
     let log = [
@@ -567,8 +586,61 @@ async fn every_recipe_runs_through_the_life_of_a_run() {
     assert_eq!(f.register(&id(3)).await, Some(1));
     let group = id(4);
     let implicit = [("hypothesis", Value::Blob(&group))];
-    assert_eq!(f.int(Recipe::RegisterImplicit, &implicit).await, Some(2));
-    assert_eq!(f.int(Recipe::CountHypothesis, &[]).await, Some(2));
+    let added = f.change(Recipe::RegisterImplicit, &implicit).await;
+    assert_eq!(added.unwrap(), 1);
+    assert_eq!(f.counted(Recipe::CountHypothesis, &ONE).await, 1);
+    let hash = hash(9);
+    let receipt = [
+        ("receipt", Value::Blob(&hash)),
+        ("kind", Value::Text("query")),
+        ("subject", Value::Null),
+        ("version", Value::Int(1)),
+        ("body", Value::Text("{}")),
+    ];
+    for _again in 0..2 {
+        f.run(Recipe::PutReceipt, &receipt).await.unwrap();
+    }
+    let receipts = "SELECT COUNT(*) FROM verification_receipts";
+    assert_eq!(f.read(receipts).await, 1);
+    let text = [
+        ("hash", Value::Blob(&hash)),
+        ("codec", Value::Text("raw")),
+        ("raw_bytes", Value::Int(4)),
+        ("body", Value::Blob(b"text")),
+        ("position", Value::Int(0)),
+    ];
+    for new in [1, 0] {
+        assert_eq!(f.counted(Recipe::PutBlob, &text).await, new);
+    }
+    f.run(Recipe::PutMessage, &text).await.unwrap();
+    // The second way to write an agent changes what the first one does to a known one.
+    for (recipe, step) in [
+        (Recipe::PutAgent, 1),
+        (Recipe::PutAgent, 2),
+        (Recipe::MoveAgent, 3),
+    ] {
+        let row = [
+            ("role", Value::Text("scout")),
+            ("island", Value::Int(0)),
+            ("phase", Value::Text("ready")),
+            ("next_step", Value::Int(step)),
+            ("tool_calls", Value::Int(10 + step)),
+            ("tokens", Value::Int(100 + step)),
+            ("target", Value::Null),
+            ("archetype", Value::Text("feature_engineer")),
+            ("rung", Value::Int(1)),
+            ("stop", Value::Null),
+        ];
+        assert_eq!(f.counted(recipe, &row).await, 1);
+        let written = "SELECT next_step * 1000000 + tool_calls * 1000 + tokens_used FROM agents";
+        assert_eq!(
+            f.read(written).await,
+            step * 1_000_000 + (10 + step) * 1_000 + 100 + step
+        );
+    }
+    let ends = f.run(Recipe::ReadEnds, &[]).await.unwrap().unwrap();
+    assert_eq!(ends.get::<i64, _>("lsn"), 1);
+    assert_eq!(ends.get::<i64, _>("m_run"), 2);
     f.offer(&id(3), 0.5).await.unwrap();
     let elite = id(3);
     let mut cell = CELL.to_vec();
@@ -641,8 +713,8 @@ async fn an_old_lease_epoch_can_no_longer_write() {
         Some(2)
     );
     let fence = |epoch| [("epoch", Value::Int(epoch))];
-    assert_eq!(f.int(Recipe::Fence, &fence(1)).await, None);
-    assert_eq!(f.int(Recipe::Fence, &fence(2)).await, Some(0));
+    assert_eq!(f.counted(Recipe::Fence, &fence(1)).await, 0);
+    assert_eq!(f.counted(Recipe::Fence, &fence(2)).await, 1);
 }
 
 #[tokio::test]
@@ -666,11 +738,17 @@ async fn a_phase_advances_from_the_expected_one_only() {
 async fn reservations_never_pass_the_budget() {
     let mut f = Fixture::new().await;
     let ask = |spend, tokens| [("spend", Value::Int(spend)), ("tokens", Value::Int(tokens))];
-    assert_eq!(f.int(Recipe::Reserve, &ask(600, 1_000)).await, Some(600));
-    assert_eq!(f.int(Recipe::Reserve, &ask(401, 0)).await, None);
-    assert_eq!(f.int(Recipe::Reserve, &ask(0, 4_001)).await, None);
-    assert_eq!(f.int(Recipe::Reserve, &ask(400, 4_000)).await, Some(1_000));
-    assert_eq!(f.int(Recipe::Reserve, &ask(1, 0)).await, None);
+    for (spend, tokens, granted, reserved) in [
+        (600, 1_000, 1, 600),
+        (401, 0, 0, 600),
+        (0, 4_001, 0, 600),
+        (400, 4_000, 1, 1_000),
+        (1, 0, 0, 1_000),
+    ] {
+        let changed = f.change(Recipe::Reserve, &ask(spend, tokens)).await;
+        assert_eq!(changed.unwrap(), granted);
+        assert_eq!(f.read("SELECT spend_reserved FROM runs").await, reserved);
+    }
 }
 
 #[tokio::test]
@@ -742,33 +820,15 @@ async fn a_turn_is_applied_once_and_only_after_its_model_step() {
     f.open_step(&id(11), "sql").await.unwrap();
     let (model, tool) = (id(10), id(11));
     let apply = |step, epoch| [("step", Value::Blob(step)), ("epoch", Value::Int(epoch))];
-    assert!(
-        f.run(Recipe::ApplyTurn, &apply(&model, 1))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    let early = f.change(Recipe::ApplyTurn, &apply(&model, 1)).await;
+    assert_eq!(early.unwrap(), 0);
     f.close_step(&id(10), None).await;
     f.close_step(&id(11), None).await;
     refused(f.run(Recipe::ApplyTurn, &apply(&model, 0)).await, "CHECK");
-    assert!(
-        f.run(Recipe::ApplyTurn, &apply(&model, 1))
-            .await
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        f.run(Recipe::ApplyTurn, &apply(&model, 2))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        f.run(Recipe::ApplyTurn, &apply(&tool, 1))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    for (step, epoch, applied) in [(&model, 1, 1), (&model, 2, 0), (&tool, 1, 0)] {
+        let changed = f.change(Recipe::ApplyTurn, &apply(step, epoch)).await;
+        assert_eq!(changed.unwrap(), applied);
+    }
 }
 
 // ---------------------------------------------------------------- hypotheses and archive
@@ -778,13 +838,20 @@ async fn m_counts_each_hypothesis_once() {
     let mut f = Fixture::new().await;
     assert_eq!(f.register(&id(3)).await, Some(1));
     assert_eq!(f.register(&id(3)).await, None);
-    let group = id(4);
-    let implicit = [("hypothesis", Value::Blob(&group))];
-    assert_eq!(f.int(Recipe::RegisterImplicit, &implicit).await, Some(2));
-    f.int(Recipe::CountHypothesis, &[]).await;
-    assert_eq!(f.int(Recipe::RegisterImplicit, &implicit).await, None);
-    assert_eq!(f.register(&id(5)).await, Some(3));
-    assert_eq!(f.read("SELECT m_run FROM runs").await, 3);
+    // Four groups in a row, one of which is a claim and one comes twice. They are counted at the end.
+    for (group, added) in [(id(4), 1), (id(3), 0), (id(6), 1), (id(4), 0)] {
+        let implicit = [("hypothesis", Value::Blob(&group))];
+        let changed = f.change(Recipe::RegisterImplicit, &implicit).await;
+        assert_eq!(changed.unwrap(), added);
+    }
+    let order =
+        "SELECT group_concat(ordinal, '') FROM (SELECT ordinal FROM hypotheses ORDER BY ordinal)";
+    let ordinals = sqlx::query_scalar::<_, String>(AssertSqlSafe(order));
+    assert_eq!(ordinals.fetch_one(&f.db.state).await.unwrap(), "123");
+    let two = [("new", Value::Int(2))];
+    assert_eq!(f.counted(Recipe::CountHypothesis, &two).await, 1);
+    assert_eq!(f.register(&id(5)).await, Some(4));
+    assert_eq!(f.read("SELECT m_run FROM runs").await, 4);
     refused(
         f.sql("DELETE FROM hypotheses").await,
         "always counts toward M",

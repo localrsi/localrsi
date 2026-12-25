@@ -463,11 +463,13 @@ pub(crate) fn audit(state: &SwarmState) -> Result<(), &'static str> {
             .all
             .iter()
             .filter(|lane| lane.slot == index as u32 && lane.state == LaneUse::Busy);
-        let expected = usize::from(matches!(
-            slot.state,
-            SlotState::Leased | SlotState::Generating
-        ));
-        if holds.count() != expected {
+        let right = match (slot.state, holds.count()) {
+            (SlotState::Leased, held) => held == 1,
+            // Without one while its answer is being read.
+            (SlotState::Generating, held) => held <= 1,
+            (_, held) => held == 0,
+        };
+        if !right {
             return Err("an agent holds a lane exactly while a model call is in flight");
         }
         if slot.state == SlotState::Parked && !slot.is_skeptic() {

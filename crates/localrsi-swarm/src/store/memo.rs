@@ -6,11 +6,22 @@ use localrsi_types::{error::StoreError, id::ContentHash, store::MemoStore};
 use super::{
     access::{db, int},
     recipes::Recipe,
-    sqlite::{Databases, Value, execute},
+    sqlite::{Databases, Value, backend, execute},
 };
 
 /// 512 MiB in total, of which 64 MiB is in memory (ARC-24).
 const DISK_BUDGET: u64 = 448 << 20;
+
+/// Entries that this process adds before it counts all bytes again. Other processes add some too.
+const COUNTED: u32 = 256;
+
+/// The bytes in `memo.db`, as far as this process knows.
+#[derive(Debug, Default)]
+pub(crate) struct MemoSize {
+    bytes: u64,
+    /// How many more entries may be added on top of it.
+    left: u32,
+}
 
 /// Moves an entry to the front. The clock is logical, so eviction does not depend on time.
 const TOUCH: &str = "UPDATE sql_memo SET last_used = (SELECT MAX(last_used) + 1 FROM sql_memo) \
@@ -34,13 +45,29 @@ impl Databases {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        execute(
-            &mut tx,
-            Recipe::EvictMemo,
-            &[("budget", Value::Int(int(budget)?))],
-        )
-        .await
-        .map_err(db)?;
+        // To rank all entries takes longer than the query of a small result, so that happens only
+        // when something has to go.
+        let mut size = self.memo_size.lock().await;
+        size.bytes = size.bytes.saturating_add(value.len() as u64);
+        if size.left == 0 || size.bytes > budget {
+            let count = "SELECT COALESCE(SUM(size_bytes), 0) FROM sql_memo";
+            let bytes: i64 = sqlx::query_scalar(count)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(db)?;
+            let bytes = u64::try_from(bytes).map_err(backend)?;
+            if bytes > budget {
+                let values = [("budget", Value::Int(int(budget)?))];
+                execute(&mut tx, Recipe::EvictMemo, &values)
+                    .await
+                    .map_err(db)?;
+            }
+            *size = MemoSize {
+                bytes: bytes.min(budget),
+                left: COUNTED,
+            };
+        }
+        size.left -= 1;
         tx.commit().await.map_err(db)
     }
 }
@@ -65,6 +92,42 @@ mod tests {
     use localrsi_types::id::RunId;
 
     use super::*;
+
+    /// To rank all entries for each new one took longer than most queries (`11f`, 10).
+    #[tokio::test]
+    async fn entries_are_counted_from_time_to_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Databases::open(dir.path(), RunId([1; 16])).await.unwrap();
+        let key = |n: u32| ContentHash::of_parts("test", &[&n.to_le_bytes()]);
+        let known = async || {
+            let size = db.memo_size.lock().await;
+            (size.bytes, size.left)
+        };
+        // The first one counts what is there from earlier runs.
+        db.put_within(key(0), &[0; 10], 10_000).await.unwrap();
+        assert_eq!(known().await, (10, COUNTED - 1));
+        for n in 1..COUNTED {
+            db.put_within(key(n), &[0; 10], 10_000).await.unwrap();
+        }
+        assert_eq!(known().await, (u64::from(COUNTED) * 10, 0));
+        // What another process has written is seen at the next count, and then it has to fit.
+        let other = "INSERT INTO sql_memo (memo_key, size_bytes, last_used, arrow_ipc) \
+                     VALUES (zeroblob(32), 9000, 0, zeroblob(9000))";
+        sqlx::query(other).execute(&db.memo).await.unwrap();
+        db.put_within(key(COUNTED), &[0; 10], 10_000).await.unwrap();
+        let (bytes, left) = known().await;
+        assert!(bytes <= 10_000 && left == COUNTED - 1, "{bytes} {left}");
+        assert_eq!(db.get(ContentHash([0; 32])).await.unwrap(), None);
+        let kept: i64 = sqlx::query_scalar("SELECT SUM(size_bytes) FROM sql_memo")
+            .fetch_one(&db.memo)
+            .await
+            .unwrap();
+        assert_eq!(
+            kept,
+            i64::from(COUNTED + 1) * 10,
+            "only the oldest had to go"
+        );
+    }
 
     #[tokio::test]
     async fn the_least_recently_used_entry_goes_first() {

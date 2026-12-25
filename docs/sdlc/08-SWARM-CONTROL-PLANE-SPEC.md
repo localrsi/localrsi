@@ -236,21 +236,21 @@ hydrate(agent):                               runs in a prompt-builder permit (8
 | Name table | Cap | 0.512 | 0.512 |
 | Blackboard | 256 × 512 B | 0.131 | 0.131 |
 | Shared prompt prefixes | 16 islands × 26 KB | 0.416 | 0.416 |
-| Ingress and pool queues | 1,184 × 128 B | 0.151 | 0.151 |
+| Ingress and pool queues | 1,312 × 128 B | 0.168 | 0.168 |
 | Commit batches | 2 × 64 × 8 KiB | 1.049 | 1.049 |
 | Warm transcript cache | 2 MiB | 2.097 | 2.097 |
-| Completion text and HTTP | lanes × 32 KiB | 4.194 | 0.524 |
+| Completion text and HTTP | (lanes + 4 answers that are read after their lane has a new call) × 32 KiB | 4.325 | 0.655 |
 | Redaction hold-back | lanes × 64 KiB, only under hostile output in every lane | 8.389 | 1.049 |
 | Prompt builders | 8 × 2 × 128 KiB | 2.097 | 2.097 |
 | SQLite page caches | 3 × 2 MiB + 3 × 512 KiB | 7.864 | 7.864 |
 | Event ring | 1,024 entries | 0.300 | 0.300 |
 | Observer snapshots | 4 × 40 KB | 0.160 | 0.160 |
 | TUI buffers | As in `02` | 1.000 | 1.000 |
-| **Total** | | **39.82** | **28.81** |
-| **Left under 50 MB** | | **10.18** | **21.19** |
+| **Total** | | **39.97** | **28.96** |
+| **Left under 50 MB** | | **10.03** | **21.04** |
 
-- **What this proves.** Every collection is allocated at its bound or refuses to grow, so the accounted total cannot exceed 39.82 MB.
-- **What it does not prove.** Two parts are not arithmetic: the baseline of the real binary with all libraries linked, and allocator fragmentation. They must fit in the remainder. Phase 3B measured the first on R-MAC: 18.27 MB with 0 agents, not 7.2 (`07`, section 7.4). The accounted total is then 50.9 MB at 128 lanes and 39.9 MB at 16, a little too high because the arena is counted twice. The measured peak under load was 30.03 MB. Only `SYS-1` settles NFR-001.
+- **What this proves.** Every collection is allocated at its bound or refuses to grow, so the accounted total cannot exceed 39.97 MB.
+- **What it does not prove.** Two parts are not arithmetic: the baseline of the real binary with all libraries linked, and allocator fragmentation. They must fit in the remainder. Phase 3B measured the first on R-MAC: 18.27 MB with 0 agents, not 7.2 (`07`, section 7.4). The accounted total is then 51.0 MB at 128 lanes and 40.0 MB at 16, a little too high because the arena is counted twice. The measured peak under load was 30.03 MB. Only `SYS-1` settles NFR-001.
 - **Implicit hypotheses** (MT-04) can be far more numerous than claims. They are counted in SQLite and never held in memory.
 - **Counted queries are bounded.** The table that remembers which queries have entered `M` holds 32,768 of them. It answers `New`, `Duplicate` or `CapacityExceeded`, and the reducer asks it before an agent sees anything. An answer whose groups cannot be counted is not shown: the step ends with class `Budget` (`swarm.hypothesis_capacity`), and the agent stops as at any other limit. So `M` never misses a hypothesis that somebody has seen.
 
@@ -283,7 +283,7 @@ hydrate(agent):                               runs in a prompt-builder permit (8
 | T-02 | `Parked` | `Allot` | Island not muted | `Ready` | Bind parents (section 4.2), enqueue |
 | T-03 | `Ready` | `Grant` | Free lane, free builder permit, breaker not open, budget reserved | `Leased` | Intent row, unless this step is open already (CP-121). Then `SendRequest` |
 | T-04 | `Leased` | `TurnStarted` | `turn` matches | `Generating` | None |
-| T-05 | `Generating` | `TurnEnded(Query)` | Tool calls left | `AwaitSql` | `RunQuery`; lane freed or lingering |
+| T-05 | `Generating` | `TurnEnded(Query)` | Tool calls left | `AwaitSql` | `RunQuery`; lane freed or lingering, unless `CallEnded` has freed it (CP-37) |
 | T-06 | `Generating` | `TurnEnded(Transform)` | Tool calls left | `AwaitTransform` | `RunTransform` |
 | T-07 | `Generating` | `TurnEnded(Claim)` | Novelty gate passes | `AwaitSql` | Register, then measurement query |
 | T-08 | `Generating` | `TurnEnded(Claim)` | Novelty gate rejects | `Ready` or `AtRung` | Fixed tool message |
@@ -321,7 +321,7 @@ When several rows match, the first of T-27, T-30 and then the lowest number appl
 **Membership invariants**, checked in debug builds and by the harness at every epoch close:
 
 1. An agent in `Ready` is in exactly one flow. An agent in any other state is in none.
-2. A lane is owned by at most one agent, which is `Leased` or `Generating`, or is lingering (section 3.3).
+2. A lane is owned by at most one agent, which is `Leased` or `Generating`, or is lingering (section 3.3). A `Leased` agent has one lane, and a `Generating` one has none once `CallEnded` has freed it.
 3. An agent in `Await*` has exactly one effect outstanding.
 4. A terminal agent has no reservation, timer, lane or effect.
 
@@ -340,6 +340,7 @@ pub(crate) enum ControlEvent {
     Admitted { slot: u32, agent: AgentId, archetype: Archetype, island: u8, stream: u32 },
     Granted { key: TurnKey, lane: LaneId, step: StepId, visible_epoch: u32 },
     TurnStarted { key: TurnKey },
+    CallEnded { key: TurnKey, usage: Usage, decode_ms: u32 }, // the lane is free, CP-37
     TurnEnded { key: TurnKey, outcome: Box<TurnOutcome> },   // hashes and usage, no text
     ToolEnded { key: TurnKey, outcome: Box<ToolOutcome> },
     TimerFired { timer: TimerKey },
@@ -377,9 +378,9 @@ An event is **gating** when an effect waits for it: grants, registrations, outco
 | Rule | Requirement |
 | :--- | :--- |
 | CP-10 | `SwarmState` has one owner, the coordinator task. It is not behind a lock and no other task holds a reference |
-| CP-11 | **Log before effect.** No request, query, transform, test, snapshot or broadcast leaves the coordinator until the batch with its event is durable. The state in memory may be up to two batches ahead of the disk, and nobody outside can see that part |
+| CP-11 | **Log before effect.** No request, query, transform, test, snapshot or broadcast leaves the coordinator until the batch with its event is durable. The state in memory may be up to two batches ahead of the disk, and nobody outside can see that part. A prompt may be put together while its grant is written. It stays in this process: the commit notice lets it go, and if the grant never becomes durable it is dropped unseen. What it needs can be in the same batch as the grant, so an attempt that began before the notice and failed is made once more after it |
 | CP-12 | With an idle writer, a gating event is committed at once. Under load, events that arrive during a commit form the next batch, so batching needs no delay |
-| CP-13 | A failed commit is fatal for the process. It stops, exits with 1, and the next start recovers from disk. The state in memory is never rolled back |
+| CP-13 | The coordinator drives the commit itself, without a task of its own, and a stop waits for its end. A failed commit is fatal for the process. It stops, exits with 1, and the next start recovers from disk. The state in memory is never rolled back |
 | CP-14 | The writer sets `wal_autocheckpoint = 0`. Otherwise an unlucky commit pays for the checkpoint and its `fsync`, about 5 ms in `02` A-2. A separate connection runs a `PASSIVE` checkpoint after each epoch close, and `TRUNCATE` when the WAL exceeds 64 MiB and the writer is idle. It reads the answer `(busy, log, checkpointed)`: after 3 epoch closes in a row that a reader has blocked, it logs a warning with the size of the WAL and closes the idle readers |
 | CP-15 | Phase changes, freezes, certifications, epoch closes and grants with a price above zero are barrier commits (ARC-31). So is the entry of each request that may be billed, which a router writes through `AttemptLedger` before it sends it (ARC-41b) |
 | CP-16 | The coordinator never awaits a channel send. It submits only against a credit it already holds (section 7.2) |
@@ -647,7 +648,7 @@ AwaitVerify                         cannot be interrupted (ARC-12); the result i
 
 | Rule | Requirement |
 | :--- | :--- |
-| CP-37 | A lane is freed by the `TurnEnded` event, never by the request to cancel. Each dispatched turn produces exactly one `TurnEnded`. If none arrives within 2 s of a cancel, a reaper posts it, marks the lane suspect and calls `health()` before the lane is used again. If the executor reports later, its event is stale (CP-07) |
+| CP-37 | A lane is freed when its call has ended, never by the request to cancel. On a route whose cache is not tied to a lane, the executor posts `CallEnded` as soon as the answer is complete, and reads the answer (JSON, SQL, fingerprint) while the lane has its next call (NFR-011). At most 4 answers are read like that at a time, and a turn that finds no place gives its lane back with `TurnEnded`, as a turn that breaks off and every turn on a route with `lane_cache` does: there the answer decides whether the lane lingers (section 3.3). A `CallEnded` for a turn without a lane is stale. Each dispatched turn produces exactly one `TurnEnded`. If none arrives within 2 s of a cancel, a reaper posts it, marks the lane suspect and calls `health()` before the lane is used again. If the executor reports later, its event is stale (CP-07) |
 | CP-38 | Usage of an aborted call is what the stream reported. If nothing was reported, a priced call is charged its full reservation, and a local call the prompt estimate plus one token per 3 streamed bytes |
 | CP-39 | A registration that was committed stays counted, whatever happens to its agent |
 
@@ -1350,7 +1351,7 @@ leave:   lock; if the generation is mine: waiters -= 1; at 0: cancel the token, 
 
 | Channel | Type | Capacity | When full |
 | :--- | :--- | :--- | :--- |
-| Effects → coordinator (ingress) | `mpsc` | 1,184: one per agent slot, one per lane for `TurnStarted`, 32 for host, backend and operator | Cannot be. See CP-108 |
+| Effects → coordinator (ingress) | `mpsc` | 1,312: one per agent slot, one per lane for `TurnStarted` and one for `CallEnded`, 32 for host, backend and operator | Cannot be. See CP-108 |
 | Coordinator → store writer | 2 swap buffers | 64 events or 512 KiB each | With both full, the coordinator stops reading ingress until the writer returns one. Ingress cannot overflow (CP-108) |
 | Writer → coordinator | `watch` with the durable `lsn` | 1 | Newest value wins |
 | Router → turn executor | `mpsc` | 32 chunks | The HTTP read pauses |
@@ -2725,9 +2726,11 @@ INSERT INTO vault_tests (freeze_hash, hypothesis_id) VALUES (:freeze, :hypothesi
 
 | Operation | Statements, in one transaction |
 | :--- | :--- |
-| `ControlStore::commit` | `fence`, `append_control` per event, then the rows, then `append_event` per event |
+| `ControlStore::commit` | `fence`, `append_control` per event, then the rows of each event with its `append_event`. After a transaction that did not commit, and at the first one, `read_ends` comes after `fence`; between them the writer knows the last numbers itself, as nobody else can write to the file |
 | Close of an epoch | `fence`, archive and card rows, agent rows, `close_epoch`; barrier |
 | `VaultLedger::charge` | `read_charge`. Without a row: `list_test` per hypothesis, `charge_vault`, `read_charge` |
+
+The statements of a commit wait in this process and go to SQLite together, in as few texts as possible, because a trip to the thread of the connection takes longer than most of them and every lane waits for the end of the commit. A text is either one recipe, 4 or 16 copies of one, or one of 10 fixed sequences (`PHRASES`): the driver keeps each text prepared that it has seen, at up to 200 KB, and free combinations of statements took 60 MB (`11f`, section 10). A statement that must change a row and changes none ends the transaction with its own error, whatever came with it.
 
 Plain writes of one row (`agents`, `blackboard_cards`, receipts) are not listed, as in `03`. Postgres receives the same tables under the mapping of `03` section 7.3. `partition` is a non-reserved word in both dialects.
 
