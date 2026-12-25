@@ -136,6 +136,15 @@ impl Packed {
         }
     }
 
+    /// For the warm cache. `None` if it is too large for any.
+    pub(crate) fn shelve(&self) -> Option<Shelved> {
+        Some(Shelved {
+            raw_bytes: self.raw_bytes.try_into().ok()?,
+            zstd: self.zstd,
+            body: self.body.as_slice().into(),
+        })
+    }
+
     /// Stands for a text that a simulation never wrote.
     #[cfg(test)]
     pub(crate) fn stand_in(hash: ContentHash) -> Self {
@@ -188,6 +197,28 @@ impl Packed {
             zstd: get::<&str>(&row, "codec")? == "zstd",
             body: get(&row, "body")?,
         })
+    }
+}
+
+/// A blob without its hash, which is the key where it is kept, and without room for more.
+pub(crate) struct Shelved {
+    raw_bytes: u32,
+    zstd: bool,
+    body: Box<[u8]>,
+}
+
+impl Shelved {
+    pub(crate) fn stored_bytes(&self) -> usize {
+        self.body.len()
+    }
+
+    pub(crate) fn packed(&self, hash: ContentHash) -> Packed {
+        Packed {
+            hash,
+            raw_bytes: self.raw_bytes as usize,
+            zstd: self.zstd,
+            body: self.body.to_vec(),
+        }
     }
 }
 

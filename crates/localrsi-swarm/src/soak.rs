@@ -34,6 +34,7 @@ use crate::{
     core::arena::{AgentSlot, NONE, SLOTS, arena},
     snapshot_channel,
     store::{
+        access::Packed,
         recipes::Recipe,
         sqlite::{Databases, Value, change, execute},
     },
@@ -1087,6 +1088,35 @@ async fn check(state: &SqlitePool, run_id: RunId, report: &Report) -> Result<(),
         return Err("the subscriber missed events without being told".into());
     }
     Ok(())
+}
+
+/// The warm cache of the coordinator, for the test that compares what it says with what the allocator
+/// counts. Only the CLI has the allocator that can (NFR-003).
+#[derive(Default)]
+pub struct WarmCache(crate::runtime::prompt::WarmCache);
+
+impl WarmCache {
+    pub const LIMIT: usize = crate::runtime::prompt::WARM_BYTES;
+
+    /// Keeps a copy of the text, compressed if that makes it shorter, and returns its key.
+    pub fn put(&mut self, text: Vec<u8>) -> ContentHash {
+        let blob = Packed::of(text);
+        self.0.put(&blob);
+        blob.hash
+    }
+
+    pub fn get(&mut self, key: ContentHash) -> bool {
+        self.0.get(key).is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
 }
 
 const fn kind_name(kind: StepKind) -> &'static str {

@@ -432,7 +432,7 @@ impl Engines {
             .warm
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .put(blob.clone());
+            .put(blob);
     }
 
     pub(crate) fn warm_bytes(&self) -> u64 {

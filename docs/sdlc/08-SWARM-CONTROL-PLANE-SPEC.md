@@ -238,7 +238,7 @@ hydrate(agent):                               runs in a prompt-builder permit (8
 | Shared prompt prefixes | 16 islands × 26 KB | 0.416 | 0.416 |
 | Ingress and pool queues | 1,312 × 128 B | 0.168 | 0.168 |
 | Commit batches | 2 × 64 × 8 KiB | 1.049 | 1.049 |
-| Warm transcript cache | 2 MiB, with the place of each entry in the two trees | 2.097 | 2.097 |
+| Warm transcript cache | 2 MiB of live allocations: the texts, and the most that the nodes of its two trees can take. Room is made before an entry comes in | 2.097 | 2.097 |
 | Completion text and HTTP | (lanes + 4 answers that are read after their lane has a new call) × 32 KiB | 4.325 | 0.655 |
 | Redaction hold-back | lanes × 64 KiB, only under hostile output in every lane | 8.389 | 1.049 |
 | Prompt builders | (8 + 2 whose turn is not granted yet) × 2 × 128 KiB | 2.621 | 2.621 |

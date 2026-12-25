@@ -35,7 +35,10 @@ use crate::{
         island::{Focus, SearchSpace},
         parents::Operator,
     },
-    store::{access::Packed, control::ControlStore},
+    store::{
+        access::{Packed, Shelved},
+        control::ControlStore,
+    },
 };
 
 /// 6,000 tokens at the 3 bytes per token that the reducer assumes (FR-014).
@@ -526,51 +529,87 @@ impl Prompt<'_> {
     }
 }
 
-/// Compressed messages of agents that are likely to run soon. 2 MiB (section 2.3).
+/// Compressed messages of agents that are likely to run soon. 2 MiB (section 2.3), and that is what it
+/// allocates, not an estimate of it: room is made before an entry comes in, and the trees count with
+/// the most that they can take.
 ///
 /// Messages come and go all the time, and a `HashMap` that is more than half full doubles once the
 /// marks of removed entries have filled it. That came late in a run, took 2 MB, and nobody counted
 /// it (NFR-003). A tree has only what is in it.
 #[derive(Default)]
 pub(crate) struct WarmCache {
-    entries: BTreeMap<ContentHash, (u64, Packed)>,
+    entries: BTreeMap<ContentHash, (u64, Shelved)>,
     order: BTreeMap<u64, ContentHash>,
     clock: u64,
-    bytes: usize,
+    /// Of the texts, as the allocator rounds them.
+    texts: usize,
 }
 
 pub(crate) const WARM_BYTES: usize = 2 * 1_024 * 1_024;
 
-impl WarmCache {
-    /// What an entry takes beside its text: its places in the two trees, whose nodes are about two
-    /// thirds full, and what the allocator rounds up.
-    const OVERHEAD: usize =
-        (size_of::<(ContentHash, u64, Packed)>() + size_of::<(u64, ContentHash)>()) * 3 / 2 + 16;
+/// The least that an allocation takes, and what its size is a multiple of.
+const QUANTUM: usize = 16;
 
-    pub(crate) fn get(&mut self, hash: ContentHash) -> Option<Packed> {
+/// The most that the nodes of a `BTreeMap` with `entries` can take. Each has room for 11, and all but
+/// the root have at least 5, which is the usual state of a tree that is filled in order. A node with
+/// children has 12 pointers more, and again all but the root have at least 6 children.
+const fn tree_bytes<K, V>(entries: usize) -> usize {
+    if entries == 0 {
+        return 0;
+    }
+    let nodes = (entries - 1) / 5 + 1;
+    let parents = nodes / 6 + 1;
+    // The pointer to the parent, and two short numbers.
+    let node = 11 * (size_of::<K>() + size_of::<V>()) + size_of::<usize>() + 4;
+    nodes * node.next_multiple_of(QUANTUM) + parents * 12 * size_of::<usize>()
+}
+
+impl WarmCache {
+    const fn with(texts: usize, entries: usize) -> usize {
+        texts
+            + tree_bytes::<ContentHash, (u64, Shelved)>(entries)
+            + tree_bytes::<u64, ContentHash>(entries)
+    }
+
+    const fn text_bytes(stored: usize) -> usize {
+        stored.next_multiple_of(QUANTUM)
+    }
+
+    /// Marks the entry as the last one that was used.
+    fn touch(&mut self, hash: ContentHash) -> Option<&Shelved> {
         self.clock += 1;
         let (stamp, blob) = self.entries.get_mut(&hash)?;
         self.order.remove(stamp);
         *stamp = self.clock;
         self.order.insert(self.clock, hash);
-        Some(blob.clone())
+        Some(blob)
     }
 
-    pub(crate) fn put(&mut self, blob: Packed) {
-        self.clock += 1;
-        let size = |blob: &Packed| blob.stored_bytes() + Self::OVERHEAD;
-        self.bytes += size(&blob);
-        self.order.insert(self.clock, blob.hash);
-        if let Some((stamp, old)) = self.entries.insert(blob.hash, (self.clock, blob)) {
-            self.order.remove(&stamp);
-            self.bytes -= size(&old);
+    pub(crate) fn get(&mut self, hash: ContentHash) -> Option<Packed> {
+        self.touch(hash).map(|blob| blob.packed(hash))
+    }
+
+    /// Keeps a copy of `blob`. The ones that nobody used for the longest time make room for it first.
+    pub(crate) fn put(&mut self, blob: &Packed) {
+        // The same hash is the same text.
+        if self.touch(blob.hash).is_some() {
+            return;
         }
-        while self.bytes > WARM_BYTES
+        let texts = Self::text_bytes(blob.stored_bytes());
+        if Self::with(texts, 1) > WARM_BYTES {
+            return;
+        }
+        while Self::with(self.texts + texts, self.entries.len() + 1) > WARM_BYTES
             && let Some((_, oldest)) = self.order.pop_first()
         {
             if let Some((_, old)) = self.entries.remove(&oldest) {
-                self.bytes -= size(&old);
+                self.texts -= Self::text_bytes(old.stored_bytes());
             }
+        }
+        if let Some(shelved) = blob.shelve() {
+            self.texts += texts;
+            self.order.insert(self.clock, blob.hash);
+            self.entries.insert(blob.hash, (self.clock, shelved));
         }
     }
 
@@ -578,8 +617,9 @@ impl WarmCache {
         *self = Self::default();
     }
 
-    pub(crate) const fn bytes(&self) -> usize {
-        self.bytes
+    /// At least what it has allocated.
+    pub(crate) fn bytes(&self) -> usize {
+        Self::with(self.texts, self.entries.len())
     }
 }
 
@@ -895,9 +935,9 @@ mod tests {
 
     #[test]
     fn the_warm_cache_keeps_what_was_used_last() {
-        let blob = |byte: u8| {
-            let mut state = u64::from(byte) + 1;
-            let noise = (0..400_000).map(|_| {
+        let noise = |seed: u8, bytes: usize| {
+            let mut state = u64::from(seed) + 1;
+            let noise = (0..bytes).map(|_| {
                 state = state
                     .wrapping_mul(0x5851_F42D_4C95_7F2D)
                     .wrapping_add(0x1405_7B7E_F767_814F);
@@ -905,15 +945,25 @@ mod tests {
             });
             Packed::of(noise.collect())
         };
-        let blobs: Vec<Packed> = (0..6).map(blob).collect();
+        let blobs: Vec<Packed> = (0..6).map(|seed| noise(seed, 400_000)).collect();
         let mut cache = WarmCache::default();
         for blob in &blobs[..5] {
-            cache.put(blob.clone());
+            cache.put(blob);
         }
-        assert!(cache.get(blobs[0].hash).is_some());
-        cache.put(blobs[5].clone());
+        assert_eq!(cache.get(blobs[0].hash).as_ref(), Some(&blobs[0]));
+        cache.put(&blobs[5]);
         assert!(cache.bytes() <= WARM_BYTES);
         assert!(cache.get(blobs[1].hash).is_none() && cache.get(blobs[0].hash).is_some());
+        // What is in it already takes no more room, and is not the next one that goes.
+        let before = cache.bytes();
+        cache.put(&blobs[2]);
+        assert_eq!(cache.bytes(), before);
+        cache.put(&blobs[1]);
+        assert!(cache.get(blobs[3].hash).is_none() && cache.get(blobs[2].hash).is_some());
+        // What would not fit alone drives nobody out.
+        let before = cache.bytes();
+        cache.put(&noise(9, WARM_BYTES));
+        assert_eq!(cache.bytes(), before);
         cache.clear();
         assert_eq!(cache.bytes(), 0);
     }
