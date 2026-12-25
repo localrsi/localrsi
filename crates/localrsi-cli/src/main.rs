@@ -9,6 +9,7 @@ mod app;
 mod bench;
 mod cli;
 mod cluster;
+mod crashes;
 mod discover;
 mod exit;
 mod host;

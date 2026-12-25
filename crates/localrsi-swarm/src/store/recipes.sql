@@ -96,6 +96,12 @@ WHERE run_id = :run;
 -- In the transaction that records the real cost of the turn.
 DELETE FROM step_attempts WHERE step_id = :step;
 
+-- name: count_crash
+-- A worker process that a program has killed. The count is of the run, whatever process it is in.
+INSERT INTO program_crashes (run_id, code_hash, crashes, last_ms) VALUES (:run, :code, 1, :now)
+ON CONFLICT (run_id, code_hash) DO UPDATE SET crashes = program_crashes.crashes + 1, last_ms = excluded.last_ms
+RETURNING crashes;
+
 -- name: apply_turn
 -- A turn may end long after its model step, so the epoch is written separately, once.
 UPDATE steps SET applied_epoch = :epoch

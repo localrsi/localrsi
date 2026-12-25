@@ -5,13 +5,24 @@
 mod support;
 
 use std::{
-    fs, num::NonZeroUsize, os::unix::fs::PermissionsExt, path::PathBuf, process::Command,
-    sync::OnceLock, time::Instant,
+    collections::HashMap,
+    fs,
+    num::NonZeroUsize,
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::Command,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
 };
 
-use localrsi_sandbox::WorkerSandbox;
+use async_trait::async_trait;
+use localrsi_sandbox::{CrashLog, WorkerSandbox};
 use localrsi_types::{
-    error::{SandboxError, SandboxLimitKind},
+    error::{SandboxError, SandboxLimitKind, StoreError},
+    id::ContentHash,
     sandbox::*,
 };
 use support::*;
@@ -78,6 +89,83 @@ async fn run(sandbox: &WorkerSandbox) -> Result<TransformResult, SandboxError> {
         ..SandboxLimits::default()
     };
     sandbox.execute(&identity(), &limits, ints(0..3)).await
+}
+
+/// A run store in memory.
+#[derive(Default)]
+struct Log {
+    crashes: Mutex<HashMap<ContentHash, u32>>,
+    broken: AtomicBool,
+}
+
+impl Log {
+    fn check(&self) -> Result<(), StoreError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(StoreError::Busy);
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl CrashLog for Log {
+    async fn crashes(&self, code: ContentHash) -> Result<u32, StoreError> {
+        self.check()?;
+        Ok(self
+            .crashes
+            .lock()
+            .unwrap()
+            .get(&code)
+            .copied()
+            .unwrap_or(0))
+    }
+
+    async fn crashed(&self, code: ContentHash) -> Result<u32, StoreError> {
+        self.check()?;
+        let mut crashes = self.crashes.lock().unwrap();
+        let count = crashes.entry(code).or_default();
+        *count += 1;
+        Ok(*count)
+    }
+}
+
+/// `11f`, P2-L2: a program that has crashed once is blocked by its next crash also when the process
+/// was started again in between.
+#[tokio::test]
+async fn p2_l2_a_crash_counts_in_the_next_process() {
+    let log = Arc::new(Log::default());
+    let process = || fake("aborts").with_crash_log(log.clone());
+    let first = run(&process()).await;
+    assert!(
+        matches!(first, Err(SandboxError::WorkerCrashed)),
+        "{first:?}"
+    );
+    let resumed = process();
+    let second = run(&resumed).await;
+    assert!(matches!(second, Err(SandboxError::Blocked)), "{second:?}");
+    assert_eq!(log.crashes(identity().code_hash).await.unwrap(), 2);
+    // From then on no process starts a worker for it.
+    for sandbox in [resumed, process()] {
+        let next = run(&sandbox).await;
+        assert!(matches!(next, Err(SandboxError::Blocked)), "{next:?}");
+    }
+    assert_eq!(log.crashes(identity().code_hash).await.unwrap(), 2);
+
+    // A crash that the log cannot take counts in this process, and nothing runs whose past cannot be
+    // read.
+    let log = Arc::new(Log::default());
+    let sandbox = fake("aborts").with_crash_log(log.clone());
+    assert!(run(&sandbox).await.is_err());
+    log.broken.store(true, Ordering::SeqCst);
+    let second = run(&sandbox).await;
+    assert!(matches!(second, Err(SandboxError::Blocked)), "{second:?}");
+    let unknown = run(&fake("aborts").with_crash_log(log.clone())).await;
+    assert!(
+        matches!(unknown, Err(SandboxError::WorkerCrashed)),
+        "{unknown:?}"
+    );
+    log.broken.store(false, Ordering::SeqCst);
+    assert_eq!(log.crashes(identity().code_hash).await.unwrap(), 1);
 }
 
 #[tokio::test]

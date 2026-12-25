@@ -447,7 +447,7 @@ async fn files_are_migrated_and_have_the_specified_settings() {
     let fixture = Fixture::new().await;
     let db = &fixture.db;
     for (pool, migrations, synchronous, cache) in [
-        (&db.state, 5, 1, -2048),
+        (&db.state, 6, 1, -2048),
         (&db.vault_ledger, 5, 2, -512),
         (&db.memo, 1, 1, -512),
         (&db.project, 1, 1, -512),
@@ -641,6 +641,10 @@ async fn every_recipe_runs_through_the_life_of_a_run() {
     f.run(Recipe::LoseAttempts, &first).await.unwrap();
     f.run(Recipe::ForgetAttempts, &first).await.unwrap();
     assert_eq!(f.int(Recipe::SettleAttempt, &first).await, None);
+    let program = [("code", Value::Blob(&hash(5)))];
+    for crashes in 1..=3 {
+        assert_eq!(f.int(Recipe::CountCrash, &program).await, Some(crashes));
+    }
     assert_eq!(f.int(Recipe::RetryStep, &retry).await, Some(2));
     assert_eq!(f.int(Recipe::RetryStep, &retry).await, None);
     assert!(

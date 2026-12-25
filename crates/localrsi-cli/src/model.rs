@@ -625,7 +625,7 @@ impl InferenceBackend for Recorded {
 
 #[cfg(test)]
 #[path = "attempt_tests.rs"]
-mod attempts;
+pub mod attempts;
 
 #[cfg(test)]
 mod tests {

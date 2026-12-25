@@ -7,12 +7,13 @@ use std::collections::BTreeSet;
 use localrsi_swarm::store::recipes::Recipe;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-const SQLITE: [&str; 12] = [
+const SQLITE: [&str; 13] = [
     include_str!("../migrations/state/0001_init.sql"),
     include_str!("../migrations/state/0002_control_plane.sql"),
     include_str!("../migrations/state/0003_control_commands.sql"),
     include_str!("../migrations/state/0004_step_attempts.sql"),
     include_str!("../migrations/state/0005_attempt_ids.sql"),
+    include_str!("../migrations/state/0006_program_crashes.sql"),
     include_str!("../migrations/vault_ledger/0001_init.sql"),
     include_str!("../migrations/vault_ledger/0002_manifest.sql"),
     include_str!("../migrations/vault_ledger/0003_former_lineages.sql"),
@@ -21,7 +22,7 @@ const SQLITE: [&str; 12] = [
     include_str!("../migrations/memo/0001_init.sql"),
     include_str!("../migrations/project/0001_init.sql"),
 ];
-const POSTGRES: [&str; 8] = [
+const POSTGRES: [&str; 9] = [
     include_str!("../migrations/postgres/0001_init.sql"),
     include_str!("../migrations/postgres/0002_control_plane.sql"),
     include_str!("../migrations/postgres/0003_control_commands.sql"),
@@ -30,6 +31,7 @@ const POSTGRES: [&str; 8] = [
     include_str!("../migrations/postgres/0006_populations.sql"),
     include_str!("../migrations/postgres/0007_attempt_ids.sql"),
     include_str!("../migrations/postgres/0008_population_links.sql"),
+    include_str!("../migrations/postgres/0009_program_crashes.sql"),
 ];
 
 /// Without comments, with single spaces.

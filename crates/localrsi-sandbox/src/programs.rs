@@ -2,17 +2,31 @@
 
 use std::collections::HashMap;
 
-use localrsi_types::id::ContentHash;
+use async_trait::async_trait;
+use localrsi_types::{error::StoreError, id::ContentHash};
 
-pub(crate) const CRASHES_UNTIL_BLOCKED: u8 = 2;
-/// Programs that are remembered although they never crashed. About half a megabyte.
+pub(crate) const CRASHES_UNTIL_BLOCKED: u32 = 2;
+/// Programs that are remembered although they may be forgotten. About half a megabyte.
 const MAX_OPEN: usize = 4_096;
 /// Forgotten at once, so that the search for them is paid for once in so many programs.
 const BATCH: usize = MAX_OPEN / 8;
 
+/// Where a run keeps how often each of its programs has crashed (FR-032). A process that resumes the
+/// run asks for it, so that no program gets a second first crash (`11f`, P2-L2).
+#[async_trait]
+pub trait CrashLog: Send + Sync {
+    /// How often `code` has crashed in this run.
+    async fn crashes(&self, code: ContentHash) -> Result<u32, StoreError>;
+
+    /// Adds a crash. Returns how many there are with it, once they survive the process.
+    async fn crashed(&self, code: ContentHash) -> Result<u32, StoreError>;
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Program {
-    pub(crate) crashes: u8,
+    pub(crate) crashes: u32,
+    /// The log of the run has these crashes.
+    pub(crate) logged: bool,
     /// SBX-15. `None` before two runs were compared.
     pub(crate) deterministic: Option<bool>,
 }
@@ -21,29 +35,34 @@ impl Program {
     pub(crate) const fn is_blocked(self) -> bool {
         self.crashes >= CRASHES_UNTIL_BLOCKED
     }
+
+    /// Nobody else knows its crashes.
+    const fn must_stay(self) -> bool {
+        self.crashes > 0 && !self.logged
+    }
 }
 
-/// The programs that were used last, and every one that has crashed (FR-032).
+/// The programs that were used last, and every crash that no log has (FR-032).
 ///
-/// A program that is forgotten is compared with itself once more when it comes back. One that has
-/// crashed is never forgotten: its next crash has to block it, however many others crashed in
-/// between (`11f`, P2-L2). Each has cost a worker process, which bounds how many there can be.
+/// A program that is forgotten is compared with itself once more when it comes back, and the log is
+/// asked for its crashes. Without a log, one that has crashed is never forgotten: its next crash has
+/// to block it, however many others crashed in between (`11f`, P2-L2). Each has cost a worker
+/// process, which bounds how many there can be.
 #[derive(Debug, Default)]
 pub(crate) struct Programs {
     known: HashMap<ContentHash, (Program, u64)>,
-    crashed: usize,
+    pinned: usize,
     /// Counts uses. The larger, the later.
     clock: u64,
 }
 
 impl Programs {
-    pub(crate) fn get(&mut self, code: ContentHash) -> Program {
+    /// `None` if it was never seen or is forgotten.
+    pub(crate) fn get(&mut self, code: ContentHash) -> Option<Program> {
         self.clock += 1;
-        let Some((program, used)) = self.known.get_mut(&code) else {
-            return Program::default();
-        };
+        let (program, used) = self.known.get_mut(&code)?;
         *used = self.clock;
-        *program
+        Some(*program)
     }
 
     pub(crate) fn change(
@@ -53,20 +72,20 @@ impl Programs {
     ) -> Program {
         self.clock += 1;
         let (program, used) = self.known.entry(code).or_default();
-        let before = program.crashes > 0;
+        let before = program.must_stay();
         change(program);
         *used = self.clock;
         let program = *program;
-        self.crashed += usize::from(program.crashes > 0);
-        self.crashed -= usize::from(before);
-        if self.known.len() - self.crashed > MAX_OPEN {
+        self.pinned += usize::from(program.must_stay());
+        self.pinned -= usize::from(before);
+        if self.known.len() - self.pinned > MAX_OPEN {
             self.forget();
         }
         program
     }
 
     fn forget(&mut self) {
-        let open = self.known.iter().filter(|(_, (p, _))| p.crashes == 0);
+        let open = self.known.iter().filter(|(_, (p, _))| !p.must_stay());
         let mut open: Vec<_> = open.map(|(code, (_, used))| (*used, *code)).collect();
         if open.len() > BATCH {
             // Uses are counted, so no two are equal, and the hash decides nothing.
@@ -100,20 +119,38 @@ mod tests {
         programs.change(favourite, |p| p.deterministic = Some(true));
         for n in 100..100 + 5 * MAX_OPEN {
             programs.change(code(n), |p| p.deterministic = Some(true));
-            assert_eq!(programs.get(favourite).deterministic, Some(true), "in use");
+            let favourite = programs.get(favourite).unwrap();
+            assert_eq!(favourite.deterministic, Some(true), "in use");
             assert!(programs.known.len() <= MAX_OPEN + 11);
         }
         assert!(programs.known.len() > MAX_OPEN - BATCH);
-        assert_eq!(programs.crashed, 11);
-        assert!((0..10).all(|n| programs.get(code(n)).is_blocked()));
+        assert_eq!(programs.pinned, 11);
+        assert!((0..10).all(|n| programs.get(code(n)).unwrap().is_blocked()));
         // Its first crash was long ago. The second one blocks it.
         assert!(programs.change(code(10), crash).is_blocked());
-        assert_eq!(programs.get(code(100)), Program::default(), "forgotten");
-        assert_eq!(
-            programs.get(code(99 + 5 * MAX_OPEN)).deterministic,
-            Some(true)
-        );
+        assert_eq!(programs.get(code(100)), None, "forgotten");
+        let last = programs.get(code(99 + 5 * MAX_OPEN)).unwrap();
+        assert_eq!(last.deterministic, Some(true));
     }
+
+    /// `11f`, P2-L2: with a log the memory is bounded whatever crashes, because nothing is lost
+    /// when a program is forgotten.
+    #[test]
+    fn p2_l2_logged_crashes_may_be_forgotten() {
+        let mut programs = Programs::default();
+        for n in 0..3 * MAX_OPEN {
+            programs.change(code(n), |p| (p.crashes, p.logged) = (1, true));
+            assert!(programs.known.len() <= MAX_OPEN);
+        }
+        assert_eq!((programs.pinned, programs.get(code(0))), (0, None));
+        // One that the log could not take stays.
+        programs.change(code(0), |p| p.crashes = 1);
+        for n in MAX_OPEN..3 * MAX_OPEN {
+            programs.change(code(n), |p| (p.crashes, p.logged) = (1, true));
+        }
+        assert_eq!(programs.get(code(0)).unwrap().crashes, 1);
+    }
+
     /// `11f`, P2-L2: more first crashes than there is place for programs without one. Every
     /// second crash still blocks.
     #[test]
@@ -128,11 +165,11 @@ mod tests {
         for n in many..3 * many {
             programs.change(code(n), |p| p.deterministic = Some(true));
         }
-        assert_eq!(programs.crashed, many);
+        assert_eq!(programs.pinned, many);
         assert!(programs.known.len() <= many + MAX_OPEN);
         for n in 0..many {
             assert!(programs.change(code(n), crash).is_blocked(), "{n}");
         }
-        assert_eq!(programs.crashed, many);
+        assert_eq!(programs.pinned, many);
     }
 }

@@ -183,6 +183,12 @@ pub(crate) trait ControlStore: Send + Sync {
     /// What the tries of each turn can have cost whose end is not on disk, in micro-dollars.
     async fn attempts(&self, run: RunId) -> Result<Vec<(StepId, u64)>, StoreError>;
 
+    /// How many worker processes a program has killed in this run (FR-032).
+    async fn crashes(&self, run: RunId, code: ContentHash) -> Result<u32, StoreError>;
+
+    /// Adds one, which survives power loss once this returns the new number.
+    async fn count_crash(&self, lease: &Lease, code: ContentHash) -> Result<u32, StoreError>;
+
     /// The hashes of an agent's messages, in order.
     async fn transcript(&self, agent: AgentId) -> Result<Vec<ContentHash>, StoreError>;
 
@@ -1062,6 +1068,28 @@ impl ControlStore for Databases {
         rows.iter()
             .map(|row| Ok((StepId(key(row, "step_id")?), unsigned(row, "most")?)))
             .collect()
+    }
+
+    async fn crashes(&self, run: RunId, code: ContentHash) -> Result<u32, StoreError> {
+        let sql = "SELECT crashes FROM program_crashes WHERE run_id = ?1 AND code_hash = ?2";
+        let row = sqlx::query(sql)
+            .bind(run.0.as_slice())
+            .bind(code.0.as_slice())
+            .fetch_optional(&self.readers)
+            .await
+            .map_err(db)?;
+        let crashes = row.map(|row| unsigned(&row, "crashes")).transpose()?;
+        Ok(crashes.unwrap_or_default().try_into().unwrap_or(u32::MAX))
+    }
+
+    async fn count_crash(&self, lease: &Lease, code: ContentHash) -> Result<u32, StoreError> {
+        let mut write = self.write(lease, true).await?;
+        let values = [("code", Value::Blob(&code.0))];
+        let row = write.run(Recipe::CountCrash, &values).await?;
+        let row = row.ok_or_else(|| missing("the crashes of a program"))?;
+        let crashes = unsigned(&row, "crashes")?;
+        write.commit().await?;
+        Ok(crashes.try_into().unwrap_or(u32::MAX))
     }
 
     async fn others(&self, run: RunId) -> Result<Vec<Other>, StoreError> {

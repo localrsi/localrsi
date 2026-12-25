@@ -215,6 +215,33 @@ impl AttemptLedger {
     }
 }
 
+/// How many worker processes each program of one run has killed. A run that is resumed goes on with
+/// the numbers of the process before (FR-032; `11f`, P2-L2).
+#[derive(Clone)]
+pub struct ProgramCrashes {
+    store: Arc<dyn store::control::ControlStore>,
+    lease: Lease,
+}
+
+impl ProgramCrashes {
+    #[must_use]
+    pub fn new(stores: &Stores, lease: Lease) -> Self {
+        Self {
+            store: Arc::clone(&stores.control),
+            lease,
+        }
+    }
+
+    pub async fn of(&self, code: ContentHash) -> Result<u32, StoreError> {
+        self.store.crashes(self.lease.run_id, code).await
+    }
+
+    /// Adds one, and returns the number with it once it survives a crash of the machine.
+    pub async fn add(&self, code: ContentHash) -> Result<u32, StoreError> {
+        self.store.count_crash(&self.lease, code).await
+    }
+}
+
 pub struct SwarmDeps {
     pub stores: Stores,
     pub lease: Lease,

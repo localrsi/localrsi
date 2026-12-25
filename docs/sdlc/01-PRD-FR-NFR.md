@@ -664,7 +664,7 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | FR-029 | Redact nested JSON iteratively | P0 | redact | 100,000 levels of nesting do not overflow the stack. Output is valid JSON |
 | FR-030 | Apply redaction at every boundary | P0 | redact | Transcripts, logs, receipts, TUI, HTTP responses and model requests accept only a `Redacted<T>` type. Passing a raw string does not compile |
 | FR-031 | Run generated transforms with hard limits | P0 | sandbox | No filesystem, network, environment, clock or subprocess access. Defaults: 2 s CPU, 5 s wall time, 128 MiB, 16 MiB output. Exceeding a limit returns a typed error to the agent |
-| FR-032 | Contain sandbox crashes | P0 | sandbox | All `monty` code, from agents and from compiled programs, runs in a supervised worker process: the `localrsi` binary re-executed with a hidden subcommand. It is never run in the host process. A dead worker is replaced, and code that kills two workers is blocked. A corpus of crashing and resource-exhausting programs never terminates the host. The `monty` version is pinned exactly |
+| FR-032 | Contain sandbox crashes | P0 | sandbox | All `monty` code, from agents and from compiled programs, runs in a supervised worker process: the `localrsi` binary re-executed with a hidden subcommand. It is never run in the host process. A dead worker is replaced, and code that kills two workers is blocked for the run, also if the run was resumed in between. A corpus of crashing and resource-exhausting programs never terminates the host. The `monty` version is pinned exactly |
 
 ### 4.5 Inference router (`localrsi-inference`)
 

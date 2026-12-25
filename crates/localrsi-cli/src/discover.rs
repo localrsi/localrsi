@@ -36,6 +36,7 @@ use tokio::sync::{broadcast, oneshot};
 use crate::{
     app::{App, executable, write_atomic},
     cli::{DiscoverArgs, Exit, FdrMethodArg, IsolationArg, SplitArg, TemplateArg},
+    crashes::RunCrashes,
     exit::refuse,
     host::{Footprint, HostMonitor},
     model::{self, BackendChoice, Recorded, RecordedSpend},
@@ -601,13 +602,6 @@ pub async fn execute(
     let clock: Arc<dyn Clock> = app.clock.clone();
     let redactor = app.redactor.clone();
     let verifier: Arc<dyn Verifier> = Arc::new(localrsi_verifier::StandardVerifier);
-    let exe = executable()?;
-    let workers = NonZeroUsize::new(SCOUT_WORKERS).unwrap_or(NonZeroUsize::MIN);
-    let scouts: Arc<dyn SandboxExecutor> = Arc::new(
-        WorkerSandbox::new(exe, workers)
-            .with_redactor(redactor.clone())
-            .with_surroundings(config.seed, UnixMillis(0)),
-    );
 
     let stores = localrsi_swarm::open_sqlite(&project, run_id, clock.clone()).await?;
     let launched = config_hash(&config)?;
@@ -649,6 +643,14 @@ pub async fn execute(
         return Ok(receipt);
     }
     let lease = stores.runs.acquire_lease(run_id, "cli", 15_000).await?;
+    let workers = NonZeroUsize::new(SCOUT_WORKERS).unwrap_or(NonZeroUsize::MIN);
+    let crashes = localrsi_swarm::ProgramCrashes::new(&stores, lease.clone());
+    let scouts: Arc<dyn SandboxExecutor> = Arc::new(
+        WorkerSandbox::new(executable()?, workers)
+            .with_redactor(redactor.clone())
+            .with_surroundings(config.seed, UnixMillis(0))
+            .with_crash_log(Arc::new(RunCrashes(crashes))),
+    );
     if record.phase == RunPhase::Connect {
         stores
             .runs

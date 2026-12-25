@@ -7043,9 +7043,10 @@ pub mod flight {
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
-use std::{num::NonZeroUsize, path::PathBuf, process::ExitCode};
+use std::{num::NonZeroUsize, path::PathBuf, process::ExitCode, sync::Arc};
 
-use localrsi_types::sandbox::*;
+use async_trait::async_trait;
+use localrsi_types::{error::StoreError, id::ContentHash, sandbox::*};
 
 /// Runs all `monty` code, from agents and from certified programs, in a pool of
 /// `localrsi __sandbox-worker` processes. The only implementation of [`SandboxExecutor`].
@@ -7057,6 +7058,20 @@ impl WorkerSandbox {
     /// Workers start on first use.
     #[must_use]
     pub fn new(executable: PathBuf, workers: NonZeroUsize) -> Self;
+    /// Crashes count over all processes of a run (FR-032). Without a log they count until the
+    /// sandbox is dropped, which is enough for a command that nobody resumes.
+    #[must_use]
+    pub fn with_crash_log(self, log: Arc<dyn CrashLog>) -> Self;
+}
+
+/// Where the worker crashes of a program are counted for longer than one process lives. The CLI puts
+/// `localrsi_swarm::ProgramCrashes` behind it.
+#[async_trait]
+pub trait CrashLog: Send + Sync {
+    /// How often `code` has killed a worker.
+    async fn crashes(&self, code: ContentHash) -> Result<u32, StoreError>;
+    /// Adds one, and returns the number with it once it is on disk.
+    async fn crashed(&self, code: ContentHash) -> Result<u32, StoreError>;
 }
 
 /// Bytes in live allocations of this process. `None` without `monty_alloc` as global allocator.
@@ -7529,6 +7544,21 @@ impl AttemptLedger {
     /// What the try did cost, and 0 if it was not billed. Without this it counts with `most`. The
     /// cost of a try whose turn has ended changes nothing: the turn was charged for all of it.
     pub async fn settle(&self, attempt: u64, cost: MicroUsd) -> Result<(), StoreError>;
+}
+
+/// How many worker processes each program of one run has killed. A run that is resumed goes on with
+/// the numbers of the process before (FR-032).
+#[derive(Clone)]
+pub struct ProgramCrashes {
+    /* private */
+}
+
+impl ProgramCrashes {
+    #[must_use]
+    pub fn new(stores: &Stores, lease: Lease) -> Self;
+    pub async fn of(&self, code: ContentHash) -> Result<u32, StoreError>;
+    /// Adds one, and returns the number with it once it survives a crash of the machine.
+    pub async fn add(&self, code: ContentHash) -> Result<u32, StoreError>;
 }
 
 pub struct SwarmDeps {
@@ -8554,6 +8584,7 @@ Because `specialize` and `cluster` see stores, sidecars and backends only as tra
 | `agents`, `agent_messages` | `state.db` | Trajectory; message | State; insert only |
 | `steps` | `state.db` | Effect: intent, attempt, outcome, cost | Until finished |
 | `step_attempts` | `state.db` | Request of an open model step that a provider may bill, under an ID that is never used again | Cost, once; deleted with the end of the step |
+| `program_crashes` | `state.db` | Program that has killed a sandbox worker | Count, only up |
 | `run_events` | `state.db` | Event | **Append-only** |
 | `hypotheses` | `state.db` | Counted hypothesis | Status; **no delete** |
 | `archive_cells` | `state.db` | MAP-Elites cell | Yes |
@@ -8983,6 +9014,19 @@ ALTER TABLE step_attempts_by_id RENAME TO step_attempts;
 CREATE INDEX step_attempts_step ON step_attempts (step_id);
 ```
 
+**`crates/localrsi-swarm/migrations/state/0006_program_crashes.sql`**
+
+```sql
+-- `11f`, P2-L2: a program that has killed two workers is blocked (FR-032). The first crash was only in
+-- the memory of the process, so a run that was resumed gave each program another one.
+CREATE TABLE program_crashes (
+    run_id     BLOB    NOT NULL REFERENCES runs (run_id),
+    code_hash  BLOB    NOT NULL CHECK (length(code_hash) = 32),
+    crashes    INTEGER NOT NULL CHECK (crashes > 0),
+    last_ms    INTEGER NOT NULL,
+    PRIMARY KEY (run_id, code_hash)
+) STRICT, WITHOUT ROWID;
+```
 
 **`crates/localrsi-swarm/migrations/vault_ledger/0001_init.sql`**
 
@@ -9860,6 +9904,20 @@ CREATE TRIGGER population_links_no_delete BEFORE DELETE ON population_links
 FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 ```
 
+**`crates/localrsi-swarm/migrations/postgres/0009_program_crashes.sql`**
+
+```sql
+-- `state/0006_program_crashes.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE program_crashes (
+    run_id     BYTEA   NOT NULL REFERENCES runs (run_id),
+    code_hash  BYTEA   NOT NULL CHECK (octet_length(code_hash) = 32),
+    crashes    BIGINT  NOT NULL CHECK (crashes > 0),
+    last_ms    BIGINT  NOT NULL,
+    PRIMARY KEY (run_id, code_hash)
+);
+```
 
 ### 7.4 Transactions
 
@@ -9965,6 +10023,12 @@ WHERE run_id = :run;
 -- name: forget_attempts
 -- In the transaction that records the real cost of the turn.
 DELETE FROM step_attempts WHERE step_id = :step;
+
+-- name: count_crash
+-- A worker process that a program has killed. The count is of the run, whatever process it is in.
+INSERT INTO program_crashes (run_id, code_hash, crashes, last_ms) VALUES (:run, :code, 1, :now)
+ON CONFLICT (run_id, code_hash) DO UPDATE SET crashes = program_crashes.crashes + 1, last_ms = excluded.last_ms
+RETURNING crashes;
 
 -- name: apply_turn
 -- A turn may end long after its model step, so the epoch is written separately, once.
@@ -10134,6 +10198,7 @@ WHERE batch_id = :batch AND state = 'accepted' RETURNING rollouts;
 | `begin_step`, found `started` | `charge_abandoned`, `lose_attempts` and `forget_attempts`, then `reserve` and `retry_step`; or `quarantine_step` at the attempt limit |
 | `AttemptLedger::reserve` | `reserve_attempt`; barrier |
 | `AttemptLedger::settle` | `settle_attempt`. No row, and no change, when the turn has ended |
+| `ProgramCrashes::add` | `count_crash`; barrier |
 | `commit_step` | Blobs, `settle_run`, `finish_step` for `StepOutcome::Ok` or `fail_step` for `StepOutcome::Err`, `forget_attempts`, agent row, `agent_messages`, `append_event` per event |
 | `register_hypothesis` | `register_hypothesis` and, if it changed a row, `count_hypothesis`; then `register_implicit` per group, and one `count_hypothesis` for as many of them as were new |
 | `ControlStore::commit` (internal to `localrsi-swarm`) | `append_control` per event, then the rows of each event (`put_blob`, `put_message`, `put_receipt`, `put_agent` or, for an agent that has a row, `move_agent`) with its `append_event`. `read_ends` only when the writer does not know the ends of the run. `08`, section 12.4 |
