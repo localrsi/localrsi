@@ -262,3 +262,82 @@ async fn arc_20_a_slow_settlement_does_not_keep_the_prompt() {
     assert_eq!(chats(&server), 3);
     assert_eq!(journal.costs()[1], Some(NanoUsd::ZERO));
 }
+
+/// `11f` round 4, ARC-20: configuring `keep_body` above 1 s is clamped to 1 s, while shorter
+/// caller-configured deadlines are preserved.
+#[tokio::test]
+async fn arc_20_keep_body_is_clamped_to_one_second() {
+    let busy = || Reply::json(503, &serde_json::json!({ "error": "busy" }));
+
+    // 1. Configured 1,500 ms is clamped to 1,000 ms under a 1.8 s delayed settlement.
+    let governor = DollarBudgetGovernor::new(Some(1.0)).unwrap();
+    let mut config = priced(&governor);
+    config.retry.keep_body = Duration::from_millis(1_500);
+    let (server, router) = llama(8, config).await;
+    let journal = Arc::new(Journal::default());
+    journal.servers.lock().unwrap().push(server.clone());
+    journal.slow_ms.store(1_800, Ordering::Relaxed);
+    governor.record_in(journal.clone());
+    let router = Arc::new(router);
+    server.push(busy());
+    let guard = Arc::new(());
+    let copies = Arc::downgrade(&guard);
+    let mut guarded = request(10);
+    guarded.guard = PromptGuard::new(guard);
+    let begun = Instant::now();
+    let turn = tokio::spawn({
+        let router = router.clone();
+        async move { router.complete(guarded).await.err() }
+    });
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(copies.strong_count(), 1, "still within the 1 s cap");
+    sleep_until(begun + Duration::from_millis(1_100)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        copies.strong_count(),
+        0,
+        "1,500 ms keep_body must be clamped to 1,000 ms"
+    );
+    assert!(!turn.is_finished());
+    let error = turn.await.unwrap().unwrap();
+    assert!(matches!(error, InferenceError::Http { status: 503, .. }));
+    assert_eq!(journal.costs(), [Some(NanoUsd::ZERO)]);
+
+    // 2. Shorter configured deadline (400 ms) is preserved without rounding up to 1 s.
+    let governor = DollarBudgetGovernor::new(Some(1.0)).unwrap();
+    let mut short = priced(&governor);
+    short.retry.keep_body = Duration::from_millis(400);
+    let (server, router) = llama(8, short).await;
+    let journal = Arc::new(Journal::default());
+    journal.servers.lock().unwrap().push(server.clone());
+    journal.slow_ms.store(900, Ordering::Relaxed);
+    governor.record_in(journal.clone());
+    let router = Arc::new(router);
+    server.push(busy());
+    let guard = Arc::new(());
+    let copies = Arc::downgrade(&guard);
+    let mut guarded = request(11);
+    guarded.guard = PromptGuard::new(guard);
+    let begun = Instant::now();
+    let turn = tokio::spawn({
+        let router = router.clone();
+        async move { router.complete(guarded).await.err() }
+    });
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(copies.strong_count(), 1, "still within 400 ms");
+    sleep_until(begun + Duration::from_millis(550)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        copies.strong_count(),
+        0,
+        "shorter 400 ms keep_body must be preserved"
+    );
+    assert!(!turn.is_finished());
+    let error = turn.await.unwrap().unwrap();
+    assert!(matches!(error, InferenceError::Http { status: 503, .. }));
+    assert_eq!(journal.costs(), [Some(NanoUsd::ZERO)]);
+}

@@ -82,6 +82,9 @@ impl Default for Timeouts {
     }
 }
 
+/// ARC-20: hard upper bound on keeping a serialized request body for retries.
+pub const MAX_KEEP_BODY: Duration = Duration::from_secs(1);
+
 /// Short retries before the first token. Longer waits belong to the durable `Backoff` state of
 /// the scheduler, which holds neither a slot nor a prompt.
 #[derive(Debug, Clone, Copy)]
@@ -93,9 +96,18 @@ pub struct RetryPolicy {
     /// A server that asks for more than this gets no retry here: the caller sees `Saturated`.
     pub max_wait: Duration,
     /// The request body is kept this long after it was first sent, then dropped, whatever the turn
-    /// waits for by then (ARC-20). A failure after that goes to the caller, and so does one whose
-    /// next try would come later than that.
+    /// waits for by then (ARC-20). Values above [`MAX_KEEP_BODY`] (1 s) are clamped to 1 s, while
+    /// shorter caller-configured deadlines are preserved. A failure after that goes to the caller,
+    /// and so does one whose next try would come later than that.
     pub keep_body: Duration,
+}
+
+impl RetryPolicy {
+    /// Effective body retention deadline enforced by the router, clamped to [`MAX_KEEP_BODY`].
+    #[must_use]
+    pub fn effective_keep_body(&self) -> Duration {
+        self.keep_body.min(MAX_KEEP_BODY)
+    }
 }
 
 impl Default for RetryPolicy {
@@ -105,7 +117,7 @@ impl Default for RetryPolicy {
             base: Duration::from_millis(250),
             cap: Duration::from_secs(5),
             max_wait: Duration::from_secs(5),
-            keep_body: Duration::from_secs(1),
+            keep_body: MAX_KEEP_BODY,
         }
     }
 }

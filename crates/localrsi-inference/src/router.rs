@@ -332,7 +332,7 @@ impl Router {
     ) -> Result<HttpResponse, Failure> {
         let retry = &self.shared.config.retry;
         kept.until
-            .get_or_insert_with(|| Instant::now() + retry.keep_body);
+            .get_or_insert_with(|| Instant::now() + retry.effective_keep_body());
         let bytes = if attempt < retry.attempts {
             kept.body.clone()
         } else {
