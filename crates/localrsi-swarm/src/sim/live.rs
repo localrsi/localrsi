@@ -1919,6 +1919,235 @@ async fn h4_every_try_of_a_lost_turn_counts_against_the_cap() {
     }
 }
 
+/// How the turns of [`Billed`] end.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Fate {
+    /// Its thread is busy for so many milliseconds, so neither a cancel nor an abort reaches it.
+    Busy(u64),
+    /// The first two turns break something in their own task.
+    Panics,
+    /// The first turn of each step fails and has cost this. The next one never ends.
+    FailsFirst(u64),
+    /// Answers, for nothing.
+    Free,
+}
+
+/// A router that sends two requests for each turn, both of which can be billed.
+struct Billed {
+    model: Arc<FakeModel>,
+    fate: Fate,
+    attempts: std::sync::OnceLock<AttemptLedger>,
+    costs: Mutex<HashMap<localrsi_types::id::StepId, u64>>,
+    /// Turns whose requests are on the way.
+    sent: tokio::sync::watch::Sender<usize>,
+    carried: Mutex<Vec<MicroUsd>>,
+}
+
+impl Billed {
+    fn new(model: &Arc<FakeModel>, fate: Fate) -> Arc<Self> {
+        Arc::new(Self {
+            model: model.clone(),
+            fate,
+            attempts: std::sync::OnceLock::new(),
+            costs: Mutex::default(),
+            sent: tokio::sync::watch::channel(0).0,
+            carried: Mutex::default(),
+        })
+    }
+
+    async fn send(&self, step: localrsi_types::id::StepId) {
+        let ledger = self.attempts.get().unwrap();
+        for _ in 0..2 {
+            ledger.reserve(step, MicroUsd(MOST)).await.unwrap();
+            *self.costs.lock().unwrap().entry(step).or_default() += MOST;
+        }
+        self.sent.send_modify(|count| *count += 1);
+    }
+}
+
+#[async_trait]
+impl InferenceBackend for Billed {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.model.descriptor()
+    }
+
+    fn slots(&self) -> u32 {
+        self.model.slots()
+    }
+
+    async fn health(&self) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    async fn complete(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionStream, InferenceError> {
+        let step = request.step_id;
+        let first = self.costs.lock().unwrap().insert(step, 0).is_none();
+        match self.fate {
+            Fate::Busy(ms) => {
+                self.send(step).await;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                std::future::pending().await
+            }
+            Fate::Panics if *self.sent.borrow() < 2 => {
+                self.send(step).await;
+                panic!("planted");
+            }
+            Fate::FailsFirst(cost) if first => {
+                let ledger = self.attempts.get().unwrap();
+                ledger.reserve(step, MicroUsd(cost)).await.unwrap();
+                self.costs.lock().unwrap().insert(step, cost);
+                Err(InferenceError::Protocol {
+                    reason: "cut".to_owned(),
+                })
+            }
+            Fate::FailsFirst(_) => {
+                self.send(step).await;
+                std::future::pending().await
+            }
+            Fate::Panics | Fate::Free => self.model.complete(request).await,
+        }
+    }
+
+    async fn load_adapter(&self, _: &LoraAdapterRef) -> Result<(), InferenceError> {
+        Ok(())
+    }
+
+    async fn unload_adapter(&self, _: ContentHash) -> Result<(), InferenceError> {
+        Ok(())
+    }
+}
+
+impl SpendMeter for Billed {
+    fn carry_over(&self, spent: MicroUsd) {
+        self.carried.lock().unwrap().push(spent);
+    }
+
+    fn record_in(&self, attempts: AttemptLedger) {
+        assert!(self.attempts.set(attempts).is_ok(), "once per process");
+    }
+
+    fn open_step(&self, step: localrsi_types::id::StepId) -> MicroUsd {
+        self.step_cost(step)
+    }
+
+    fn step_cost(&self, step: localrsi_types::id::StepId) -> MicroUsd {
+        let costs = self.costs.lock().unwrap();
+        MicroUsd(costs.get(&step).copied().unwrap_or(0))
+    }
+
+    fn settle_step(&self, _: localrsi_types::id::StepId) {}
+}
+
+/// A site whose requests cost a micro-dollar per token, with two lanes.
+fn priced_site() -> Site {
+    let mut site = Site::new(24);
+    site.config.budget.max_spend = Some(MicroUsd(1_000_000 * MOST));
+    let mut priced = descriptor();
+    priced.price.completion = MicroUsd(1);
+    site.model = Arc::new(FakeModel::new(priced, false));
+    site.lanes = 2;
+    site
+}
+
+/// `11f`, H-4: the reaper charged one reservation, whatever the router had sent, and a task that
+/// died charged nothing at all. Both read the journal now, whether or not the task reacts to its
+/// abort.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn h4_a_reaped_or_broken_turn_pays_for_every_try() {
+    let run = async |fate: Fate| {
+        let site = priced_site();
+        let router = Billed::new(&site.model, fate);
+        let mut started = site.start().await;
+        started.deps.meter = Some(router.clone());
+        started.deps.routes[0].backend = router.clone();
+        let control = started.control.clone();
+        let run = tokio::spawn(drive(
+            site.config.clone(),
+            started.deps,
+            started.gate,
+            CancellationToken::new(),
+        ));
+        if fate != Fate::Panics {
+            let mut sent = router.sent.subscribe();
+            sent.wait_for(|count| *count == 2).await.unwrap();
+            let freeze = command(1, ControlCommand::TriggerEarlyFreeze);
+            let ack = control.submit(freeze).await;
+            assert!(!matches!(ack, CommandAck::Refused { .. }), "{ack:?}");
+        }
+        let receipt = run.await.unwrap().unwrap();
+        let turns = *router.sent.borrow() as u64;
+        assert!(turns >= 2, "{fate:?}");
+        assert_eq!(receipt.spend, MicroUsd(turns * 2 * MOST), "{fate:?}");
+        let record = started.stores.runs.run(started.run).await.unwrap();
+        assert_eq!(record.spend.settled, receipt.spend, "{fate:?}");
+        assert_eq!(record.spend.reserved, MicroUsd(0), "{fate:?}");
+        let open = started.stores.control.attempts(started.run).await.unwrap();
+        assert_eq!(open, [], "{fate:?}");
+    };
+    // The task comes back between its abort and the last moment, and after that moment.
+    tokio::join!(
+        run(Fate::Busy(2_500)),
+        run(Fate::Busy(4_500)),
+        run(Fate::Panics)
+    );
+}
+
+/// `11f`, H-4: a step that a crash quarantines had a failed turn before the one that was in flight.
+/// Its cost was in the memory of the agent only, was lost there, and did not fit in 32 bits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h4_a_quarantined_step_pays_for_all_of_its_turns() {
+    const FAILED: u64 = 5_000_000_000;
+    let mut site = priced_site();
+    // As many as lanes, so that the breaker of the route stays closed.
+    site.config.trajectories = 2;
+    site.config.agent.max_step_attempts = 1;
+    let router = Billed::new(&site.model, Fate::FailsFirst(FAILED));
+    let mut started = site.start().await;
+    started.deps.meter = Some(router.clone());
+    started.deps.routes[0].backend = router.clone();
+    let run = tokio::spawn(drive(
+        site.config.clone(),
+        started.deps,
+        started.gate,
+        CancellationToken::new(),
+    ));
+    let mut sent = router.sent.subscribe();
+    sent.wait_for(|count| *count == 2).await.unwrap();
+    // The process dies.
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    let open = started.stores.control.attempts(started.run).await.unwrap();
+    // The tries of the failed turn are forgotten, because its cost is in the log.
+    assert!(open.iter().all(|(_, most)| *most == 2 * MOST), "{open:?}");
+    assert_eq!(open.len(), 2);
+    // The ledger of the router keeps the files of the run open.
+    drop((started.stores, router));
+
+    let router = Billed::new(&site.model, Fate::Free);
+    let mut started = site.start().await;
+    started.deps.meter = Some(router.clone());
+    started.deps.routes[0].backend = router.clone();
+    let receipt = drive(
+        site.config.clone(),
+        started.deps,
+        started.gate,
+        CancellationToken::new(),
+    );
+    let receipt = receipt.await.unwrap();
+    let all = MicroUsd(2 * (FAILED + 2 * MOST));
+    assert_eq!(*router.carried.lock().unwrap(), [all]);
+    assert_eq!(receipt.spend, all);
+    let record = started.stores.runs.run(started.run).await.unwrap();
+    assert_eq!(record.spend.settled, all);
+    assert_eq!(record.spend.reserved, MicroUsd(0));
+    let agents = started.stores.runs.agents(started.run).await.unwrap();
+    let gone = |agent: &&AgentSnapshot| agent.phase == AgentPhase::Quarantined;
+    assert_eq!(agents.iter().filter(gone).count(), 2);
+}
+
 /// Audit H-4: the store records what the meter counted, and a run that is resumed tells the meter
 /// of the new process what it has spent, before the first call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

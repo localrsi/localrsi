@@ -245,6 +245,20 @@ pub(crate) const fn stop_code(reason: StopReason) -> u8 {
     reason as u8 + 1
 }
 
+/// `AgentSlot::stop` of an agent that an illegal event ends (CP-08) as soon as its turn has. No
+/// [`StopReason`] has it.
+pub(crate) const STOP_ILLEGAL: u8 = 10;
+
+/// How a stop with this code ends an effect in flight (T-27).
+#[must_use]
+pub(crate) const fn stopped(code: u8) -> Option<Trigger> {
+    match (code, stop_reason(code)) {
+        (STOP_ILLEGAL, _) => Some(T::Illegal),
+        (_, Some(reason)) => Some(stop_triggers(reason, true).1),
+        (_, None) => None,
+    }
+}
+
 #[must_use]
 pub(crate) const fn stop_reason(code: u8) -> Option<StopReason> {
     const ALL: [StopReason; 9] = [
@@ -353,7 +367,9 @@ mod tests {
     #[test]
     fn stop_codes_round_trip() {
         assert_eq!(stop_reason(0), None);
-        assert_eq!(stop_reason(10), None);
+        assert_eq!(stop_reason(STOP_ILLEGAL), None);
+        assert_eq!(stopped(0), None);
+        assert_eq!(stopped(STOP_ILLEGAL), Some(Trigger::Illegal));
         for code in 1..=9 {
             let reason = stop_reason(code).unwrap();
             assert_eq!(stop_code(reason), code);

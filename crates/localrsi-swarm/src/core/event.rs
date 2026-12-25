@@ -82,6 +82,12 @@ pub(crate) enum ControlEvent {
     TimerFired {
         timer: TimerKey,
     },
+    /// [`TimerKey::Reaper`] was due and the task of the turn is gone. `lost` is what its tries can
+    /// have cost beyond the reservation of the step (`11f`, H-4).
+    Reaped {
+        key: TurnKey,
+        lost: u64,
+    },
     Backend {
         route: u8,
         change: BackendChange,
@@ -127,6 +133,7 @@ impl ControlEvent {
             Self::TurnEnded { .. } => "turn_ended",
             Self::ToolEnded { .. } => "tool_ended",
             Self::TimerFired { .. } => "timer_fired",
+            Self::Reaped { .. } => "reaped",
             Self::Backend { .. } => "backend",
             Self::Host { .. } => "host",
             Self::Operator { .. } => "operator",
@@ -609,11 +616,13 @@ pub(crate) enum Record {
         hash: ContentHash,
     },
     OpenStep(Box<StepRow>),
-    /// The process died during the step, so its reservation counts as spent, and so does what its
-    /// tries can have cost beyond that.
+    /// The process died during the step, so its reservation counts as spent, and so does `lost`:
+    /// what its tries can have cost beyond that. If the step ends here, `lost` and `tokens` have
+    /// what its earlier turns used too.
     ChargeStep {
         step: StepId,
         lost: u64,
+        tokens: u64,
     },
     /// A turn that can be billed has failed, and the step waits for its next one. The cost is in
     /// the event, so the tries of the turn need not be known any more.

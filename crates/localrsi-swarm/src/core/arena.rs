@@ -104,11 +104,10 @@ pub(crate) struct AgentSlot {
     /// Archive cells it filled first.
     pub(crate) cells_filled: u8,
     /// Used by failed tries of the open step, settled together with the last one.
-    pub(crate) wasted_spend: u32,
+    pub(crate) wasted_spend: u64,
     pub(crate) wasted_tokens: u32,
     /// Weighted cost of the turn's model step, kept until the turn is complete.
     pub(crate) turn_cost: u32,
-    pub(crate) reserved2: [u8; 4],
     // lines 6 and 7: newest message hashes, so a commit needs no read
     pub(crate) tail: [ContentHash; 4],
 }
@@ -118,9 +117,9 @@ const _: () = assert!(size_of::<AgentSlot>() == 512 && align_of::<AgentSlot>() =
 impl AgentSlot {
     /// Adds a try that failed to what the open step pays when it ends.
     pub(crate) fn waste(&mut self, spend: u64, tokens: u64) {
-        let add = |sum: u32, more: u64| sum.saturating_add(more.min(u64::from(u32::MAX)) as u32);
-        self.wasted_spend = add(self.wasted_spend, spend);
-        self.wasted_tokens = add(self.wasted_tokens, tokens);
+        self.wasted_spend = self.wasted_spend.saturating_add(spend);
+        let tokens = u32::try_from(tokens).unwrap_or(u32::MAX);
+        self.wasted_tokens = self.wasted_tokens.saturating_add(tokens);
     }
 
     /// What the tries of a turn whose end nobody saw can have cost beyond the reservation of the
@@ -195,7 +194,6 @@ impl AgentSlot {
             wasted_spend: 0,
             wasted_tokens: 0,
             turn_cost: 0,
-            reserved2: [0; 4],
             tail: [zero; 4],
         }
     }
@@ -247,6 +245,11 @@ impl AgentSlot {
         } else {
             self.flags &= !bit;
         }
+    }
+
+    /// How the effect in flight ends if a stop waits for it (T-27).
+    pub(crate) fn stopping(&self) -> Option<super::fsm::Trigger> {
+        super::fsm::stopped(self.stop).filter(|_| self.has(flag::STOPPING))
     }
 
     pub(crate) const fn is_skeptic(&self) -> bool {

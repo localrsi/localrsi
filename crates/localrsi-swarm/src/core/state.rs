@@ -40,7 +40,10 @@ use crate::{
 ///
 /// 2: a wait after a refused call is the server's wait plus jitter, a query whose groups cannot be
 /// counted ends its agent, and commands are told apart by their sender too.
-pub(crate) const REDUCER_VERSION: u32 = 2;
+///
+/// 3: a step that ends without its turn pays for every try of it and for the turns before (`11f`,
+/// H-4), and an illegal event waits for the turn that is in flight if somebody may bill it.
+pub(crate) const REDUCER_VERSION: u32 = 3;
 /// Skeptics that may be live at once, whatever the number of candidates.
 pub(crate) const MAX_SKEPTICS: u32 = 128;
 /// CP-73.

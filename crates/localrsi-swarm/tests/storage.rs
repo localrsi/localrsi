@@ -625,6 +625,7 @@ async fn every_recipe_runs_through_the_life_of_a_run() {
         ("actual_spend", Value::Int(250)),
         ("attempt", Value::Int(1)),
         ("lost", Value::Int(30)),
+        ("lost_tokens", Value::Int(40)),
     ];
     assert_eq!(f.int(Recipe::ReserveAttempt, &first).await, Some(1));
     assert_eq!(f.int(Recipe::ReserveAttempt, &first).await, Some(2));

@@ -406,8 +406,8 @@ fn slot_words(slot: &AgentSlot, mixer: &mut Mixer) {
             | u64::from(slot.invalid_run) << 16
             | u64::from(slot.novelty_total) << 24
             | u64::from(slot.cells_filled) << 32,
-        u64::from(slot.wasted_spend) << 32 | u64::from(slot.wasted_tokens),
-        u64::from(slot.turn_cost),
+        slot.wasted_spend,
+        u64::from(slot.wasted_tokens) << 32 | u64::from(slot.turn_cost),
     ]);
     mixer.words(slot.prefix);
     mixer.words(slot.claims.iter().map(|claim| u64::from(*claim)));

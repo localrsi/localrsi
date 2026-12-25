@@ -81,9 +81,7 @@ fn read(world: &World) -> Check<Script> {
             ControlEvent::TurnEnded { key, .. } | ControlEvent::ToolEnded { key, .. } => {
                 state.fresh(*key).map(|_| *key)
             }
-            ControlEvent::TimerFired {
-                timer: TimerKey::Reaper { key },
-            } => state.fresh(*key).map(|_| *key),
+            ControlEvent::Reaped { key, .. } => state.fresh(*key).map(|_| *key),
             _ => None,
         };
         let was_stopping =

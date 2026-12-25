@@ -6,7 +6,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
     future::Future,
     pin::Pin,
     sync::{Arc, atomic::Ordering},
@@ -17,6 +17,7 @@ use localrsi_types::{
     control::{CommandAck, CommandRefusal, MemoryLevel, PoolView, SwarmSnapshot},
     error::{ErrorClass, StoreError, SwarmError},
     hardware::{HostPort, HostSample, ThermalState},
+    id::StepId,
     schema,
     store::{Lease, RunStore},
     swarm::SwarmEvent,
@@ -71,6 +72,9 @@ const DRAIN_MS: i64 = 60_000;
 const RESTARTS: usize = 3;
 const RESTART_WINDOW_MS: i64 = 600_000;
 const HEALTH: Duration = Duration::from_secs(5);
+/// How long the reaper waits for the task that it aborted. One that never comes back has nothing
+/// more to send.
+const GONE_MS: i64 = 1_000;
 /// Work that cannot be stopped, such as a computation, gets this long to end.
 const LAST_WORK: Duration = Duration::from_secs(30);
 
@@ -135,6 +139,13 @@ async fn done(writing: &mut Option<Writing>) -> Written {
 enum Chore {
     Renewed(Result<Lease, StoreError>),
     Sampled(HostSample),
+    /// What the journal says about the tries of every open turn. `lost` is the answer that the
+    /// task of `key` left behind, and `None` if the reaper asks.
+    Tried {
+        key: TurnKey,
+        lost: Option<Box<TurnOutcome>>,
+        tries: Result<Vec<(StepId, u64)>, StoreError>,
+    },
     Checkpointed(Result<(), StoreError>),
     Done(Result<(), StoreError>),
 }
@@ -163,6 +174,8 @@ pub(crate) struct Coordinator {
     inbox: mpsc::Receiver<Arrival>,
     effects: JoinSet<()>,
     running: BTreeMap<TurnKey, Running>,
+    /// Turns that the reaper has aborted, until their task is gone.
+    reaping: BTreeSet<TurnKey>,
     chores: JoinSet<Chore>,
     /// Not a chore: every agent waits for it, and each change of the thread takes longer than a
     /// statement (NFR-011).
@@ -235,6 +248,7 @@ impl Coordinator {
             inbox,
             effects: JoinSet::new(),
             running: BTreeMap::new(),
+            reaping: BTreeSet::new(),
             chores: JoinSet::new(),
             writing: None,
             timers: BinaryHeap::new(),
@@ -403,14 +417,62 @@ impl Coordinator {
             if !self.kernel.state.is_due(timer) {
                 continue;
             }
-            if let TimerKey::Reaper { key } = timer
-                && let Some(running) = self.running.remove(&key)
-            {
-                running.task.abort();
+            if let TimerKey::Reaper { key } = timer {
+                self.reap(key, now);
+                continue;
             }
             self.ingest(ControlEvent::TimerFired { timer }, None)?;
         }
         Ok(())
+    }
+
+    /// Ends the turn of a stopped agent that did not end by itself. Its router may have been billed
+    /// more than the step has reserved, and until its task is gone it can still send a request. So
+    /// this waits for that, and then for the journal (`11f`, H-4).
+    fn reap(&mut self, key: TurnKey, now: i64) {
+        if let Some(running) = self.running.remove(&key) {
+            running.task.abort();
+            self.reaping.insert(key);
+            let again = TimerKey::Reaper { key };
+            self.timers.push(Reverse((now + GONE_MS, again)));
+        } else {
+            // The task is gone, or it does not react.
+            self.reaping.remove(&key);
+            self.look_up(key, None);
+        }
+    }
+
+    fn look_up(&mut self, key: TurnKey, lost: Option<Box<TurnOutcome>>) {
+        let (store, run) = (Arc::clone(&self.ports.store), self.lease.run_id);
+        self.chores.spawn(async move {
+            let tries = store.attempts(run).await;
+            Chore::Tried { key, lost, tries }
+        });
+    }
+
+    /// Settles a turn whose task left no answer of its own.
+    fn tried(
+        &mut self,
+        key: TurnKey,
+        lost: Option<Box<TurnOutcome>>,
+        tries: &[(StepId, u64)],
+    ) -> Result<(), SwarmError> {
+        // Its own answer may have come in between. After the end of the search nobody waits.
+        let Some(slot) = self.kernel.state.fresh(key).filter(|_| !self.closing) else {
+            return Ok(());
+        };
+        let beyond = slot.lost(tries);
+        match lost {
+            Some(mut outcome) => {
+                outcome.spend = slot.reserved_spend.saturating_add(beyond);
+                self.ended(ControlEvent::TurnEnded { key, outcome }, None)
+            }
+            None if self.kernel.state.is_due(TimerKey::Reaper { key }) => {
+                let reaped = ControlEvent::Reaped { key, lost: beyond };
+                self.ingest(reaped, None)
+            }
+            None => Ok(()),
+        }
     }
 
     fn chores(&mut self, now: i64) {
@@ -436,6 +498,7 @@ impl Coordinator {
             }
             Chore::Sampled(_) if self.closing => Ok(()),
             Chore::Sampled(sample) => self.sampled(&sample),
+            Chore::Tried { key, lost, tries } => self.tried(key, lost, &tries?),
             Chore::Checkpointed(done) => {
                 self.checkpointing = false;
                 self.minor("checkpoint", done);
@@ -490,6 +553,21 @@ impl Coordinator {
     }
 
     fn accept(&mut self, (event, side): Arrival) -> Result<(), SwarmError> {
+        match event {
+            // The task of the turn ended without an answer, so only the journal knows its tries.
+            ControlEvent::TurnEnded { key, outcome } if side.is_none() => {
+                self.running.remove(&key);
+                let reaped = self.reaping.remove(&key);
+                if self.kernel.state.fresh(key).is_some() {
+                    self.look_up(key, (!reaped).then_some(outcome));
+                }
+                Ok(())
+            }
+            event => self.ended(event, side),
+        }
+    }
+
+    fn ended(&mut self, event: ControlEvent, side: Option<Box<Side>>) -> Result<(), SwarmError> {
         let ended = match &event {
             ControlEvent::TurnEnded { key, .. } => {
                 self.kernel.state.fresh(*key).map(|slot| slot.backend)
@@ -499,6 +577,7 @@ impl Coordinator {
         match &event {
             ControlEvent::TurnEnded { key, outcome } => {
                 self.running.remove(key);
+                self.reaping.remove(key);
                 if let Some(slot) = self.kernel.state.fresh(*key)
                     && let Some(meter) = self.meters.get_mut(usize::from(slot.backend))
                 {

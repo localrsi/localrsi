@@ -497,6 +497,10 @@ impl World {
                 if let TimerKey::Reaper { key } = timer {
                     self.report.reaped += 1;
                     self.oracle.reaped(key);
+                    // As after a crash, the turn was on its second try.
+                    let slot = &self.kernel.as_ref().unwrap().state.slots[key.slot as usize];
+                    let lost = slot.reserved_spend;
+                    return self.feed(ControlEvent::Reaped { key, lost });
                 }
                 self.feed(ControlEvent::TimerFired { timer })
             }

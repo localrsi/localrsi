@@ -315,7 +315,7 @@ When several rows match, the first of T-27, T-30 and then the lowest number appl
 | Rule | Requirement |
 | :--- | :--- |
 | CP-07 | Every completion carries `(slot, generation, turn)`. If any part differs, the event is **stale**: it is logged, counted and changes nothing |
-| CP-08 | If the key matches but no row applies, the event is **illegal**. The reducer returns `ReducerError::Illegal { state, trigger }`, changes nothing, writes a diagnostic event and stops the agent as `Failed`. It never panics. The simulation harness treats one illegal event as a failed test |
+| CP-08 | If the key matches but no row applies, the event is **illegal**. The reducer returns `ReducerError::Illegal { state, trigger }`, changes nothing, writes a diagnostic event and stops the agent as `Failed`. If a turn of the agent is in flight and may be billed, the agent stops when that turn ends, with its cost. It never panics. The simulation harness treats one illegal event as a failed test |
 | CP-09 | The table is one `const` array of `Option<SlotState>` indexed by state and trigger. The test `cp_08_transition_table` walks every pair and compares it with this section |
 
 **Membership invariants**, checked in debug builds and by the harness at every epoch close:
@@ -648,7 +648,7 @@ AwaitVerify                         cannot be interrupted (ARC-12); the result i
 
 | Rule | Requirement |
 | :--- | :--- |
-| CP-37 | A lane is freed when its call has ended, never by the request to cancel. On a route whose cache is not tied to a lane, the executor posts `CallEnded` as soon as the answer is complete, and reads the answer (JSON, SQL, fingerprint) while the lane has its next call (NFR-011). At most 4 answers are read like that at a time, and a turn that finds no place gives its lane back with `TurnEnded`, as a turn that breaks off and every turn on a route with `lane_cache` does: there the answer decides whether the lane lingers (section 3.3). A `CallEnded` for a turn without a lane is stale. Each dispatched turn produces exactly one `TurnEnded`. If none arrives within 2 s of a cancel, a reaper posts it, marks the lane suspect and calls `health()` before the lane is used again. If the executor reports later, its event is stale (CP-07) |
+| CP-37 | A lane is freed when its call has ended, never by the request to cancel. On a route whose cache is not tied to a lane, the executor posts `CallEnded` as soon as the answer is complete, and reads the answer (JSON, SQL, fingerprint) while the lane has its next call (NFR-011). At most 4 answers are read like that at a time, and a turn that finds no place gives its lane back with `TurnEnded`, as a turn that breaks off and every turn on a route with `lane_cache` does: there the answer decides whether the lane lingers (section 3.3). A `CallEnded` for a turn without a lane is stale. Each dispatched turn produces exactly one `TurnEnded`. If none arrives within 2 s of a cancel, a reaper posts it, marks the lane suspect and calls `health()` before the lane is used again. The event of the reaper (`Reaped`) has what the tries of the turn can have cost beyond its reservation, read from `step_attempts`, and the end of the step charges it (ARC-41b). If the executor reports later, its event is stale (CP-07) |
 | CP-38 | Usage of an aborted call is what the stream reported. If nothing was reported, a priced call is charged its full reservation, and a local call the prompt estimate plus one token per 3 streamed bytes |
 | CP-39 | A registration that was committed stays counted, whatever happens to its agent |
 
@@ -1490,7 +1490,7 @@ The log of a full run has about 77,000 rows. At 10 µs each, replay takes under 
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `Parked`, `AtRung`, `Held` | Agent row | Nothing | Same state | Unchanged | No reservation |
 | `Ready` | Agent row | Nothing | Same state, same `ready_lsn`, not warm | Unchanged | No reservation |
-| `Leased` | Intent, step `started` | The request may or may not have been sent | **Orphan.** The connection died with the process, so the backend stops by itself. Attempt + 1, same `StepId`, same prompt | Unchanged | The old reservation counts as spent, or the sum of the tries in `step_attempts` if that is more (ARC-41b) |
+| `Leased` | Intent, step `started` | The request may or may not have been sent | **Orphan.** The connection died with the process, so the backend stops by itself. Attempt + 1, same `StepId`, same prompt | Unchanged | The old reservation counts as spent, or the sum of the tries in `step_attempts` if that is more (ARC-41b). A step that is quarantined here is charged the same way |
 | `Generating` | Same as `Leased` | Part of the answer was generated and is lost | Same as `Leased` | Unchanged: a claim in the lost text was never registered | Same |
 | `AwaitSql`, exploring | Model outcome, open query step | The query may have run. It only reads | Attempt + 1. The memo may answer | Unchanged | Queries are free |
 | `AwaitSql`, measuring a claim | Also the registration | Same | Same. `register` finds the row | Counted once | |

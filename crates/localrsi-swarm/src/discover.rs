@@ -566,7 +566,7 @@ impl Stage<Scout> {
                 // the turn in flight, the store has every try (`11f`, H-4).
                 let open = state.slots.iter().filter(|slot| slot.has(flag::STEP_OPEN));
                 let tries: u64 = open
-                    .map(|slot| u64::from(slot.wasted_spend) + slot.lost(&attempts))
+                    .map(|slot| slot.wasted_spend + slot.lost(&attempts))
                     .sum();
                 let SpendSummary {
                     settled, reserved, ..

@@ -116,7 +116,7 @@ impl Tables {
                     return fail("a step was opened twice");
                 }
             }
-            Record::ChargeStep { step, lost } => {
+            Record::ChargeStep { step, lost, tokens } => {
                 let Some(row) = self
                     .steps
                     .get_mut(step)
@@ -125,7 +125,7 @@ impl Tables {
                     return fail("a charge for a step that is not running");
                 };
                 let reserved = std::mem::take(&mut row.reserved);
-                let charged = (reserved.0 + lost, reserved.1);
+                let charged = (reserved.0 + lost, reserved.1 + tokens);
                 row.charged = (row.charged.0 + charged.0, row.charged.1 + charged.1);
                 self.settle(reserved, charged);
             }

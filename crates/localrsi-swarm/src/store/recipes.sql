@@ -87,8 +87,10 @@ UPDATE step_attempts SET billed_micro_usd = :actual_spend WHERE attempt_id = :at
 RETURNING attempt_id;
 
 -- name: lose_attempts
--- After charge_abandoned. :lost is what the tries of the step can have cost beyond its reservation.
-UPDATE runs SET spend_settled = spend_settled + :lost WHERE run_id = :run;
+-- After charge_abandoned. :lost is what the tries of the step can have cost beyond its reservation,
+-- and what the turns before did cost if the step ends here. Those have used :lost_tokens.
+UPDATE runs SET spend_settled = spend_settled + :lost, tokens_settled = tokens_settled + :lost_tokens
+WHERE run_id = :run;
 
 -- name: forget_attempts
 -- In the transaction that records the real cost of the turn.

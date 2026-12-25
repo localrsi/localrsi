@@ -1119,7 +1119,10 @@ async fn lose_attempts(
         .map_err(db)?;
     let lost = unsigned(&row, "most")?.saturating_sub(reserved);
     if lost > 0 {
-        let values = [("lost", Value::Int(int(lost)?))];
+        let values = [
+            ("lost", Value::Int(int(lost)?)),
+            ("lost_tokens", Value::Int(0)),
+        ];
         write.run(Recipe::LoseAttempts, &values).await?;
     }
     forget_attempts(write, step)

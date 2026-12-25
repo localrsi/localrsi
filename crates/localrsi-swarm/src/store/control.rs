@@ -386,11 +386,14 @@ impl Commit<'_, '_> {
                 hash,
             } => put_message(write, *agent, *position, *hash),
             Record::OpenStep(row) => self.open_step(row),
-            Record::ChargeStep { step, lost } => {
+            Record::ChargeStep { step, lost, tokens } => {
                 let id = [("step", Value::Blob(&step.0))];
                 write.run(Recipe::ChargeAbandoned, &id).await?;
-                if *lost > 0 {
-                    let values = [("lost", Value::Int(int(*lost)?))];
+                if (*lost, *tokens) != (0, 0) {
+                    let values = [
+                        ("lost", Value::Int(int(*lost)?)),
+                        ("lost_tokens", Value::Int(int(*tokens)?)),
+                    ];
                     write.run(Recipe::LoseAttempts, &values).await?;
                 }
                 forget_attempts(write, *step)?;
