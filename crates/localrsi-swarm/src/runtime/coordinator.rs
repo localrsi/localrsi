@@ -200,8 +200,8 @@ pub(crate) struct Coordinator {
     snapshot_at: i64,
     host_at: i64,
     logged: (i64, HostReading),
-    /// What the process held when the host last knew it.
-    held: Option<u64>,
+    /// What the levels were last measured by.
+    governed: u64,
     renew_at: i64,
     draining_since: Option<i64>,
     /// Wall and monotonic time of the last sample. They part when the machine sleeps.
@@ -210,12 +210,13 @@ pub(crate) struct Coordinator {
 
 /// What the levels are measured by: the memory of the process without its data plane, or what the
 /// ledger alone accounts for if that is more. A sample that failed says nothing, least of all that
-/// the memory is free, so the last one that did not keeps its word (`11f`, P2-M2).
-fn governed(held: &mut Option<u64>, sample: &HostSample, ledger: u64) -> u64 {
-    if let Some(rss) = sample.rss_bytes {
-        *held = Some(rss.saturating_sub(sample.data_plane_bytes));
-    }
-    held.unwrap_or(0).max(ledger)
+/// memory is free. So it can raise what was in effect `before`, whatever that came from, and only a
+/// sample that works can lower it (`11f`, P2-M2).
+fn governed(before: u64, sample: &HostSample, ledger: u64) -> u64 {
+    let known = sample
+        .rss_bytes
+        .map_or(before, |rss| rss.saturating_sub(sample.data_plane_bytes));
+    known.max(ledger)
 }
 
 fn broken(what: &str) -> SwarmError {
@@ -240,6 +241,8 @@ impl Coordinator {
                 .iter()
                 .map(|route| route.lanes)
                 .collect(),
+            // A process that continues a run knows from the log what the one before it had seen.
+            governed: kernel.state.governor.governed,
             kernel,
             engines,
             lease,
@@ -265,7 +268,6 @@ impl Coordinator {
             snapshot_at: now - SNAPSHOT_MS,
             host_at: now,
             logged: (now - HOST_LOG_MS, HostReading::default()),
-            held: None,
             renew_at: now,
             draining_since: None,
             clocks: (now, Instant::now()),
@@ -768,8 +770,9 @@ impl Coordinator {
             self.renew_at = now;
         }
         let counted = ledger(&self.ledger());
+        self.governed = governed(self.governed, sample, counted);
         let reading = HostReading {
-            governed_bytes: Some(governed(&mut self.held, sample, counted)),
+            governed_bytes: Some(self.governed),
             free_disk_bytes: sample.free_disk_bytes,
             swap_used_bytes: sample.swap_used_bytes,
             thermal: sample.thermal.map(|thermal| match thermal {
@@ -1118,27 +1121,37 @@ mod tests {
         ));
     }
 
-    /// `11f`, P2-M2: a sample without the memory of the process does not end the pressure.
+    /// `11f`, P2-M2: a sample without the memory of the process does not end the pressure, whether
+    /// the process or the ledger had raised it.
     #[test]
-    fn p2_m2_a_failed_sample_keeps_the_last_memory() {
+    fn p2_m2_a_failed_sample_keeps_what_was_in_effect() {
         let sample = |rss: Option<u64>| HostSample {
             rss_bytes: rss,
             data_plane_bytes: 30 * MB,
             ..HostSample::default()
         };
-        let mut held = None;
+        let mut before = 0;
+        let mut next = |rss: Option<u64>, ledger: u64| {
+            before = governed(before, &sample(rss), ledger * MB);
+            before / MB
+        };
         // Nothing is known yet but what the swarm counted itself.
-        assert_eq!(governed(&mut held, &sample(None), 4 * MB), 4 * MB);
-        assert_eq!(governed(&mut held, &sample(Some(90 * MB)), 4 * MB), 60 * MB);
+        assert_eq!(next(None, 4), 4);
+        assert_eq!(next(Some(90 * MB), 4), 60);
         for _ in 0..3 {
-            assert_eq!(governed(&mut held, &sample(None), 4 * MB), 60 * MB);
+            assert_eq!(next(None, 4), 60);
         }
-        // The ledger is still the least.
-        assert_eq!(governed(&mut held, &sample(None), 70 * MB), 70 * MB);
-        assert_eq!(governed(&mut held, &sample(None), 5 * MB), 60 * MB);
+        // The ledger is still the least, and what it raised stays when it falls again.
+        assert_eq!(next(None, 70), 70);
+        for _ in 0..3 {
+            assert_eq!(next(None, 5), 70);
+        }
         // A sample that works counts at once, also when it is lower.
-        assert_eq!(governed(&mut held, &sample(Some(50 * MB)), 5 * MB), 20 * MB);
-        assert_eq!(governed(&mut held, &sample(None), 5 * MB), 20 * MB);
+        assert_eq!(next(Some(50 * MB), 5), 20);
+        assert_eq!(next(None, 5), 20);
+        assert_eq!(next(Some(50 * MB), 48), 48);
+        assert_eq!(next(None, 5), 48);
+        assert_eq!(next(Some(50 * MB), 5), 20);
     }
 
     #[tokio::test]

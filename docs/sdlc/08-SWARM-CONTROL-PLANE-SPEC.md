@@ -1409,7 +1409,7 @@ idle        rss - live allocations, less the same value before the source was op
 opened      live allocations that opening and sealing the source left behind
 ```
 
-The first term catches growth early. The second catches what nobody accounted for. `rss` and `data_plane` come from `HostPort`, once per second, and four times per second from level Soft on. A sample that fails keeps the last value of `rss - data_plane`, so it lowers no level, and the ledger is still the least.
+The first term catches growth early. The second catches what nobody accounted for. `rss` and `data_plane` come from `HostPort`, once per second, and four times per second from level Soft on. A sample that fails keeps the governed value that was in effect, also if it came from the ledger or from the process before a resume, so it lowers no level. The ledger is still the least.
 
 `credit` is there because an allocator keeps pages. When the memo is emptied at Soft, `held` falls by up to 64 MiB and the resident set does not. Without the term the governed value would rise by as much, past Emergency, because of a measure that was meant to help. The credit never exceeds the idle pages that the process really has: once the swarm allocates in them, or the system takes them back, it is gone for good. Idle pages that appear while the data plane gives nothing back are growth, however much it once held. Live allocations come from the counting allocator of the binary. In an unoptimized build they also stand for `rss`, because code and stack are several times larger there and the marks are for release builds. `SYS-1` and `SYS-8` measure the resident set of the release build.
 
