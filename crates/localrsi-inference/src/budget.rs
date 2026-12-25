@@ -389,6 +389,7 @@ pub(crate) struct Billing {
     pub governor: Arc<DollarBudgetGovernor>,
     pub pricing: ModelPricing,
     tier: CostTier,
+    remote: bool,
 }
 
 impl Billing {
@@ -428,7 +429,14 @@ impl Billing {
             governor: policy.governor.clone(),
             pricing,
             tier,
+            remote,
         })
+    }
+
+    /// Whether somebody may send a bill for a completion: the model has a price, or it runs on a
+    /// machine that is not this one. Nothing may be sent to it outside of a reservation.
+    pub fn is_billable(&self) -> bool {
+        self.remote || !self.pricing.is_free()
     }
 
     pub fn upper_bound(&self, request: &CompletionRequest) -> NanoUsd {
@@ -1105,6 +1113,7 @@ mod tests {
     fn a_request_that_never_left_costs_nothing() {
         let governor = DollarBudgetGovernor::new(Some(1.0)).unwrap();
         let billing = Billing {
+            remote: false,
             governor: governor.clone(),
             pricing: ModelPricing::FREE,
             tier: CostTier::Cheap,

@@ -403,6 +403,52 @@ async fn h3_a_remote_model_needs_a_price_with_and_without_a_cap() {
     assert!(server.seen.lock().unwrap().is_empty());
 }
 
+/// `11f`, H-4a: a model that somebody sends a bill for gets no test request, whatever server it is
+/// on. The first completion is one that the budget and the journal know about.
+#[tokio::test]
+async fn h4_a_billable_model_is_connected_without_a_completion() {
+    let price = ModelPricing::per_million(0.5, None, 1.5).unwrap();
+    for kind in [
+        Kind::Ollama,
+        Kind::Llama,
+        Kind::Vllm,
+        Kind::Sglang,
+        Kind::Mlx,
+    ] {
+        for (hosted, priced) in [(true, true), (true, false), (false, true), (false, false)] {
+            // Only Ollama passes a request on to a service, and only by the name of the model.
+            if hosted && kind != Kind::Ollama {
+                continue;
+            }
+            let server = Arc::new(Model::new(kind));
+            let url = serve_axum(server.clone()).await;
+            let mut model = descriptor(kind, &url);
+            if hosted {
+                "mock-model:cloud".clone_into(&mut model.backend_model);
+            }
+            let mut config = config();
+            config.cost.pricing = Some(if priced { price } else { ModelPricing::FREE });
+            // One micro-dollar.
+            config.cost.governor = DollarBudgetGovernor::new(Some(0.000_001)).unwrap();
+            let governor = config.cost.governor.clone();
+            let allowed = ConnectOptions {
+                egress: EgressClass::Transcripts,
+                ..options(4)
+            };
+            let router = Router::connect(model, allowed, config).await.unwrap();
+            let what = format!("{kind:?}, hosted: {hosted}, priced: {priced}");
+            let asked = server.take_chats().len();
+            assert_eq!(asked == 0, hosted || priced, "{what}: {asked}");
+            assert_eq!(governor.snapshot().spent_usd.get(), 0.0);
+            if priced {
+                let refused = router.complete(request(1)).await;
+                assert!(refused.is_err(), "{what}: more than the budget");
+                assert!(server.take_chats().is_empty(), "{what}");
+            }
+        }
+    }
+}
+
 struct Pair {
     local: Arc<Model>,
     cloud: Arc<Model>,

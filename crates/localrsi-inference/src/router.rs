@@ -157,7 +157,7 @@ impl Router {
         let measured = tokio::select! {
             biased;
             () = config.shutdown.cancelled() => Err(Failure::Shutdown),
-            measured = capability::measure(&connection, &model, &config) => measured,
+            measured = capability::measure(&connection, &model, &config, billing.is_billable()) => measured,
         }
         .map_err(fail)?;
         let llama = match measured.dialect {

@@ -80,6 +80,11 @@ struct Mock {
 
 impl Mock {
     fn start() -> Self {
+        Self::serving("mock-model", "llamacpp")
+    }
+
+    /// `library` is what Ollama says of its models.
+    fn serving(model: &'static str, owner: &'static str) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -89,10 +94,14 @@ impl Mock {
         let app = Router::new()
             .route(
                 "/v1/models",
-                get(|| async {
+                get(move || async move {
                     Json(json!({"object": "list", "data": [
-                        {"id": "mock-model", "object": "model", "owned_by": "llamacpp"}]}))
+                        {"id": model, "object": "model", "owned_by": owner}]}))
                 }),
+            )
+            .route(
+                "/api/version",
+                get(|| async { Json(json!({"version": "0.30.1"})) }),
             )
             .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
             .route(
@@ -609,6 +618,37 @@ fn h4_the_receipt_has_what_the_provider_billed() {
     assert_eq!(code(&replay), 0, "{}", said(&replay));
     let scratch = project.join("replays").join(id).join("runs").join(id);
     assert_eq!(receipt(&scratch)["spend"].as_u64(), Some(billed));
+}
+
+/// `11f`, H-4a: a model that Ollama only passes on to a service, with a price and a budget of one
+/// micro-dollar. The server used to get ten completions that no budget and no receipt knew about.
+#[test]
+fn h4_a_hosted_model_is_asked_nothing_that_the_budget_cannot_pay() {
+    let dir = tempfile::tempdir().unwrap();
+    let (project, data) = (dir.path().join("p"), dir.path().join("data"));
+    write_data(&data, 1);
+    for (provider, model) in [
+        // As it is found on this machine, and as somebody names it.
+        ("local", "mock-model:cloud"),
+        ("custom", "mock-model:cloud"),
+        // A price says that it is billed, wherever it runs.
+        ("local", "mock-model"),
+    ] {
+        let mock = Mock::serving(model, "library");
+        let project = project.join(provider).join(model.replace(':', "-"));
+        let output = run(localrsi(&project)
+            .args(["--allow-egress", "transcripts", "discover"])
+            .arg(&data)
+            .args(["--model", model, "--provider", provider, "--endpoint"])
+            .arg(format!("http://{}", mock.addr))
+            .args("--price-in 0.5 --price-out 1.5 --max-dollars 0.000001".split(' '))
+            .args("--trajectories 4 --split entity --accept-split --max-hours 0.05".split(' ')));
+        let asked = mock.turns();
+        assert_eq!(asked, 0, "{provider} {model}: {}", said(&output));
+        let receipt = std::fs::read(only_run(&project).join("receipt.json")).unwrap();
+        let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(receipt["spend"], 0, "{provider} {model}");
+    }
 }
 
 /// `11f`, H-4: the first try of every turn is lost, and the process is killed during a second one.
