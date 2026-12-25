@@ -1,7 +1,8 @@
 //! What the parts of a claim's query prove (P2-C1, P2-H3).
 
 use localrsi_types::data::{
-    BaseColumn, MeasuredRows, OutputForm, OutputRole, QueryFingerprint, Selection,
+    BaseColumn, MeasuredRows, OutputForm, OutputRole, Partition, QueryFingerprint, Selection,
+    SqlDialect,
 };
 
 use super::fixture::{describe, seal};
@@ -383,4 +384,36 @@ fn what_cannot_be_followed_proves_nothing() {
     );
     assert!(recursive.parts.is_none());
     assert_eq!(output(&recursive, "n").form, OutputForm::Other);
+}
+
+/// `11f`, section 10: a claim is described when it is proposed, registered, tested and checked. Only
+/// the first time takes the query apart, and the seal that follows finds its result too.
+#[test]
+fn a_claim_is_taken_apart_once() {
+    let policy = super::fixture::policy(SqlDialect::Postgres);
+    let sql = "WITH u AS (SELECT id, status FROM orders), v AS (SELECT id, status FROM u) \
+               SELECT status AS g, count(*) AS n FROM v GROUP BY status";
+    let ask = |rows| policy.describe(sql, Partition::Discovery, rows).unwrap();
+    let first = ask(100);
+    let (described, sealed) = (policy.described.bytes(), policy.recent.bytes());
+    assert!(described > 0 && sealed > 0);
+    assert_eq!(ask(100), first);
+    let known = policy.seal(sql, Partition::Discovery, 100).unwrap();
+    assert_eq!(known.fingerprint().sealed_hash, first.sealed_hash);
+    assert_eq!(
+        (policy.described.bytes(), policy.recent.bytes()),
+        (described, sealed)
+    );
+    // Another limit is another query, and what was kept is what a new policy finds.
+    assert_ne!(ask(99).sealed_hash, first.sealed_hash);
+    let fresh = super::fixture::policy(SqlDialect::Postgres);
+    assert_eq!(
+        fresh.describe(sql, Partition::Discovery, 100).unwrap(),
+        first
+    );
+    for n in 0..2_000 {
+        let sql = format!("SELECT count(*) AS n FROM orders WHERE status = 'c{n}'");
+        policy.describe(&sql, Partition::Discovery, 100).unwrap();
+    }
+    assert!(policy.described.bytes() <= crate::DESCRIBED_BYTES);
 }

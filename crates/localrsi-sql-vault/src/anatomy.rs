@@ -9,7 +9,10 @@
 //! It proves things or gives up. Where it meets a construct it has no rule for, the output stays
 //! [`OutputForm::Other`] or the measured rows are left out, and the verifier refuses the claim.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    rc::Rc,
+};
 
 use localrsi_types::data::{
     BaseColumn, MeasuredRows, OutputForm as Form, QueryFingerprint, QueryParts, Selection,
@@ -134,10 +137,10 @@ struct Analysis<'a> {
 pub(crate) fn describe(
     policy: &Compiled,
     facts: &Facts,
-    sealed: &Query,
+    mut query: Query,
     fingerprint: &mut QueryFingerprint,
 ) {
-    let mut query = sealed.clone();
+    let body = print(policy, facts, &query);
     // The order of a result and the limit of the sealer are no part of what it measures.
     query.order_by = None;
     query.limit_clause = None;
@@ -194,7 +197,7 @@ pub(crate) fn describe(
         fingerprint.roles.selection.sort_unstable();
     }
     let tables = fingerprint.tables.clone();
-    let Some(body) = print(policy, facts, sealed) else {
+    let Some(body) = body else {
         return;
     };
     let mut measured = Vec::new();
@@ -238,7 +241,8 @@ fn base_column(policy: &Compiled, origin: Origin) -> BaseColumn {
 
 // ---------------------------------------------------------------- common table expressions
 
-type Bodies = HashMap<String, (Query, Vec<TableAliasColumnDef>)>;
+/// Shared, because each nested query gets the names of the ones around it. Only a use is a copy.
+type Bodies = HashMap<String, Rc<(Query, Vec<TableAliasColumnDef>)>>;
 
 /// Writes each CTE where it is used, so that a relation is a guard or a derived table. `None` for
 /// a recursive reference and for a query that would grow too large.
@@ -246,16 +250,15 @@ fn inline(query: &mut Query, outer: &Bodies, budget: &mut usize, depth: usize) -
     if depth > MAX_NESTING {
         return None;
     }
-    let mut bodies: Bodies = HashMap::new();
-    if let Some(with) = query.with.take() {
-        bodies.clone_from(outer);
-        for mut cte in with.cte_tables {
-            // A recursive reference finds no body.
-            inline(&mut cte.query, &bodies, budget, depth + 1)?;
-            bodies.insert(cte.alias.name.value, (*cte.query, cte.alias.columns));
-        }
-    } else {
-        bodies.clone_from(outer);
+    let Some(with) = query.with.take() else {
+        return inline_body(&mut query.body, outer, budget, depth);
+    };
+    let mut bodies = outer.clone();
+    for mut cte in with.cte_tables {
+        // A recursive reference finds no body.
+        inline(&mut cte.query, &bodies, budget, depth + 1)?;
+        let body = Rc::new((*cte.query, cte.alias.columns));
+        bodies.insert(cte.alias.name.value, body);
     }
     inline_body(&mut query.body, &bodies, budget, depth)
 }
@@ -302,7 +305,7 @@ fn inline_joins(
                 let [ObjectNamePart::Identifier(name)] = name.0.as_slice() else {
                     return None;
                 };
-                let (body, columns) = bodies.get(&name.value)?.clone();
+                let (body, columns) = bodies.get(&name.value)?.as_ref().clone();
                 let mut alias = alias.take()?;
                 if alias.columns.is_empty() {
                     alias.columns = columns;

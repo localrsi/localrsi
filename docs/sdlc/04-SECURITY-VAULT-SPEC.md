@@ -666,7 +666,7 @@ NFR-006 sets two limits for parse, validate and rewrite:
 
 **[tested]** For a 330-byte query with a CTE, join, scalar subquery and three guards, parsing took 25 µs, cloning 3 µs and rendering 1 µs. The prototype's full `seal` took 140 µs at p50, because it re-parsed predicate text for every guard and also ran the round-trip check. VLT-16 removes the first cost.
 
-Parsing takes roughly 0.1 µs per byte (`06`, section 5.2), so a 2 KB query needs about 200 µs before any validation. That is why it has its own band. Neither limit has been measured on a quiet machine. Two rules apply: look up `blake3(input text)` before parsing, and report the round-trip check as a separate metric, `seal_verify`. The check runs on every memo miss, where a database round trip dominates. `B4` measures with the lookup switched off.
+Parsing takes roughly 0.1 µs per byte (`06`, section 5.2), so a 2 KB query needs about 200 µs before any validation. That is why it has its own band. Neither limit has been measured on a quiet machine. Two rules apply: look up `blake3(input text)` before parsing, in 2 MiB of sealed queries and 512 KiB of the longer analysis that a claim needs (P2-C1), and report the round-trip check as a separate metric, `seal_verify`. The check runs on every memo miss, where a database round trip dominates. `B4` measures with the lookup switched off.
 
 ---
 
