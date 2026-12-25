@@ -7,14 +7,14 @@ use localrsi_types::{
     control::{AgentActivity, SwarmSnapshot},
     hardware::ResearchTier,
     id::{ContentHash, HypothesisId},
-    num::PValue,
+    num::{FiniteF64, PValue},
     specialize::{SpecializeRoute, TrainMethod, TrainingCheckpoint},
-    store::RunRecord,
-    swarm::{ArchiveCell, HypothesisCandidate, HypothesisStatus, RunConfig, method_tag},
-    verify::{CheckId, FalsifierKind, VaultCertificate},
+    store::{FalsifierMark, FindingRow, RunRecord},
+    swarm::{ArchiveCell, HypothesisStatus, RunConfig, method_tag},
+    verify::{CheckId, FalsifierKind, FalsifierResult, VaultCertificate},
 };
 
-use crate::fmt::clean;
+use crate::{fmt::clean, meter};
 
 /// One row of the findings table.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,22 +29,37 @@ pub struct Finding {
     pub p: Option<PValue>,
     pub effect: Option<f64>,
     pub n: u64,
+    /// In the order of [`FalsifierKind::ALL`]. `None`: the store has no result.
+    pub checks: [Option<FalsifierMark>; 5],
 }
 
-impl From<&HypothesisCandidate> for Finding {
-    fn from(source: &HypothesisCandidate) -> Self {
-        let test = source.discovery.as_ref();
+impl From<FindingRow> for Finding {
+    fn from(row: FindingRow) -> Self {
         Self {
-            id: source.hypothesis_id,
-            code: source.finding.as_deref().map(clean),
-            island: source.island,
-            status: source.status,
-            statement: clean(source.claim.statement.get()),
-            method: method_tag(&source.claim.test),
-            p: test.map(|t| t.p),
-            effect: test.and_then(|t| t.effect).map(|e| e.value.get()),
-            n: test.map_or(0, |t| t.n),
+            id: row.hypothesis_id,
+            code: row.finding.as_deref().map(clean),
+            island: row.island,
+            status: row.status,
+            statement: clean(row.statement.get()),
+            method: method_tag(&row.test),
+            p: row.p,
+            effect: row.effect.map(FiniteF64::get),
+            n: row.n,
+            checks: row.checks,
         }
+    }
+}
+
+impl Finding {
+    /// What the store knows of `kind`.
+    #[must_use]
+    pub fn check(&self, kind: FalsifierKind) -> Option<FalsifierMark> {
+        let at = FalsifierKind::ALL.iter().position(|one| *one == kind)?;
+        self.checks.get(at).copied().flatten()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.statement.capacity() + self.code.as_ref().map_or(0, String::capacity)
     }
 }
 
@@ -54,7 +69,14 @@ pub fn by_p(a: &Finding, b: &Finding) -> Ordering {
     key(a).total_cmp(&key(b)).then(a.id.cmp(&b.id))
 }
 
-/// Closest to a certificate first.
+/// Order of the table and of `RunStore::findings`: closest to a certificate first, then by p.
+pub fn by_place(a: &Finding, b: &Finding) -> Ordering {
+    status_rank(a.status)
+        .cmp(&status_rank(b.status))
+        .then_with(|| by_p(a, b))
+}
+
+/// Closest to a certificate first, as in [`FindingRow::STATUSES`].
 #[must_use]
 pub const fn status_rank(status: HypothesisStatus) -> u8 {
     match status {
@@ -153,20 +175,20 @@ pub struct Freeze {
     pub m_run: u64,
 }
 
-/// Everything the poller reads, replaced as a whole.
+/// Everything the poller reads. The parts are shared, so a new view costs only what has changed.
 #[derive(Debug, Clone, Default)]
 pub struct StoreView {
     pub record: Option<RunRecord>,
     /// Without `Registered`, `Unsupported` and `Implicit`, which are only counted in M.
-    pub findings: Vec<Finding>,
+    pub findings: Arc<Vec<Arc<Finding>>>,
     /// Before the limit on rows.
-    pub findings_total: usize,
-    pub elites: Vec<Elite>,
+    pub findings_total: u64,
+    pub elites: Arc<Vec<Elite>>,
     pub freeze: Option<Freeze>,
     /// Empty until the gate has committed all of them in one transaction.
-    pub certificates: Vec<VaultCertificate>,
-    pub checkpoint: Option<TrainingCheckpoint>,
-    pub nodes: Vec<ClusterNode>,
+    pub certificates: Arc<Vec<VaultCertificate>>,
+    pub checkpoint: Option<Arc<TrainingCheckpoint>>,
+    pub nodes: Arc<Vec<ClusterNode>>,
     /// Built from the store when no live snapshot exists.
     pub snapshot: Option<Arc<SwarmSnapshot>>,
     pub error: Option<String>,
@@ -176,6 +198,34 @@ impl StoreView {
     #[must_use]
     pub fn certificate(&self, id: HypothesisId) -> Option<&VaultCertificate> {
         self.certificates.iter().find(|c| c.hypothesis_id == id)
+    }
+
+    /// Of the collections. Short strings of single documents are left out.
+    pub fn heap_bytes(&self) -> usize {
+        let finding = |f: &Arc<Finding>| meter::shared::<Finding>() + f.heap_bytes();
+        let certificate = |c: &VaultCertificate| {
+            let check = |r: &FalsifierResult| {
+                r.explanation.get().capacity()
+                    + r.metrics.len() * 48
+                    + meter::vec(&r.query_receipts)
+            };
+            meter::vec(&c.vault_checks) + c.vault_checks.iter().map(check).sum::<usize>()
+        };
+        let snapshot = |s: &Arc<SwarmSnapshot>| {
+            meter::shared::<SwarmSnapshot>() + meter::vec(&s.agents) + meter::vec(&s.islands)
+        };
+        meter::vec(&self.findings)
+            + self.findings.iter().map(finding).sum::<usize>()
+            + meter::vec(&self.elites)
+            + self
+                .elites
+                .iter()
+                .map(|e| e.niche.capacity())
+                .sum::<usize>()
+            + meter::vec(&self.certificates)
+            + self.certificates.iter().map(certificate).sum::<usize>()
+            + meter::vec(&self.nodes)
+            + self.snapshot.as_ref().map_or(0, snapshot)
     }
 }
 

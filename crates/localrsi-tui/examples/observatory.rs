@@ -66,6 +66,7 @@ async fn main() -> std::io::Result<()> {
         events: receiver,
         snapshots: source,
         control: Arc::new(Recorder::default()),
+        shutdown: Box::pin(std::future::pending()),
     });
     let fleet = FleetContext {
         hardware: Some(support::hardware("Apple M4 Max", 5)),

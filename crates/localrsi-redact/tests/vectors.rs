@@ -67,12 +67,18 @@ vector_tests! {
     fr_027_s36 "S36" fr_027_s37 "S37" fr_027_s38 "S38" fr_027_s39 "S39" fr_027_s40 "S40"
     fr_027_s41 "S41" fr_027_s42 "S42" fr_027_s43 "S43" fr_027_s44 "S44" fr_027_s45 "S45"
     fr_027_s46 "S46"
+    p2_m13_s47 "S47" p2_m13_s48 "S48" p2_m13_s49 "S49" p2_m14_s50 "S50" p2_m14_s51 "S51"
+    p2_m15_s52 "S52" p2_m15_s53 "S53" p2_m15_s54 "S54" p2_m15_s55 "S55" p2_m15_s56 "S56"
+    p2_m16_s57 "S57" p2_m16_s58 "S58" p2_m16_s59 "S59" p2_m16_s60 "S60" p2_m16_s61 "S61"
+    p2_m16_s62 "S62" p2_m16_s63 "S63" p2_m16_s64 "S64" p2_m16_s65 "S65" p2_m16_s66 "S66"
+    p2_m16_s67 "S67" p2_m16_s68 "S68" p2_m16_s69 "S69" p2_m16_s70 "S70" p2_m16_s71 "S71"
+    p2_m16_s72 "S72"
 }
 
 #[test]
 fn fr_027_every_vector_has_a_test() {
     let ids: Vec<_> = vectors().iter().map(|(id, ..)| *id).collect();
-    let expected: Vec<_> = (1..=46).map(|n| format!("S{n:02}")).collect();
+    let expected: Vec<_> = (1..=72).map(|n| format!("S{n:02}")).collect();
     assert_eq!(ids, expected);
 }
 

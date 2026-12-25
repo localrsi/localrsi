@@ -6,6 +6,7 @@
 
 pub(crate) mod b1;
 pub(crate) mod canonical;
+pub(crate) mod soak;
 pub(crate) mod systems;
 pub(crate) mod trapbench;
 
@@ -26,6 +27,7 @@ use crate::{
 pub const fn profile_name(profile: ProfileArg) -> &'static str {
     match profile {
         ProfileArg::Gate => "gate",
+        ProfileArg::Nightly => "nightly",
         ProfileArg::Dev => "dev",
         ProfileArg::Smoke => "smoke",
     }
@@ -36,7 +38,7 @@ pub async fn run(app: &App, command: BenchCommand) -> anyhow::Result<Exit> {
         BenchCommand::Systems { profile } => systems::run(app, profile).await,
         BenchCommand::B4(suite) => {
             if suite.estimate {
-                app.say("b4 (model-free): about 2 minutes on dev, 15 minutes on gate; no tokens, no dollars");
+                app.say("b4 (model-free): about 4 minutes on dev, 50 minutes on nightly, 8.5 hours on gate; no tokens, no dollars");
                 return Ok(Exit::Success);
             }
             systems::run(app, suite.profile).await
@@ -402,7 +404,7 @@ pub async fn finish(app: &App, envelope: Envelope) -> anyhow::Result<Exit> {
         ));
     }
     if envelope.profile != ProfileArg::Gate {
-        table.push_str("  (dev and smoke receipts can never satisfy a release gate)\n");
+        table.push_str("  (nightly, dev and smoke receipts can never satisfy a release gate)\n");
     }
     app.say(table.trim_end());
     Ok(exit)
@@ -410,11 +412,17 @@ pub async fn finish(app: &App, envelope: Envelope) -> anyhow::Result<Exit> {
 
 /// `06` section 7: 0 when every gate evaluated here passed. A dev or smoke receipt can never
 /// satisfy a release gate, so its void rows are not failures of the run. A gate profile run
-/// here has dev entropy, so its receipt is void by section 1.9 and the run exits 8.
+/// here has dev entropy, so its receipt is void by section 1.9 and the run exits 8. A nightly run
+/// is there for the soak, so it exits 8 when that gave no verdict (P2-H6).
 fn decide(gates: &[GateRow], profile: ProfileArg) -> Exit {
+    let void = |id: &str| gates.iter().any(|g| g.id == id && g.pass.is_none());
     if gates.iter().any(|g| g.pass == Some(false)) {
         Exit::GateFailed
-    } else if profile == ProfileArg::Gate {
+    } else if match profile {
+        ProfileArg::Gate => true,
+        ProfileArg::Nightly => void("G-B4-09") || void("G-B4-10"),
+        ProfileArg::Dev | ProfileArg::Smoke => false,
+    } {
         Exit::BenchVoid
     } else {
         Exit::Success
@@ -553,6 +561,8 @@ pub fn check(receipt: &Value, dir: &Path) -> Checked {
         Some("git_dirty is true".to_owned())
     } else if receipt["entropy"]["source"] != json!("drand-default") {
         Some("entropy is not from the beacon".to_owned())
+    } else if bench == "b4" {
+        soak::too_short_for_a_release(raw)
     } else {
         None
     };
@@ -630,14 +640,100 @@ fn latest(dir: &Path, suite: &str) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
+/// Gates of the suites that this build can check (`06` section 9). A receipt without one of them
+/// is not a pass, whatever its suite evaluates.
+const REQUIRED_GATES: [(&str, &[&str]); 2] = [
+    (
+        "b1",
+        &[
+            "G-B1-01", "G-B1-02", "G-B1-03", "G-B1-04", "G-B1-05", "G-B1-06", "G-B1-07", "G-B1-08",
+            "G-B1-09",
+        ],
+    ),
+    (
+        "b4",
+        &[
+            "G-B4-01", "G-B4-02", "G-B4-03", "G-B4-04", "G-B4-05", "G-B4-06", "G-B4-07", "G-B4-08",
+            "G-B4-09", "G-B4-10",
+        ],
+    ),
+];
+
+/// What the receipts say about a release.
+#[derive(Default)]
+struct Verdict {
+    /// A gate failed, or a receipt contradicts itself.
+    failed: Vec<String>,
+    /// Something was not measured, or not in a way that counts.
+    void: Vec<String>,
+}
+
+impl Verdict {
+    /// Row of the report for the receipt of a suite.
+    fn judge(&mut self, suite: &str, checked: &Checked) -> Value {
+        match checked {
+            Checked::Valid { gates, void_reason } => {
+                for row in gates {
+                    match row.pass {
+                        Some(false) => self.failed.push(format!("{} ({suite})", row.id)),
+                        None => self.void.push(format!("{}: void", row.id)),
+                        Some(true) => {}
+                    }
+                }
+                let required = REQUIRED_GATES.iter().find(|(name, _)| *name == suite);
+                let missing: Vec<&str> = required
+                    .map_or(&[][..], |(_, ids)| ids)
+                    .iter()
+                    .filter(|id| !gates.iter().any(|row| row.id == **id))
+                    .copied()
+                    .collect();
+                for id in &missing {
+                    self.void.push(format!("{id}: not evaluated"));
+                }
+                if let Some(reason) = void_reason {
+                    self.void.push(format!("{suite}: void, {reason}"));
+                }
+                let whole = missing.is_empty() && void_reason.is_none();
+                json!({
+                    "suite": suite,
+                    "status": if whole && gates.iter().all(|row| row.pass.is_some()) {
+                        "checked"
+                    } else {
+                        "void"
+                    },
+                    "gates": gates.iter().map(GateRow::json).collect::<Vec<_>>(),
+                })
+            }
+            Checked::Invalid(reason) => {
+                self.void.push(format!("{suite}: invalid, {reason}"));
+                json!({"suite": suite, "status": "void", "reason": reason})
+            }
+            Checked::Mismatch(reason) => {
+                self.failed.push(format!("{suite}: {reason}"));
+                json!({"suite": suite, "status": "fail", "reason": reason})
+            }
+        }
+    }
+
+    /// `06` section 9: a void or missing gate never becomes a GO.
+    fn exit(&self) -> Exit {
+        if !self.failed.is_empty() {
+            Exit::GateFailed
+        } else if !self.void.is_empty() {
+            Exit::BenchVoid
+        } else {
+            Exit::Success
+        }
+    }
+}
+
 fn gate(app: &App, release: &str) -> anyhow::Result<Exit> {
     let dir = bench_dir();
-    let mut problems: Vec<String> = Vec::new();
-    let mut failed: Vec<String> = Vec::new();
+    let mut verdict = Verdict::default();
     let mut rows = Vec::new();
     let prereg = std::fs::read_to_string(dir.join("PREREG.toml")).ok();
     if prereg.is_none() {
-        problems.push("PREREG.toml is missing".to_owned());
+        verdict.void.push("PREREG.toml is missing".to_owned());
     }
     let waived = prereg.as_deref().is_some_and(|text| {
         text.lines().any(|line| {
@@ -649,62 +745,31 @@ fn gate(app: &App, release: &str) -> anyhow::Result<Exit> {
             if suite == "b5b" && waived {
                 rows.push(json!({"suite": suite, "status": "waived"}));
             } else {
-                problems.push(format!("{suite}: no receipt"));
+                verdict.void.push(format!("{suite}: no receipt"));
                 rows.push(json!({"suite": suite, "status": "missing"}));
             }
             continue;
         };
-        let receipt = match read_json(&path) {
-            Ok(receipt) => receipt,
-            Err(_) => {
-                problems.push(format!("{suite}: {} is unreadable", path.display()));
-                rows.push(json!({"suite": suite, "status": "void"}));
-                continue;
-            }
+        let Ok(receipt) = read_json(&path) else {
+            let problem = format!("{suite}: {} is unreadable", path.display());
+            verdict.void.push(problem);
+            rows.push(json!({"suite": suite, "status": "void"}));
+            continue;
         };
         let parent = path.parent().unwrap_or(Path::new("."));
-        match check(&receipt, parent) {
-            Checked::Valid { gates, void_reason } => {
-                for row in &gates {
-                    match row.pass {
-                        Some(false) => failed.push(format!("{} ({suite})", row.id)),
-                        None => problems.push(format!("{}: void", row.id)),
-                        Some(true) => {}
-                    }
-                }
-                if let Some(reason) = &void_reason {
-                    problems.push(format!("{suite}: void, {reason}"));
-                }
-                rows.push(json!({
-                    "suite": suite,
-                    "receipt": path,
-                    "status": if void_reason.is_some() { "void" } else { "checked" },
-                    "gates": gates.iter().map(GateRow::json).collect::<Vec<_>>(),
-                }));
-            }
-            Checked::Invalid(reason) => {
-                problems.push(format!("{suite}: invalid, {reason}"));
-                rows.push(json!({"suite": suite, "status": "void", "reason": reason}));
-            }
-            Checked::Mismatch(reason) => {
-                failed.push(format!("{suite}: {reason}"));
-                rows.push(json!({"suite": suite, "status": "fail", "reason": reason}));
-            }
-        }
+        let mut row = verdict.judge(suite, &check(&receipt, parent));
+        row["receipt"] = json!(path);
+        rows.push(row);
     }
-    let (exit, decision) = if !failed.is_empty() {
-        (Exit::GateFailed, "NO-GO")
-    } else if !problems.is_empty() {
-        (Exit::BenchVoid, "NO-GO")
-    } else {
-        (Exit::Success, "GO")
-    };
+    let exit = verdict.exit();
+    let decision = if exit == Exit::Success { "GO" } else { "NO-GO" };
+    let Verdict { failed, void } = verdict;
     let report = json!({
         "release": release,
         "decision": decision,
         "exit": exit as u8,
         "failed": failed,
-        "void_or_missing": problems,
+        "void_or_missing": void,
         "suites": rows,
     });
     if dir.is_dir() {
@@ -718,7 +783,7 @@ fn gate(app: &App, release: &str) -> anyhow::Result<Exit> {
     for line in &failed {
         text.push_str(&format!("  FAIL  {line}\n"));
     }
-    for line in &problems {
+    for line in &void {
         text.push_str(&format!("  VOID  {line}\n"));
     }
     app.say(text.trim_end());
@@ -743,5 +808,73 @@ mod tests {
         let id = receipt["receipt_id"].as_str().unwrap().to_owned();
         assert!(id.starts_with("blake3:") && id.len() == 71);
         assert_eq!(receipt_id(&receipt).unwrap(), id);
+    }
+
+    fn rows(suite: &str, verdict: impl Fn(&str) -> Option<bool>) -> Checked {
+        let (_, ids) = REQUIRED_GATES
+            .iter()
+            .find(|(name, _)| *name == suite)
+            .unwrap();
+        let gates = ids
+            .iter()
+            .map(|id| GateRow::new(id, "", Some(1.0), verdict(id)))
+            .collect();
+        Checked::Valid {
+            gates,
+            void_reason: None,
+        }
+    }
+
+    /// P2-H6: `G-B4-09` and `G-B4-10` were always empty.
+    #[test]
+    fn p2_h6_a_void_or_missing_gate_is_never_a_go() {
+        let exit = |checked: &Checked| {
+            let mut verdict = Verdict::default();
+            let row = verdict.judge("b4", checked);
+            let whole = row["status"] == json!("checked");
+            assert_eq!(whole, verdict.failed.is_empty() && verdict.void.is_empty());
+            verdict.exit()
+        };
+        assert_eq!(exit(&rows("b4", |_| Some(true))), Exit::Success);
+        for id in ["G-B4-09", "G-B4-10"] {
+            let void = |row: &str| (row != id).then_some(true);
+            assert_eq!(exit(&rows("b4", void)), Exit::BenchVoid, "{id}");
+            // A checker that forgets the gate is no better.
+            let Checked::Valid { mut gates, .. } = rows("b4", |_| Some(true)) else {
+                unreachable!()
+            };
+            gates.retain(|row| row.id != id);
+            let without = Checked::Valid {
+                gates,
+                void_reason: None,
+            };
+            assert_eq!(exit(&without), Exit::BenchVoid, "{id}");
+        }
+        // Without a measurement there is no pass, whatever the caller says.
+        let unmeasured = GateRow::new("G-B4-10", "", None, Some(true));
+        assert_eq!(unmeasured.pass, None);
+    }
+
+    #[test]
+    fn p2_h6_every_required_gate_is_evaluated() {
+        let gates = systems::evaluate(&[]).gates;
+        let ids: Vec<&str> = gates.iter().map(|row| row.id).collect();
+        assert_eq!(ids, REQUIRED_GATES[1].1);
+        assert!(gates.iter().all(|row| row.pass.is_none()));
+        let gates = b1::evaluate(&[]).unwrap().gates;
+        let ids: Vec<&str> = gates.iter().map(|row| row.id).collect();
+        assert_eq!(ids, REQUIRED_GATES[0].1);
+    }
+
+    #[test]
+    fn a_nightly_run_without_a_soak_is_void() {
+        let Checked::Valid { gates, .. } = rows("b4", |id| (id != "G-B4-08").then_some(true))
+        else {
+            unreachable!()
+        };
+        assert_eq!(decide(&gates, ProfileArg::Nightly), Exit::Success);
+        let gates = systems::evaluate(&[]).gates;
+        assert_eq!(decide(&gates, ProfileArg::Nightly), Exit::BenchVoid);
+        assert_eq!(decide(&gates, ProfileArg::Dev), Exit::Success);
     }
 }

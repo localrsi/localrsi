@@ -18,7 +18,7 @@ use localrsi_types::{
 use sqlx::{Sqlite, Transaction, sqlite::SqliteRow};
 
 use super::{
-    access::{conflict, db, get, hash, int, key, missing, tag, unsigned, untag},
+    access::{BEGIN_SYNCED, conflict, db, get, hash, int, key, missing, tag, unsigned, untag},
     recipes::Recipe,
     sqlite::{Databases, Value, backend, execute},
 };
@@ -69,11 +69,7 @@ impl Databases {
     /// For what has to survive power loss: a prediction is worth nothing if it could have been
     /// written after its outcome. The level stays, because this file has few writes.
     async fn begin_project(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
-        sqlx::query("PRAGMA synchronous = FULL")
-            .execute(&self.project)
-            .await
-            .map_err(db)?;
-        self.project.begin_with("BEGIN IMMEDIATE").await.map_err(db)
+        self.project.begin_with(BEGIN_SYNCED).await.map_err(db)
     }
 }
 

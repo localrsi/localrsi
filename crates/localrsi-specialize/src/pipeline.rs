@@ -76,6 +76,9 @@ pub struct SpecializeContext {
     /// backend must be bound to it (P5-C2a-fix3 #9).
     pub base_weights: Option<ContentHash>,
     pub hardware: HardwareProfile,
+    /// The whole source as it was opened, the Vault included. The run and its receipt name it
+    /// (`11`, H-1); the audit sees and hashes only development rows.
+    pub dataset_fingerprint: ContentHash,
     /// How the data plane sealed the Vault.
     pub split: VaultSplitReport,
     /// Values of each column that could name an entity with rows in development and in the
@@ -231,7 +234,7 @@ async fn stages(
         "localrsi.specialize_split.v1",
         &[&deps.context.split.split_hash.0, &data.split.hash.0],
     );
-    ledger.seal(data.report.dataset_hash, split).await?;
+    ledger.seal(deps.context.dataset_fingerprint, split).await?;
     ledger.enter(RunPhase::Profile).await?;
     ledger
         .put(

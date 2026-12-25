@@ -9,18 +9,16 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::{OsStr, OsString},
-    fs::{self, DirBuilder, OpenOptions, Permissions},
-    io::{self, Read, Write},
+    fs,
+    io::{self, Read},
     os::{
         fd::{AsFd, OwnedFd},
-        unix::{
-            ffi::OsStrExt,
-            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        },
+        unix::{ffi::OsStrExt, fs::MetadataExt},
     },
     path::{Component, Path},
 };
 
+use localrsi_swarm::store::private;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
 use serde::{Deserialize, Serialize};
@@ -396,7 +394,7 @@ pub(super) struct SplitRecord {
 
 /// Stores `record` under `dir`, or checks it against the stored one. `true` when it is new.
 pub(super) fn pin_split(dir: &Path, record: &SplitRecord) -> anyhow::Result<bool> {
-    private_dir(dir)?;
+    private::dir_in(dir, dir)?;
     let path = dir.join(format!("{}.json", record.dataset_fingerprint));
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
@@ -422,35 +420,11 @@ pub(super) fn pin_split(dir: &Path, record: &SplitRecord) -> anyhow::Result<bool
             Ok(false)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            write_private(&path, &serde_json::to_vec_pretty(record)?)?;
+            private::write_atomic(&path, &serde_json::to_vec_pretty(record)?)?;
             Ok(true)
         }
         Err(error) => Err(error.into()),
     }
-}
-
-/// Creates `path` and missing parents as `0700`, and gives an existing one that mode.
-pub(super) fn private_dir(path: &Path) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    fs::set_permissions(path, Permissions::from_mode(0o700))
-}
-
-/// `0600`, through a temporary file, `fsync` and a rename.
-pub(super) fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    let temporary = path.with_extension("tmp");
-    match fs::remove_file(&temporary) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
-    }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&temporary)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    fs::rename(&temporary, path)?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------- the directory loader
@@ -1599,7 +1573,7 @@ mod tests {
         };
         assert!(pin_split(&splits, &record).unwrap());
         assert!(!pin_split(&splits, &record).unwrap());
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
         assert_eq!(mode(&splits), 0o700);
         assert_eq!(
             mode(&splits.join(format!("{}.json", record.dataset_fingerprint))),

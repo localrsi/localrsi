@@ -2,6 +2,7 @@
 
 use localrsi_types::{
     data::VaultIsolation,
+    store::FalsifierMark,
     swarm::{HypothesisStatus, RunConfig, RunPhase},
     verify::{Correction, FalsifierKind, VaultCertificate, VaultVerdict, Verdict},
 };
@@ -167,7 +168,9 @@ impl Mark {
     }
 }
 
-/// The certificate wins, because its checks ran again on the Vault.
+/// The certificate wins, because its checks ran again on the Vault. Then what the store has from
+/// Discovery. A status says nothing about a single falsifier: a claim survives one that did not
+/// apply too (P2-M17).
 fn mark(app: &App, finding: &Finding, kind: FalsifierKind) -> Mark {
     if let Some(result) = app
         .store
@@ -181,26 +184,24 @@ fn mark(app: &App, finding: &Finding, kind: FalsifierKind) -> Mark {
             (Verdict::Unresolved { .. }, true) => Mark::Unresolved,
         };
     }
-    match finding.status {
-        HypothesisStatus::Survived
-        | HypothesisStatus::Finalist
-        | HypothesisStatus::Certified
-        | HypothesisStatus::VaultRejected => Mark::Passed,
-        HypothesisStatus::Refuted
-            if app
-                .refuted
-                .get(&finding.id)
-                .is_some_and(|check| falsifier_of(*check) == kind) =>
-        {
-            Mark::Rejected
-        }
-        _ => Mark::Unknown,
+    let refuted = app.refuted.get(&finding.id);
+    if finding.status == HypothesisStatus::Refuted
+        && refuted.is_some_and(|check| falsifier_of(*check) == kind)
+    {
+        return Mark::Rejected;
+    }
+    match finding.check(kind) {
+        Some(FalsifierMark::Pass) => Mark::Passed,
+        Some(FalsifierMark::Reject) => Mark::Rejected,
+        Some(FalsifierMark::Unresolved) => Mark::Unresolved,
+        Some(FalsifierMark::NotApplicable) => Mark::NotApplicable,
+        None => Mark::Unknown,
     }
 }
 
 fn table(app: &App, width: usize, height: usize) -> Lines {
     let total = app.store.findings_total;
-    let shown = app.order.len();
+    let shown = app.order.len() as u64;
     let title = if shown < total {
         format!("Findings, best {shown} of {total}, by {}", app.sort.label())
     } else {
@@ -311,18 +312,7 @@ fn detail(app: &App, width: usize) -> Lines {
             ),
         ));
     }
-    let mut badges = Vec::new();
-    for kind in FalsifierKind::ALL {
-        let mark = mark(app, finding, kind);
-        let (symbol, meaning, style) = mark.show();
-        badges.push(span(format!("{symbol} {}", falsifier_label(kind)), style));
-        badges.push(dim(if mark == Mark::Passed {
-            "  ".to_owned()
-        } else {
-            format!(" {meaning}  ")
-        }));
-    }
-    lines.push(Line::from(badges));
+    lines.extend(falsifiers(app, finding, width));
     if let Some(check) = app.refuted.get(&finding.id) {
         lines.push(field("Refuted by", words(check)));
     }
@@ -331,6 +321,29 @@ fn detail(app: &App, width: usize) -> Lines {
             .into_iter()
             .map(Line::from),
     );
+    lines
+}
+
+/// One badge per falsifier, on as many lines as they need: what did not run must not be cut off.
+fn falsifiers(app: &App, finding: &Finding, width: usize) -> Lines {
+    let mut lines = vec![Line::default()];
+    for kind in FalsifierKind::ALL {
+        let mark = mark(app, finding, kind);
+        let (symbol, meaning, style) = mark.show();
+        let mut badge = vec![span(format!("{symbol} {}", falsifier_label(kind)), style)];
+        if mark != Mark::Passed {
+            badge.push(dim(format!(" {meaning}")));
+        }
+        let columns: usize = badge.iter().map(Span::width).sum();
+        match lines.last_mut() {
+            Some(line) if line.spans.is_empty() => line.spans = badge,
+            Some(line) if line.width() + 2 + columns <= width => {
+                line.push_span("  ");
+                line.spans.extend(badge);
+            }
+            _ => lines.push(Line::from(badge)),
+        }
+    }
     lines
 }
 

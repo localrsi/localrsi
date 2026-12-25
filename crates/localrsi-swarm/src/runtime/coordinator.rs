@@ -6,8 +6,9 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap, VecDeque},
+    collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
     future::Future,
+    pin::Pin,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -16,6 +17,7 @@ use localrsi_types::{
     control::{CommandAck, CommandRefusal, MemoryLevel, PoolView, SwarmSnapshot},
     error::{ErrorClass, StoreError, SwarmError},
     hardware::{HostPort, HostSample, ThermalState},
+    id::StepId,
     schema,
     store::{Lease, RunStore},
     swarm::SwarmEvent,
@@ -24,32 +26,34 @@ use localrsi_types::{
 use tokio::{
     sync::{broadcast, mpsc, oneshot},
     task::{AbortHandle, JoinSet},
-    time::Instant,
+    time::{Instant, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{
     engine::{Engines, Failed},
     kernel::{Batch, Kernel},
-    memory::{LedgerInputs, MB, ledger},
+    memory::{AHEAD, LedgerInputs, MB, ledger},
     observe::{self, Meter},
     tool::{self, ToolJob},
-    turn::{self, TurnJob},
+    turn::{self, Ahead, Text, Told, TurnJob},
 };
 use crate::{
     PendingCommand, SnapshotWriter,
     core::{
+        arena::SlotState,
         event::{
             Action, BackendChange, Cause, ControlEvent, Fault, HostReading, Stamped, TimerKey,
             TurnKey, TurnOutcome, Usage,
         },
-        state::SwarmState,
+        state::{Answered, SwarmState, payload_digest},
     },
+    scheduler::drr,
     store::control::{ControlStore, Side},
 };
 
-/// One place per agent, one per lane for `TurnStarted`, 32 for everything else.
-const INGRESS: usize = 1_184;
+/// One place per agent, one per lane for `TurnStarted` and one for `CallEnded`, 32 for everything else.
+const INGRESS: usize = 1_312;
 /// Events that are read before the kernel decides again.
 const DRAIN: usize = 64;
 const RECENT: usize = 256;
@@ -70,6 +74,9 @@ const DRAIN_MS: i64 = 60_000;
 const RESTARTS: usize = 3;
 const RESTART_WINDOW_MS: i64 = 600_000;
 const HEALTH: Duration = Duration::from_secs(5);
+/// How long the reaper waits for the task that it aborted. One that never comes back has nothing
+/// more to send.
+const GONE_MS: i64 = 1_000;
 /// Work that cannot be stopped, such as a computation, gets this long to end.
 const LAST_WORK: Duration = Duration::from_secs(30);
 
@@ -109,11 +116,38 @@ impl Drop for Reply {
     }
 }
 
+/// The answer to a command whose log row is not on the disk yet.
+struct Waiting {
+    lsn: u64,
+    known: Answered,
+    answer: oneshot::Sender<CommandAck>,
+}
+
+/// The batch at the writer, and what observers get when it is durable.
+type Written = Result<(Batch, Vec<SwarmEvent>), StoreError>;
+type Writing = Pin<Box<dyn Future<Output = Written> + Send>>;
+
+/// Never ends without a batch.
+async fn done(writing: &mut Option<Writing>) -> Written {
+    let Some(batch) = writing else {
+        return std::future::pending().await;
+    };
+    let written = batch.await;
+    *writing = None;
+    written
+}
+
 /// Work of the coordinator itself.
 enum Chore {
-    Written(Result<(Batch, Vec<SwarmEvent>), StoreError>),
     Renewed(Result<Lease, StoreError>),
     Sampled(HostSample),
+    /// What the journal says about the tries of every open turn. `lost` is the answer that the
+    /// task of `key` left behind, and `None` if the reaper asks.
+    Tried {
+        key: TurnKey,
+        lost: Option<Box<TurnOutcome>>,
+        tries: Result<Vec<(StepId, u64)>, StoreError>,
+    },
     Checkpointed(Result<(), StoreError>),
     Done(Result<(), StoreError>),
 }
@@ -121,6 +155,17 @@ enum Chore {
 struct Running {
     cancel: CancellationToken,
     task: AbortHandle,
+    /// Of a turn that waits for its grant to be durable.
+    go: Option<oneshot::Sender<()>>,
+}
+
+/// The messages for an agent that is expected to get one of the next lanes (CP-36a).
+struct Next {
+    slot: u32,
+    text: Text,
+    /// Its last message is on disk when this event is.
+    since: u64,
+    work: Option<(Ahead, AbortHandle)>,
 }
 
 /// Why [`Coordinator::run_until`] came back.
@@ -140,10 +185,19 @@ pub(crate) struct Coordinator {
     inbox: mpsc::Receiver<Arrival>,
     effects: JoinSet<()>,
     running: BTreeMap<TurnKey, Running>,
+    /// Turns that the reaper has aborted, until their task is gone.
+    reaping: BTreeSet<TurnKey>,
+    /// At most [`AHEAD`].
+    next: Vec<Next>,
+    /// The event after which `next` was last looked up. `None` if it has to be looked up again.
+    looked: Option<u64>,
     chores: JoinSet<Chore>,
+    /// Not a chore: every agent waits for it, and each change of the thread takes longer than a
+    /// statement (NFR-011).
+    writing: Option<Writing>,
     timers: BinaryHeap<Reverse<(i64, TimerKey)>>,
     /// Answers that wait until their command is durable.
-    acks: VecDeque<(u64, CommandAck, oneshot::Sender<CommandAck>)>,
+    acks: VecDeque<Waiting>,
     /// Sent with the batch that it belongs to.
     view: Option<SwarmSnapshot>,
     seq: u64,
@@ -161,10 +215,23 @@ pub(crate) struct Coordinator {
     snapshot_at: i64,
     host_at: i64,
     logged: (i64, HostReading),
+    /// What the levels were last measured by.
+    governed: u64,
     renew_at: i64,
     draining_since: Option<i64>,
     /// Wall and monotonic time of the last sample. They part when the machine sleeps.
     clocks: (i64, Instant),
+}
+
+/// What the levels are measured by: the memory of the process without its data plane, or what the
+/// ledger alone accounts for if that is more. A sample that failed says nothing, least of all that
+/// memory is free. So it can raise what was in effect `before`, whatever that came from, and only a
+/// sample that works can lower it (`11f`, P2-M2).
+fn governed(before: u64, sample: &HostSample, ledger: u64) -> u64 {
+    let known = sample
+        .rss_bytes
+        .map_or(before, |rss| rss.saturating_sub(sample.data_plane_bytes));
+    known.max(ledger)
 }
 
 fn broken(what: &str) -> SwarmError {
@@ -189,6 +256,8 @@ impl Coordinator {
                 .iter()
                 .map(|route| route.lanes)
                 .collect(),
+            // A process that continues a run knows from the log what the one before it had seen.
+            governed: kernel.state.governor.governed,
             kernel,
             engines,
             lease,
@@ -197,7 +266,11 @@ impl Coordinator {
             inbox,
             effects: JoinSet::new(),
             running: BTreeMap::new(),
+            reaping: BTreeSet::new(),
+            next: Vec::with_capacity(AHEAD),
+            looked: None,
             chores: JoinSet::new(),
+            writing: None,
             timers: BinaryHeap::new(),
             acks: VecDeque::new(),
             view: None,
@@ -237,7 +310,8 @@ impl Coordinator {
             let now = self.now();
             self.fire(now)?;
             self.kernel.drive(now)?;
-            self.write(now);
+            self.write(now)?;
+            self.look_ahead();
             let written = !self.kernel.is_writing() && self.kernel.durable == self.kernel.state.lsn;
             if written && reached(&self.kernel.state) {
                 return Ok(Halt::Reached);
@@ -264,6 +338,10 @@ impl Coordinator {
                     let error = self.engines.shared.breach.take();
                     return Err(error.map_or(SwarmError::Cancelled, SwarmError::Data));
                 }
+                written = done(&mut self.writing) => {
+                    let (batch, events) = written?;
+                    self.durable(&batch, events)?;
+                }
                 Some(chore) = self.chores.join_next() => {
                     self.finished(chore.map_err(crate::store::sqlite::backend)?)?;
                 }
@@ -278,7 +356,7 @@ impl Coordinator {
                     }
                 }
                 command = self.ports.commands.recv(), if open && self.commands_open => match command {
-                    Some(command) => self.command(command)?,
+                    Some(command) => self.command(command).await?,
                     None => self.commands_open = false,
                 },
                 () = tokio::time::sleep(wake) => {}
@@ -292,11 +370,16 @@ impl Coordinator {
         self.closing = true;
         self.stop_effects().await;
         loop {
+            // First, because a chore may wait for the writer.
+            if self.writing.is_some() {
+                let (batch, events) = done(&mut self.writing).await?;
+                self.durable(&batch, events)?;
+            }
             while let Some(chore) = self.chores.join_next().await {
                 self.finished(chore.map_err(crate::store::sqlite::backend)?)?;
             }
             // Everything is due.
-            self.write(self.now() + SNAPSHOT_MS);
+            self.write(self.now() + SNAPSHOT_MS)?;
             if !self.kernel.is_writing() {
                 break;
             }
@@ -310,6 +393,13 @@ impl Coordinator {
         for running in self.running.values() {
             running.cancel.cancel();
         }
+        // Whatever still runs may need the connection that the batch has.
+        if self.writing.is_some()
+            && let Ok(written) = timeout(LAST_WORK, done(&mut self.writing)).await
+        {
+            self.writing = Some(Box::pin(std::future::ready(written)));
+        }
+        self.next.clear();
         self.effects.shutdown().await;
         self.running.clear();
         // What they answered is not read any more. A resume finds their steps open.
@@ -348,14 +438,62 @@ impl Coordinator {
             if !self.kernel.state.is_due(timer) {
                 continue;
             }
-            if let TimerKey::Reaper { key } = timer
-                && let Some(running) = self.running.remove(&key)
-            {
-                running.task.abort();
+            if let TimerKey::Reaper { key } = timer {
+                self.reap(key, now);
+                continue;
             }
             self.ingest(ControlEvent::TimerFired { timer }, None)?;
         }
         Ok(())
+    }
+
+    /// Ends the turn of a stopped agent that did not end by itself. Its router may have been billed
+    /// more than the step has reserved, and until its task is gone it can still send a request. So
+    /// this waits for that, and then for the journal (`11f`, H-4).
+    fn reap(&mut self, key: TurnKey, now: i64) {
+        if let Some(running) = self.running.remove(&key) {
+            running.task.abort();
+            self.reaping.insert(key);
+            let again = TimerKey::Reaper { key };
+            self.timers.push(Reverse((now + GONE_MS, again)));
+        } else {
+            // The task is gone, or it does not react.
+            self.reaping.remove(&key);
+            self.look_up(key, None);
+        }
+    }
+
+    fn look_up(&mut self, key: TurnKey, lost: Option<Box<TurnOutcome>>) {
+        let (store, run) = (Arc::clone(&self.ports.store), self.lease.run_id);
+        self.chores.spawn(async move {
+            let tries = store.attempts(run).await;
+            Chore::Tried { key, lost, tries }
+        });
+    }
+
+    /// Settles a turn whose task left no answer of its own.
+    fn tried(
+        &mut self,
+        key: TurnKey,
+        lost: Option<Box<TurnOutcome>>,
+        tries: &[(StepId, u64)],
+    ) -> Result<(), SwarmError> {
+        // Its own answer may have come in between. After the end of the search nobody waits.
+        let Some(slot) = self.kernel.state.fresh(key).filter(|_| !self.closing) else {
+            return Ok(());
+        };
+        let beyond = slot.lost(tries);
+        match lost {
+            Some(mut outcome) => {
+                outcome.spend = slot.reserved_spend.saturating_add(beyond);
+                self.ended(ControlEvent::TurnEnded { key, outcome }, None)
+            }
+            None if self.kernel.state.is_due(TimerKey::Reaper { key }) => {
+                let reaped = ControlEvent::Reaped { key, lost: beyond };
+                self.ingest(reaped, None)
+            }
+            None => Ok(()),
+        }
     }
 
     fn chores(&mut self, now: i64) {
@@ -375,16 +513,13 @@ impl Coordinator {
 
     fn finished(&mut self, chore: Chore) -> Result<(), SwarmError> {
         match chore {
-            Chore::Written(written) => {
-                let (batch, events) = written?;
-                self.durable(&batch, events)
-            }
             Chore::Renewed(lease) => {
                 self.lease = lease?;
                 Ok(())
             }
             Chore::Sampled(_) if self.closing => Ok(()),
             Chore::Sampled(sample) => self.sampled(&sample),
+            Chore::Tried { key, lost, tries } => self.tried(key, lost, &tries?),
             Chore::Checkpointed(done) => {
                 self.checkpointing = false;
                 self.minor("checkpoint", done);
@@ -439,6 +574,21 @@ impl Coordinator {
     }
 
     fn accept(&mut self, (event, side): Arrival) -> Result<(), SwarmError> {
+        match event {
+            // The task of the turn ended without an answer, so only the journal knows its tries.
+            ControlEvent::TurnEnded { key, outcome } if side.is_none() => {
+                self.running.remove(&key);
+                let reaped = self.reaping.remove(&key);
+                if self.kernel.state.fresh(key).is_some() {
+                    self.look_up(key, (!reaped).then_some(outcome));
+                }
+                Ok(())
+            }
+            event => self.ended(event, side),
+        }
+    }
+
+    fn ended(&mut self, event: ControlEvent, side: Option<Box<Side>>) -> Result<(), SwarmError> {
         let ended = match &event {
             ControlEvent::TurnEnded { key, .. } => {
                 self.kernel.state.fresh(*key).map(|slot| slot.backend)
@@ -448,6 +598,7 @@ impl Coordinator {
         match &event {
             ControlEvent::TurnEnded { key, outcome } => {
                 self.running.remove(key);
+                self.reaping.remove(key);
                 if let Some(slot) = self.kernel.state.fresh(*key)
                     && let Some(meter) = self.meters.get_mut(usize::from(slot.backend))
                 {
@@ -466,9 +617,9 @@ impl Coordinator {
     }
 
     /// Gives the writer its next batch. It has one at a time.
-    fn write(&mut self, now: i64) {
+    fn write(&mut self, now: i64) -> Result<(), SwarmError> {
         let Some(batch) = self.kernel.take(now) else {
-            return;
+            return Ok(());
         };
         for entry in &batch.entries {
             if self.recent.len() == RECENT {
@@ -481,10 +632,17 @@ impl Coordinator {
         }
         let (store, lease) = (Arc::clone(&self.ports.store), self.lease.clone());
         let header = Arc::clone(&self.engines.header);
-        self.chores.spawn(async move {
+        self.writing = Some(Box::pin(async move {
             let written = store.commit(&lease, &header, &batch).await;
-            Chore::Written(written.map(|events| (batch, events)))
-        });
+            written.map(|events| (batch, events))
+        }));
+        // Their prompts can be ready by the time that the batch is durable (NFR-011).
+        if !self.closing {
+            for key in self.kernel.granted() {
+                self.prepare(key)?;
+            }
+        }
+        Ok(())
     }
 
     /// The state of this moment is what the batch at the writer makes durable (CP-114).
@@ -516,6 +674,11 @@ impl Coordinator {
     fn durable(&mut self, batch: &Batch, events: Vec<SwarmEvent>) -> Result<(), SwarmError> {
         let actions = self.kernel.committed();
         debug_assert_eq!(self.kernel.durable, batch.last_lsn());
+        if let Some(meter) = &self.engines.meter {
+            for step in batch.settled() {
+                meter.settle_step(step);
+            }
+        }
         for event in events {
             self.seq = event.seq;
             // Nobody has to listen.
@@ -525,10 +688,10 @@ impl Coordinator {
         while self
             .acks
             .front()
-            .is_some_and(|(lsn, ..)| *lsn <= self.kernel.durable)
+            .is_some_and(|waiting| waiting.lsn <= self.kernel.durable)
         {
-            if let Some((_, ack, answer)) = self.acks.pop_front() {
-                let _ = answer.send(ack);
+            if let Some(Waiting { known, answer, .. }) = self.acks.pop_front() {
+                let _ = answer.send(known.ack);
             }
         }
         for action in actions {
@@ -539,32 +702,58 @@ impl Coordinator {
         Ok(())
     }
 
-    /// CP-161: a repeated ID gets the first answer. All answers wait for the disk.
-    fn command(&mut self, (envelope, answer): PendingCommand) -> Result<(), SwarmError> {
+    /// CP-161: a repeated ID gets the first answer, and is refused if the command is another one.
+    /// All answers of commands wait for the disk.
+    async fn command(&mut self, (envelope, answer): PendingCommand) -> Result<(), SwarmError> {
+        let refuse = |reason| CommandAck::Refused { reason };
         if envelope.schema_version != schema::CONTROL_COMMAND {
-            let _ = answer.send(CommandAck::Refused {
-                reason: CommandRefusal::OutOfRange,
-            });
+            let _ = answer.send(refuse(CommandRefusal::OutOfRange));
             return Ok(());
         }
-        let id = envelope.command_id;
-        let command = Box::new(envelope.command);
-        self.ingest(
-            ControlEvent::Operator {
-                id,
-                actor: envelope.actor,
-                command,
+        let (id, actor) = (envelope.command_id, envelope.actor);
+        let digest = payload_digest(&envelope.command);
+        // Memory has the newest answers and those that still wait for the disk, the store all others.
+        let waiting = |acks: &VecDeque<Waiting>| {
+            let same = |entry: &&Waiting| (entry.known.actor, entry.known.id) == (actor, id);
+            acks.iter().find(same).map(|entry| entry.known)
+        };
+        let recent = self.kernel.state.answered(actor, id).copied();
+        let known = match recent.or_else(|| waiting(&self.acks)) {
+            Some(known) => Some(known),
+            None => match self
+                .ports
+                .store
+                .answered(self.lease.run_id, actor, id)
+                .await
+            {
+                Ok(known) => known,
+                Err(error) => {
+                    // It may have been applied before, so it is not applied now.
+                    tracing::warn!(%error, "the answers to earlier commands cannot be read");
+                    let _ = answer.send(refuse(CommandRefusal::Busy));
+                    return Ok(());
+                }
             },
-            None,
-        )?;
-        let state = &self.kernel.state;
-        let ack = state
-            .commands
-            .iter()
-            .find(|(known, _)| *known == id)
-            .map(|(_, ack)| *ack);
-        let ack = ack.ok_or_else(|| broken("a command without an answer"))?;
-        self.acks.push_back((state.lsn, ack, answer));
+        };
+        let known = match known {
+            Some(known) => Answered {
+                ack: known.repeat(digest),
+                ..known
+            },
+            None => {
+                let command = Box::new(envelope.command);
+                self.ingest(ControlEvent::Operator { id, actor, command }, None)?;
+                let state = &self.kernel.state;
+                let known = state.answered(actor, id).copied();
+                known.ok_or_else(|| broken("a command without an answer"))?
+            }
+        };
+        let lsn = self.kernel.state.lsn;
+        if lsn <= self.kernel.durable {
+            let _ = answer.send(known.ack);
+        } else {
+            self.acks.push_back(Waiting { lsn, known, answer });
+        }
         Ok(())
     }
 
@@ -580,7 +769,8 @@ impl Coordinator {
                 .iter()
                 .map(|route| u64::from(route.lanes))
                 .sum(),
-            builders: u64::from(state.governor.builders()),
+            builders: u64::from(state.governor.builders())
+                + u64::from(state.governor.works_ahead()) * AHEAD as u64,
             islands: self.engines.levels.bytes() as u64 / 26_000 + 1,
             warm_cache: self.engines.warm_bytes(),
             batches: 2 * 64 * 8 * 1_024,
@@ -599,11 +789,10 @@ impl Coordinator {
             // The next commit checks the lease too. This one also keeps it.
             self.renew_at = now;
         }
-        let of_process = sample
-            .rss_bytes
-            .map(|rss| rss.saturating_sub(sample.data_plane_bytes));
+        let counted = ledger(&self.ledger());
+        self.governed = governed(self.governed, sample, counted);
         let reading = HostReading {
-            governed_bytes: Some(of_process.unwrap_or(0).max(ledger(&self.ledger()))),
+            governed_bytes: Some(self.governed),
             free_disk_bytes: sample.free_disk_bytes,
             swap_used_bytes: sample.swap_used_bytes,
             thermal: sample.thermal.map(|thermal| match thermal {
@@ -672,40 +861,124 @@ impl Coordinator {
         };
         let cancel = CancellationToken::new();
         let task = self.effects.spawn(work(cancel.clone(), reply));
-        self.running.insert(key, Running { cancel, task });
+        let go = None;
+        self.running.insert(key, Running { cancel, task, go });
         Ok(())
+    }
+
+    /// Starts a turn that puts its prompt together and then waits for [`Action::Send`].
+    fn prepare(&mut self, key: TurnKey) -> Result<(), SwarmError> {
+        // The agent may have ended since its grant.
+        let Some(slot) = self.kernel.state.fresh(key) else {
+            return Ok(());
+        };
+        let job = TurnJob::new(key, slot);
+        let own = self.next.iter().position(|next| next.text == job.text);
+        let next = own.map(|own| self.next.swap_remove(own));
+        if next.is_some() {
+            self.looked = None;
+        }
+        let ahead = next.and_then(|next| next.work).map(|(made, _)| made);
+        let engines = Arc::clone(&self.engines);
+        let (first, last) = (self.place()?, self.place()?);
+        let outcome = TurnOutcome::failed(ErrorClass::Transient, Fault::Request, Usage::default());
+        let lost = ControlEvent::TurnEnded {
+            key,
+            outcome: Box::new(outcome),
+        };
+        let (go, granted) = oneshot::channel();
+        self.effect(key, lost, |cancel, reply| {
+            Box::pin(async move {
+                let told = Told {
+                    started: |event| drop(first.send((event, None))),
+                    call_ended: |event| drop(last.send((event, None))),
+                };
+                let ended = turn::run(&engines, &job, &cancel, granted, ahead, told).await;
+                // The answer frees the agent, and then nothing may still hold the engines for it.
+                drop(engines);
+                if let Some((outcome, side)) = ended {
+                    let outcome = Box::new(outcome);
+                    reply.send(ControlEvent::TurnEnded { key, outcome }, side);
+                }
+            })
+        })?;
+        if let Some(running) = self.running.get_mut(&key) {
+            running.go = Some(go);
+        }
+        Ok(())
+    }
+
+    /// Has the messages of the next prompts made while every lane is still busy. A long transcript is
+    /// hundreds of messages to read, and a free lane would wait for them (NFR-011).
+    ///
+    /// Reading has no effect, so this needs no grant (CP-11). What `Text` holds decides every word,
+    /// and a turn takes only the messages of its own. So a wrong guess costs time and nothing else.
+    fn look_ahead(&mut self) {
+        let state = &self.kernel.state;
+        if self.looked != Some(state.lsn) {
+            self.looked = Some(state.lsn);
+            let slots = if state.governor.works_ahead() {
+                drr::upcoming::<AHEAD>(state)
+            } else {
+                [None; AHEAD]
+            };
+            let found = slots.map(|slot| slot.and_then(|slot| state.slot(slot)).map(Text::of));
+            self.next.retain(|next| {
+                // One that has its lane already is needed as soon as the grant is written.
+                let has_lane = state.slot(next.slot).is_some_and(|slot| {
+                    slot.state == SlotState::Leased && Text::of(slot) == next.text
+                });
+                let stays = has_lane || found.contains(&Some(next.text));
+                if !stays && let Some((_, task)) = &next.work {
+                    task.abort();
+                }
+                stays
+            });
+            for (slot, text) in slots.into_iter().zip(found) {
+                if let (Some(slot), Some(text)) = (slot, text)
+                    && self.next.len() < AHEAD
+                    && !self.next.iter().any(|next| next.text == text)
+                {
+                    self.next.push(Next {
+                        slot,
+                        text,
+                        since: state.lsn,
+                        work: None,
+                    });
+                }
+            }
+        }
+        for next in &mut self.next {
+            if next.work.is_some() || self.kernel.durable < next.since {
+                continue;
+            }
+            let (text, engines) = (next.text, Arc::clone(&self.engines));
+            let (tell, made) = oneshot::channel();
+            let task = self.effects.spawn(async move {
+                let messages = turn::messages(&engines, text).await;
+                // A turn that has them must not find the engines still in use here.
+                drop(engines);
+                let _not_wanted = tell.send(messages);
+            });
+            next.work = Some((made, task));
+        }
     }
 
     fn perform(&mut self, action: Action) -> Result<(), SwarmError> {
         match action {
             Action::Send { key, .. } => {
-                // The agent may have ended while its grant was written.
-                let Some(slot) = self.kernel.state.fresh(key) else {
+                let Some(go) = self.running.get_mut(&key).and_then(|turn| turn.go.take()) else {
                     return Ok(());
                 };
-                let job = TurnJob::new(key, slot);
-                let (engines, first) = (Arc::clone(&self.engines), self.place()?);
-                let outcome =
-                    TurnOutcome::failed(ErrorClass::Transient, Fault::Request, Usage::default());
-                let lost = ControlEvent::TurnEnded {
-                    key,
-                    outcome: Box::new(outcome),
-                };
-                self.effect(key, lost, |cancel, reply| {
-                    Box::pin(async move {
-                        let started = |event| drop(first.send((event, None)));
-                        let (outcome, side) = turn::run(&engines, &job, &cancel, started).await;
-                        // The answer frees the agent, and then nothing may still hold the engines for it.
-                        drop(engines);
-                        reply.send(
-                            ControlEvent::TurnEnded {
-                                key,
-                                outcome: Box::new(outcome),
-                            },
-                            side,
-                        );
-                    })
-                })
+                // The agent may have ended while its grant was written. Then the turn ends without
+                // a request, and without an answer that anybody waits for.
+                if self.kernel.state.fresh(key).is_some() {
+                    // It fails if the turn was cancelled in between.
+                    let _cancelled = go.send(());
+                } else {
+                    self.running.remove(&key);
+                }
+                Ok(())
             }
             Action::Query { key, .. }
             | Action::Transform { key, .. }
@@ -928,6 +1201,39 @@ mod tests {
             },
             least
         ));
+    }
+
+    /// `11f`, P2-M2: a sample without the memory of the process does not end the pressure, whether
+    /// the process or the ledger had raised it.
+    #[test]
+    fn p2_m2_a_failed_sample_keeps_what_was_in_effect() {
+        let sample = |rss: Option<u64>| HostSample {
+            rss_bytes: rss,
+            data_plane_bytes: 30 * MB,
+            ..HostSample::default()
+        };
+        let mut before = 0;
+        let mut next = |rss: Option<u64>, ledger: u64| {
+            before = governed(before, &sample(rss), ledger * MB);
+            before / MB
+        };
+        // Nothing is known yet but what the swarm counted itself.
+        assert_eq!(next(None, 4), 4);
+        assert_eq!(next(Some(90 * MB), 4), 60);
+        for _ in 0..3 {
+            assert_eq!(next(None, 4), 60);
+        }
+        // The ledger is still the least, and what it raised stays when it falls again.
+        assert_eq!(next(None, 70), 70);
+        for _ in 0..3 {
+            assert_eq!(next(None, 5), 70);
+        }
+        // A sample that works counts at once, also when it is lower.
+        assert_eq!(next(Some(50 * MB), 5), 20);
+        assert_eq!(next(None, 5), 20);
+        assert_eq!(next(Some(50 * MB), 48), 48);
+        assert_eq!(next(None, 5), 48);
+        assert_eq!(next(Some(50 * MB), 5), 20);
     }
 
     #[tokio::test]

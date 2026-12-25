@@ -24,14 +24,16 @@ use localrsi_types::{
     sandbox::SandboxLimits,
     verify::Verifier,
 };
-use tokio::time::Instant;
+use tokio::{sync::Semaphore, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     pool::{Pool, Priority},
     prompt::{Levels, WarmCache},
+    turn::READERS,
 };
 use crate::{
+    SpendMeter,
     core::{event::Cause, reducer, state::RunHeader},
     frame::{Batches, Frame},
     search::blackboard::CardPartition,
@@ -39,7 +41,11 @@ use crate::{
 };
 
 /// Section 7.1: queries that run at once.
-const SQL_PLACES: usize = 4;
+pub(crate) const SQL_PLACES: usize = 4;
+/// Agents whose tools work at once: enough that no place of the pools below stays empty while some
+/// of them compute. A tool that waits here is a few hundred bytes, and one that has begun holds its
+/// statement, the analysis of it, and results (`11f`, section 10).
+pub(super) const TOOL_PLACES: usize = 8;
 const SANDBOX_PLACES: usize = 2;
 /// Turns that the deadlines look at.
 const TIMES: usize = 64;
@@ -50,6 +56,7 @@ pub(crate) struct Engines {
     pub(crate) levels: Levels,
     /// In the order of `RunHeader::routes`.
     pub(crate) served: Vec<Served>,
+    pub(crate) meter: Option<Arc<dyn SpendMeter>>,
     pub(crate) discovery: DiscoveryHandle,
     /// The sandbox, and the only code that looks into a batch.
     pub(crate) batches: Arc<dyn Batches>,
@@ -63,9 +70,14 @@ pub(crate) struct Engines {
 
 /// Limits and caches of one process.
 pub(crate) struct Shared {
+    /// Entered before a tool reads what it has to do, and held until its answer is packed. The
+    /// other pools are entered inside of it, never the other way round.
+    pub(crate) tools: Pool,
     pub(crate) sql: Pool,
     pub(crate) transforms: Pool,
     pub(crate) cpu: Pool,
+    /// For the answers that are read while their lane has a new call already.
+    pub(crate) readers: Semaphore,
     warm: Mutex<WarmCache>,
     flights: Arc<Coalescer<Fetched, DataError>>,
     pub(crate) coalesced: AtomicU64,
@@ -120,9 +132,11 @@ impl Default for Shared {
     fn default() -> Self {
         let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         Self {
+            tools: Pool::new(TOOL_PLACES),
             sql: Pool::new(SQL_PLACES),
             transforms: Pool::new(SANDBOX_PLACES),
             cpu: Pool::new(cores.saturating_sub(2).max(1)),
+            readers: Semaphore::new(READERS),
             warm: Mutex::default(),
             flights: Arc::default(),
             coalesced: AtomicU64::new(0),
@@ -418,7 +432,7 @@ impl Engines {
             .warm
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .put(blob.clone());
+            .put(blob);
     }
 
     pub(crate) fn warm_bytes(&self) -> u64 {

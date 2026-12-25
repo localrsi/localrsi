@@ -91,12 +91,12 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use localrsi_types::{
     data::{
-        InnerSplit, Partition, QueryFingerprint, SchemaCatalog, TableRef, VaultRewriteResult,
-        VaultSplitSpec, VisibleSchema,
+        InnerSplit, OutputRole, Partition, QueryFingerprint, SchemaCatalog, TableRef,
+        VaultRewriteResult, VaultSplitSpec, VisibleSchema,
     },
     error::{DataError, SqlGuardError, SqlRejection},
     id::ContentHash,
@@ -140,6 +140,9 @@ pub const ENTITY_BUCKET_FUNCTION: &str = "_localrsi_entity_bucket";
 
 /// Budget of the text-to-SQL lookup in front of the parser (spec `04`, section 4.6).
 const SEAL_CACHE_BYTES: u64 = 2 * 1024 * 1024;
+/// Budget of [`SealPolicy::describe`]. A claim is described when it is proposed, registered, tested
+/// and checked, and each time costs two trees and a copy of every CTE (`11f`, section 10).
+const DESCRIBED_BYTES: u64 = 512 * 1024;
 
 fn reject(code: SqlRejection) -> SqlGuardError {
     SqlGuardError { code, name: None }
@@ -157,6 +160,19 @@ fn reject_name(code: SqlRejection, name: impl fmt::Display) -> SqlGuardError {
 pub struct SealPolicy {
     compiled: Compiled,
     recent: ByteLru<SealedSql>,
+    described: ByteLru<Arc<QueryFingerprint>>,
+}
+
+/// Key of the lookups in front of the parser.
+fn input_key(sql: &str, partition: Partition, max_rows: u32) -> ContentHash {
+    ContentHash::of_parts(
+        "localrsi.seal_input.v1",
+        &[
+            sql.as_bytes(),
+            &partition_tag(partition),
+            &max_rows.to_le_bytes(),
+        ],
+    )
 }
 
 impl SealPolicy {
@@ -182,6 +198,7 @@ impl SealPolicy {
         Self {
             compiled,
             recent: ByteLru::new(SEAL_CACHE_BYTES),
+            described: ByteLru::new(DESCRIBED_BYTES),
         }
     }
 
@@ -207,21 +224,18 @@ impl SealPolicy {
         partition: Partition,
         max_rows: u32,
     ) -> Result<SealedSql, SqlGuardError> {
-        let key = ContentHash::of_parts(
-            "localrsi.seal_input.v1",
-            &[
-                sql.as_bytes(),
-                &partition_tag(partition),
-                &max_rows.to_le_bytes(),
-            ],
-        );
+        let key = input_key(sql, partition, max_rows);
         if let Some(sealed) = self.recent.get(&key) {
             return Ok(sealed);
         }
         let sealed = self.seal_uncached(sql, partition, max_rows)?;
+        self.remember(key, &sealed);
+        Ok(sealed)
+    }
+
+    fn remember(&self, key: ContentHash, sealed: &SealedSql) {
         let size = sealed.as_sql().len() + sealed.fingerprint.canonical_sql.get().len() + 512;
         self.recent.insert(key, sealed.clone(), size as u64);
-        Ok(sealed)
     }
 
     /// [`Self::seal`] without the lookup, for benchmark `B4`.
@@ -238,18 +252,27 @@ impl SealPolicy {
     }
 
     /// The fingerprint of a claim's query, with its parts (P2-C1, P2-H3). It costs more than the
-    /// one that every sealed query has, and only the check of a claim needs it.
+    /// one that every sealed query has, and only the check of a claim needs it. The query is sealed
+    /// on the way, so [`Self::seal`] finds it afterwards.
     pub fn describe(
         &self,
         sql: &str,
         partition: Partition,
         max_rows: u32,
     ) -> Result<QueryFingerprint, SqlGuardError> {
+        let key = input_key(sql, partition, max_rows);
+        if let Some(known) = self.described.get(&key) {
+            return Ok(QueryFingerprint::clone(&known));
+        }
         let draft = self.rewrite(sql, partition, max_rows)?;
         draft.verify()?;
         let (query, facts) = (draft.query.clone(), draft.facts.clone());
-        let mut fingerprint = self.finish(draft)?.fingerprint;
-        anatomy::describe(&self.compiled, &facts, &query, &mut fingerprint);
+        let sealed = self.finish(draft)?;
+        self.remember(key, &sealed);
+        let mut fingerprint = sealed.fingerprint;
+        anatomy::describe(&self.compiled, &facts, *query, &mut fingerprint);
+        let known = Arc::new(fingerprint.clone());
+        self.described.insert(key, known, weight(&fingerprint));
         Ok(fingerprint)
     }
 
@@ -361,6 +384,31 @@ impl SealPolicy {
             row_limit: u32::MAX,
         })
     }
+}
+
+/// Bytes of a fingerprint, for the budget of the ones that are kept. Names count with 64 bytes.
+fn weight(fingerprint: &QueryFingerprint) -> u64 {
+    let roles = &fingerprint.roles;
+    let columns = [
+        &roles.aggregated,
+        &roles.grouping,
+        &roles.predicates,
+        &roles.subqueries,
+        &roles.ordering,
+    ];
+    let of_output = |output: &OutputRole| 2 + output.contrast.len() + 2 * output.links.len();
+    let mut names = fingerprint.tables.len()
+        + columns.map(Vec::len).into_iter().sum::<usize>()
+        + roles.outputs.iter().map(of_output).sum::<usize>();
+    let mut text = fingerprint.canonical_sql.get().len();
+    if let Some(parts) = &fingerprint.parts {
+        text += parts.body.get().len();
+        for rows in &parts.measured {
+            text += rows.sql.get().len();
+            names += 1 + rows.columns.len();
+        }
+    }
+    (text + 64 * names + 1_024) as u64
 }
 
 /// Rewritten SQL that has not passed the round-trip check. Nothing executes it.

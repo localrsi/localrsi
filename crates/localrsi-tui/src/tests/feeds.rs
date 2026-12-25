@@ -1,4 +1,10 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use localrsi_types::{
     control::{CommandAck, SnapshotSource},
@@ -7,17 +13,19 @@ use localrsi_types::{
 };
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tokio::{
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     task::JoinSet,
     time::timeout,
 };
 
 use super::support::{self, FakeStore, Latest, Recorder, Sim};
 use crate::{
-    LiveView,
+    HANDOVER, LiveView, ScreenThread, Shutdown,
     app::{App, Machine},
     attach,
     feed::{Batch, Follower},
+    meter::Meter,
+    until_over,
 };
 
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -47,8 +55,9 @@ async fn a_slow_screen_loses_no_event_and_never_blocks_the_sender() {
     let store = Arc::new(FakeStore::default());
     let (sender, receiver) = broadcast::channel(16);
     let (out, mut batches) = mpsc::channel(1);
-    let task =
-        tokio::spawn(Follower::new(support::run_id(), store.clone(), out).run(Some(receiver)));
+    let meter = Arc::new(Meter::default());
+    let follower = Follower::new(support::run_id(), store.clone(), out, Arc::clone(&meter));
+    let task = tokio::spawn(follower.run(Some(receiver)));
     // The screen reads nothing. `send` of a broadcast is synchronous, so this loop would show it.
     for seq in 1..=5_000 {
         store.state().events.push(event(seq));
@@ -73,7 +82,7 @@ async fn gaps_that_nobody_can_fill_are_counted() {
     let store = Arc::new(FakeStore::default());
     let (sender, receiver) = broadcast::channel(16);
     let (out, mut batches) = mpsc::channel(8);
-    let follower = Follower::new(support::run_id(), store, out);
+    let follower = Follower::new(support::run_id(), store, out, Arc::default());
     tokio::spawn(follower.run(Some(receiver)));
     let mut foreign = event(3);
     foreign.run_id = localrsi_types::id::RunId([9; 16]);
@@ -89,7 +98,15 @@ async fn a_failing_store_is_reported_and_recovers() {
     *store.state() = support::filled(RunPhase::Scout, VaultIsolation::Physical);
     store.state().fail = true;
     let mut tasks = JoinSet::new();
-    let mut inlets = attach(&mut tasks, support::run_id(), store.clone(), None, None);
+    let meter = Arc::default();
+    let mut inlets = attach(
+        &mut tasks,
+        support::run_id(),
+        store.clone(),
+        None,
+        None,
+        meter,
+    );
     let mut app = App::new(support::run_id(), false, Machine::default());
     timeout(PATIENCE, inlets.store.changed())
         .await
@@ -125,9 +142,18 @@ async fn commands_go_through_the_port_and_come_back() {
         events: receiver,
         snapshots: source.clone(),
         control: control.clone(),
+        shutdown: Box::pin(std::future::pending()),
     };
     let mut tasks = JoinSet::new();
-    let mut inlets = attach(&mut tasks, support::run_id(), store, Some(live), None);
+    let meter = Arc::default();
+    let mut inlets = attach(
+        &mut tasks,
+        support::run_id(),
+        store,
+        Some(live),
+        None,
+        meter,
+    );
     let mut app = App::new(support::run_id(), true, Machine::default());
     inlets.drain(&mut app);
     assert!(Arc::ptr_eq(&app.snapshot, &source.latest()));
@@ -172,6 +198,7 @@ async fn a_full_command_queue_is_busy() {
         store,
         commands,
         acks,
+        meter: Arc::default(),
     };
     let mut app = App::new(support::run_id(), true, Machine::default());
     for waiting in [1, 1, 1] {
@@ -180,4 +207,64 @@ async fn a_full_command_queue_is_busy() {
         inlets.submit(&mut app, envelope);
         assert_eq!(app.waiting_commands(), waiting);
     }
+}
+
+/// `11f`: a run that is cancelled or fails ends its view, without a key and without a signal.
+#[tokio::test]
+async fn the_view_ends_when_its_owner_says_so() {
+    /// Ends the thread that does not listen, also when the test fails.
+    struct Released(Arc<AtomicBool>);
+    impl Drop for Released {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let released = Released(Arc::default());
+    // Draws until it is told to stop, like the real one, and counts as restored after that.
+    let restored = Arc::new(AtomicBool::new(false));
+    let screen = |ends: bool| {
+        let (restored, released) = (Arc::clone(&restored), Arc::clone(&released.0));
+        ScreenThread::start(move |stop| {
+            let over = || released.load(Ordering::SeqCst) || (ends && stop.load(Ordering::SeqCst));
+            while !over() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            restored.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap()
+    };
+    let (cancel, cancelled) = oneshot::channel::<()>();
+    let leave: Shutdown = Box::pin(async move {
+        let _ = cancelled.await;
+    });
+    let (thread, finished) = screen(true);
+    let view = tokio::spawn(until_over(thread, finished, leave));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!view.is_finished(), "it draws until somebody ends it");
+    let asked = Instant::now();
+    cancel.send(()).unwrap();
+    timeout(PATIENCE, view).await.unwrap().unwrap().unwrap();
+    assert!(asked.elapsed() < HANDOVER);
+    assert!(
+        restored.load(Ordering::SeqCst),
+        "the thread has ended first"
+    );
+
+    // It was over before the view began, and a terminal that is stalled does not hold it.
+    restored.store(false, Ordering::SeqCst);
+    let (thread, finished) = screen(false);
+    let asked = Instant::now();
+    let over = until_over(thread, finished, std::future::ready(()));
+    timeout(PATIENCE, over).await.unwrap().unwrap();
+    assert!(asked.elapsed() >= HANDOVER);
+    assert!(!restored.load(Ordering::SeqCst), "it still draws");
+    // No thread is left behind for the tests that come later.
+    drop(released);
+    let ended = async {
+        while !restored.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(PATIENCE, ended).await.unwrap();
 }

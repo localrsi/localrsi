@@ -1,9 +1,11 @@
 //! `RunStore` on `state.db`.
 
+use std::sync::LazyLock;
+
 use async_trait::async_trait;
 use localrsi_types::{
     cluster::RolloutBatch,
-    error::{BudgetResource, ErrorReport, StoreError},
+    error::{ErrorReport, StoreError},
     id::{AgentId, BatchId, ContentHash, HypothesisId, RunId, StepId},
     inference::TokenUsage,
     num::{FiniteF64, MicroUsd},
@@ -22,10 +24,11 @@ use sqlx::sqlite::SqliteRow;
 
 use super::{
     access::{
-        Packed, Write, bytes, conflict, db, get, hash, int, key, missing, receipt_hash, tag,
+        Need, Packed, Write, bytes, conflict, db, get, hash, int, key, missing, receipt_hash, tag,
         unsigned, untag,
     },
-    recipes::Recipe,
+    observe,
+    recipes::{Copies, Recipe},
     sqlite::{Databases, Value, backend},
 };
 
@@ -117,25 +120,28 @@ pub(crate) fn step_outcome(row: &SqliteRow) -> Result<Option<StepOutcome>, Store
     })
 }
 
-pub(crate) async fn put_receipt(
+/// Together, because a battery has dozens and all agents wait for the commit (NFR-011).
+pub(crate) fn put_receipts(
     write: &mut Write<'_>,
-    run: RunId,
-    receipt: &StoredReceipt,
+    receipts: &[StoredReceipt],
 ) -> Result<(), StoreError> {
-    let sql = "INSERT INTO verification_receipts (receipt_hash, run_id, kind, subject, schema_version, body_json, created_ms) \
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (receipt_hash) DO NOTHING";
-    sqlx::query(sql)
-        .bind(receipt.receipt_hash.0.as_slice())
-        .bind(run.0.as_slice())
-        .bind(tag(&receipt.kind)?)
-        .bind(receipt.subject.map(|subject| subject.0.to_vec()))
-        .bind(i64::from(receipt.schema_version))
-        .bind(receipt.body_json.as_str())
-        .bind(write.now)
-        .execute(&mut *write.tx)
-        .await
-        .map(drop)
-        .map_err(db)
+    static PUT: LazyLock<Copies> = LazyLock::new(|| Copies::of(Recipe::PutReceipt));
+    let kinds = receipts.iter().map(|receipt| tag(&receipt.kind));
+    let kinds: Vec<String> = kinds.collect::<Result<_, _>>()?;
+    let rows = receipts.iter().zip(&kinds).map(|(receipt, kind)| {
+        let subject = receipt.subject.as_ref();
+        [
+            ("receipt", Value::Blob(&receipt.receipt_hash.0)),
+            ("kind", Value::Text(kind)),
+            (
+                "subject",
+                subject.map_or(Value::Null, |subject| Value::Blob(&subject.0)),
+            ),
+            ("version", Value::Int(i64::from(receipt.schema_version))),
+            ("body", Value::Text(&receipt.body_json)),
+        ]
+    });
+    write.copies_later(&PUT, &rows.collect::<Vec<_>>())
 }
 
 /// Returns whether it was new.
@@ -152,41 +158,42 @@ pub(crate) async fn register(
         ("claim", Value::Text(&body)),
         ("claim_version", Value::Int(1)),
     ];
-    let new = write
-        .run(Recipe::RegisterHypothesis, &values)
-        .await?
-        .is_some();
+    let new = write.change(Recipe::RegisterHypothesis, &values).await? > 0;
     if new {
-        count(write).await?;
+        count(write, 1)?;
         let event = SwarmEventKind::HypothesisRegistered {
             hypothesis_id: hypothesis,
-            m: write.m_run,
+            m: write.ends.m_run,
         };
-        write.event(&event).await?;
+        write.event(&event)?;
     }
     Ok(new)
 }
 
-/// MT-04. Implicit rows make no event each, because there can be hundreds of thousands.
+/// MT-04. Implicit rows make no event each, because there can be hundreds of thousands. They are
+/// written together, because one query can have thousands (NFR-011).
 pub(crate) async fn register_implicit(
     write: &mut Write<'_>,
-    hypothesis: HypothesisId,
+    groups: &[HypothesisId],
 ) -> Result<(), StoreError> {
-    let values = [("hypothesis", Value::Blob(&hypothesis.0))];
-    if write
-        .run(Recipe::RegisterImplicit, &values)
-        .await?
-        .is_some()
-    {
-        count(write).await?;
+    static REGISTER: LazyLock<Copies> = LazyLock::new(|| Copies::of(Recipe::RegisterImplicit));
+    let rows = groups
+        .iter()
+        .map(|group| [("hypothesis", Value::Blob(&group.0))]);
+    match write.copies(&REGISTER, &rows.collect::<Vec<_>>()).await? {
+        0 => Ok(()),
+        new => count(write, new),
     }
-    Ok(())
 }
 
-async fn count(write: &mut Write<'_>) -> Result<(), StoreError> {
-    let row = write.run(Recipe::CountHypothesis, &[]).await?;
-    write.m_run = unsigned(&row.ok_or_else(|| missing("run"))?, "m_run")?;
-    Ok(())
+fn count(write: &mut Write<'_>, new: u64) -> Result<(), StoreError> {
+    let values = [("new", Value::Int(int(new)?))];
+    write.ends.m_run += new;
+    write.later(
+        Recipe::CountHypothesis.script(),
+        &values,
+        Need::Entity("run"),
+    )
 }
 
 async fn put_agent(
@@ -209,14 +216,14 @@ async fn put_agent(
         .bind(i64::from(agent.tool_calls))
         .bind(int(agent.tokens_used)?)
         .bind(agent.target.map(|target| target.0.to_vec()))
-        .execute(&mut *write.tx)
+        .execute(write.connection().await?)
         .await
         .map_err(db)?;
     let stored: Vec<Vec<u8>> = sqlx::query_scalar(
         "SELECT blob_hash FROM agent_messages WHERE agent_id = ?1 ORDER BY position",
     )
     .bind(agent.agent_id.0.as_slice())
-    .fetch_all(&mut *write.tx)
+    .fetch_all(write.connection().await?)
     .await
     .map_err(db)?;
     let same = stored
@@ -230,45 +237,23 @@ async fn put_agent(
         ));
     }
     for (position, message) in agent.transcript.iter().enumerate().skip(stored.len()) {
-        put_message(write, agent.agent_id, position as u32, *message).await?;
+        put_message(write, agent.agent_id, position as u32, *message)?;
     }
     Ok(())
 }
 
-pub(crate) async fn put_message(
+pub(crate) fn put_message(
     write: &mut Write<'_>,
     agent: AgentId,
     position: u32,
     message: ContentHash,
 ) -> Result<(), StoreError> {
-    sqlx::query("INSERT INTO agent_messages (agent_id, position, blob_hash) VALUES (?1, ?2, ?3)")
-        .bind(agent.0.as_slice())
-        .bind(i64::from(position))
-        .bind(message.0.as_slice())
-        .execute(&mut *write.tx)
-        .await
-        .map(drop)
-        .map_err(db)
-}
-
-/// Which limit a refused reservation hit.
-pub(crate) async fn exhausted(
-    write: &mut Write<'_>,
-    run: RunId,
-    spend: u64,
-) -> Result<StoreError, StoreError> {
-    let sql = "SELECT max_spend_microusd IS NOT NULL AND spend_settled + spend_reserved + ?2 > max_spend_microusd \
-               FROM runs WHERE run_id = ?1";
-    let query = sqlx::query_scalar::<_, bool>(sql)
-        .bind(run.0.as_slice())
-        .bind(int(spend)?);
-    let by_spend = query.fetch_one(&mut *write.tx).await.map_err(db)?;
-    let resource = if by_spend {
-        BudgetResource::Spend
-    } else {
-        BudgetResource::Tokens
-    };
-    Ok(StoreError::BudgetExhausted { resource })
+    let values = [
+        ("agent", Value::Blob(&agent.0)),
+        ("position", Value::Int(i64::from(position))),
+        ("hash", Value::Blob(&message.0)),
+    ];
+    write.later(Recipe::PutMessage.script(), &values, Need::Nothing)
 }
 
 fn hypothesis(row: &SqliteRow, run_id: RunId) -> Result<HypothesisCandidate, StoreError> {
@@ -393,7 +378,7 @@ impl RunStore for Databases {
         sqlx::query("UPDATE runs SET lease_expires_ms = ?2 WHERE run_id = ?1")
             .bind(lease.run_id.0.as_slice())
             .bind(expires_at)
-            .execute(&mut *write.tx)
+            .execute(write.connection().await?)
             .await
             .map_err(db)?;
         write.commit().await?;
@@ -407,7 +392,7 @@ impl RunStore for Databases {
         let mut write = self.write(&lease, false).await?;
         sqlx::query("UPDATE runs SET lease_expires_ms = 0, lease_owner = NULL WHERE run_id = ?1")
             .bind(lease.run_id.0.as_slice())
-            .execute(&mut *write.tx)
+            .execute(write.connection().await?)
             .await
             .map_err(db)?;
         write.commit().await
@@ -428,9 +413,7 @@ impl RunStore for Databases {
         if write.run(Recipe::AdvancePhase, &values).await?.is_none() {
             return Err(conflict(&old, &new));
         }
-        write
-            .event(&SwarmEventKind::PhaseEntered { phase: to })
-            .await?;
+        write.event(&SwarmEventKind::PhaseEntered { phase: to })?;
         write.commit().await
     }
 
@@ -455,7 +438,7 @@ impl RunStore for Databases {
             .bind(lease.run_id.0.as_slice())
             .bind(dataset_fingerprint.0.as_slice())
             .bind(split_hash.0.as_slice())
-            .execute(&mut *write.tx)
+            .execute(write.connection().await?)
             .await
             .map_err(db)?;
         if done.rows_affected() == 0 {
@@ -529,9 +512,10 @@ impl RunStore for Databases {
                 Value::Int(i64::from(limits.max_step_attempts)),
             ),
         ];
+        let budget = Need::Budget(intent.reserve_spend.0);
         let known = sqlx::query("SELECT * FROM steps WHERE step_id = ?1")
             .bind(intent.step_id.0.as_slice())
-            .fetch_optional(&mut *write.tx)
+            .fetch_optional(write.connection().await?)
             .await
             .map_err(db)?;
         let start = match known {
@@ -540,6 +524,12 @@ impl RunStore for Databases {
                 None if get::<&str>(&row, "state")? == "quarantined" => StepStart::Quarantined,
                 None => {
                     // The process died during the step.
+                    lose_attempts(
+                        &mut write,
+                        intent.step_id,
+                        unsigned(&row, "reserved_spend")?,
+                    )
+                    .await?;
                     write.run(Recipe::ChargeAbandoned, &step).await?;
                     if unsigned(&row, "attempt")? >= u64::from(limits.max_step_attempts) {
                         write.run(Recipe::QuarantineStep, &amounts).await?;
@@ -550,14 +540,7 @@ impl RunStore for Databases {
                         put_agent(&mut write, lease.run_id, &agent).await?;
                         StepStart::Quarantined
                     } else {
-                        if write.run(Recipe::Reserve, &amounts).await?.is_none() {
-                            return Err(exhausted(
-                                &mut write,
-                                lease.run_id,
-                                intent.reserve_spend.0,
-                            )
-                            .await?);
-                        }
+                        write.later(Recipe::Reserve.script(), &amounts, budget)?;
                         let row = write.run(Recipe::RetryStep, &amounts).await?;
                         let row = row.ok_or_else(|| missing("step"))?;
                         StepStart::Execute {
@@ -567,9 +550,7 @@ impl RunStore for Databases {
                 }
             },
             None => {
-                if write.run(Recipe::Reserve, &amounts).await?.is_none() {
-                    return Err(exhausted(&mut write, lease.run_id, intent.reserve_spend.0).await?);
-                }
+                write.later(Recipe::Reserve.script(), &amounts, budget)?;
                 let kind = tag(&intent.kind)?;
                 let values = [
                     amounts[0],
@@ -584,7 +565,7 @@ impl RunStore for Databases {
                     ("adapter_hash", Value::Null),
                     ("adapter_version", Value::Int(0)),
                 ];
-                write.run(Recipe::OpenStep, &values).await?;
+                write.later(Recipe::OpenStep.script(), &values, Need::Nothing)?;
                 StepStart::Execute { attempt: 1 }
             }
         };
@@ -613,7 +594,7 @@ impl RunStore for Databases {
         let mut write = self.write(lease, false).await?;
         let known = sqlx::query("SELECT * FROM steps WHERE step_id = ?1")
             .bind(step_id.0.as_slice())
-            .fetch_optional(&mut *write.tx)
+            .fetch_optional(write.connection().await?)
             .await
             .map_err(db)?;
         let known = known.ok_or_else(|| missing(format!("step {step_id}")))?;
@@ -625,25 +606,23 @@ impl RunStore for Databases {
             };
         }
         for blob in &packed {
-            blob.insert(&mut write.tx).await?;
+            blob.insert(&mut write)?;
         }
         let kind = untag(get(&known, "kind")?)?;
-        finish_step(&mut write, step_id, &outcome, None, false).await?;
+        finish_step(&mut write, step_id, &outcome, None, false)?;
         put_agent(&mut write, lease.run_id, &agent).await?;
         let (usage, error) = match outcome {
             StepOutcome::Ok { usage, .. } => (usage, None),
             StepOutcome::Err { error, usage, .. } => (usage, Some(error)),
         };
-        write
-            .event(&SwarmEventKind::StepCompleted {
-                step_id,
-                step_kind: kind,
-                usage,
-                error,
-            })
-            .await?;
+        write.event(&SwarmEventKind::StepCompleted {
+            step_id,
+            step_kind: kind,
+            usage,
+            error,
+        })?;
         for event in &events {
-            write.event(event).await?;
+            write.event(event)?;
         }
         write.commit().await
     }
@@ -658,12 +637,10 @@ impl RunStore for Databases {
         let claim_hash = ContentHash::of_json("localrsi.claim.v1", claim)?;
         let mut write = self.write(lease, false).await?;
         register(&mut write, hypothesis, claim_hash, claim).await?;
-        for other in implicit {
-            register_implicit(&mut write, *other).await?;
-        }
+        register_implicit(&mut write, implicit).await?;
         let stored = sqlx::query("SELECT claim_hash FROM hypotheses WHERE hypothesis_id = ?1")
             .bind(hypothesis.0.as_slice())
-            .fetch_one(&mut *write.tx)
+            .fetch_one(write.connection().await?)
             .await
             .map_err(db)?;
         let claim_hash = bytes(&stored, "claim_hash")?.map(ContentHash);
@@ -701,7 +678,7 @@ impl RunStore for Databases {
                     .map(|effect| effect.value.get()),
             )
             .bind(serde_json::to_string(&body)?)
-            .fetch_optional(&mut *write.tx)
+            .fetch_optional(write.connection().await?)
             .await
             .map_err(db)?;
         row.ok_or_else(|| missing(format!("hypothesis {}", hypothesis.hypothesis_id)))?;
@@ -709,7 +686,7 @@ impl RunStore for Databases {
             hypothesis_id: hypothesis.hypothesis_id,
             status: hypothesis.status,
         };
-        write.event(&event).await?;
+        write.event(&event)?;
         write.commit().await
     }
 
@@ -743,7 +720,7 @@ impl RunStore for Databases {
             .bind(cell.key.method.as_str())
             .bind(i64::from(cell.key.effect_band))
             .bind(i64::from(cell.key.complexity_band))
-            .fetch_optional(&mut *write.tx)
+            .fetch_optional(write.connection().await?)
             .await
             .map_err(db)?;
         let before = before.map(|row| key::<16>(&row, "elite")).transpose()?;
@@ -755,7 +732,7 @@ impl RunStore for Databases {
                 elite: cell.elite,
                 score: cell.score,
             };
-            write.event(&event).await?;
+            write.event(&event)?;
         }
         write.commit().await?;
         Ok(changed)
@@ -787,7 +764,7 @@ impl RunStore for Databases {
 
     async fn put_receipt(&self, lease: &Lease, receipt: &StoredReceipt) -> Result<(), StoreError> {
         let mut write = self.write(lease, false).await?;
-        put_receipt(&mut write, lease.run_id, receipt).await?;
+        put_receipts(&mut write, std::slice::from_ref(receipt))?;
         write.commit().await
     }
 
@@ -821,7 +798,7 @@ impl RunStore for Databases {
         let mut write = self.write(lease, true).await?;
         let known = sqlx::query("SELECT freeze_hash FROM freezes WHERE run_id = ?1")
             .bind(lease.run_id.0.as_slice())
-            .fetch_optional(&mut *write.tx)
+            .fetch_optional(write.connection().await?)
             .await
             .map_err(db)?;
         if let Some(known) = known {
@@ -844,7 +821,7 @@ impl RunStore for Databases {
             .bind(frozen.finalists.len() as i64)
             .bind(serde_json::to_string(frozen)?)
             .bind(write.now)
-            .execute(&mut *write.tx)
+            .execute(write.connection().await?)
             .await
             .map_err(db)?;
         for finalist in &frozen.finalists {
@@ -854,19 +831,17 @@ impl RunStore for Databases {
             let row = sqlx::query(sql)
                 .bind(finalist.registration.hypothesis_id.0.as_slice())
                 .bind(finalist.finding.as_str())
-                .fetch_optional(&mut *write.tx)
+                .fetch_optional(write.connection().await?)
                 .await
                 .map_err(db)?;
             row.ok_or_else(|| conflict("a hypothesis that did not survive", "finalist"))?;
         }
         let finalists = frozen.finalists.len() as u64;
-        write
-            .event(&SwarmEventKind::FinalistsFrozen {
-                freeze_hash,
-                finalists,
-                m_run: frozen.m_run,
-            })
-            .await?;
+        write.event(&SwarmEventKind::FinalistsFrozen {
+            freeze_hash,
+            finalists,
+            m_run: frozen.m_run,
+        })?;
         write.commit().await?;
         Ok(freeze_hash)
     }
@@ -908,7 +883,7 @@ impl RunStore for Databases {
         let mut write = self.write(lease, true).await?;
         let known = sqlx::query("SELECT receipt_hash FROM verification_receipts WHERE run_id = ?1 AND kind = 'certification'")
             .bind(lease.run_id.0.as_slice())
-            .fetch_optional(&mut *write.tx)
+            .fetch_optional(write.connection().await?)
             .await
             .map_err(db)?;
         if let Some(known) = known {
@@ -919,7 +894,7 @@ impl RunStore for Databases {
                 Err(conflict("certified", "certified with another result"))
             };
         }
-        put_receipt(&mut write, lease.run_id, &receipt).await?;
+        put_receipts(&mut write, std::slice::from_ref(&receipt))?;
         for certificate in &certification.certificates {
             put_certificate(&mut write, lease.run_id, certificate).await?;
         }
@@ -954,7 +929,7 @@ impl RunStore for Databases {
             .bind(i64::from(checkpoint.schema_version))
             .bind(serde_json::to_string(checkpoint)?)
             .bind(write.now)
-            .execute(&mut *write.tx)
+            .execute(write.connection().await?)
             .await
             .map_err(db)?;
         write.commit().await
@@ -976,7 +951,7 @@ impl RunStore for Databases {
             .await
             .map_err(backend)?;
         let mut write = self.write(lease, false).await?;
-        packed.insert(&mut write.tx).await?;
+        packed.insert(&mut write)?;
         let sql = "INSERT INTO rollout_batches (batch_id, run_id, node_id, adapter_version, rollouts, state, blob_hash, received_ms) \
                    VALUES (?1, ?2, ?3, ?4, ?5, 'accepted', ?6, ?7) ON CONFLICT (batch_id) DO NOTHING";
         let done = sqlx::query(sql)
@@ -987,7 +962,7 @@ impl RunStore for Databases {
             .bind(batch.rollouts.len() as i64)
             .bind(packed.hash.0.as_slice())
             .bind(write.now)
-            .execute(&mut *write.tx)
+            .execute(write.connection().await?)
             .await
             .map_err(db)?;
         write.commit().await?;
@@ -1012,7 +987,7 @@ impl RunStore for Databases {
         let rows = sqlx::query(sql)
             .bind(lease.run_id.0.as_slice())
             .bind(i64::from(limit))
-            .fetch_all(&mut *write.tx)
+            .fetch_all(write.connection().await?)
             .await
             .map_err(db)?;
         write.commit().await?;
@@ -1070,6 +1045,26 @@ impl RunStore for Databases {
         };
         rows.iter().map(event).collect()
     }
+
+    async fn findings(
+        &self,
+        run_id: RunId,
+        changed_after: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<FindingRow>, StoreError> {
+        observe::findings(self, run_id, changed_after, limit).await
+    }
+
+    async fn finding_counts(
+        &self,
+        run_id: RunId,
+    ) -> Result<Vec<(HypothesisStatus, u64)>, StoreError> {
+        observe::finding_counts(self, run_id).await
+    }
+
+    async fn closed_epoch(&self, run_id: RunId) -> Result<u32, StoreError> {
+        observe::closed_epoch(self, run_id).await
+    }
 }
 
 pub(crate) async fn set_status(
@@ -1080,16 +1075,14 @@ pub(crate) async fn set_status(
     let done = sqlx::query("UPDATE runs SET status = ?2 WHERE run_id = ?1 AND status <> ?2")
         .bind(run.0.as_slice())
         .bind(tag(&status)?)
-        .execute(&mut *write.tx)
+        .execute(write.connection().await?)
         .await
         .map_err(db)?;
     if done.rows_affected() == 1 {
-        write
-            .event(&SwarmEventKind::StatusChanged {
-                status,
-                budget: None,
-            })
-            .await?;
+        write.event(&SwarmEventKind::StatusChanged {
+            status,
+            budget: None,
+        })?;
     }
     Ok(())
 }
@@ -1110,9 +1103,40 @@ pub(crate) async fn offer(
     key(&row.ok_or_else(|| missing("archive cell"))?, "elite")
 }
 
+/// The process died during `step`. What its tries can have cost beyond `reserved` counts as spent,
+/// like the reservation itself (`11f`, H-4).
+async fn lose_attempts(
+    write: &mut Write<'_>,
+    step: StepId,
+    reserved: u64,
+) -> Result<(), StoreError> {
+    let sql = "SELECT COALESCE(SUM(COALESCE(billed_micro_usd, reserved_micro_usd)), 0) AS most \
+               FROM step_attempts WHERE step_id = ?1";
+    let row = sqlx::query(sql)
+        .bind(step.0.as_slice())
+        .fetch_one(write.connection().await?)
+        .await
+        .map_err(db)?;
+    let lost = unsigned(&row, "most")?.saturating_sub(reserved);
+    if lost > 0 {
+        let values = [
+            ("lost", Value::Int(int(lost)?)),
+            ("lost_tokens", Value::Int(0)),
+        ];
+        write.run(Recipe::LoseAttempts, &values).await?;
+    }
+    forget_attempts(write, step)
+}
+
+/// The cost of the turn of `step` is in the same transaction.
+pub(crate) fn forget_attempts(write: &mut Write<'_>, step: StepId) -> Result<(), StoreError> {
+    let values = [("step", Value::Blob(&step.0))];
+    write.later(Recipe::ForgetAttempts.script(), &values, Need::Nothing)
+}
+
 /// Settles the reservation and closes the step. `charged` is what the budget pays when that
 /// differs from the usage of the last try.
-pub(crate) async fn finish_step(
+pub(crate) fn finish_step(
     write: &mut Write<'_>,
     step: StepId,
     outcome: &StepOutcome,
@@ -1153,14 +1177,14 @@ pub(crate) async fn finish_step(
         ),
         ("tool_deadline", Value::Int(i64::from(deadline))),
     ];
-    write.run(Recipe::SettleRun, &values).await?;
     let close = if output.is_some() {
         Recipe::FinishStep
     } else {
         Recipe::FailStep
     };
-    let closed = write.run(close, &values).await?;
-    closed.map(drop).ok_or(StoreError::ReplayMismatch { step })
+    write.later(Recipe::SettleRun.script(), &values, Need::Running(step))?;
+    write.later(close.script(), &values, Need::Running(step))?;
+    forget_attempts(write, step)
 }
 
 async fn put_certificate(
@@ -1184,7 +1208,7 @@ async fn put_certificate(
         .bind(certificate.p_adjusted.log10_p())
         .bind(tag(&certificate.verdict)?)
         .bind(serde_json::to_string(certificate)?)
-        .execute(&mut *write.tx)
+        .execute(write.connection().await?)
         .await
         .map_err(db)?;
     let status = match certificate.verdict {
@@ -1194,14 +1218,14 @@ async fn put_certificate(
     sqlx::query("UPDATE hypotheses SET status = ?2 WHERE hypothesis_id = ?1")
         .bind(certificate.hypothesis_id.0.as_slice())
         .bind(status)
-        .execute(&mut *write.tx)
+        .execute(write.connection().await?)
         .await
         .map_err(db)?;
     let event = SwarmEventKind::Certified {
         hypothesis_id: certificate.hypothesis_id,
         verdict: certificate.verdict,
     };
-    write.event(&event).await
+    write.event(&event)
 }
 
 /// The summary that [`RunStore::put_certification`] stored.

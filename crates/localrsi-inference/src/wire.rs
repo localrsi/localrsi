@@ -381,6 +381,7 @@ pub(crate) mod tests {
             adapter: None,
             deadline_ms: 1000,
             hint: None,
+            guard: Default::default(),
         }
     }
 

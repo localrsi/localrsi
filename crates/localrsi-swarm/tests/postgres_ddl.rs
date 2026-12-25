@@ -7,17 +7,33 @@ use std::collections::BTreeSet;
 use localrsi_swarm::store::recipes::Recipe;
 use sqlparser::{dialect::PostgreSqlDialect, parser::Parser};
 
-const SQLITE: [&str; 6] = [
+const SQLITE: [&str; 14] = [
     include_str!("../migrations/state/0001_init.sql"),
     include_str!("../migrations/state/0002_control_plane.sql"),
+    include_str!("../migrations/state/0003_control_commands.sql"),
+    include_str!("../migrations/state/0004_step_attempts.sql"),
+    include_str!("../migrations/state/0005_attempt_ids.sql"),
+    include_str!("../migrations/state/0006_program_crashes.sql"),
+    include_str!("../migrations/state/0007_indexes_of_a_commit.sql"),
     include_str!("../migrations/vault_ledger/0001_init.sql"),
     include_str!("../migrations/vault_ledger/0002_manifest.sql"),
+    include_str!("../migrations/vault_ledger/0003_former_lineages.sql"),
+    include_str!("../migrations/vault_ledger/0004_populations.sql"),
+    include_str!("../migrations/vault_ledger/0005_population_links.sql"),
     include_str!("../migrations/memo/0001_init.sql"),
     include_str!("../migrations/project/0001_init.sql"),
 ];
-const POSTGRES: [&str; 2] = [
+const POSTGRES: [&str; 10] = [
     include_str!("../migrations/postgres/0001_init.sql"),
     include_str!("../migrations/postgres/0002_control_plane.sql"),
+    include_str!("../migrations/postgres/0003_control_commands.sql"),
+    include_str!("../migrations/postgres/0004_former_lineages.sql"),
+    include_str!("../migrations/postgres/0005_step_attempts.sql"),
+    include_str!("../migrations/postgres/0006_populations.sql"),
+    include_str!("../migrations/postgres/0007_attempt_ids.sql"),
+    include_str!("../migrations/postgres/0008_population_links.sql"),
+    include_str!("../migrations/postgres/0009_program_crashes.sql"),
+    include_str!("../migrations/postgres/0010_indexes_of_a_commit.sql"),
 ];
 
 /// Without comments, with single spaces.
@@ -59,6 +75,7 @@ fn to_postgres(statement: &str) -> String {
     let mut out = statement
         .replace(" STRICT, WITHOUT ROWID", "")
         .replace(" STRICT", "")
+        .replace(" AUTOINCREMENT", "")
         .replace(
             "INTEGER PRIMARY KEY",
             "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY",
@@ -108,7 +125,7 @@ fn postgres_sql_is_valid() {
     let dialect = PostgreSqlDialect {};
     for file in POSTGRES {
         let statements = Parser::parse_sql(&dialect, file).unwrap();
-        assert!(statements.len() > 20);
+        assert!(statements.len() > 1);
     }
     for recipe in Recipe::ALL {
         for statement in recipe.statements() {

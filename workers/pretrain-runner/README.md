@@ -139,7 +139,7 @@ The config is at most 1 MiB. Its keys are `corpus`, `split_seed`, `fold`, `basel
 The directory loader:
 
 - opens the root one component at a time from `/` and every directory relative to its parent's descriptor, without following links; a link is followed only when root owns both it and the directory holding it (`/var`, `/tmp` on macOS);
-- never follows a symlink, refuses special files, and refuses files and directories that change while being read;
+- never follows a symlink, stays on the file system of the root (a mount point below it is refused as `corpus_mount`, as in the CLI), refuses special files, and refuses files and directories that change while being read;
 - counts every listed name, in every directory, against one entry budget of 400,000;
 - skips top-level dot entries;
 - checks the per-file (8 MiB), total (1 GiB) and count (200,000) budgets before reading.

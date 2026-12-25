@@ -255,7 +255,7 @@ To choose which dimension explains a change, score each by the Jensen-Shannon di
 | MT-03 | No API returns a p-value, effect or test statistic without a registration. The registry write commits before the result is returned |
 | MT-04 | Implicit comparisons count. A query that returns a metric by 50 segments, from which the agent picks one, registers 50. The sealer reports the number of groups returned, and the scheduler registers `max(1, groups)` when a claim selects a segment from it |
 | MT-05 | Model search counts each distinct feature set and model family compared |
-| MT-06 | `M = M_prior + M_run`, where `M_prior` comes from `vault-ledger.db` for this Vault (`04`, VLT-51). M is never reset. It is used three times: it sets the Discovery screen (MT-12), it is the denominator from the second look on (MT-13), and it is printed in every report |
+| MT-06 | `M = M_prior + M_run`, where `M_prior` comes from `vault-ledger.db` for this Vault and every other Vault of the same data (`04`, VLT-51). M is never reset, also not when a directory, a file or a table gets another name, or when a column is added or left out (`04`, VLT-55), or when nobody can tell whether the rows are the same (VLT-55b). It is used three times: it sets the Discovery screen (MT-12), it is the denominator from the second look on (MT-13), and it is printed in every report |
 
 ---
 
@@ -934,7 +934,7 @@ Labels: known truth for synthetic databases. For real data, false if any battery
 | TR-44 | To hold broadcast below 2%, round time must be at least `50 · peers · size / bandwidth` when sending in sequence |
 | TR-45 | Databases stay on the coordinator. Workers send SQL text back, and the coordinator seals, runs and returns results (FR-084). Rollouts are thus bound by coordinator query time too, which `B5` must report |
 
-**4B, JACCL over Thunderbolt 5.** Data-parallel LoRA training through `mlx.distributed`: every Mac holds the full frozen base and the same adapter, works on its share of the batch, and only LoRA gradients cross the link. The coordinator starts it with `mlx.launch --backend jaccl --hostfile <file>`. The user runs `localrsi train --cluster jaccl`.
+**4B, JACCL over Thunderbolt 5.** Data-parallel LoRA training through `mlx.distributed`: every Mac holds the full frozen base and the same adapter, works on its share of the batch, and only LoRA gradients cross the link. The coordinator starts it with `mlx.launch --backend jaccl --hostfile <file>`. The user runs `localrsi train --cluster jaccl`. In v0.1 that command trains nothing and is refused (`01`, FR-083); TR-48 and TR-49 are for the version that trains.
 
 It needs Thunderbolt 5 on every node: M4 Pro, M4 Max, M3 Ultra or later. A 192 GB Mac Studio is an M2 Ultra with Thunderbolt 4, so it can only use 4A. Sharding one model for *training* is out of scope. Sharding one for *inference* is Mode C (`02`, section 8.3).
 

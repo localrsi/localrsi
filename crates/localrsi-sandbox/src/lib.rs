@@ -42,6 +42,7 @@ use localrsi_types::{
 
 mod columns;
 mod pool;
+mod programs;
 mod protocol;
 mod source;
 #[cfg(test)]
@@ -51,13 +52,22 @@ mod worker;
 pub use source::{code_hash, engine};
 
 use pool::{Ending, Pool};
+pub use programs::CrashLog;
+use programs::{Program, Programs};
 use protocol::{Job, Reply, Surroundings, Task, cut};
+
+/// Bytes in live allocations of this process, as `monty-alloc` counts them for the memory limit of
+/// a worker. `None` where it is not the global allocator. Memory of C libraries is not in it.
+#[must_use]
+pub fn live_heap_bytes() -> Option<u64> {
+    let live = monty_types::LIVE_MEMORY.load(std::sync::atomic::Ordering::Relaxed);
+    (live > 0).then_some(live as u64)
+}
 
 /// Rows in one message batch. Part of the input hash, so it never changes.
 const BATCH_ROWS: usize = 65_536;
 /// `04` section 7.4.
 const MAX_MESSAGE_CHARS: usize = 256;
-const CRASHES_UNTIL_BLOCKED: u8 = 2;
 
 /// Runs all `monty` code, from agents and from certified programs, in a pool of
 /// `localrsi __sandbox-worker` processes. The only implementation of [`SandboxExecutor`].
@@ -66,15 +76,9 @@ pub struct WorkerSandbox {
     redactor: Option<Arc<dyn Redactor>>,
     seed: u64,
     now: UnixMillis,
-    programs: Mutex<HashMap<ContentHash, Program>>,
-}
-
-/// What this run has learned about a program.
-#[derive(Debug, Clone, Copy, Default)]
-struct Program {
-    crashes: u8,
-    /// SBX-15. `None` before two runs were compared.
-    deterministic: Option<bool>,
+    /// What this run has learned about its programs.
+    programs: Mutex<Programs>,
+    crashes: Option<Arc<dyn CrashLog>>,
 }
 
 impl WorkerSandbox {
@@ -86,7 +90,8 @@ impl WorkerSandbox {
             redactor: None,
             seed: 0,
             now: UnixMillis(0),
-            programs: Mutex::new(HashMap::new()),
+            programs: Mutex::new(Programs::default()),
+            crashes: None,
         }
     }
 
@@ -110,6 +115,14 @@ impl WorkerSandbox {
     #[must_use]
     pub fn with_redactor(mut self, redactor: Arc<dyn Redactor>) -> Self {
         self.redactor = Some(redactor);
+        self
+    }
+
+    /// Crashes count over all processes of a run (FR-032). Without a log they count until the sandbox
+    /// is dropped, which is enough for a command that nobody resumes.
+    #[must_use]
+    pub fn with_crash_log(mut self, log: Arc<dyn CrashLog>) -> Self {
+        self.crashes = Some(log);
         self
     }
 
@@ -169,29 +182,52 @@ impl WorkerSandbox {
         self.pool.one_job_each
     }
 
-    fn program(&self, code: ContentHash) -> Program {
-        let programs = self.programs.lock().unwrap_or_else(PoisonError::into_inner);
-        programs.get(&code).copied().unwrap_or_default()
+    /// What is known about a program, also from an earlier process of the run.
+    async fn program(&self, code: ContentHash) -> Result<Program, SandboxError> {
+        let known = {
+            let mut programs = self.programs.lock().unwrap_or_else(PoisonError::into_inner);
+            programs.get(code)
+        };
+        if let Some(program) = known {
+            return Ok(program);
+        }
+        let Some(log) = &self.crashes else {
+            return Ok(Program::default());
+        };
+        // A program whose past nobody can read is not run.
+        let crashes = log.crashes(code).await;
+        let crashes = crashes.map_err(|_| SandboxError::WorkerCrashed)?;
+        // Another job of the same program may have crashed in the meantime.
+        Ok(self.remember(code, |p| {
+            p.logged |= p.crashes <= crashes;
+            p.crashes = p.crashes.max(crashes);
+        }))
+    }
+
+    async fn crashed(&self, code: ContentHash) -> Program {
+        let logged = match &self.crashes {
+            Some(log) => log.crashed(code).await.ok(),
+            None => None,
+        };
+        self.remember(code, |p| {
+            p.crashes = p.crashes.saturating_add(1).max(logged.unwrap_or_default());
+            p.logged = logged.is_some_and(|logged| logged >= p.crashes);
+        })
     }
 
     fn remember(&self, code: ContentHash, change: impl FnOnce(&mut Program)) -> Program {
         let mut programs = self.programs.lock().unwrap_or_else(PoisonError::into_inner);
-        let program = programs.entry(code).or_default();
-        change(program);
-        *program
+        programs.change(code, change)
     }
 
     /// Runs a job of a program, and blocks the program at its second crash (FR-032).
     async fn run(&self, code: ContentHash, job: &Job) -> Result<(Reply, u64), SandboxError> {
-        if self.program(code).crashes >= CRASHES_UNTIL_BLOCKED {
+        if self.program(code).await?.is_blocked() {
             return Err(SandboxError::Blocked);
         }
         let report = self.pool.run(job).await;
-        if matches!(report.ending, Ending::Crashed) {
-            let program = self.remember(code, |p| p.crashes = p.crashes.saturating_add(1));
-            if program.crashes >= CRASHES_UNTIL_BLOCKED {
-                return Err(SandboxError::Blocked);
-            }
+        if matches!(report.ending, Ending::Crashed) && self.crashed(code).await.is_blocked() {
+            return Err(SandboxError::Blocked);
         }
         Ok((self.settle(report.ending)?, report.cpu_ms))
     }
@@ -347,7 +383,7 @@ impl SandboxExecutor for WorkerSandbox {
         input: RecordBatch,
     ) -> Result<TransformResult, SandboxError> {
         let source = source::validate(spec)?;
-        if self.program(spec.code_hash).deterministic == Some(false) {
+        if self.program(spec.code_hash).await?.deterministic == Some(false) {
             return Err(SandboxError::NonDeterministic);
         }
         let rows = input.num_rows();
@@ -387,7 +423,7 @@ impl SandboxExecutor for WorkerSandbox {
             ..job(task, source, limits)
         };
         let (table, cpu_ms) = self.table(spec.code_hash, &job).await?;
-        if !self.is_gate() && self.program(spec.code_hash).deterministic.is_none() {
+        if !self.is_gate() && self.program(spec.code_hash).await?.deterministic.is_none() {
             let (again, _) = self.table(spec.code_hash, &job).await?;
             let same = table == again;
             self.remember(spec.code_hash, |p| p.deterministic = Some(same));

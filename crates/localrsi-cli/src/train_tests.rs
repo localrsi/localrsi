@@ -289,10 +289,13 @@ struct World {
     trainer: Arc<Trainer>,
     /// A sealed discovery run.
     run: String,
+    /// Until the test is over: its training is in this process too.
+    _alone: tokio::sync::MutexGuard<'static, ()>,
 }
 
 impl World {
     async fn new(policy: Policy) -> Self {
+        let alone = crate::host::SWARM_TEST_LOCK.lock().await;
         let _ = crate::install_crypto_provider();
         let dir = tempfile::tempdir().unwrap();
         let (project, data) = (dir.path().join("project"), dir.path().join("data"));
@@ -307,6 +310,7 @@ impl World {
             }),
             run: String::new(),
             dir,
+            _alone: alone,
         };
         let line = format!(
             "discover {} --model {MODEL} --endpoint {} --trajectories 4 --split entity \
@@ -489,10 +493,19 @@ async fn m4_a_production_job_trains_crashes_and_resumes_to_its_receipt() {
     assert_eq!(calls[0], calls[1], "the step that crashed is trained");
     assert_eq!(world.json(&job, "receipt.json")["run_id"], job.as_str());
 
-    // A finished job is not trained again.
-    let again = world.train(&format!("train --resume {job}")).await;
-    assert_eq!(again.unwrap(), Exit::Success);
-    assert_eq!(world.trainer.calls.lock().unwrap().len(), calls.len());
+    // A finished job is not trained again, also when its receipt is not in its directory any more
+    // (`11f`, H-1).
+    let file = world.file(&job, "receipt.json");
+    let receipt = std::fs::read(&file).unwrap();
+    for gone in [false, true] {
+        if gone {
+            std::fs::remove_file(&file).unwrap();
+        }
+        let again = world.train(&format!("train --resume {job}")).await;
+        assert_eq!(again.unwrap(), Exit::Success);
+        assert_eq!(world.trainer.calls.lock().unwrap().len(), calls.len());
+        assert_eq!(std::fs::read(&file).unwrap(), receipt, "gone: {gone}");
+    }
 }
 
 /// M-4: a stored launch or request that was edited is another job. Neither the machine, the

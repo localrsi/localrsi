@@ -8,6 +8,9 @@ use crate::{config::RetryPolicy, transport::Headers};
 
 /// Wait before try `tried + 1`, or `None` to give up: the tries are used up, or the server asks
 /// for more patience than this layer has.
+///
+/// The jitter comes on top of what the server asked for. The larger of the two would be the
+/// server's wait almost always, and everyone it refused would come back at the same moment (`10b`).
 pub(crate) fn delay(
     policy: &RetryPolicy,
     seed: u64,
@@ -23,7 +26,7 @@ pub(crate) fn delay(
         .base
         .saturating_mul(1 << tried.saturating_sub(1).min(16))
         .min(policy.cap);
-    Some(asked.max(ceiling.mul_f64(fraction(seed, step, tried))))
+    Some(asked.saturating_add(ceiling.mul_f64(fraction(seed, step, tried))))
 }
 
 /// Uniform in `[0, 1)`, from the seed and the step alone.
@@ -153,6 +156,17 @@ mod tests {
         let step = StepId::derive(&[b"s"]);
         let asked = Duration::from_secs(3);
         assert!(delay(&policy, 0, step, 1, Some(asked)).unwrap() >= asked);
+        // `10b`: and the jitter is added to it, or everyone comes back at the same moment.
+        let alone = delay(&policy, 0, step, 1, None).unwrap();
+        assert!(alone > Duration::ZERO);
+        assert_eq!(delay(&policy, 0, step, 1, Some(asked)), Some(asked + alone));
+        let mut waits: Vec<_> = (0..64u32)
+            .map(|n| StepId::derive(&[&n.to_le_bytes()]))
+            .map(|step| delay(&policy, 0, step, 1, Some(asked)).unwrap())
+            .collect();
+        waits.sort_unstable();
+        waits.dedup();
+        assert!(waits.len() > 60, "{}", waits.len());
         assert_eq!(
             delay(&policy, 0, step, 1, Some(Duration::from_secs(60))),
             None

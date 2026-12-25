@@ -396,6 +396,11 @@ serde_json = { workspace = true }
 sysinfo = { workspace = true }
 tokio = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# `statfs` and `statvfs` without a child process and without `unsafe` (P2-M1). The workspace's
+# version, already in the lock file.
+rustix = { workspace = true, features = ["fs"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-metal = { workspace = true }
 
@@ -707,10 +712,10 @@ A crate that adds a `criterion` benchmark also adds `[[bench]]` with `harness = 
 | `monty-alloc` | `cli` | Without it, the memory limit is silently ignored (SBX-03). Confirmed in Phase 3B (`07` section 7.4, Q-2) | The parent's RSS watch alone: 512 MB passed a limit of 128 MiB |
 | `statrs` | `verifier` | `statrs::distribution` and `statrs::function` only. Where they lose precision in the tails, `05` gives the formula. **The module `statrs::stats_tests` is banned** (`fishers_exact` and `mannwhitneyu` return wrong values, `05` E-1 and E-2); CI fails if the path appears in any crate | `libm` only: more code to verify |
 | `highs` | `verifier` | Safe binding to HiGHS for the MILP | `highs-sys`: would need our own `unsafe` |
-| `aho-corasick` | `redact` | Only `packed::Searcher` (Teddy) for the 30 anchors of 4 or more bytes, measured at 5.69 GB/s (`04` RED-11). It matches literals in one forward pass and is not a regular expression engine. `Cargo.lock` resolves it to 1.1.5 | `regex`: forbidden. A table-driven DFA over every byte: 0.51 GB/s |
-| `memchr` | `redact` | `memmem` for the 3-byte anchors (`04` RED-12) | Adding them to the Teddy set: drops it to 1.31 GB/s |
+| `aho-corasick` | `redact` | Only `packed::Searcher` (Teddy): two for the anchors of 4 or more bytes (`04` RED-11) and one for the five of 3 bytes (RED-12). Together 2.3 GB/s on `transcript` in the release profile. It matches literals in one forward pass and is not a regular expression engine. `Cargo.lock` resolves it to 1.1.5 | `regex`: forbidden. A table-driven DFA over every byte: 0.51 GB/s |
+| `memchr` | `redact` | Finds the end of quoted values and lines while a secret is dropped (`04` section 6.5) | A loop over bytes |
 | `objc2-metal` | `probe`, macOS | Reads `recommendedMaxWorkingSetSize` in safe Rust | `metal`: superseded by `objc2-metal`. Our own FFI |
-| `rustix` | `sandbox` | `setrlimit` without `unsafe` | `libc` |
+| `rustix` | `sandbox`, `probe`, `cli` | `setrlimit`, `statfs` and descriptor-relative file access without `unsafe` | `libc` |
 | `sysinfo` | `probe`, `data-fabric`, `sandbox` | RAM, cores, worker memory. The sandbox parent polls worker RSS (SBX-03) | Parsing `sysctl` and `/proc` |
 | `reqwest` | `inference` | Streaming HTTP. `rustls-no-provider` leaves the crypto choice to `cli` | `hyper` directly |
 | `rustls` | `cli` | Installs `ring` as the one process-wide provider at start | |
@@ -2442,7 +2447,8 @@ pub struct VaultSplitReport {
     pub split_hash: ContentHash,
     /// Schema, split policy, salt, and content hash or boundaries (VLT-51).
     pub vault_fingerprint: ContentHash,
-    /// Dataset identity that does not change with seed or cutoff: source name and schema.
+    /// Dataset identity that does not change with the seed, the cutoff or any name that the
+    /// operator chose: the column names of every table (VLT-51).
     pub lineage: ContentHash,
     pub isolation: VaultIsolation,
     pub discovery_rows: u64,
@@ -4028,7 +4034,7 @@ pub trait VaultGate: Send + Sync {
 ```rust
 //! One interface over every local and remote OpenAI-compatible backend.
 
-use std::pin::Pin;
+use std::{fmt, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
 use futures_core::Stream;
@@ -4189,6 +4195,32 @@ pub struct PlacementHint {
     pub warm: bool,
 }
 
+/// Shared by all copies of one prompt: the request, its clones and the body that a backend sends.
+/// What it holds is dropped with the last of them, so its owner learns when the prompt has left the
+/// memory (ARC-20). It never leaves the process.
+#[derive(Clone, Default)]
+pub struct PromptGuard(Option<Arc<dyn Send + Sync>>);
+
+impl PromptGuard {
+    #[must_use]
+    pub fn new(held: Arc<dyn Send + Sync>) -> Self {
+        Self(Some(held))
+    }
+}
+
+impl fmt::Debug for PromptGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() { "held" } else { "none" })
+    }
+}
+
+/// Two requests that ask for the same are equal, whoever waits for their end.
+impl PartialEq for PromptGuard {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompletionRequest {
     pub schema_version: u32,
@@ -4205,6 +4237,9 @@ pub struct CompletionRequest {
     pub deadline_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<PlacementHint>,
+    /// The last field, so it is dropped after the messages.
+    #[serde(skip)]
+    pub guard: PromptGuard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5786,7 +5821,8 @@ pub enum CommandActor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandEnvelope {
     pub schema_version: u32,
-    /// Chosen by the sender. A repeated ID returns the first answer.
+    /// Chosen by the sender. A repeated ID returns the first answer, however old it is. With
+    /// another command it is refused.
     pub command_id: u64,
     pub actor: CommandActor,
     pub command: ControlCommand,
@@ -5801,6 +5837,8 @@ pub enum CommandRefusal {
     LastIsland,
     Frozen,
     Busy,
+    /// The ID was used before, for another command.
+    Conflict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -6315,21 +6353,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     cluster::{ClusterNode, RolloutBatch},
-    error::{ErrorReport, StoreError},
+    error::{ErrorReport, LocalRsiError, StoreError},
     id::{BatchId, ContentHash, HypothesisId, NodeId, ProgramId, RunId, StepId, TrainingJobId},
     inference::{LoraAdapterRef, TokenUsage},
-    num::MicroUsd,
+    num::{FiniteF64, MicroUsd, PValue},
     program::{
         CalibrationSummary, CompiledProgram, PredictionDraft, PredictionOutcome, PredictionRecord,
         ProgramHealth,
     },
+    redact::Redacted,
     specialize::TrainingCheckpoint,
     swarm::{
         AgentSnapshot, ArchiveCell, HypothesisCandidate, HypothesisStatus, RunConfig, RunPhase,
         RunStatus, StepKind, SwarmEvent, SwarmEventKind,
     },
     time::UnixMillis,
-    verify::{Certification, Claim, FrozenFinalists, Registration, VaultCertificate},
+    verify::{Certification, Claim, FrozenFinalists, Registration, StatTest, VaultCertificate},
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6447,6 +6486,50 @@ pub struct StoredReceipt {
     pub subject: Option<HypothesisId>,
     pub schema_version: u32,
     pub body_json: String,
+}
+
+/// What a falsifier found on Discovery rows, without its statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FalsifierMark {
+    Pass,
+    Reject,
+    /// The data could not answer.
+    Unresolved,
+    /// The battery has no meaning for the claim, so nothing was checked.
+    NotApplicable,
+}
+
+/// A claim that passed its Discovery test, as an observer shows it. It leaves out the SQL, the
+/// lineage and the receipts, so a table of thousands stays small.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FindingRow {
+    pub hypothesis_id: HypothesisId,
+    /// Display code, e.g. `F-0007`. `None` before the freeze.
+    pub finding: Option<String>,
+    pub island: u32,
+    pub status: HypothesisStatus,
+    /// May end after 480 characters.
+    pub statement: Redacted<String>,
+    pub test: StatTest,
+    pub p: Option<PValue>,
+    pub effect: Option<FiniteF64>,
+    pub n: u64,
+    /// In the order of `FalsifierKind::ALL`. `None`: the store has no result.
+    pub checks: [Option<FalsifierMark>; 5],
+}
+
+impl FindingRow {
+    /// Statuses of a finding, closest to a certificate first. A claim that has one of them never
+    /// gets another status than these again.
+    pub const STATUSES: [HypothesisStatus; 6] = [
+        HypothesisStatus::Certified,
+        HypothesisStatus::Finalist,
+        HypothesisStatus::VaultRejected,
+        HypothesisStatus::Survived,
+        HypothesisStatus::Candidate,
+        HypothesisStatus::Refuted,
+    ];
 }
 
 #[async_trait]
@@ -6568,6 +6651,38 @@ pub trait RunStore: Send + Sync {
         after: u64,
         limit: u32,
     ) -> Result<Vec<SwarmEvent>, StoreError>;
+
+    /// For observers: at most `limit` findings, in the order of [`FindingRow::STATUSES`], then by
+    /// p-value and ID. With `changed_after`, only those that an event with a higher `seq` changed.
+    async fn findings(
+        &self,
+        _run_id: RunId,
+        _changed_after: Option<u64>,
+        _limit: u32,
+    ) -> Result<Vec<FindingRow>, StoreError> {
+        Err(LocalRsiError::NotImplemented {
+            feature: "RunStore::findings",
+        }
+        .into())
+    }
+    /// Findings per status, without a limit. A status without findings may be missing.
+    async fn finding_counts(
+        &self,
+        _run_id: RunId,
+    ) -> Result<Vec<(HypothesisStatus, u64)>, StoreError> {
+        Err(LocalRsiError::NotImplemented {
+            feature: "RunStore::finding_counts",
+        }
+        .into())
+    }
+    /// The last closed epoch, 0 before the first close. A discovery run changes its archive only
+    /// when an epoch closes.
+    async fn closed_epoch(&self, _run_id: RunId) -> Result<u32, StoreError> {
+        Err(LocalRsiError::NotImplemented {
+            feature: "RunStore::closed_epoch",
+        }
+        .into())
+    }
 }
 
 /// One freeze to be charged against a vault.
@@ -6594,12 +6709,13 @@ pub struct VaultClaim {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultCharge {
     pub m_run: u64,
-    /// Sum of earlier charges with the same lineage whose vault may overlap this one.
+    /// Sum of earlier charges on this vault, or with the same lineage and a vault that may
+    /// overlap this one.
     pub m_prior: u64,
     /// Number of those charges with `finalists > 0`. This opening is look `uses_prior + 1`
     /// (MT-14, SP-12).
     pub uses_prior: u64,
-    /// `true` when no earlier charge exists for this lineage.
+    /// `true` when no earlier charge exists for this vault or this lineage.
     pub ledger_new: bool,
 }
 
@@ -6841,6 +6957,8 @@ pub struct MemoCache {
 impl MemoCache {
     #[must_use]
     pub fn new(max_bytes: u64) -> Self;
+    /// Another budget. The least recently used entries leave until the rest fits (P2-M2).
+    pub fn set_budget(&self, max_bytes: u64);
     #[must_use]
     pub fn get(&self, sealed: &SealedSql) -> Option<QueryResult>;
     /// Ignores `SealedVault` and `InnerHoldout` results, and any result above a quarter of the budget.
@@ -6925,9 +7043,10 @@ pub mod flight {
     not(test),
     deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
 )]
-use std::{num::NonZeroUsize, path::PathBuf, process::ExitCode};
+use std::{num::NonZeroUsize, path::PathBuf, process::ExitCode, sync::Arc};
 
-use localrsi_types::sandbox::*;
+use async_trait::async_trait;
+use localrsi_types::{error::StoreError, id::ContentHash, sandbox::*};
 
 /// Runs all `monty` code, from agents and from certified programs, in a pool of
 /// `localrsi __sandbox-worker` processes. The only implementation of [`SandboxExecutor`].
@@ -6939,7 +7058,25 @@ impl WorkerSandbox {
     /// Workers start on first use.
     #[must_use]
     pub fn new(executable: PathBuf, workers: NonZeroUsize) -> Self;
+    /// Crashes count over all processes of a run (FR-032). Without a log they count until the
+    /// sandbox is dropped, which is enough for a command that nobody resumes.
+    #[must_use]
+    pub fn with_crash_log(self, log: Arc<dyn CrashLog>) -> Self;
 }
+
+/// Where the worker crashes of a program are counted for longer than one process lives. The CLI puts
+/// `localrsi_swarm::ProgramCrashes` behind it.
+#[async_trait]
+pub trait CrashLog: Send + Sync {
+    /// How often `code` has killed a worker.
+    async fn crashes(&self, code: ContentHash) -> Result<u32, StoreError>;
+    /// Adds one, and returns the number with it once it is on disk.
+    async fn crashed(&self, code: ContentHash) -> Result<u32, StoreError>;
+}
+
+/// Bytes in live allocations of this process. `None` without `monty_alloc` as global allocator.
+#[must_use]
+pub fn live_heap_bytes() -> Option<u64>;
 
 /// Body of the hidden `__sandbox-worker` subcommand. The caller has armed the allocator limit.
 #[must_use]
@@ -7000,7 +7137,8 @@ pub struct TablePlanner;
 #[must_use]
 pub fn catalog() -> Vec<ModelDescriptor>;
 
-/// For `HostPort::sample`. Blocking, below 5 ms. Values it cannot read are `None`.
+/// For `HostPort::sample`. Blocking, below 5 ms. Values it cannot read are `None`. Disk,
+/// temperature and battery come from one background thread that gives up after 2 s.
 pub fn sample_host() -> HostSample;
 ```
 
@@ -7073,6 +7211,14 @@ pub struct OpenSource {
 impl OpenSource {
     #[must_use]
     pub fn catalog(&self) -> &SchemaCatalog;
+    /// Which data this is, for the ID of a run (`01`, section 2.4): the dataset fingerprint, the
+    /// reviewed ontology, `snapshot`, and for a server its address and database. It has no path,
+    /// user, password or connection string.
+    #[must_use]
+    pub fn identity(&self) -> ContentHash;
+    /// Gives the source to a run that was named after it was opened.
+    #[must_use]
+    pub fn into_run(self, run_dir: &Path, memo: Arc<dyn MemoStore>) -> Self;
     pub fn propose_split(
         &self,
         seed: u64,
@@ -7107,6 +7253,11 @@ pub struct EntityOverlap {
 
 pub struct SealedSource {
     pub report: VaultSplitReport,
+    /// Lineages of this data under the rule of version 0.1, for `Stores::inherit_lineages` (VLT-54).
+    pub former_lineages: Vec<ContentHash>,
+    /// Samples of the rows, hashes only, for `Stores::inherit_populations` (VLT-51). One per table
+    /// that the split divides.
+    pub populations: Vec<Vec<u8>>,
     /// Shared values of the `--group` column: `Some(0)`, or `None` without one.
     pub groups_shared: Option<u64>,
     pub discovery: DiscoveryHandle,
@@ -7117,6 +7268,21 @@ pub struct SealedSource {
     pub data_plane: DataPlane,
 }
 
+/// Version of the rule of [`compare_populations`]. It is kept with every link in the ledger.
+pub const POPULATION_VERSION: u32 = 3;
+
+/// What two entries of `SealedSource::populations` say about the rows behind them (VLT-51).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Population {
+    Same,
+    /// The samples do not show that they differ. The charges are carried over.
+    NotExcluded,
+    Other,
+}
+
+#[must_use]
+pub fn compare_populations(one: &[u8], other: &[u8]) -> Population;
+
 /// Memory account of queries and the memo cache.
 #[derive(Clone)]
 pub struct DataPlane {
@@ -7124,8 +7290,16 @@ pub struct DataPlane {
 }
 
 impl DataPlane {
+    /// Bytes of the memo cache, of the caches of the engines (at most 8 MiB of Parquet metadata, 2 MiB
+    /// of statistics and 1 MiB of file lists for each), and of what running queries have reserved
+    /// or hold as results.
     #[must_use]
     pub fn resident_bytes(&self) -> u64;
+    /// The highest `resident_bytes` since the last call, as far as queries made it.
+    #[must_use]
+    pub fn take_peak_bytes(&self) -> u64;
+    /// Percent of the configured budget. Entries leave in least-recently-used order until the rest
+    /// fits. At 0 the caches of the engines are emptied too.
     pub fn limit_memo(&self, percent: u8);
 }
 
@@ -7243,6 +7417,48 @@ pub struct Stores {
 impl Stores {
     /// Numbers that the report cites about certified findings, before the FR-056 block (`G-B1-05`).
     pub async fn grounding(&self, run_id: RunId) -> Result<Grounding, StoreError>;
+    /// Records which lineages an earlier version gave to the data that `lineage` now names. Their
+    /// charges then count in `M` and in the looks. Called before the Vault Gate charges (VLT-54).
+    pub async fn inherit_lineages(
+        &self,
+        lineage: ContentHash,
+        former: &[ContentHash],
+    ) -> Result<(), StoreError>;
+    /// Joins `lineage` to every other lineage whose rows `rule` finds to be the same or cannot tell
+    /// apart, in both directions, and keeps `sketches` for the ones to come. Called before the Vault
+    /// Gate charges (VLT-51, VLT-55).
+    pub async fn inherit_populations(
+        &self,
+        lineage: ContentHash,
+        sketches: &[Vec<u8>],
+        rule: PopulationRule,
+    ) -> Result<Inherited, StoreError>;
+    /// The JSON of the receipt that closed `run`. The file in the directory of the run is a copy.
+    pub async fn closing_receipt(&self, run: RunId) -> Result<Option<String>, StoreError>;
+}
+
+/// What two sketches say about the rows behind them, the strongest last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Population {
+    Other,
+    /// Nobody can tell. The charges are carried over.
+    NotExcluded,
+    Same,
+}
+
+/// `localrsi_data_fabric::{POPULATION_VERSION, compare_populations}`. The CLI hands it over, since
+/// `swarm` does not depend on `data-fabric`.
+#[derive(Debug, Clone, Copy)]
+pub struct PopulationRule {
+    pub version: u32,
+    pub compare: fn(&[u8], &[u8]) -> Population,
+}
+
+/// Lineages with other columns whose charges count for this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Inherited {
+    pub same_rows: u64,
+    pub not_excluded: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -7258,6 +7474,10 @@ pub async fn open_sqlite(
     run_id: RunId,
     clock: Arc<dyn Clock>,
 ) -> Result<Stores, StoreError>;
+
+/// Copies `vault-ledger.db` of one project into another as one consistent file, also while other
+/// processes write to it. `false`: there is none.
+pub async fn copy_vault_ledger(from: &Path, to: &Path) -> Result<bool, StoreError>;
 
 /// Implements [`VaultGate`]. The only owner of the vault.
 pub struct Gate {
@@ -7285,6 +7505,62 @@ pub struct Route {
     pub cost_milli: u32,
     /// `false` keeps Skeptics off this route.
     pub falsify: bool,
+    /// What a turn is reserved at. `None` takes the price of the descriptor, where 0 on a
+    /// `RemoteApi` means that nobody knows it: such a route is refused (`11`, H-3).
+    pub price: Option<TokenPrice>,
+}
+
+/// Counts the real dollars of a run, over all of its routes (ARC-40). The run store records what
+/// the meter says, and tells it on a resume.
+pub trait SpendMeter: Send + Sync {
+    /// Called once, before the first turn: what the run has spent, and what the turns whose end
+    /// nobody saw can have cost.
+    fn carry_over(&self, spent: MicroUsd);
+    /// Called once, before the first turn. From then on every try that a provider may bill has to
+    /// be in `attempts` before its request is sent: a retry inside of a router, and a fallback to
+    /// another model too (`11f`, H-4).
+    fn record_in(&self, attempts: AttemptLedger);
+    /// A turn of `step` begins. Returns [`Self::step_cost`], which the meter must not forget from
+    /// here to [`Self::settle_step`], however many other steps there are.
+    fn open_step(&self, step: StepId) -> MicroUsd;
+    /// What `step` has cost in this process, over all tries and models. A turn that broke off
+    /// counts with all that was reserved for it.
+    fn step_cost(&self, step: StepId) -> MicroUsd;
+    /// The cost of `step` is on disk. Nobody asks for it again.
+    fn settle_step(&self, step: StepId);
+}
+
+/// The durable tries of the model turns of one run, in micro-dollars. A run that is resumed counts
+/// the ones whose turn has no end in the log against its cap.
+#[derive(Clone)]
+pub struct AttemptLedger {
+    /* private */
+}
+
+impl AttemptLedger {
+    #[must_use]
+    pub fn new(stores: &Stores, lease: Lease) -> Self;
+    /// Returns the ID of the try once it survives a crash. No other try of the run ever gets it.
+    /// After an error nothing may be sent.
+    pub async fn reserve(&self, step: StepId, most: MicroUsd) -> Result<u64, StoreError>;
+    /// What the try did cost, and 0 if it was not billed. Without this it counts with `most`. The
+    /// cost of a try whose turn has ended changes nothing: the turn was charged for all of it.
+    pub async fn settle(&self, attempt: u64, cost: MicroUsd) -> Result<(), StoreError>;
+}
+
+/// How many worker processes each program of one run has killed. A run that is resumed goes on with
+/// the numbers of the process before (FR-032).
+#[derive(Clone)]
+pub struct ProgramCrashes {
+    /* private */
+}
+
+impl ProgramCrashes {
+    #[must_use]
+    pub fn new(stores: &Stores, lease: Lease) -> Self;
+    pub async fn of(&self, code: ContentHash) -> Result<u32, StoreError>;
+    /// Adds one, and returns the number with it once it survives a crash of the machine.
+    pub async fn add(&self, code: ContentHash) -> Result<u32, StoreError>;
 }
 
 pub struct SwarmDeps {
@@ -7293,6 +7569,9 @@ pub struct SwarmDeps {
     pub discovery: DiscoveryHandle,
     /// 1 to 8, in a fixed order.
     pub routes: Vec<Route>,
+    /// `None` prices the tokens that the server reports, and a turn that broke off with all that
+    /// was reserved for it.
+    pub meter: Option<Arc<dyn SpendMeter>>,
     pub sandbox: Arc<dyn SandboxExecutor>,
     pub verifier: Arc<dyn Verifier>,
     pub redactor: Arc<dyn Redactor>,
@@ -7559,7 +7838,12 @@ pub struct LiveView {
     pub events: broadcast::Receiver<SwarmEvent>,
     pub snapshots: Arc<dyn SnapshotSource>,
     pub control: Arc<dyn ControlPort>,
+    pub shutdown: Shutdown,
 }
+
+/// Completes when the owner of the run wants the terminal back, because the run was cancelled or
+/// has failed. The view then ends as after a signal.
+pub type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Draws until the user quits. Catches up from `runs.events` after a `Lagged` receive, so it
 /// never slows the swarm. With `live = None` it follows a run of another process from the store, read-only.
@@ -7568,6 +7852,10 @@ pub async fn run(
     runs: Arc<dyn RunStore>,
     live: Option<LiveView>,
 ) -> std::io::Result<()>;
+
+/// Heap bytes that the observatory of this process holds now, and 0 while none runs. They are no
+/// part of the swarm, so the owner of the governor takes them off what it governs.
+pub fn resident_bytes() -> u64;
 ```
 
 ### 5.12 `localrsi-cli`
@@ -7770,15 +8058,45 @@ pub struct BackendArgs {
     /// Hard cap on API spend for this run, in US dollars.
     #[arg(long, value_name = "USD", value_parser = dollars)]
     pub max_dollars: Option<f64>,
-    /// Frontier model for Skeptics and crossover; the swarm model stays the cheap Scout model.
+    /// Price of `--model` per million prompt tokens, in US dollars. A model that is not on this
+    /// machine and not in the built-in price table is refused without it.
+    #[arg(long, value_name = "USD", value_parser = rate, requires = "price_out")]
+    pub price_in: Option<f64>,
+    /// Price of `--model` per million completion tokens, in US dollars.
+    #[arg(long, value_name = "USD", value_parser = rate, requires = "price_in")]
+    pub price_out: Option<f64>,
+    /// Frontier model for Skeptics and crossover; the swarm model stays the cheap Scout model. It
+    /// must be in the built-in price table.
     #[arg(long, value_name = "MODEL")]
     pub hybrid_frontier: Option<String>,
+}
+
+impl BackendArgs {
+    /// A server on this machine: `endpoint`, or the first one `probe` finds.
+    pub fn local(endpoint: Option<String>) -> Self {
+        Self {
+            provider: ProviderArg::Local,
+            endpoint,
+            api_key_env: None,
+            max_dollars: None,
+            price_in: None,
+            price_out: None,
+            hybrid_frontier: None,
+        }
+    }
 }
 
 fn dollars(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
         Ok(value) if value.is_finite() && value > 0.0 => Ok(value),
         _ => Err("a positive number of dollars".to_owned()),
+    }
+}
+
+fn rate(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() && value >= 0.0 => Ok(value),
+        _ => Err("dollars per million tokens, 0 or more".to_owned()),
     }
 }
 
@@ -7891,7 +8209,8 @@ pub struct TrainArgs {
 pub enum ClusterArg {
     /// Mode A: rollouts on paired nodes, one trainer.
     Lan,
-    /// Mode B: data-parallel LoRA over Thunderbolt 5.
+    /// Mode B: data-parallel LoRA over Thunderbolt 5. Checks the mesh and writes its hostfile;
+    /// the training itself is not in this version and is refused.
     Jaccl,
 }
 
@@ -7952,6 +8271,8 @@ pub enum JacclCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ProfileArg {
     Gate,
+    /// `dev` with the 30-minute soak of NFR-003.
+    Nightly,
     Dev,
     Smoke,
 }
@@ -8070,16 +8391,23 @@ impl Clock for SystemClock {
     }
 }
 
-/// Process and system values come from `localrsi-probe`, data-plane bytes from the fabric.
+/// Process and system values come from `localrsi-probe`, data-plane bytes from the fabric and the
+/// observatory. `account` holds what the process owned before and after it opened its source, and
+/// the most that the data plane has held (`08` section 7.3).
 struct HostMonitor {
     data_plane: fabric::DataPlane,
+    account: Mutex<Option<Account>>,
 }
 
 impl HostPort for HostMonitor {
     fn sample(&self) -> HostSample {
+        let sample = localrsi_probe::sample_host();
+        let observatory = localrsi_tui::resident_bytes();
+        let held = observatory + self.data_plane.resident_bytes();
+        let peak = observatory + self.data_plane.take_peak_bytes();
         HostSample {
-            data_plane_bytes: self.data_plane.resident_bytes(),
-            ..localrsi_probe::sample_host()
+            data_plane_bytes: self.settle(&sample, held, peak),
+            ..sample
         }
     }
 
@@ -8182,6 +8510,7 @@ pub async fn discover(
             events: observer,
             snapshots: snapshot_source,
             control,
+            shutdown: Box::pin(cancel.child_token().cancelled_owned()),
         }),
     ));
     let receipt = localrsi_swarm::discover(
@@ -8201,9 +8530,8 @@ pub async fn discover(
             verifier,
             redactor,
             clock,
-            host: Arc::new(HostMonitor {
-                data_plane: sealed.data_plane,
-            }),
+            // `before`: the footprint of the process before it opened the source.
+            host: Arc::new(HostMonitor::new(sealed.data_plane, before)),
             nonce_key,
             events,
             snapshots,
@@ -8257,6 +8585,8 @@ Because `specialize` and `cluster` see stores, sidecars and backends only as tra
 | `blobs` | `state.db` | Distinct redacted content | Insert only |
 | `agents`, `agent_messages` | `state.db` | Trajectory; message | State; insert only |
 | `steps` | `state.db` | Effect: intent, attempt, outcome, cost | Until finished |
+| `step_attempts` | `state.db` | Request of an open model step that a provider may bill, under an ID that is never used again | Cost, once; deleted with the end of the step |
+| `program_crashes` | `state.db` | Program that has killed a sandbox worker | Count, only up |
 | `run_events` | `state.db` | Event | **Append-only** |
 | `hypotheses` | `state.db` | Counted hypothesis | Status; **no delete** |
 | `archive_cells` | `state.db` | MAP-Elites cell | Yes |
@@ -8267,6 +8597,9 @@ Because `specialize` and `cluster` see stores, sidecars and backends only as tra
 | `training_checkpoints`, `rollout_batches` | `state.db` | Checkpoint; batch | Insert only; state |
 | `vault_charges` | `vault-ledger.db` | Charge against a Vault | **Append-only** |
 | `vault_tests` | `vault-ledger.db` | Hypothesis that a charge stands for | **Append-only** |
+| `former_lineages` | `vault-ledger.db` | Lineage that an earlier version gave to the same data, or that the same rows have under other columns | **Append-only** |
+| `populations` | `vault-ledger.db` | Sample of the rows behind a lineage, as hashes | **Append-only** |
+| `population_links` | `vault-ledger.db` | Verdict that two lineages have the same rows or cannot be told apart, with the version of the rule | **Append-only** |
 | `sql_memo` | `memo.db` | Cached Discovery result | Disposable |
 | `programs`, `adapters`, `cluster_nodes` | `project.db` | Program; adapter; paired node | Yes |
 | `predictions`, `prediction_outcomes` | `project.db` | Prediction; outcome | **Append-only** |
@@ -8616,6 +8949,99 @@ WHEN (SELECT command FROM runs WHERE run_id = NEW.run_id) = 'discover'
 BEGIN SELECT RAISE(ABORT, 'open steps or wrong M at the freeze'); END;
 ```
 
+**`crates/localrsi-swarm/migrations/state/0003_control_commands.sql`**
+
+```sql
+-- CP-161: every answer to an operator command, written in the transaction of the command. The
+-- reducer keeps the newest 64 as a cache. A repeat of an ID gets the stored answer, and the same
+-- ID with another payload is refused.
+CREATE TABLE control_commands (
+    run_id          BLOB    NOT NULL REFERENCES runs (run_id),
+    actor           TEXT    NOT NULL CHECK (actor IN ('tui', 'signal', 'governor')),
+    -- The 64 bits of the unsigned ID.
+    command_id      INTEGER NOT NULL,
+    payload_digest  BLOB    NOT NULL CHECK (length(payload_digest) = 32),
+    ack_json        TEXT    NOT NULL CHECK (json_valid(ack_json)),
+    PRIMARY KEY (run_id, actor, command_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER control_commands_no_update BEFORE UPDATE ON control_commands
+BEGIN SELECT RAISE(ABORT, 'control_commands is append-only'); END;
+CREATE TRIGGER control_commands_no_delete BEFORE DELETE ON control_commands
+BEGIN SELECT RAISE(ABORT, 'control_commands is append-only'); END;
+```
+
+**`crates/localrsi-swarm/migrations/state/0004_step_attempts.sql`**
+
+```sql
+-- `11f`, H-4: the tries of a model turn that a provider may bill. A row is on disk before the
+-- request leaves, so a crash cannot hide a try behind the single reservation of its step. The
+-- batch that records the end of the turn deletes the rows, because it has the real cost.
+CREATE TABLE step_attempts (
+    step_id             BLOB    NOT NULL REFERENCES steps (step_id),
+    attempt             INTEGER NOT NULL CHECK (attempt >= 1),
+    run_id              BLOB    NOT NULL REFERENCES runs (run_id),
+    -- The most that the try can cost.
+    reserved_micro_usd  INTEGER NOT NULL CHECK (reserved_micro_usd >= 0),
+    -- What it did cost. NULL while nobody knows, and then the reservation counts.
+    billed_micro_usd    INTEGER CHECK (billed_micro_usd >= 0),
+    started_ms          INTEGER NOT NULL,
+    PRIMARY KEY (step_id, attempt)
+) STRICT, WITHOUT ROWID;
+```
+
+**`crates/localrsi-swarm/migrations/state/0005_attempt_ids.sql`**
+
+```sql
+-- `11f`, H-4: a try is named by a number that its run never gives again. A cost can arrive after
+-- the rows of its turn were deleted, and the number of the row in its step was then the number of
+-- a try of the next turn, which got the cost of another request.
+CREATE TABLE step_attempts_by_id (
+    attempt_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    step_id             BLOB    NOT NULL REFERENCES steps (step_id),
+    run_id              BLOB    NOT NULL REFERENCES runs (run_id),
+    -- The most that the try can cost.
+    reserved_micro_usd  INTEGER NOT NULL CHECK (reserved_micro_usd >= 0),
+    -- What it did cost. NULL while nobody knows, and then the reservation counts.
+    billed_micro_usd    INTEGER CHECK (billed_micro_usd >= 0),
+    started_ms          INTEGER NOT NULL
+) STRICT;
+
+INSERT INTO step_attempts_by_id (step_id, run_id, reserved_micro_usd, billed_micro_usd, started_ms)
+SELECT step_id, run_id, reserved_micro_usd, billed_micro_usd, started_ms
+FROM step_attempts ORDER BY started_ms, step_id, attempt;
+
+DROP TABLE step_attempts;
+ALTER TABLE step_attempts_by_id RENAME TO step_attempts;
+CREATE INDEX step_attempts_step ON step_attempts (step_id);
+```
+
+**`crates/localrsi-swarm/migrations/state/0006_program_crashes.sql`**
+
+```sql
+-- `11f`, P2-L2: a program that has killed two workers is blocked (FR-032). The first crash was only in
+-- the memory of the process, so a run that was resumed gave each program another one.
+CREATE TABLE program_crashes (
+    run_id     BLOB    NOT NULL REFERENCES runs (run_id),
+    code_hash  BLOB    NOT NULL CHECK (length(code_hash) = 32),
+    crashes    INTEGER NOT NULL CHECK (crashes > 0),
+    last_ms    INTEGER NOT NULL,
+    PRIMARY KEY (run_id, code_hash)
+) STRICT, WITHOUT ROWID;
+```
+
+**`crates/localrsi-swarm/migrations/state/0007_indexes_of_a_commit.sql`**
+
+```sql
+-- `11f`, section 11 (SYS-7): every turn changes the phase of an agent a few times and registers the
+-- groups of its queries, so these two indexes were a sixth of the pages of a commit.
+-- No reader needs the first one: the agents of a run are at most a few thousand rows.
+DROP INDEX agents_by_phase;
+-- Nobody asks for the rows that only count for M (`implicit`), and nearly all rows are such ones.
+DROP INDEX hypotheses_by_status;
+CREATE INDEX hypotheses_by_status ON hypotheses (run_id, status, p_log10) WHERE status <> 'implicit';
+```
+
 **`crates/localrsi-swarm/migrations/vault_ledger/0001_init.sql`**
 
 ```sql
@@ -8668,6 +9094,77 @@ CREATE TRIGGER vault_tests_no_update BEFORE UPDATE ON vault_tests
 BEGIN SELECT RAISE(ABORT, 'vault_tests is append-only'); END;
 CREATE TRIGGER vault_tests_no_delete BEFORE DELETE ON vault_tests
 BEGIN SELECT RAISE(ABORT, 'vault_tests is append-only'); END;
+```
+
+**`crates/localrsi-swarm/migrations/vault_ledger/0003_former_lineages.sql`**
+
+```sql
+-- Up to version 0.1 a lineage was made of the source name and the schema. Renaming a directory
+-- changed it, and M and the looks began again. The charges keep the lineage they were written
+-- with. This table says which lineages of today they belong to.
+CREATE TABLE former_lineages (
+    lineage  BLOB NOT NULL CHECK (length(lineage) = 32),
+    former   BLOB NOT NULL CHECK (length(former) = 32),
+    PRIMARY KEY (lineage, former)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX vault_charges_by_vault ON vault_charges (vault_fingerprint);
+
+CREATE TRIGGER former_lineages_no_update BEFORE UPDATE ON former_lineages
+BEGIN SELECT RAISE(ABORT, 'former_lineages is append-only'); END;
+CREATE TRIGGER former_lineages_no_delete BEFORE DELETE ON former_lineages
+BEGIN SELECT RAISE(ABORT, 'former_lineages is append-only'); END;
+```
+
+**`crates/localrsi-swarm/migrations/vault_ledger/0004_populations.sql`**
+
+```sql
+-- `11f`, H-2: a lineage is made of column names, so a new column began a new one, with M and the looks
+-- at zero. A sketch is a sample of the rows behind a lineage, as hashes. When a source is sealed, its
+-- sketches are compared with these, and `former_lineages` gets a row in both directions for each
+-- lineage with the same rows.
+CREATE TABLE populations (
+    population_id  INTEGER PRIMARY KEY,
+    lineage        BLOB    NOT NULL CHECK (length(lineage) = 32),
+    sketch_hash    BLOB    NOT NULL CHECK (length(sketch_hash) = 32),
+    sketch         BLOB    NOT NULL,
+    UNIQUE (lineage, sketch_hash)
+) STRICT;
+
+CREATE TRIGGER populations_no_update BEFORE UPDATE ON populations
+BEGIN SELECT RAISE(ABORT, 'populations is append-only'); END;
+CREATE TRIGGER populations_no_delete BEFORE DELETE ON populations
+BEGIN SELECT RAISE(ABORT, 'populations is append-only'); END;
+```
+
+**`crates/localrsi-swarm/migrations/vault_ledger/0005_population_links.sql`**
+
+```sql
+-- `11f`, H-2: which lineages were joined because of their rows, by which sketch and by which version of
+-- the comparison. `not_excluded` means that nobody could tell whether the rows are the same: the
+-- charges are carried over, because a count must never start again without a reason.
+CREATE TABLE population_links (
+    lineage        BLOB    NOT NULL CHECK (length(lineage) = 32),
+    other          BLOB    NOT NULL CHECK (length(other) = 32),
+    verdict        TEXT    NOT NULL CHECK (verdict IN ('same_rows', 'not_excluded')),
+    -- Of the comparison, not of the sketch.
+    version        INTEGER NOT NULL CHECK (version > 0),
+    -- The earlier sketch that was compared.
+    population_id  INTEGER NOT NULL REFERENCES populations (population_id),
+    linked_ms      INTEGER NOT NULL,
+    PRIMARY KEY (lineage, other)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX former_lineages_by_former ON former_lineages (former);
+
+-- A lineage that was charged before there were sketches. Nothing is known about its rows, so nothing
+-- excludes that they are the ones of a lineage to come. A real sketch of the lineage replaces this one.
+INSERT INTO populations (lineage, sketch_hash, sketch)
+SELECT DISTINCT c.lineage, c.lineage, x'00' FROM vault_charges AS c
+WHERE NOT EXISTS (SELECT 1 FROM populations AS p WHERE p.lineage = c.lineage);
+
+CREATE TRIGGER population_links_no_update BEFORE UPDATE ON population_links
+BEGIN SELECT RAISE(ABORT, 'population_links is append-only'); END;
+CREATE TRIGGER population_links_no_delete BEFORE DELETE ON population_links
+BEGIN SELECT RAISE(ABORT, 'population_links is append-only'); END;
 ```
 
 **`crates/localrsi-swarm/migrations/memo/0001_init.sql`**
@@ -9292,6 +9789,161 @@ CREATE TRIGGER vault_tests_closed BEFORE INSERT ON vault_tests
 FOR EACH ROW EXECUTE FUNCTION reject_charged_test();
 ```
 
+**`crates/localrsi-swarm/migrations/postgres/0003_control_commands.sql`**
+
+```sql
+-- `state/0003_control_commands.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE control_commands (
+    run_id          BYTEA    NOT NULL REFERENCES runs (run_id),
+    actor           TEXT    NOT NULL CHECK (actor IN ('tui', 'signal', 'governor')),
+    -- The 64 bits of the unsigned ID.
+    command_id      BIGINT NOT NULL,
+    payload_digest  BYTEA    NOT NULL CHECK (octet_length(payload_digest) = 32),
+    ack_json        TEXT    NOT NULL CHECK (ack_json IS NULL OR ack_json::json IS NOT NULL),
+    PRIMARY KEY (run_id, actor, command_id)
+);
+
+CREATE TRIGGER control_commands_no_update BEFORE UPDATE ON control_commands
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER control_commands_no_delete BEFORE DELETE ON control_commands
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+```
+
+**`crates/localrsi-swarm/migrations/postgres/0004_former_lineages.sql`**
+
+```sql
+-- `vault_ledger/0003_former_lineages.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE former_lineages (
+    lineage  BYTEA NOT NULL CHECK (octet_length(lineage) = 32),
+    former   BYTEA NOT NULL CHECK (octet_length(former) = 32),
+    PRIMARY KEY (lineage, former)
+);
+CREATE INDEX vault_charges_by_vault ON vault_charges (vault_fingerprint);
+
+CREATE TRIGGER former_lineages_no_update BEFORE UPDATE ON former_lineages
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER former_lineages_no_delete BEFORE DELETE ON former_lineages
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+```
+
+**`crates/localrsi-swarm/migrations/postgres/0005_step_attempts.sql`**
+
+```sql
+-- `state/0004_step_attempts.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE step_attempts (
+    step_id             BYTEA  NOT NULL REFERENCES steps (step_id),
+    attempt             BIGINT NOT NULL CHECK (attempt >= 1),
+    run_id              BYTEA  NOT NULL REFERENCES runs (run_id),
+    reserved_micro_usd  BIGINT NOT NULL CHECK (reserved_micro_usd >= 0),
+    billed_micro_usd    BIGINT CHECK (billed_micro_usd >= 0),
+    started_ms          BIGINT NOT NULL,
+    PRIMARY KEY (step_id, attempt)
+);
+```
+
+**`crates/localrsi-swarm/migrations/postgres/0006_populations.sql`**
+
+```sql
+-- `vault_ledger/0004_populations.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE populations (
+    population_id  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    lineage        BYTEA    NOT NULL CHECK (octet_length(lineage) = 32),
+    sketch_hash    BYTEA    NOT NULL CHECK (octet_length(sketch_hash) = 32),
+    sketch         BYTEA    NOT NULL,
+    UNIQUE (lineage, sketch_hash)
+);
+
+CREATE TRIGGER populations_no_update BEFORE UPDATE ON populations
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER populations_no_delete BEFORE DELETE ON populations
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+```
+
+**`crates/localrsi-swarm/migrations/postgres/0007_attempt_ids.sql`**
+
+```sql
+-- `state/0005_attempt_ids.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE step_attempts_by_id (
+    attempt_id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    step_id             BYTEA  NOT NULL REFERENCES steps (step_id),
+    run_id              BYTEA  NOT NULL REFERENCES runs (run_id),
+    reserved_micro_usd  BIGINT NOT NULL CHECK (reserved_micro_usd >= 0),
+    billed_micro_usd    BIGINT CHECK (billed_micro_usd >= 0),
+    started_ms          BIGINT NOT NULL
+);
+
+INSERT INTO step_attempts_by_id (step_id, run_id, reserved_micro_usd, billed_micro_usd, started_ms)
+SELECT step_id, run_id, reserved_micro_usd, billed_micro_usd, started_ms
+FROM step_attempts ORDER BY started_ms, step_id, attempt;
+
+DROP TABLE step_attempts;
+ALTER TABLE step_attempts_by_id RENAME TO step_attempts;
+CREATE INDEX step_attempts_step ON step_attempts (step_id);
+```
+
+**`crates/localrsi-swarm/migrations/postgres/0008_population_links.sql`**
+
+```sql
+-- `vault_ledger/0005_population_links.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE population_links (
+    lineage        BYTEA    NOT NULL CHECK (octet_length(lineage) = 32),
+    other          BYTEA    NOT NULL CHECK (octet_length(other) = 32),
+    verdict        TEXT     NOT NULL CHECK (verdict IN ('same_rows', 'not_excluded')),
+    version        BIGINT   NOT NULL CHECK (version > 0),
+    population_id  BIGINT   NOT NULL REFERENCES populations (population_id),
+    linked_ms      BIGINT   NOT NULL,
+    PRIMARY KEY (lineage, other)
+);
+CREATE INDEX former_lineages_by_former ON former_lineages (former);
+
+INSERT INTO populations (lineage, sketch_hash, sketch)
+SELECT DISTINCT c.lineage, c.lineage, CAST('\x00' AS BYTEA) FROM vault_charges AS c
+WHERE NOT EXISTS (SELECT 1 FROM populations AS p WHERE p.lineage = c.lineage);
+
+CREATE TRIGGER population_links_no_update BEFORE UPDATE ON population_links
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER population_links_no_delete BEFORE DELETE ON population_links
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+```
+
+**`crates/localrsi-swarm/migrations/postgres/0009_program_crashes.sql`**
+
+```sql
+-- `state/0006_program_crashes.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE program_crashes (
+    run_id     BYTEA   NOT NULL REFERENCES runs (run_id),
+    code_hash  BYTEA   NOT NULL CHECK (octet_length(code_hash) = 32),
+    crashes    BIGINT  NOT NULL CHECK (crashes > 0),
+    last_ms    BIGINT  NOT NULL,
+    PRIMARY KEY (run_id, code_hash)
+);
+```
+
+**`crates/localrsi-swarm/migrations/postgres/0010_indexes_of_a_commit.sql`**
+
+```sql
+-- `state/0007_indexes_of_a_commit.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+DROP INDEX agents_by_phase;
+DROP INDEX hypotheses_by_status;
+CREATE INDEX hypotheses_by_status ON hypotheses (run_id, status, p_log10) WHERE status <> 'implicit';
+```
+
 ### 7.4 Transactions
 
 These statements carry the guarantees of `02`, section 6. `localrsi-swarm` keeps them as named constants. Parameters are written `:name`; `sqlx` binds them by position.
@@ -9305,19 +9957,26 @@ WHERE run_id = :run AND (lease_expires_ms <= :now OR lease_owner = :owner)
 RETURNING lease_epoch;
 
 -- name: fence
--- First statement of every write transaction. No row means LeaseLost.
-UPDATE runs SET updated_ms = :now WHERE run_id = :run AND lease_epoch = :epoch RETURNING m_run, last_seq;
+-- First statement of every write transaction. No changed row means LeaseLost.
+UPDATE runs SET updated_ms = :now WHERE run_id = :run AND lease_epoch = :epoch;
+
+-- name: read_ends
+-- What the next hypothesis, event and log entry of the run follow. The writer keeps them from one transaction
+-- to the next. lsn and chain are NULL while the log is empty.
+SELECT r.m_run, r.last_seq, c.lsn, c.chain
+FROM runs AS r LEFT JOIN control_log AS c
+    ON c.run_id = r.run_id AND c.lsn = (SELECT MAX(l.lsn) FROM control_log AS l WHERE l.run_id = r.run_id)
+WHERE r.run_id = :run;
 
 -- name: advance_phase
 UPDATE runs SET phase = :to WHERE run_id = :run AND phase = :from RETURNING phase;
 
 -- name: reserve
--- No row means BudgetExhausted.
+-- No changed row means BudgetExhausted.
 UPDATE runs SET spend_reserved = spend_reserved + :spend, tokens_reserved = tokens_reserved + :tokens
 WHERE run_id = :run
   AND (max_spend_microusd IS NULL OR spend_settled + spend_reserved + :spend <= max_spend_microusd)
-  AND (max_tokens IS NULL OR tokens_settled + tokens_reserved + :tokens <= max_tokens)
-RETURNING spend_reserved;
+  AND (max_tokens IS NULL OR tokens_settled + tokens_reserved + :tokens <= max_tokens);
 
 -- name: open_step
 -- the visible epoch and the policy tag. For a tool step the epoch and both hashes are
@@ -9346,19 +10005,18 @@ WHERE step_id = :step AND state = 'started' AND attempt >= :max_attempts
 RETURNING agent_id;
 
 -- name: settle_run
-UPDATE runs SET spend_settled = spend_settled + :actual_spend, spend_reserved = spend_reserved - s.reserved_spend,
-                tokens_settled = tokens_settled + :actual_tokens, tokens_reserved = tokens_reserved - s.reserved_tokens
-FROM (SELECT run_id AS rid, reserved_spend, reserved_tokens FROM steps WHERE step_id = :step AND state = 'started') AS s
-WHERE runs.run_id = s.rid
-RETURNING spend_settled;
+-- No changed row means that the step does not run any more.
+UPDATE runs SET spend_settled = spend_settled + :actual_spend, tokens_settled = tokens_settled + :actual_tokens,
+                spend_reserved = spend_reserved - (SELECT reserved_spend FROM steps WHERE step_id = :step),
+                tokens_reserved = tokens_reserved - (SELECT reserved_tokens FROM steps WHERE step_id = :step)
+WHERE run_id = (SELECT run_id FROM steps WHERE step_id = :step AND state = 'started');
 
 -- name: finish_step
 -- cached_tokens and tool_deadline are written.
 UPDATE steps SET state = 'ok', output_hash = :output_hash, prompt_tokens = :prompt_tokens, cached_tokens = :cached_tokens,
                  completion_tokens = :completion_tokens, spend = :actual_spend, tool_deadline = :tool_deadline,
                  finished_ms = :now
-WHERE step_id = :step AND state = 'started'
-RETURNING step_id;
+WHERE step_id = :step AND state = 'started';
 
 -- name: fail_step
 -- For StepOutcome::Err. Runs after settle_run, or after charge_abandoned when the usage is
@@ -9366,14 +10024,41 @@ RETURNING step_id;
 UPDATE steps SET state = 'error', error_json = :error, prompt_tokens = :prompt_tokens, cached_tokens = :cached_tokens,
                  completion_tokens = :completion_tokens, spend = :actual_spend, tool_deadline = :tool_deadline,
                  finished_ms = :now
-WHERE step_id = :step AND state = 'started'
-RETURNING step_id;
+WHERE step_id = :step AND state = 'started';
+
+-- name: reserve_attempt
+-- Before a request leaves that may be billed. The ID is never given again, also when its row is
+-- deleted. No row means that the step does not run any more.
+INSERT INTO step_attempts (step_id, run_id, reserved_micro_usd, started_ms)
+SELECT s.step_id, s.run_id, :spend, :now
+FROM steps AS s WHERE s.step_id = :step AND s.run_id = :run AND s.state = 'started'
+RETURNING attempt_id;
+
+-- name: settle_attempt
+-- What the try did cost. No row means that the end of its turn is on disk already.
+UPDATE step_attempts SET billed_micro_usd = :actual_spend WHERE attempt_id = :attempt AND run_id = :run
+RETURNING attempt_id;
+
+-- name: lose_attempts
+-- After charge_abandoned. :lost is what the tries of the step can have cost beyond its reservation,
+-- and what the turns before did cost if the step ends here. Those have used :lost_tokens.
+UPDATE runs SET spend_settled = spend_settled + :lost, tokens_settled = tokens_settled + :lost_tokens
+WHERE run_id = :run;
+
+-- name: forget_attempts
+-- In the transaction that records the real cost of the turn.
+DELETE FROM step_attempts WHERE step_id = :step;
+
+-- name: count_crash
+-- A worker process that a program has killed. The count is of the run, whatever process it is in.
+INSERT INTO program_crashes (run_id, code_hash, crashes, last_ms) VALUES (:run, :code, 1, :now)
+ON CONFLICT (run_id, code_hash) DO UPDATE SET crashes = program_crashes.crashes + 1, last_ms = excluded.last_ms
+RETURNING crashes;
 
 -- name: apply_turn
 -- A turn may end long after its model step, so the epoch is written separately, once.
 UPDATE steps SET applied_epoch = :epoch
-WHERE step_id = :step AND kind = 'model' AND state <> 'started' AND applied_epoch IS NULL
-RETURNING step_id;
+WHERE step_id = :step AND kind = 'model' AND state <> 'started' AND applied_epoch IS NULL;
 
 -- name: append_event
 UPDATE runs SET last_seq = last_seq + 1 WHERE run_id = :run;
@@ -9390,20 +10075,50 @@ VALUES (:run, :epoch, :lsn, :closed_by, :turns, :active_target, :routes_up, :isl
 
 -- name: register_hypothesis
 INSERT INTO hypotheses (hypothesis_id, run_id, ordinal, claim_hash, claim_json, claim_version, status)
-SELECT :hypothesis, run_id, m_run + 1, :claim_hash, :claim, :claim_version, 'registered' FROM runs WHERE run_id = :run
-ON CONFLICT DO NOTHING
-RETURNING ordinal;
+VALUES (:hypothesis, :run, (SELECT m_run + 1 FROM runs WHERE run_id = :run), :claim_hash, :claim, :claim_version, 'registered')
+ON CONFLICT DO NOTHING;
 
 -- name: register_implicit
--- Once per unseen group, after register_hypothesis, in the same transaction.
+-- Once per unseen group, after register_hypothesis, in the same transaction. Many of them run in one text and
+-- are counted together, so the last ordinal comes from the table and not from m_run. The run comes from its own
+-- table: SQLite compiles the statement again for every row if MAX() stands beside a parameter.
 INSERT INTO hypotheses (hypothesis_id, run_id, ordinal, status)
-SELECT :hypothesis, run_id, m_run + 1, 'implicit' FROM runs WHERE run_id = :run
-ON CONFLICT DO NOTHING
-RETURNING ordinal;
+VALUES (:hypothesis, :run,
+        (SELECT COALESCE((SELECT MAX(h.ordinal) FROM hypotheses AS h WHERE h.run_id = r.run_id), 0) + 1
+         FROM runs AS r WHERE r.run_id = :run),
+        'implicit')
+ON CONFLICT DO NOTHING;
 
 -- name: count_hypothesis
--- After every insert above that returned a row. Otherwise read the existing ordinal.
-UPDATE runs SET m_run = m_run + 1 WHERE run_id = :run RETURNING m_run;
+-- After every insert above that added a row, or once for several with their number.
+UPDATE runs SET m_run = m_run + :new WHERE run_id = :run;
+
+-- name: put_receipt
+-- The hash is that of the body, so a known one is the same receipt.
+INSERT INTO verification_receipts (receipt_hash, run_id, kind, subject, schema_version, body_json, created_ms)
+VALUES (:receipt, :run, :kind, :subject, :version, :body, :now)
+ON CONFLICT (receipt_hash) DO NOTHING;
+
+-- name: put_blob
+INSERT INTO blobs (blob_hash, codec, raw_bytes, body) VALUES (:hash, :codec, :raw_bytes, :body)
+ON CONFLICT (blob_hash) DO NOTHING;
+
+-- name: put_message
+INSERT INTO agent_messages (agent_id, position, blob_hash) VALUES (:agent, :position, :hash);
+
+-- name: put_agent
+INSERT INTO agents (agent_id, run_id, role, island, phase, next_step, tool_calls, tokens_used, target, archetype, rung, stop_reason)
+VALUES (:agent, :run, :role, :island, :phase, :next_step, :tool_calls, :tokens, :target, :archetype, :rung, :stop)
+ON CONFLICT (agent_id) DO UPDATE SET
+    phase = excluded.phase, next_step = excluded.next_step, tool_calls = excluded.tool_calls,
+    tokens_used = excluded.tokens_used, rung = excluded.rung, stop_reason = excluded.stop_reason;
+
+-- name: move_agent
+-- As put_agent, for an agent that has a step and so has a row. That is almost always, and this one takes a
+-- fraction of the time and of the memory.
+UPDATE agents SET phase = :phase, next_step = :next_step, tool_calls = :tool_calls, tokens_used = :tokens,
+                  rung = :rung, stop_reason = :stop
+WHERE agent_id = :agent;
 
 -- name: offer_elite
 -- complexity_band is part of the key.
@@ -9428,18 +10143,49 @@ RETURNING score;
 -- vault-ledger.db. Once per hypothesis, in the transaction of charge_vault and before it.
 INSERT INTO vault_tests (freeze_hash, hypothesis_id) VALUES (:freeze, :hypothesis);
 
+-- name: link_lineage
+-- vault-ledger.db. Before charge_vault, once per lineage that earlier versions gave to this data.
+INSERT INTO former_lineages (lineage, former) VALUES (:lineage, :former) ON CONFLICT (lineage, former) DO NOTHING;
+
+-- name: add_population
+-- vault-ledger.db. After the sketches of all other lineages were compared with it, in one transaction.
+INSERT INTO populations (lineage, sketch_hash, sketch) VALUES (:lineage, :sketch_hash, :sketch)
+ON CONFLICT (lineage, sketch_hash) DO NOTHING;
+
+-- name: link_population
+-- vault-ledger.db. Why link_lineage joined these two, in the same transaction. The first reason stays.
+INSERT INTO population_links (lineage, other, verdict, version, population_id, linked_ms)
+VALUES (:lineage, :other, :verdict, :version, :population, :now)
+ON CONFLICT (lineage, other) DO NOTHING;
+
 -- name: charge_vault
 -- Its own transaction, taken with BEGIN IMMEDIATE. Durable before the first vault read.
-WITH prior AS (
+-- An earlier charge counts if it was for this very vault, or for one of its kin: the same lineage, a
+-- lineage that an earlier version gave to it, one with the same rows, or, step by step, any lineage
+-- charged for the same vault. A time range excludes a charge of the same lineage only: with other columns
+-- it may be the range of another column.
+WITH RECURSIVE linked (lineage, other) AS (
+    SELECT f.lineage, f.former FROM former_lineages AS f
+    UNION
+    SELECT a.lineage, b.lineage FROM vault_charges AS a
+    JOIN vault_charges AS b ON b.vault_fingerprint = a.vault_fingerprint
+), kin (lineage) AS (
+    SELECT c.lineage FROM vault_charges AS c WHERE c.lineage = :lineage OR c.vault_fingerprint = :vault
+    UNION
+    SELECT f.former FROM former_lineages AS f WHERE f.lineage = :lineage
+    UNION
+    SELECT linked.other FROM kin JOIN linked ON linked.lineage = kin.lineage
+), prior AS (
     SELECT COALESCE(SUM(c.m_run), 0) AS m, COUNT(*) FILTER (WHERE c.finalists > 0) AS uses FROM vault_charges AS c
-    WHERE c.lineage = :lineage
-      AND NOT (c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
-               AND (c.range_end_ms < :range_start OR c.range_start_ms > :range_end))
+    WHERE c.vault_fingerprint = :vault
+       OR (c.lineage IN (SELECT kin.lineage FROM kin)
+           AND NOT (c.lineage = :lineage AND c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
+                    AND (c.range_end_ms < :range_start OR c.range_start_ms > :range_end)))
 )
 INSERT INTO vault_charges (freeze_hash, run_id, vault_fingerprint, lineage, range_start_ms, range_end_ms,
                            m_run, finalists, m_prior, uses_prior, ledger_new, charged_ms)
 SELECT :freeze, :run, :vault, :lineage, :range_start, :range_end, :m_run, :finalists, prior.m, prior.uses,
-       CASE WHEN EXISTS (SELECT 1 FROM vault_charges AS c WHERE c.lineage = :lineage) THEN 0 ELSE 1 END,
+       CASE WHEN EXISTS (SELECT 1 FROM vault_charges AS c JOIN kin ON kin.lineage = c.lineage) THEN 0 ELSE 1 END,
        :now
 FROM prior WHERE TRUE
 ON CONFLICT (freeze_hash) DO NOTHING;
@@ -9476,14 +10222,19 @@ WHERE batch_id = :batch AND state = 'accepted' RETURNING rollouts;
 
 | Operation | Statements, in one transaction |
 | :--- | :--- |
-| Any write | `fence` first |
+| Any write | `fence` first. A statement that must change a row and changes none is an error, and the transaction ends without effect |
 | `begin_step`, new | `reserve`, `open_step` |
-| `begin_step`, found `started` | `charge_abandoned`, then `reserve` and `retry_step`; or `quarantine_step` at the attempt limit |
-| `commit_step` | Blobs, `settle_run`, `finish_step` for `StepOutcome::Ok` or `fail_step` for `StepOutcome::Err`, agent row, `agent_messages`, `append_event` per event |
-| `register_hypothesis` | `register_hypothesis`, `count_hypothesis`, then `register_implicit` and `count_hypothesis` per new group |
-| `ControlStore::commit` (internal to `localrsi-swarm`) | `append_control` per event, then the rows, then `append_event` per event |
+| `begin_step`, found `started` | `charge_abandoned`, `lose_attempts` and `forget_attempts`, then `reserve` and `retry_step`; or `quarantine_step` at the attempt limit |
+| `AttemptLedger::reserve` | `reserve_attempt`; barrier |
+| `AttemptLedger::settle` | `settle_attempt`. No row, and no change, when the turn has ended |
+| `ProgramCrashes::add` | `count_crash`; barrier |
+| `commit_step` | Blobs, `settle_run`, `finish_step` for `StepOutcome::Ok` or `fail_step` for `StepOutcome::Err`, `forget_attempts`, agent row, `agent_messages`, `append_event` per event |
+| `register_hypothesis` | `register_hypothesis` and, if it changed a row, `count_hypothesis`; then `register_implicit` per group, and one `count_hypothesis` for as many of them as were new |
+| `ControlStore::commit` (internal to `localrsi-swarm`) | `append_control` per event, then the rows of each event (`put_blob`, `put_message`, `put_receipt`, `put_agent` or, for an agent that has a row, `move_agent`) with its `append_event`. `read_ends` only when the writer does not know the ends of the run. `08`, section 12.4 |
 | Close of an epoch | Archive and card rows, agent rows, `close_epoch`; barrier |
 | `VaultLedger::charge` | `read_charge`. Without a row: `list_test` per hypothesis, `charge_vault`, `read_charge` |
+| `Stores::inherit_lineages` | `link_lineage` per former lineage, before the Vault Gate charges |
+| `Stores::inherit_populations` | Compares every sketch in the ledger, 64 at a time, before the transaction, and in it the ones that came since; `link_population` and `link_lineage` in both directions per lineage that is the same or not excluded; `add_population` per sketch |
 | `put_checkpoint` after a GRPO step | Insert checkpoint, `consume_batch` per batch |
 | `promote_adapter` | `promote_adapter` |
 

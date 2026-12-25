@@ -118,7 +118,7 @@ Memory is not the main reason. `02` measured 5.6 KB per agent with tasks, far be
 | Rule | Requirement |
 | :--- | :--- |
 | CP-01 | An agent is one `AgentSlot`. No `tokio` task, future, channel or timer belongs to an agent as such |
-| CP-02 | Tasks exist only for the coordinator, the store writer, the observer publisher, the host sampler, and effects in flight. Their number is at most `lanes + 4 queries + 2 sandbox + CPU lanes + 8` |
+| CP-02 | Tasks exist only for the coordinator, the store writer, the observer publisher, the host sampler, and effects in flight. Their number is at most `lanes + 4 queries + 2 sandbox + CPU lanes + 8`, and one per agent that waits for a tool place. Such a task holds the key of its turn and nothing else: no statement, no analysis, no result, and no room for them (CP-109) |
 | CP-03 | The arena has 1,024 slots, allocated once. At most 1,000 Scouts are live, so at least 24 slots stay available to Skeptics. A slot is reused after its agent is terminal and committed, with `generation + 1` |
 
 ### 2.2 Hot slot
@@ -207,13 +207,15 @@ const _: () = assert!(size_of::<AgentSlot>() == 512 && align_of::<AgentSlot>() =
 | Cold | `blobs`, `agent_messages`, `agents` | `state.db` | Disk |
 
 ```text
-hydrate(agent):                               runs in a prompt-builder permit (8 in total)
+hydrate(agent):                               runs in a prompt-builder permit (8 in total), steps 1 to 4 also ahead of it (CP-36a)
   1  hashes  = SELECT blob_hash FROM agent_messages WHERE agent_id = ? ORDER BY position
   2  require rolling_hash(hashes) == slot.transcript_head      else StoreError, quarantine agent
   3  for each hash: warm cache, else SELECT body FROM blobs
   4  decompress into one buffer of exactly Σ raw_bytes, then serialize the request
-  5  send the body, drop both buffers, post TurnStarted        permit is released here
+  5  send the body; the drop of the last copy posts TurnStarted  permit is released here
 ```
+
+`TurnStarted` comes when the last copy of the prompt is dropped: the request, the copy that a hybrid route keeps for its fallback, or the body on its way to the server. They share `CompletionRequest::guard`, whose end posts the event. A backend drops the body once it is written and the 1 s for a retry, counted from the first try, are over (ARC-20), so this does not wait for the first token, even if a server holds its headers back until then. With a slow prefill, 8 permits would otherwise be 8 calls in flight, however many lanes there are. The exception is a hybrid route: while the frontier model has not answered, the copy for the fallback is in memory and counts, so at most 8 such calls wait at a time. If the turn ends first, the task waits up to 1 s for the last copy, and then `TurnEnded` gives the permit back: a transport that still has the body when the turn is cancelled still has the permit. How long the output took is a field of `TurnEnded`, and the rest of the turn counts as prefill.
 
 | Rule | Requirement |
 | :--- | :--- |
@@ -234,22 +236,23 @@ hydrate(agent):                               runs in a prompt-builder permit (8
 | Name table | Cap | 0.512 | 0.512 |
 | Blackboard | 256 × 512 B | 0.131 | 0.131 |
 | Shared prompt prefixes | 16 islands × 26 KB | 0.416 | 0.416 |
-| Ingress and pool queues | 1,184 × 128 B | 0.151 | 0.151 |
+| Ingress and pool queues | 1,312 × 128 B | 0.168 | 0.168 |
 | Commit batches | 2 × 64 × 8 KiB | 1.049 | 1.049 |
-| Warm transcript cache | 2 MiB | 2.097 | 2.097 |
-| Completion text and HTTP | lanes × 32 KiB | 4.194 | 0.524 |
+| Warm transcript cache | 2 MiB of live allocations: the texts, and the most that the nodes of its two trees can take. Room is made before an entry comes in | 2.097 | 2.097 |
+| Completion text and HTTP | (lanes + 4 answers that are read after their lane has a new call) × 32 KiB | 4.325 | 0.655 |
 | Redaction hold-back | lanes × 64 KiB, only under hostile output in every lane | 8.389 | 1.049 |
-| Prompt builders | 8 × 2 × 128 KiB | 2.097 | 2.097 |
+| Prompt builders | (8 + 2 whose turn is not granted yet) × 2 × 128 KiB | 2.621 | 2.621 |
 | SQLite page caches | 3 × 2 MiB + 3 × 512 KiB | 7.864 | 7.864 |
 | Event ring | 1,024 entries | 0.300 | 0.300 |
 | Observer snapshots | 4 × 40 KB | 0.160 | 0.160 |
 | TUI buffers | As in `02` | 1.000 | 1.000 |
-| **Total** | | **39.82** | **28.81** |
-| **Left under 50 MB** | | **10.18** | **21.19** |
+| **Total** | | **40.49** | **29.48** |
+| **Left under 50 MB** | | **9.51** | **20.52** |
 
-- **What this proves.** Every collection is allocated at its bound or refuses to grow, so the accounted total cannot exceed 39.82 MB.
-- **What it does not prove.** Two parts are not arithmetic: the baseline of the real binary with all libraries linked, and allocator fragmentation. They must fit in the remainder. Phase 3B measured the first on R-MAC: 18.27 MB with 0 agents, not 7.2 (`07`, section 7.4). The accounted total is then 50.9 MB at 128 lanes and 39.9 MB at 16, a little too high because the arena is counted twice. The measured peak under load was 30.03 MB. Only `SYS-1` settles NFR-001.
+- **What this proves.** Every collection is allocated at its bound or refuses to grow, so the accounted total cannot exceed 40.49 MB.
+- **What it does not prove.** Two parts are not arithmetic: the baseline of the real binary with all libraries linked, and allocator fragmentation. They must fit in the remainder. Phase 3B measured the first on R-MAC: 18.27 MB with 0 agents, not 7.2 (`07`, section 7.4). The accounted total is then 51.6 MB at 128 lanes and 40.6 MB at 16, a little too high because the arena is counted twice. The measured peak under load was 30.03 MB. Only `SYS-1` settles NFR-001.
 - **Implicit hypotheses** (MT-04) can be far more numerous than claims. They are counted in SQLite and never held in memory.
+- **Counted queries are bounded.** The table that remembers which queries have entered `M` holds 32,768 of them. It answers `New`, `Duplicate` or `CapacityExceeded`, and the reducer asks it before an agent sees anything. An answer whose groups cannot be counted is not shown: the step ends with class `Budget` (`swarm.hypothesis_capacity`), and the agent stops as at any other limit. So `M` never misses a hypothesis that somebody has seen.
 
 ### 2.4 Agent state machine
 
@@ -280,7 +283,7 @@ hydrate(agent):                               runs in a prompt-builder permit (8
 | T-02 | `Parked` | `Allot` | Island not muted | `Ready` | Bind parents (section 4.2), enqueue |
 | T-03 | `Ready` | `Grant` | Free lane, free builder permit, breaker not open, budget reserved | `Leased` | Intent row, unless this step is open already (CP-121). Then `SendRequest` |
 | T-04 | `Leased` | `TurnStarted` | `turn` matches | `Generating` | None |
-| T-05 | `Generating` | `TurnEnded(Query)` | Tool calls left | `AwaitSql` | `RunQuery`; lane freed or lingering |
+| T-05 | `Generating` | `TurnEnded(Query)` | Tool calls left | `AwaitSql` | `RunQuery`; lane freed or lingering, unless `CallEnded` has freed it (CP-37) |
 | T-06 | `Generating` | `TurnEnded(Transform)` | Tool calls left | `AwaitTransform` | `RunTransform` |
 | T-07 | `Generating` | `TurnEnded(Claim)` | Novelty gate passes | `AwaitSql` | Register, then measurement query |
 | T-08 | `Generating` | `TurnEnded(Claim)` | Novelty gate rejects | `Ready` or `AtRung` | Fixed tool message |
@@ -312,13 +315,13 @@ When several rows match, the first of T-27, T-30 and then the lowest number appl
 | Rule | Requirement |
 | :--- | :--- |
 | CP-07 | Every completion carries `(slot, generation, turn)`. If any part differs, the event is **stale**: it is logged, counted and changes nothing |
-| CP-08 | If the key matches but no row applies, the event is **illegal**. The reducer returns `ReducerError::Illegal { state, trigger }`, changes nothing, writes a diagnostic event and stops the agent as `Failed`. It never panics. The simulation harness treats one illegal event as a failed test |
+| CP-08 | If the key matches but no row applies, the event is **illegal**. The reducer returns `ReducerError::Illegal { state, trigger }`, changes nothing, writes a diagnostic event and stops the agent as `Failed`. If a turn of the agent is in flight and may be billed, the agent stops when that turn ends, with its cost. It never panics. The simulation harness treats one illegal event as a failed test |
 | CP-09 | The table is one `const` array of `Option<SlotState>` indexed by state and trigger. The test `cp_08_transition_table` walks every pair and compares it with this section |
 
 **Membership invariants**, checked in debug builds and by the harness at every epoch close:
 
 1. An agent in `Ready` is in exactly one flow. An agent in any other state is in none.
-2. A lane is owned by at most one agent, which is `Leased` or `Generating`, or is lingering (section 3.3).
+2. A lane is owned by at most one agent, which is `Leased` or `Generating`, or is lingering (section 3.3). A `Leased` agent has one lane, and a `Generating` one has none once `CallEnded` has freed it.
 3. An agent in `Await*` has exactly one effect outstanding.
 4. A terminal agent has no reservation, timer, lane or effect.
 
@@ -337,6 +340,7 @@ pub(crate) enum ControlEvent {
     Admitted { slot: u32, agent: AgentId, archetype: Archetype, island: u8, stream: u32 },
     Granted { key: TurnKey, lane: LaneId, step: StepId, visible_epoch: u32 },
     TurnStarted { key: TurnKey },
+    CallEnded { key: TurnKey, usage: Usage, decode_ms: u32 }, // the lane is free, CP-37
     TurnEnded { key: TurnKey, outcome: Box<TurnOutcome> },   // hashes and usage, no text
     ToolEnded { key: TurnKey, outcome: Box<ToolOutcome> },
     TimerFired { timer: TimerKey },
@@ -346,7 +350,8 @@ pub(crate) enum ControlEvent {
     Stop { scope: StopScope, reason: StopReason },
     EpochClosed { epoch: u32, trigger: CloseTrigger },
     PhaseAdvanced { to: RunPhase },
-    Recovered { run_epoch: u64, orphans: u32 },
+    /// `attempts`: what the tries of each open model step can have cost (ARC-41b). Left out if empty.
+    Recovered { run_epoch: u64, attempts: Vec<(StepId, u64)> },
 }
 ```
 
@@ -373,11 +378,11 @@ An event is **gating** when an effect waits for it: grants, registrations, outco
 | Rule | Requirement |
 | :--- | :--- |
 | CP-10 | `SwarmState` has one owner, the coordinator task. It is not behind a lock and no other task holds a reference |
-| CP-11 | **Log before effect.** No request, query, transform, test, snapshot or broadcast leaves the coordinator until the batch with its event is durable. The state in memory may be up to two batches ahead of the disk, and nobody outside can see that part |
+| CP-11 | **Log before effect.** No request, query, transform, test, snapshot or broadcast leaves the coordinator until the batch with its event is durable. The state in memory may be up to two batches ahead of the disk, and nobody outside can see that part. A prompt may be put together while its grant is written. It stays in this process: the commit notice lets it go, and if the grant never becomes durable it is dropped unseen. What it needs can be in the same batch as the grant, so an attempt that began before the notice and failed is made once more after it. Its messages may be there even before the grant (CP-36a) |
 | CP-12 | With an idle writer, a gating event is committed at once. Under load, events that arrive during a commit form the next batch, so batching needs no delay |
-| CP-13 | A failed commit is fatal for the process. It stops, exits with 1, and the next start recovers from disk. The state in memory is never rolled back |
-| CP-14 | The writer sets `wal_autocheckpoint = 0`. Otherwise an unlucky commit pays for the checkpoint and its `fsync`, about 5 ms in `02` A-2. A separate connection runs a `PASSIVE` checkpoint after each epoch close, and `TRUNCATE` when the WAL exceeds 64 MiB and the writer is idle |
-| CP-15 | Phase changes, freezes, certifications, epoch closes and grants with a price above zero are barrier commits (ARC-31) |
+| CP-13 | The coordinator drives the commit itself, without a task of its own, and a stop waits for its end. A failed commit is fatal for the process. It stops, exits with 1, and the next start recovers from disk. The state in memory is never rolled back |
+| CP-14 | The writer sets `wal_autocheckpoint = 0`. Otherwise an unlucky commit pays for the checkpoint and its `fsync`, about 5 ms in `02` A-2. A separate connection runs a `PASSIVE` checkpoint after each epoch close, and `TRUNCATE` when the WAL exceeds 64 MiB and the writer is idle. It reads the answer `(busy, log, checkpointed)`: after 3 epoch closes in a row that a reader has blocked, it logs a warning with the size of the WAL and closes the idle readers |
+| CP-15 | Phase changes, freezes, certifications, epoch closes and grants with a price above zero are barrier commits (ARC-31). So is the entry of each request that may be billed, which a router writes through `AttemptLedger` before it sends it (ARC-41b) |
 | CP-16 | The coordinator never awaits a channel send. It submits only against a credit it already holds (section 7.2) |
 
 **Load.** 128 lanes with 6 s turns give 21 turns/s. At about 9 events per turn that is 190 events/s [derived], so the coordinator is idle most of the time. NFR-011 depends on commit latency, not on the reducer.
@@ -447,12 +452,12 @@ For R2, `transcripts.jsonl` needs four record kinds. Records are in epoch order,
 
 ```json
 {"record":"header","schema_version":1,"run_id":"…","seed":7,"nonce_key":"…"}
-{"record":"step","step_id":"…","agent_id":"…","turn":3,"visible_epoch":11,"applied_epoch":12,"output":"…","tool_deadline":false,"usage":{"prompt_tokens":5120,"cached_prompt_tokens":4608,"completion_tokens":201}}
+{"record":"step","step_id":"…","agent_id":"…","turn":3,"visible_epoch":11,"applied_epoch":12,"output":"…","tool_deadline":false,"usage":{"prompt_tokens":5120,"cached_prompt_tokens":4608,"completion_tokens":201},"spend":1840}
 {"record":"stop","agent_id":"…","last_turn":7,"reason":"rung_pruned"}
 {"record":"epoch","epoch":12,"turns":32,"active_target":64,"routes":1,"held":0,"search_hash":"…"}
 ```
 
-Operator commands that steer are written as a fifth kind, `command`, with their epoch. The replay runs each epoch's steps, closes the epoch, and compares `search_hash`. The first difference names the epoch and the smallest differing `StepId`.
+`spend` is what the step cost in micro-dollars, and is left out when it is 0. A replay charges it to its budget, because a reported cost cannot be derived from the tokens. Operator commands that steer are written as a fifth kind, `command`, with their epoch. The replay runs each epoch's steps, closes the epoch, and compares `search_hash`. The first difference names the epoch and the smallest differing `StepId`.
 
 | Rule | Requirement |
 | :--- | :--- |
@@ -602,6 +607,7 @@ grant():
 | CP-34 | Skeptics hold at most `ceil(L / 2)` lanes while Scouts wait. With `L = 1`, the two alternate by deficit alone |
 | CP-35 | Aging: after 120 s in `P3` an entry moves to `P2`, and after 120 s more to `P1`. It is inserted by `ready_lsn` and never moves to `P0` |
 | CP-36 | After a turn, the difference between estimated and real cost is added to the flow's deficit, limited to `[-C_max, C_max]` |
+| CP-36a | While no turn can be granted, the messages of the next two prompts are made ahead of time. `grant()` is run on a copy of the ring as if every lane was free, which names the two agents. Their transcripts have to be durable. A turn takes such messages only if agent, role, island, transcript hash and compaction point are its own, and these decide every word (CP-20). The guess never changes a grant and is not in the log. In the simulator 93% of the grants are foreseen. A wrong guess costs the work, and messages that failed ahead of time are made again. From level Hard on nothing is made ahead |
 
 **Claim: no ready turn waits forever.** Let `C_max` be the largest turn cost and `R > 0` the total service rate in DTE/s.
 
@@ -643,7 +649,7 @@ AwaitVerify                         cannot be interrupted (ARC-12); the result i
 
 | Rule | Requirement |
 | :--- | :--- |
-| CP-37 | A lane is freed by the `TurnEnded` event, never by the request to cancel. Each dispatched turn produces exactly one `TurnEnded`. If none arrives within 2 s of a cancel, a reaper posts it, marks the lane suspect and calls `health()` before the lane is used again. If the executor reports later, its event is stale (CP-07) |
+| CP-37 | A lane is freed when its call has ended, never by the request to cancel. On a route whose cache is not tied to a lane, the executor posts `CallEnded` as soon as the answer is complete, and reads the answer (JSON, SQL, fingerprint) while the lane has its next call (NFR-011). At most 4 answers are read like that at a time, and a turn that finds no place gives its lane back with `TurnEnded`, as a turn that breaks off and every turn on a route with `lane_cache` does: there the answer decides whether the lane lingers (section 3.3). A `CallEnded` for a turn without a lane is stale. Each dispatched turn produces exactly one `TurnEnded`. If none arrives within 2 s of a cancel, a reaper posts it, marks the lane suspect and calls `health()` before the lane is used again. The event of the reaper (`Reaped`) has what the tries of the turn can have cost beyond its reservation, read from `step_attempts`, and the end of the step charges it (ARC-41b). If the executor reports later, its event is stale (CP-07) |
 | CP-38 | Usage of an aborted call is what the stream reported. If nothing was reported, a priced call is charged its full reservation, and a local call the prompt estimate plus one token per 3 streamed bytes |
 | CP-39 | A registration that was committed stays counted, whatever happens to its agent |
 
@@ -1346,7 +1352,7 @@ leave:   lock; if the generation is mine: waiters -= 1; at 0: cancel the token, 
 
 | Channel | Type | Capacity | When full |
 | :--- | :--- | :--- | :--- |
-| Effects → coordinator (ingress) | `mpsc` | 1,184: one per agent slot, one per lane for `TurnStarted`, 32 for host, backend and operator | Cannot be. See CP-108 |
+| Effects → coordinator (ingress) | `mpsc` | 1,312: one per agent slot, one per lane for `TurnStarted` and one for `CallEnded`, 32 for host, backend and operator | Cannot be. See CP-108 |
 | Coordinator → store writer | 2 swap buffers | 64 events or 512 KiB each | With both full, the coordinator stops reading ingress until the writer returns one. Ingress cannot overflow (CP-108) |
 | Writer → coordinator | `watch` with the durable `lsn` | 1 | Newest value wins |
 | Router → turn executor | `mpsc` | 32 chunks | The HTTP read pauses |
@@ -1358,14 +1364,15 @@ leave:   lock; if the generation is mine: waiters -= 1; at 0: cancel the token, 
 | Rule | Requirement |
 | :--- | :--- |
 | CP-108 | **Credits.** An executor receives an `mpsc::OwnedPermit` for its completion together with the work. The coordinator takes it with `try_reserve_owned` before the effect starts. Posting a completion therefore cannot wait or fail |
-| CP-109 | Pool queues are intrusive lists through the arena, like the ready flows. An agent waits in exactly one place, so no queue can overflow |
+| CP-109 | An agent waits for its tool in exactly one queue, so no queue can overflow. Only the 8 agents with a tool place enter the pools behind it, and a battery has at most 4 queries there at once, of the dozens in its plan. So what queries hold before they run (the statement, its tree, its fingerprint) exists for at most 32 of them, and not for every agent. Without this bound a burst of 1,000 agents had 520 analysed queries in memory for 4 that ran, and the pages stayed with the allocator (`11f`, section 10) |
 
 **Pools**
 
 | Pool | Limit | Order | Deadline | When the limit is reached |
 | :--- | :--- | :--- | :--- | :--- |
 | `InferencePool` | `L` lanes, at most 128 | Section 3.6 | `max(120 s, 4 × p95 turn time)` | Agents stay `Ready` |
-| Prompt builders | 8, 4 at level Soft, 2 at Hard | With the lane | 5 s | No grant |
+| Prompt builders | 8, 4 at level Soft, 2 at Hard. Two more below Hard for messages ahead of their grant (CP-36a) | With the lane | 5 s | No grant |
+| `ToolPool` | 8 agents whose tools work | Skeptics, then warm agents, then oldest | None: the tools have theirs | `AwaitSql`, `AwaitTransform`, `AwaitVerify`, with nothing but the job in memory |
 | `SqlPool` | 4 leaders | Skeptics, then warm agents, then oldest | `QueryLimits::timeout_ms` | `AwaitSql` |
 | `SandboxPool` | 2 worker processes | Oldest | 2 s CPU, 5 s wall | `AwaitTransform` |
 | `VerifierPool` | `max(1, performance cores - 2)`, shared with redaction and `zstd` | Skeptics, then oldest | Input size and node limits | `AwaitVerify` |
@@ -1379,9 +1386,11 @@ leave:   lock; if the generation is mine: waiters -= 1; at 0: cancel the token, 
 ```text
 rank 0  ingress permit
 rank 1  lane + prompt builder        taken together by the coordinator or not at all
-rank 2  store reader                 by the prompt builder
+rank 1  tool place                   by a tool that has nothing yet. No task has both
+rank 2  store reader                 by the prompt builder, or by a tool that reads its message
 rank 3  query permit                 by a flight leader. A battery job waits here without a CPU permit
-rank 4  CPU permit, sandbox worker   held for bounded computation only
+rank 4  planning permit              by a query that runs, until its plan is made
+rank 5  CPU permit, sandbox worker   held for bounded computation only
 ```
 
 The store writer needs none of them. A cycle would need a request against this order, and there is none. A lingering lane (section 3.3) is held without any request, for at most 200 ms.
@@ -1391,16 +1400,25 @@ The store writer needs none of them. A cycle would need a request against this o
 ```text
 governed = max( ledger,  rss - data_plane )
 ledger      sum of the bounded structures of section 2.3 at their current size, updated by their owners
-data_plane  memo cache + DataFusion pools + Arrow results + in-process model, reported by their owners
+data_plane  held + credit + opened
+held        memo cache + DataFusion caches and pools + Arrow results + in-process model
+            + rows, events and screen of a TUI in this process, reported by their owners
+credit      idle pages that opening the source left, or that appeared since the last sample while
+            the data plane gave memory back, at most as many as it gave back; never more than idle,
+            and what is lost to that limit does not come back
+idle        rss - live allocations, less the same value before the source was opened
+opened      live allocations that opening and sealing the source left behind
 ```
 
-The first term catches growth early. The second catches what nobody accounted for. `rss` and `data_plane` come from `HostPort`, once per second, and four times per second from level Soft on. A sample that fails keeps the last level.
+The first term catches growth early. The second catches what nobody accounted for. `rss` and `data_plane` come from `HostPort`, once per second, and four times per second from level Soft on. A sample that fails keeps the governed value that was in effect, also if it came from the ledger or from the process before a resume, so it lowers no level. The ledger is still the least.
+
+`credit` is there because an allocator keeps pages. When the memo is emptied at Soft, `held` falls by up to 64 MiB and the resident set does not. Without the term the governed value would rise by as much, past Emergency, because of a measure that was meant to help. The credit never exceeds the idle pages that the process really has: once the swarm allocates in them, or the system takes them back, it is gone for good. Idle pages that appear while the data plane gives nothing back are growth, however much it once held. Live allocations come from the counting allocator of the binary. In an unoptimized build they also stand for `rss`, because code and stack are several times larger there and the marks are for release builds. `SYS-1` and `SYS-8` measure the resident set of the release build.
 
 | Level | Enter at | Leave below | Actions, in this order |
 | :--- | :--- | :--- | :--- |
 | Normal | | | |
-| **Soft** | 35 MB | 32 MB | 1. Empty the warm transcript cache. 2. Prompt builders 8 → 4. 3. Memory memo to half its budget. 4. `PRAGMA shrink_memory` on all connections |
-| **Hard** | 45 MB | 42 MB | Also: 5. No admission and no allotment. 6. At most 16 lanes are granted. 7. Prompt builders → 2. 8. Memory memo to 0 |
+| **Soft** | 35 MB | 32 MB | 1. Empty the warm transcript cache. 2. Prompt builders 8 → 4. 3. Memory memo to half its budget. 4. `PRAGMA shrink_memory` on every connection of every pool, one after the other |
+| **Hard** | 45 MB | 42 MB | Also: 5. No admission and no allotment. 6. At most 16 lanes are granted. 7. Prompt builders → 2, and no messages ahead of a grant. 8. Memory memo to 0 |
 | **Emergency** | 48 MB | 45 MB | Also: 9. Close the epoch as a barrier commit. 10. Hold every island except the two with the largest share. 11. No grants until all turns in flight have ended. 12. WAL checkpoint |
 
 | Rule | Requirement |
@@ -1423,6 +1441,20 @@ coordinator ── every 50 ms at most ──► watch<Arc<SwarmSnapshot>>  ─�
 
 `SwarmSnapshot` is under 40 KB: totals, one row per island, backend and lane, the pools, and 8 bytes for each agent slot (1,024 × 8 = 8 KB). The 60 fps of NFR-010 is the TUI's own frame rate. It redraws from the newest snapshot, which changes at 10 Hz, or 20 Hz while a TUI is attached.
 
+The TUI holds at most 2,000 findings, the archive, 2,048 events and two frames. What it does not get from the live channels it reads from the store, once per second. While `last_seq`, phase and status of the run stay the same, that is the one row of the run. Otherwise:
+
+| Read | When |
+| :--- | :--- |
+| `RunStore::findings(run, None, 2000)`: the best rows, only the columns on the screen | Once, and again when fewer than 1,500 of them are left in the table |
+| `RunStore::findings(run, Some(seen), 2000)`: rows that an event after `seen` changed | After each change of `last_seq` |
+| `RunStore::finding_counts`: `count(*)` per status, exact at any number of findings | When one of the rows changed |
+| `RunStore::archive` | After an epoch close, because nothing else changes it |
+| `RunStore::certificates` | From phase `Gate` on, until there are some |
+
+2,000 findings with statements of 80 bytes take 1.7 MB (measured in `p2_h7_the_observatory_reports_its_own_bytes`), whatever the length of the run. They are not in the table of section 2.3, so section 7.3 counts them as `viewer`.
+
+A finding shows `✓` for a falsifier only if the stored falsification report says that it applied and passed. `–` means that it did not apply and `·` that there is no result.
+
 | Rule | Requirement |
 | :--- | :--- |
 | CP-114 | A snapshot shows durable state only (CP-11). It is built after the commit notice. With no subscriber it is not built |
@@ -1442,7 +1474,7 @@ coordinator ── every 50 ms at most ──► watch<Arc<SwarmSnapshot>>  ─�
 2  check       reducer_version of the log = this binary's, else stop with a clear error
 3  replay      apply every control_log row to an empty state; compare state_hash at each epoch row
 4  cross-check m_run, hypothesis count, agent rows against the tables
-5  recover     append Recovered { run_epoch, orphans }; clear kv stamps; put timers back
+5  recover     append Recovered { run_epoch, attempts }; clear kv stamps; put timers back
 6  orphans     treat each agent with an open effect as in section 8.2
 7  resume      phase from `runs`; grants start
 ```
@@ -1459,7 +1491,7 @@ The log of a full run has about 77,000 rows. At 10 µs each, replay takes under 
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `Parked`, `AtRung`, `Held` | Agent row | Nothing | Same state | Unchanged | No reservation |
 | `Ready` | Agent row | Nothing | Same state, same `ready_lsn`, not warm | Unchanged | No reservation |
-| `Leased` | Intent, step `started` | The request may or may not have been sent | **Orphan.** The connection died with the process, so the backend stops by itself. Attempt + 1, same `StepId`, same prompt | Unchanged | The old reservation counts as spent |
+| `Leased` | Intent, step `started` | The request may or may not have been sent | **Orphan.** The connection died with the process, so the backend stops by itself. Attempt + 1, same `StepId`, same prompt | Unchanged | The old reservation counts as spent, or the sum of the tries in `step_attempts` if that is more (ARC-41b). A step that is quarantined here is charged the same way |
 | `Generating` | Same as `Leased` | Part of the answer was generated and is lost | Same as `Leased` | Unchanged: a claim in the lost text was never registered | Same |
 | `AwaitSql`, exploring | Model outcome, open query step | The query may have run. It only reads | Attempt + 1. The memo may answer | Unchanged | Queries are free |
 | `AwaitSql`, measuring a claim | Also the registration | Same | Same. `register` finds the row | Counted once | |
@@ -1471,7 +1503,7 @@ The log of a full run has about 77,000 rows. At 10 µs each, replay takes under 
 | Epoch closing | `epochs` row or not | Nothing | One transaction: either closed, or closed again from the same turns with the same result | Unchanged | |
 | `Freeze` to `Report` | As in `02` section 6.7 | | As there | Fixed by the freeze | |
 
-**After power loss**, ordinary commits since the last barrier may be missing. The log is then shorter but still consistent, and the same table applies to the earlier state. A priced step cannot vanish, because its intent was a barrier.
+**After power loss**, ordinary commits since the last barrier may be missing. The log is then shorter but still consistent, and the same table applies to the earlier state. A priced step cannot vanish, because its intent was a barrier, and so was the entry of each of its requests.
 
 | Rule | Requirement |
 | :--- | :--- |
@@ -1503,10 +1535,10 @@ Closed ──5 failures in a row, or 10 of the last 20 turns──► Open(until
 | Remote 401, 403, 400 | Status | Permanent. The route is removed. If it was the last one, the run pauses |
 
 ```text
-delay(try) = max( Retry-After,  uniform(0, min(60 s, 1 s * 2^try)) )       generator (seed, "backoff", agent, step, try)
+delay(try) = Retry-After + uniform(0, min(60 s, 1 s * 2^try))              generator (seed, "backoff", agent, step, try)
 ```
 
-Full jitter spreads agents that failed together. After 8 tries of one step that fail while the breaker is closed, the step fails for good. Time with an open breaker does not count as a try.
+Full jitter spreads agents that failed together. It comes on top of the server's wait: a maximum of the two would bring back at the same moment everyone whose jitter was the smaller one. After 8 tries of one step that fail while the breaker is closed, the step fails for good. Time with an open breaker does not count as a try.
 
 | Rule | Requirement |
 | :--- | :--- |
@@ -1699,13 +1731,13 @@ pub enum CommandAck {
     Scheduled { lsn: u64, epoch: u32 },
     Refused { reason: CommandRefusal },
 }
-pub enum CommandRefusal { WrongPhase, UnknownIsland, OutOfRange, LastIsland, Frozen, Busy }
+pub enum CommandRefusal { WrongPhase, UnknownIsland, OutOfRange, LastIsland, Frozen, Busy, Conflict }
 ```
 
 | Rule | Requirement |
 | :--- | :--- |
 | CP-160 | Every command is recorded twice in one transaction, accepted or refused: in `control_log` for replay, and in `run_events` as `operator_command` for people. The second has the actor, the command, the answer and the epoch |
-| CP-161 | `command_id` makes a repeated command harmless. The last 64 IDs are remembered |
+| CP-161 | `command_id` makes a repeated command harmless, however old it is. `control_commands` in `state.db` holds `(run, actor, command_id, digest of the command, answer)`, written in the transaction of the command. The same command gets the stored answer. Another command under the same ID is refused as `Conflict`. The reducer keeps the newest 64 answers, which only saves the lookup |
 | CP-162 | After the freeze only `Pause`, `Resume`, `DrainGracefully` and `DumpDiagnostics` are accepted. Others return `Frozen`. What was certified cannot be steered |
 | CP-163 | Steering commands appear in `transcripts.jsonl`, so a replay repeats them. The report states that a run was steered and how often |
 | CP-164 | Commands come from the TUI of the owning process and from signals: the first `SIGINT` or `SIGTERM` is `DrainGracefully`, the second within 10 s cancels at once. `serve` stays read-only (FR-094) |
@@ -2041,7 +2073,8 @@ pub enum CommandActor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandEnvelope {
     pub schema_version: u32,
-    /// Chosen by the sender. A repeated ID returns the first answer.
+    /// Chosen by the sender. A repeated ID returns the first answer, however old it is. With
+    /// another command it is refused.
     pub command_id: u64,
     pub actor: CommandActor,
     pub command: ControlCommand,
@@ -2056,6 +2089,8 @@ pub enum CommandRefusal {
     LastIsland,
     Frozen,
     Busy,
+    /// The ID was used before, for another command.
+    Conflict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2453,7 +2488,11 @@ pub struct LiveView {
     pub events: broadcast::Receiver<SwarmEvent>,
     pub snapshots: Arc<dyn SnapshotSource>,
     pub control: Arc<dyn ControlPort>,
+    pub shutdown: Shutdown,
 }
+
+/// Completes when the run was cancelled or has failed: the view then gives the terminal back.
+pub type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// With `live = None` it follows a run of another process from the store, read-only.
 pub async fn run(
@@ -2461,6 +2500,9 @@ pub async fn run(
     runs: Arc<dyn RunStore>,
     live: Option<LiveView>,
 ) -> std::io::Result<()>;
+
+/// Heap bytes of the observatory of this process, for section 7.3.
+pub fn resident_bytes() -> u64;
 ```
 
 **`localrsi-cluster`**:
@@ -2685,9 +2727,11 @@ INSERT INTO vault_tests (freeze_hash, hypothesis_id) VALUES (:freeze, :hypothesi
 
 | Operation | Statements, in one transaction |
 | :--- | :--- |
-| `ControlStore::commit` | `fence`, `append_control` per event, then the rows, then `append_event` per event |
+| `ControlStore::commit` | `fence`, `append_control` per event, then the rows of each event with its `append_event`. After a transaction that did not commit, and at the first one, `read_ends` comes after `fence`; between them the writer knows the last numbers itself, as nobody else can write to the file |
 | Close of an epoch | `fence`, archive and card rows, agent rows, `close_epoch`; barrier |
 | `VaultLedger::charge` | `read_charge`. Without a row: `list_test` per hypothesis, `charge_vault`, `read_charge` |
+
+The statements of a commit wait in this process and go to SQLite together, in as few texts as possible, because a trip to the thread of the connection takes longer than most of them and every lane waits for the end of the commit. A text is either one recipe, 4 or 16 copies of one, or one of 14 fixed sequences (`PHRASES`): the driver keeps each text prepared that it has seen, at up to 200 KB, and free combinations of statements took 60 MB (`11f`, section 10). A statement that must change a row and changes none ends the transaction with its own error, whatever came with it.
 
 Plain writes of one row (`agents`, `blackboard_cards`, receipts) are not listed, as in `03`. Postgres receives the same tables under the mapping of `03` section 7.3. `partition` is a non-reserved word in both dialects.
 
@@ -2810,8 +2854,11 @@ message Cancel {
 ```text
 crates/localrsi-swarm/
 ├── migrations/
-│   ├── state/          0001_init.sql, 0002_control_plane.sql
-│   ├── vault_ledger/   0001_init.sql, 0002_manifest.sql
+│   ├── state/          0001_init.sql, 0002_control_plane.sql, 0003_control_commands.sql,
+│   │                   0004_step_attempts.sql, 0005_attempt_ids.sql, 0006_program_crashes.sql,
+│   │                   0007_indexes_of_a_commit.sql
+│   ├── vault_ledger/   0001_init.sql, 0002_manifest.sql, 0003_former_lineages.sql,
+│   │                   0004_populations.sql, 0005_population_links.sql
 │   ├── memo/, project/, postgres/                                      as in 03
 ├── src/
 │   ├── lib.rs              public surface only
@@ -2890,6 +2937,7 @@ let tui = tokio::spawn(localrsi_tui::run(
         events: observer,
         snapshots: snapshot_source,
         control,
+        shutdown: Box::pin(cancel.child_token().cancelled_owned()),
     }),
 ));
 

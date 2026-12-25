@@ -10,7 +10,7 @@ use arrow_array::{
 use arrow_schema::DataType;
 use async_trait::async_trait;
 use datafusion::arrow::compute::{cast, concat_batches};
-use localrsi_sql_vault::{SealPolicy, SealedVault};
+use localrsi_sql_vault::{SealPolicy, SealedSql, SealedVault};
 use localrsi_types::{
     data::{
         CacheOutcome, LabeledHoldout, Partition, QueryLimits, QueryReceipt, VaultEvidence,
@@ -26,7 +26,12 @@ use localrsi_types::{
     },
 };
 
-use crate::{backend::Backend, reason::split, source::run};
+use crate::{
+    backend::Backend,
+    meter::Meter,
+    reason::{lost_task, split},
+    source::run,
+};
 
 /// Larger than for an agent: a measurement may return one row per entity.
 const LIMITS: QueryLimits = QueryLimits {
@@ -39,6 +44,7 @@ pub(crate) struct OpenVault {
     pub(crate) report: VaultSplitReport,
     pub(crate) policy: Arc<SealPolicy>,
     pub(crate) backend: Backend,
+    pub(crate) memory: Arc<Meter>,
 }
 
 /// Another attempt could succeed, so nothing may be concluded from the failure.
@@ -47,11 +53,20 @@ fn is_transient(error: &DataError) -> bool {
 }
 
 impl OpenVault {
+    /// Parsing and rewriting recurse with the depth of the query, and here they would run below
+    /// the futures of the gate, the certification and the whole run. They get the empty stack of a
+    /// blocking thread instead, where CPU work belongs anyway.
+    async fn seal(&self, sql: &str) -> Result<SealedSql, DataError> {
+        let (policy, sql) = (Arc::clone(&self.policy), sql.to_owned());
+        let sealed = tokio::task::spawn_blocking(move || {
+            policy.seal(&sql, Partition::SealedVault, LIMITS.max_rows)
+        });
+        Ok(sealed.await.map_err(lost_task)??)
+    }
+
     async fn ask(&self, sql: &str) -> Result<localrsi_types::data::QueryResult, DataError> {
-        let sealed = self
-            .policy
-            .seal(sql, Partition::SealedVault, LIMITS.max_rows)?;
-        let result = run(&self.backend, &sealed, &LIMITS).await?;
+        let sealed = self.seal(sql).await?;
+        let result = run(&self.backend, &sealed, &LIMITS, &self.memory).await?;
         // A `LIMIT` of the author is part of the measurement. Ours would falsify it.
         if result.receipt.truncated && sealed.receipt().row_limit == LIMITS.max_rows {
             return Err(DataError::ResultTooLarge {
@@ -72,11 +87,8 @@ impl OpenVault {
     }
 
     /// For a measurement that fails on vault rows. It has no result, and the certificate says so.
-    fn failed(&self, finalist: &Finalist) -> Result<QueryReceipt, DataError> {
-        let sql = finalist.claim.measurement.sql.get();
-        let sealed = self
-            .policy
-            .seal(sql, Partition::SealedVault, LIMITS.max_rows)?;
+    async fn failed(&self, finalist: &Finalist) -> Result<QueryReceipt, DataError> {
+        let sealed = self.seal(finalist.claim.measurement.sql.get()).await?;
         let rewrite = sealed.receipt();
         Ok(QueryReceipt {
             schema_version: schema::QUERY_RECEIPT,
@@ -117,14 +129,14 @@ impl SealedVault for OpenVault {
                     claim_hash: finalist.registration.claim_hash,
                     sample: None,
                     checks: EvidenceSet::new(),
-                    receipt: self.failed(finalist)?,
+                    receipt: self.failed(finalist).await?,
                 });
                 continue;
             }
             let (sample, receipt) = match self.measure(finalist).await {
                 Ok(measured) => measured,
                 Err(error) if is_transient(&error) => return Err(error),
-                Err(_) => (None, self.failed(finalist)?),
+                Err(_) => (None, self.failed(finalist).await?),
             };
             let mut checks: EvidenceSet = BTreeMap::new();
             for query in &finalist.vault_checks.queries {

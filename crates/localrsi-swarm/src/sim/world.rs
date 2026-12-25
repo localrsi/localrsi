@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     core::{
-        arena::SlotState,
+        arena::{AgentSlot, SlotState},
         event::{
             Action, BackendChange, Cause, ControlEvent, Fault, HostReading, Stamped, StopScope,
             TimerKey, ToolOutcome, ToolResult, TurnKey, TurnOutcome, TurnResult, Usage,
@@ -32,9 +32,11 @@ use crate::{
     },
     runtime::{
         kernel::{Kernel, replay},
-        memory::{LedgerInputs, MB, ledger},
+        memory::{AHEAD, LedgerInputs, MB, ledger},
         observe::{self, Meter},
+        turn,
     },
+    scheduler::drr,
 };
 
 const ZERO: ContentHash = ContentHash([0; 32]);
@@ -77,6 +79,8 @@ impl Setup {
             self.lanes,
         );
         header.routes[0].hot_swap = true;
+        // Both kinds of servers: only the second one frees a lane before the end of its turn.
+        header.routes[0].lane_cache = self.seed.is_multiple_of(2);
         header
     }
 }
@@ -105,6 +109,8 @@ pub(super) struct Report {
     pub(super) cancelled_queries: u64,
     pub(super) reaped: u64,
     pub(super) snapshots: u64,
+    /// Grants to an agent that was expected to get the next lane, and grants while one was.
+    pub(super) foreseen: (u64, u64),
     pub(super) finalists: u32,
     pub(super) true_finalists: u32,
     pub(super) openings: u32,
@@ -124,6 +130,11 @@ enum SimEvent {
     Flush,
     /// A model call ends on the server, which frees its lane there.
     CallEnds {
+        key: TurnKey,
+        outcome: Box<TurnOutcome>,
+    },
+    /// The answer of a call that has ended is read.
+    Read {
         key: TurnKey,
         outcome: Box<TurnOutcome>,
     },
@@ -246,6 +257,8 @@ pub(super) struct World {
     pub(super) report: Report,
     /// The newest events, for a failure report.
     recent: VecDeque<Stamped>,
+    /// Who is expected to get the next lane.
+    next: Option<u32>,
     adapters: u64,
     commands: u64,
     pub(super) readers: super::vault::Readers,
@@ -282,6 +295,7 @@ impl World {
             oracle: Oracle::new(usize::from(setup.islands)),
             report: Report::default(),
             recent: VecDeque::new(),
+            next: None,
             adapters: 0,
             commands: 0,
             readers: super::vault::Readers::new(setup.tables),
@@ -459,7 +473,7 @@ impl World {
         ledger(&LedgerInputs {
             state: state.heap_bytes() as u64,
             lanes: u64::from(self.setup.lanes),
-            builders: 8,
+            builders: 8 + AHEAD as u64,
             islands: u64::from(self.setup.islands),
             warm_cache: 2 * 1_024 * 1_024,
             batches: 2 * 64 * 8 * 1_024,
@@ -490,6 +504,10 @@ impl World {
                 if let TimerKey::Reaper { key } = timer {
                     self.report.reaped += 1;
                     self.oracle.reaped(key);
+                    // As after a crash, the turn was on its second try.
+                    let slot = &self.kernel.as_ref().unwrap().state.slots[key.slot as usize];
+                    let lost = slot.reserved_spend;
+                    return self.feed(ControlEvent::Reaped { key, lost });
                 }
                 self.feed(ControlEvent::TimerFired { timer })
             }
@@ -499,6 +517,7 @@ impl World {
                 self.flush()
             }
             SimEvent::CallEnds { key, outcome } => self.call_ends(key, *outcome),
+            SimEvent::Read { key, outcome } => self.turn_ends(key, *outcome),
             SimEvent::Landed {
                 generation,
                 cancelled,
@@ -575,12 +594,27 @@ impl World {
 
     fn ingest(&mut self, event: ControlEvent) -> Check {
         let kernel = self.kernel.as_mut().unwrap();
-        if let ControlEvent::Granted { key, .. } = &event {
-            self.oracle.before_grant(&kernel.state, *key)?;
-        }
+        let granted = match &event {
+            ControlEvent::Granted { key, .. } => {
+                self.oracle.before_grant(&kernel.state, *key)?;
+                if let Some(next) = self.next.take() {
+                    self.report.foreseen.0 += u64::from(next == key.slot);
+                    self.report.foreseen.1 += 1;
+                }
+                Some((key.slot, kernel.state.slot(key.slot).map(turn::Text::of)))
+            }
+            _ => None,
+        };
         kernel
             .ingest(event, self.now, None)
             .map_err(|error| (Inv::Conservation, error.to_string()))?;
+        // CP-36a: or the messages that were made before the grant would not be those of the turn.
+        if let Some((slot, text)) = granted {
+            let same = kernel.state.slot(slot).map(turn::Text::of) == text;
+            ensure(same, Inv::Independence, || {
+                "a grant has changed what the prompt says".to_owned()
+            })?;
+        }
         let logged = kernel.newest().unwrap();
         if self.recent.len() == 50 {
             self.recent.pop_front();
@@ -615,6 +649,10 @@ impl World {
             };
             self.ingest(event)?;
         }
+        self.next = self
+            .kernel
+            .as_ref()
+            .and_then(|kernel| drr::upcoming::<1>(&kernel.state)[0]);
         self.flush()
     }
 
@@ -721,7 +759,7 @@ impl World {
             )?;
         }
         self.oracle.crashed();
-        (self.batch, self.flushing) = (None, false);
+        (self.batch, self.flushing, self.next) = (None, false, None);
         self.backlog.clear();
         self.server = SimServer::default();
         self.sql = SimSql {
@@ -827,10 +865,14 @@ impl World {
         }
         self.oracle.recovered(&state);
         self.run_epoch += 1;
+        // Every turn in flight was on its second try, and the first one may be billed too.
+        let twice = |slot: &AgentSlot| (slot.step_id, 2 * slot.reserved_spend);
+        let in_flight = state.slots.iter().filter(|slot| slot.reserved_spend > 0);
+        let attempts = in_flight.map(twice).collect();
         let kernel = if self.disk.log.is_empty() {
             Kernel::open(self.setup.header(), self.now, None)
         } else {
-            Kernel::resume(state, self.run_epoch, self.now)
+            Kernel::resume(state, self.run_epoch, attempts, self.now)
         };
         let mut kernel = kernel.map_err(|error| (Inv::Recovery, error.to_string()))?;
         kernel.state.mutant = self.setup.mutant;
@@ -995,11 +1037,13 @@ impl World {
         Ok(())
     }
 
-    /// When the first token and the end of a call come, and how it ends.
+    /// When the request is out, when the call ends, and how.
     fn generate(&mut self, key: TurnKey) -> (Option<i64>, i64, TurnOutcome) {
         let profile = self.setup.profile;
         let total = self.timing.spread(profile.llm_latency_ms);
-        let first = 5 + total / 8;
+        // The prompt leaves the memory at once. The first token takes its time.
+        let sent = 5;
+        let first = sent + total / 8;
         let failed = |fault, class| TurnOutcome::failed(class, fault, Usage::default());
         if self.outage() {
             return (None, 50, failed(Fault::Connect, ErrorClass::Transient));
@@ -1009,7 +1053,7 @@ impl World {
         }
         if self.faults.chance(profile.llm_transient) {
             return (
-                Some(first),
+                Some(sent),
                 first + 1,
                 failed(Fault::Server, ErrorClass::Transient),
             );
@@ -1054,9 +1098,10 @@ impl World {
             spend: 0,
             output,
             output_bytes: answer.completion * 4,
+            decode_ms: total as u32,
             result: answer.result,
         };
-        (Some(first), first + total, outcome)
+        (Some(sent), first + total, outcome)
     }
 
     fn call_ends(&mut self, key: TurnKey, outcome: TurnOutcome) -> Check {
@@ -1070,6 +1115,27 @@ impl World {
             return Ok(());
         };
         self.server.lanes.remove(&lane);
+        // The answer of some turns takes a while to read, and the lane does not wait for it.
+        let cached = self.setup.header().routes[0].lane_cache;
+        let well = !matches!(
+            outcome.result,
+            TurnResult::Error { .. } | TurnResult::Cancelled
+        );
+        if !cached && well && key.turn.is_multiple_of(2) {
+            let delay = 1 + i64::from(self.timing.below(40));
+            let (usage, decode_ms) = (outcome.usage, outcome.decode_ms);
+            let outcome = Box::new(outcome);
+            self.after(delay, SimEvent::Read { key, outcome });
+            return self.feed(ControlEvent::CallEnded {
+                key,
+                usage,
+                decode_ms,
+            });
+        }
+        self.turn_ends(key, outcome)
+    }
+
+    fn turn_ends(&mut self, key: TurnKey, outcome: TurnOutcome) -> Check {
         if !self.oracle.answered(key) {
             return Err((Inv::Conservation, format!("{key:?} ended twice")));
         }
@@ -1433,7 +1499,7 @@ impl World {
             ));
         }
         self.leases.remove(&key);
-        // A cut worker's successor may not have reported its first token.
+        // A cut worker's successor may not have reported that its request is out.
         let kernel = self.kernel.as_ref();
         if kernel
             .and_then(|kernel| kernel.state.fresh(key))

@@ -10,6 +10,9 @@
 //! | Neither: cancelled, cut, broken off | The whole reservation, as `unconfirmed_usd` |
 //! | It refused the request, or was never reached | Nothing |
 //!
+//! A model that is not on this machine needs a price before it is called at all: one that nobody
+//! stated is unknown, not zero (`11`, H-3).
+//!
 //! Amounts are integers. A nano-dollar is needed because one token of a cheap model costs less
 //! than a micro-dollar.
 
@@ -28,11 +31,14 @@ use localrsi_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{endpoint::is_remote_model, providers::ProviderPreset};
+use crate::{
+    journal::{AttemptJournal, Recorded},
+    providers::ProviderPreset,
+};
 
 const NANO: f64 = 1e9;
 const MILLION: u128 = 1_000_000;
-/// Steps whose cost [`DollarBudgetGovernor::step_cost`] still knows.
+/// Steps without a call in flight whose cost [`DollarBudgetGovernor::step_cost`] still knows.
 const STEPS_MAX: usize = 4096;
 /// Tokens of the chat template: markers per message, and a default system prompt.
 const TOKENS_PER_MESSAGE: u64 = 32;
@@ -381,18 +387,20 @@ pub struct CostPolicy {
 #[derive(Debug, Clone)]
 pub(crate) struct Billing {
     pub governor: Arc<DollarBudgetGovernor>,
-    /// `None`: only a cost that the provider reports is counted.
-    pub pricing: Option<ModelPricing>,
+    pub pricing: ModelPricing,
     tier: CostTier,
+    remote: bool,
 }
 
 impl Billing {
+    /// `remote`: `model` does not run on this machine.
     pub fn new(
         policy: &CostPolicy,
         provider: ProviderPreset,
         model: &ModelDescriptor,
+        remote: bool,
     ) -> Result<Self, InferenceError> {
-        let listed = if is_remote_model(model) {
+        let listed = if remote {
             // Not free only because nobody said what it costs.
             Some(provider)
                 .filter(|provider| *provider != ProviderPreset::Local)
@@ -406,37 +414,57 @@ impl Billing {
         let pricing = policy
             .pricing
             .or(stated)
-            .or(listed.map(|(pricing, _)| pricing));
-        if pricing.is_none() && policy.governor.cap.is_some() {
-            return Err(InferenceError::Unsupported {
-                capability: "a dollar cap for a model whose price is not known: set \
-                             `CostPolicy::pricing`"
+            .or(listed.map(|(pricing, _)| pricing))
+            .ok_or_else(|| InferenceError::Unsupported {
+                capability: "a remote model whose price is not known: set `CostPolicy::pricing`"
                     .to_owned(),
-            });
-        }
-        let tier = policy.tier.unwrap_or_else(|| match (listed, pricing) {
-            (Some((_, tier)), _) if stated.is_none() && policy.pricing.is_none() => tier,
-            (_, Some(pricing)) if pricing.is_free() => CostTier::Local,
-            (_, Some(pricing)) if pricing.completion < FRONTIER_FROM => CostTier::Cheap,
+            })?;
+        let tier = policy.tier.unwrap_or_else(|| match listed {
+            Some((_, tier)) if stated.is_none() && policy.pricing.is_none() => tier,
+            _ if pricing.is_free() => CostTier::Local,
+            _ if pricing.completion < FRONTIER_FROM => CostTier::Cheap,
             _ => CostTier::Frontier,
         });
         Ok(Self {
             governor: policy.governor.clone(),
             pricing,
             tier,
+            remote,
         })
+    }
+
+    /// Whether somebody may send a bill for a completion: the model has a price, or it runs on a
+    /// machine that is not this one. Nothing may be sent to it outside of a reservation.
+    pub fn is_billable(&self) -> bool {
+        self.remote || !self.pricing.is_free()
     }
 
     pub fn upper_bound(&self, request: &CompletionRequest) -> NanoUsd {
-        self.pricing
-            .map_or(NanoUsd::ZERO, |pricing| pricing.upper_bound(request))
+        self.pricing.upper_bound(request)
     }
 
+    /// The request has not left yet: until [`Bill::sent`], a drop charges nothing.
     pub fn reserve(&self, step: StepId, amount: NanoUsd) -> Result<Bill, BudgetExhausted> {
+        let mut reservation = self.governor.reserve(self.tier, step, amount)?;
+        reservation.sent = false;
         Ok(Bill {
-            reservation: self.governor.reserve(self.tier, step, amount)?,
+            reservation,
             pricing: self.pricing,
         })
+    }
+
+    /// Writes the try down before it is sent. `None` when it is free, or when nobody keeps a
+    /// journal.
+    pub async fn record(
+        &self,
+        step: StepId,
+        most: NanoUsd,
+    ) -> Result<Option<Recorded>, InferenceError> {
+        let journal = self.governor.journal().filter(|_| most > NanoUsd::ZERO);
+        match journal {
+            Some(journal) => Recorded::write(journal, step, most).await.map(Some),
+            None => Ok(None),
+        }
     }
 }
 
@@ -452,33 +480,32 @@ pub enum CostSource {
     Priced,
     /// The provider said nothing, so the most it can be.
     UpperBound,
-    /// The model has no known price and the provider reported no cost. Counted as zero.
-    Unknown,
 }
 
-/// One dispatched request that has to be paid for. Dropping it charges the upper bound.
+/// One request that has to be paid for. Once it is sent, dropping it charges the upper bound.
 #[derive(Debug)]
 pub(crate) struct Bill {
     reservation: Reservation,
-    pricing: Option<ModelPricing>,
+    pricing: ModelPricing,
 }
 
 impl Bill {
+    /// From here on, whoever gives up has to assume the worst.
+    pub const fn sent(&mut self) {
+        self.reservation.sent = true;
+    }
+
     /// `usage` only if the server sent it.
     pub fn settle(
         self,
         usage: Option<TokenUsage>,
         reported: Option<NanoUsd>,
     ) -> (NanoUsd, CostSource) {
-        let saved = match (usage, self.pricing) {
-            (Some(usage), Some(pricing)) => pricing.savings(usage),
-            _ => NanoUsd::ZERO,
-        };
-        let (cost, source) = match (reported, usage, self.pricing) {
-            (Some(cost), ..) => (cost, CostSource::Reported),
-            (None, Some(usage), Some(pricing)) => (pricing.cost(usage), CostSource::Priced),
-            (None, _, None) => (NanoUsd::ZERO, CostSource::Unknown),
-            (None, None, Some(_)) => return self.charge_all(),
+        let saved = usage.map_or(NanoUsd::ZERO, |usage| self.pricing.savings(usage));
+        let (cost, source) = match (reported, usage) {
+            (Some(cost), _) => (cost, CostSource::Reported),
+            (None, Some(usage)) => (self.pricing.cost(usage), CostSource::Priced),
+            (None, None) => return self.charge_all(),
         };
         self.reservation.settle(cost, saved);
         (cost, source)
@@ -486,11 +513,7 @@ impl Bill {
 
     pub fn charge_all(self) -> (NanoUsd, CostSource) {
         // `Drop` charges it.
-        let source = match self.pricing {
-            Some(_) => CostSource::UpperBound,
-            None => CostSource::Unknown,
-        };
-        (self.reservation.amount, source)
+        (self.reservation.amount, CostSource::UpperBound)
     }
 
     pub fn release(self) -> (NanoUsd, CostSource) {
@@ -582,7 +605,61 @@ struct Ledger {
     calls: CallsByTier,
     in_flight: u64,
     rejected: u64,
+    /// Steps that are not over: somebody will ask what they cost.
+    open: HashMap<StepId, OpenStep>,
+    /// All others.
     steps: Recent<NanoUsd>,
+}
+
+/// A step that no number of other steps can push out (`11f`, H-4).
+#[derive(Debug, Default)]
+struct OpenStep {
+    /// `None` until something was billed.
+    cost: Option<NanoUsd>,
+    /// Calls in flight, and routers between two tries.
+    holds: u32,
+    /// From [`DollarBudgetGovernor::open_step`] to [`DollarBudgetGovernor::settle_step`].
+    kept: bool,
+}
+
+impl Ledger {
+    fn open(&mut self, step: StepId) -> &mut OpenStep {
+        let steps = &mut self.steps;
+        self.open.entry(step).or_insert_with(|| OpenStep {
+            cost: steps.remove(step),
+            ..OpenStep::default()
+        })
+    }
+
+    fn let_go(&mut self, step: StepId) {
+        if self
+            .open
+            .get(&step)
+            .is_some_and(|open| open.holds == 0 && !open.kept)
+            && let Some(OpenStep {
+                cost: Some(cost), ..
+            }) = self.open.remove(&step)
+        {
+            self.steps.insert(step, cost);
+        }
+    }
+
+    fn cost(&self, step: StepId) -> Option<NanoUsd> {
+        match self.open.get(&step) {
+            Some(open) => open.cost,
+            None => self.steps.get(step).copied(),
+        }
+    }
+}
+
+/// Where tries are written down.
+#[derive(Default)]
+struct Journal(Mutex<Option<Arc<dyn AttemptJournal>>>);
+
+impl fmt::Debug for Journal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Journal")
+    }
 }
 
 /// Counts dollars for all routers that share it. One lock covers check and reservation, so
@@ -596,6 +673,7 @@ struct Ledger {
 pub struct DollarBudgetGovernor {
     cap: Option<NanoUsd>,
     ledger: Mutex<Ledger>,
+    journal: Journal,
 }
 
 impl DollarBudgetGovernor {
@@ -608,7 +686,29 @@ impl DollarBudgetGovernor {
         Ok(Arc::new(Self {
             cap,
             ledger: Mutex::default(),
+            journal: Journal::default(),
         }))
+    }
+
+    /// From now on, every call that may cost something is in `journal` before it is sent, also a
+    /// retry and a fallback (`11f`, H-4). Replaces an earlier journal.
+    pub fn record_in(&self, journal: Arc<dyn AttemptJournal>) {
+        *self
+            .journal
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(journal);
+    }
+
+    fn journal(&self) -> Option<Arc<dyn AttemptJournal>> {
+        let journal = self.journal.0.lock();
+        journal.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Counts `spent` dollars of an earlier process of the same run, so that a run that is resumed
+    /// goes on under the cap it began with (`11`, H-4).
+    pub fn carry_over(&self, spent: NanoUsd) {
+        self.with(|ledger| ledger.spent = ledger.spent.saturating_add(spent));
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut Ledger) -> T) -> T {
@@ -658,6 +758,7 @@ impl DollarBudgetGovernor {
             }
             ledger.reserved = ledger.reserved.saturating_add(amount);
             ledger.in_flight += 1;
+            ledger.open(step).holds += 1;
             Ok(())
         })?;
         Ok(Reservation {
@@ -666,13 +767,46 @@ impl DollarBudgetGovernor {
             step,
             amount,
             open: true,
+            sent: true,
         })
     }
 
-    /// What a step has cost so far, over all tries and models. Known for the last 4,096 steps.
+    /// What a step has cost so far, over all tries and models. Known as long as the step has a
+    /// call in flight, or is open, and then until 4,096 others were billed after it.
     #[must_use]
     pub fn step_cost(&self, step: StepId) -> Option<NanoUsd> {
-        self.with(|ledger| ledger.steps.get(step).copied())
+        self.with(|ledger| ledger.cost(step))
+    }
+
+    /// The same, and from now on it is not forgotten before [`Self::settle_step`]: a retry can
+    /// wait longer than 4,096 other steps take (`11f`, H-4).
+    pub fn open_step(&self, step: StepId) -> Option<NanoUsd> {
+        self.with(|ledger| {
+            let open = ledger.open(step);
+            open.kept = true;
+            open.cost
+        })
+    }
+
+    /// The cost of `step` was recorded elsewhere for good. Returns it.
+    pub fn settle_step(&self, step: StepId) -> Option<NanoUsd> {
+        self.with(|ledger| {
+            let cost = ledger.cost(step);
+            if let Some(open) = ledger.open.get_mut(&step) {
+                open.kept = false;
+            }
+            ledger.let_go(step);
+            cost
+        })
+    }
+
+    /// Keeps the cost of `step` between two of its tries.
+    pub(crate) fn hold_step(self: &Arc<Self>, step: StepId) -> StepHold {
+        self.with(|ledger| ledger.open(step).holds += 1);
+        StepHold {
+            governor: self.clone(),
+            step,
+        }
     }
 
     /// Whether less than `share` of the cap is left. Never without a cap.
@@ -707,6 +841,22 @@ impl DollarBudgetGovernor {
     }
 }
 
+/// See [`DollarBudgetGovernor::hold_step`].
+pub(crate) struct StepHold {
+    governor: Arc<DollarBudgetGovernor>,
+    step: StepId,
+}
+
+impl Drop for StepHold {
+    fn drop(&mut self) {
+        self.governor.with(|ledger| {
+            let open = ledger.open(self.step);
+            open.holds = open.holds.saturating_sub(1);
+            ledger.let_go(self.step);
+        });
+    }
+}
+
 /// Dollars held for one call. A drop charges all of it: whoever gives up on a call without
 /// knowing its cost has to assume the worst.
 #[derive(Debug)]
@@ -717,6 +867,7 @@ pub struct Reservation {
     step: StepId,
     amount: NanoUsd,
     open: bool,
+    sent: bool,
 }
 
 impl Reservation {
@@ -747,14 +898,18 @@ impl Reservation {
         self.governor.with(|ledger| {
             ledger.reserved = NanoUsd(ledger.reserved.0.saturating_sub(amount.0));
             ledger.in_flight = ledger.in_flight.saturating_sub(1);
+            let open = ledger.open(step);
+            open.holds = open.holds.saturating_sub(1);
+            if let Some(cost) = cost {
+                open.cost = Some(open.cost.unwrap_or_default().saturating_add(cost));
+            }
+            ledger.let_go(step);
             let Some(cost) = cost else {
                 return;
             };
             ledger.spent = ledger.spent.saturating_add(cost);
             ledger.saved = ledger.saved.saturating_add(saved);
             ledger.unconfirmed = ledger.unconfirmed.saturating_add(unconfirmed);
-            let before = ledger.steps.get(step).copied().unwrap_or_default();
-            ledger.steps.insert(step, before.saturating_add(cost));
             *match tier {
                 CostTier::Local => &mut ledger.calls.local,
                 CostTier::Cheap => &mut ledger.calls.cheap,
@@ -766,7 +921,12 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.close(Some(self.amount), NanoUsd::ZERO, self.amount);
+        let (cost, unconfirmed) = if self.sent {
+            (Some(self.amount), self.amount)
+        } else {
+            (None, NanoUsd::ZERO)
+        };
+        self.close(cost, NanoUsd::ZERO, unconfirmed);
     }
 }
 
@@ -896,6 +1056,77 @@ mod tests {
     }
 
     #[test]
+    fn h4_a_resumed_run_goes_on_under_its_cap() {
+        let governor = DollarBudgetGovernor::new(Some(1.0)).unwrap();
+        governor.carry_over(NanoUsd(900_000_000));
+        let hold = |nano| governor.reserve(CostTier::Cheap, step(1), NanoUsd(nano));
+        let refused = hold(200_000_000).unwrap_err();
+        assert_eq!(refused.spent, NanoUsd(900_000_000));
+        hold(100_000_000).unwrap().settle(NanoUsd(5), NanoUsd::ZERO);
+        // What an earlier process spent belongs to no step of this one.
+        assert_eq!(governor.step_cost(step(1)), Some(NanoUsd(5)));
+        assert!(governor.is_below(0.2));
+    }
+
+    /// `11f`, H-4: the history has room for 4,096 steps. A step that waits for its next try while
+    /// more than that many others are billed used to come back with a cost of 0.
+    #[test]
+    fn h4_an_open_step_outlives_any_number_of_others() {
+        let governor = DollarBudgetGovernor::new(None).unwrap();
+        let bill = |n, nano| {
+            let held = governor.reserve(CostTier::Cheap, step(n), NanoUsd(nano));
+            held.unwrap().settle(NanoUsd(nano), NanoUsd::ZERO);
+        };
+        let others = |from: u32| (from..from + 2 * STEPS_MAX as u32).for_each(|n| bill(n, 1));
+        // Opened by the run, between two tries of a router, and with a call in flight.
+        assert_eq!(governor.open_step(step(0)), None);
+        bill(0, 700);
+        let between = governor.hold_step(step(1));
+        bill(1, 800);
+        bill(2, 900);
+        let running = governor.reserve(CostTier::Cheap, step(2), NanoUsd(50));
+        bill(3, 1_000);
+        others(10);
+        assert_eq!(governor.step_cost(step(0)), Some(NanoUsd(700)));
+        assert_eq!(governor.step_cost(step(1)), Some(NanoUsd(800)));
+        assert_eq!(governor.step_cost(step(2)), Some(NanoUsd(900)));
+        assert_eq!(governor.step_cost(step(3)), None, "it was over");
+        bill(0, 70);
+        bill(1, 80);
+        drop(running);
+        // Nobody needs these two any more, and the run has recorded the first one.
+        drop(between);
+        assert_eq!(governor.settle_step(step(0)), Some(NanoUsd(770)));
+        assert_eq!(governor.step_cost(step(0)), Some(NanoUsd(770)));
+        assert_eq!(governor.step_cost(step(1)), Some(NanoUsd(880)));
+        assert_eq!(governor.step_cost(step(2)), Some(NanoUsd(950)));
+        assert!(governor.with(|ledger| ledger.open.is_empty()));
+        others(100_000);
+        assert_eq!(governor.step_cost(step(0)), None);
+        assert!(governor.with(|ledger| ledger.steps.values.len() <= STEPS_MAX));
+        // A second turn of a step that is known goes on with its cost.
+        bill(4, 5);
+        assert_eq!(governor.open_step(step(4)), Some(NanoUsd(5)));
+    }
+
+    #[test]
+    fn a_request_that_never_left_costs_nothing() {
+        let governor = DollarBudgetGovernor::new(Some(1.0)).unwrap();
+        let billing = Billing {
+            remote: false,
+            governor: governor.clone(),
+            pricing: ModelPricing::FREE,
+            tier: CostTier::Cheap,
+        };
+        drop(billing.reserve(step(1), NanoUsd(7)).unwrap());
+        assert_eq!(governor.step_cost(step(1)), None);
+        let mut bill = billing.reserve(step(1), NanoUsd(7)).unwrap();
+        bill.sent();
+        drop(bill);
+        assert_eq!(governor.step_cost(step(1)), Some(NanoUsd(7)));
+    }
+
+    #[test]
     fn free_calls_run_after_the_cap_is_gone() {
         let governor = DollarBudgetGovernor::new(Some(0.0)).unwrap();
         assert!(
@@ -932,30 +1163,38 @@ mod tests {
     }
 
     #[test]
-    fn a_price_is_free_only_if_somebody_says_so() {
-        let governor = DollarBudgetGovernor::new(Some(1.0)).unwrap();
+    fn h3_a_price_is_free_only_if_somebody_says_so() {
         let capped = CostPolicy {
-            governor,
+            governor: DollarBudgetGovernor::new(Some(1.0)).unwrap(),
             ..CostPolicy::default()
         };
         let local = crate::fake::descriptor("m", BackendKind::Vllm);
-        let billing = Billing::new(&capped, ProviderPreset::Local, &local).unwrap();
-        assert_eq!(billing.pricing, Some(ModelPricing::FREE));
+        let billing = Billing::new(&capped, ProviderPreset::Local, &local, false).unwrap();
+        assert_eq!(billing.pricing, ModelPricing::FREE);
         assert_eq!(billing.tier, CostTier::Local);
 
         let mut remote = crate::fake::descriptor("m", BackendKind::RemoteApi);
-        for provider in [ProviderPreset::Local, ProviderPreset::OpenRouter] {
-            assert!(Billing::new(&capped, provider, &remote).is_err());
-            let counted = Billing::new(&CostPolicy::default(), provider, &remote).unwrap();
-            assert_eq!(counted.pricing, None);
+        // The cap makes no difference: without one, an unknown cost would only go unseen.
+        for policy in [&capped, &CostPolicy::default()] {
+            for provider in [
+                ProviderPreset::Local,
+                ProviderPreset::Custom,
+                ProviderPreset::OpenRouter,
+                ProviderPreset::Together,
+            ] {
+                assert!(Billing::new(policy, provider, &remote, true).is_err());
+            }
         }
-        let mut hosted = local;
-        hosted.backend_model = "glm:cloud".to_owned();
-        assert!(Billing::new(&capped, ProviderPreset::Local, &hosted).is_err());
+        let stated = CostPolicy {
+            pricing: Some(ModelPricing::FREE),
+            ..CostPolicy::default()
+        };
+        let billing = Billing::new(&stated, ProviderPreset::Custom, &remote, true).unwrap();
+        assert_eq!(billing.pricing, ModelPricing::FREE);
 
         remote.price.completion = MicroUsd(9_000_000);
-        let billing = Billing::new(&capped, ProviderPreset::Custom, &remote).unwrap();
-        assert_eq!(billing.pricing.unwrap().completion, NanoUsd(9_000_000_000));
+        let billing = Billing::new(&capped, ProviderPreset::Custom, &remote, true).unwrap();
+        assert_eq!(billing.pricing.completion, NanoUsd(9_000_000_000));
         assert_eq!(billing.tier, CostTier::Frontier);
     }
 
@@ -963,8 +1202,9 @@ mod tests {
     fn a_descriptor_from_the_catalog_keeps_the_cached_rate() {
         for entry in CATALOG {
             let model = entry.provider.descriptor("m", entry.model, 1000);
-            let billing = Billing::new(&CostPolicy::default(), entry.provider, &model).unwrap();
-            assert_eq!(billing.pricing, Some(entry.pricing), "{}", entry.model);
+            let policy = CostPolicy::default();
+            let billing = Billing::new(&policy, entry.provider, &model, true).unwrap();
+            assert_eq!(billing.pricing, entry.pricing, "{}", entry.model);
             assert_eq!(billing.tier, entry.tier, "{}", entry.model);
             assert!(entry.pricing.cached_prompt <= entry.pricing.prompt);
         }

@@ -6,13 +6,14 @@
 //! sources, and the rewriter is the second layer.
 
 use std::{
+    collections::HashMap,
     fmt,
     hash::{Hash, Hasher},
     path::Path,
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -27,22 +28,21 @@ use datafusion::{
         config::{ConfigOptions, Dialect},
         tree_node::{Transformed, TreeNode},
     },
-    dataframe::DataFrame,
     error::DataFusionError,
     execution::{
-        SessionStateBuilder,
+        TaskContext,
         context::SQLOptions,
-        disk_manager::{DiskManagerBuilder, DiskManagerMode},
         memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
         },
-        runtime_env::RuntimeEnvBuilder,
+        runtime_env::RuntimeEnv,
     },
     logical_expr::{ColumnarValue, ScalarUDF, Volatility, create_udf},
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ExecutionPlan, PhysicalExpr,
         coop::CooperativeExec,
+        execute_stream,
         joins::{HashJoinExec, NestedLoopJoinExec, NestedLoopJoinExecBuilder, utils::JoinFilter},
     },
     prelude::{ParquetReadOptions, SessionConfig, SessionContext},
@@ -55,10 +55,17 @@ use localrsi_types::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::reason::{execute, lost_task};
+use crate::{
+    meter::{Caches, Held, Meter},
+    reason::{execute, lost_task},
+};
 
 /// SQL-54.
 const QUERY_MEMORY_BYTES: usize = 512 * 1024 * 1024;
+/// Rows that operators hand to each other at once. Most of them allocate their buffers for a whole
+/// batch before they see a row, so this is what a small query costs. It is no setting: the last bits
+/// of a sum depend on it.
+const BATCH_ROWS: usize = 512;
 
 pub(crate) type BatchStream = Pin<Box<dyn Stream<Item = Result<RecordBatch, DataError>> + Send>>;
 
@@ -67,6 +74,9 @@ pub(crate) struct Fetched {
     pub(crate) batch: RecordBatch,
     /// Rows beyond the limit existed and were dropped.
     pub(crate) truncated: bool,
+    /// Counts `batch` as data plane until it is described and handed over. `None` for rows that
+    /// are counted elsewhere.
+    pub(crate) held: Option<Held>,
 }
 
 /// `(salt, canonical key) -> bucket`, the function that guards call (VLT-04).
@@ -104,7 +114,7 @@ pub(crate) fn entity_bucket_udf() -> ScalarUDF {
 #[derive(Debug)]
 struct Metered {
     limit: GreedyMemoryPool,
-    total: Arc<AtomicU64>,
+    total: Arc<Meter>,
     /// What this pool added to `total`.
     share: AtomicUsize,
 }
@@ -112,7 +122,7 @@ struct Metered {
 impl Metered {
     fn add(&self, bytes: usize) {
         self.share.fetch_add(bytes, Ordering::Relaxed);
-        self.total.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.total.add(bytes as u64);
     }
 }
 
@@ -143,7 +153,7 @@ impl MemoryPool for Metered {
     fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
         self.limit.shrink(reservation, shrink);
         self.share.fetch_sub(shrink, Ordering::Relaxed);
-        self.total.fetch_sub(shrink as u64, Ordering::Relaxed);
+        self.total.sub(shrink as u64);
     }
 
     fn try_grow(
@@ -168,7 +178,7 @@ impl MemoryPool for Metered {
 impl Drop for Metered {
     fn drop(&mut self) {
         let left = *self.share.get_mut() as u64;
-        self.total.fetch_sub(left, Ordering::Relaxed);
+        self.total.sub(left);
     }
 }
 
@@ -315,17 +325,20 @@ impl PhysicalExpr for StopCheck {
 #[derive(Clone)]
 pub(crate) struct Engine {
     context: SessionContext,
-    memory: Arc<AtomicU64>,
+    memory: Arc<Meter>,
+    /// Kept here for the meter, which knows them only weakly.
+    _caches: Arc<Caches>,
 }
 
 impl Engine {
-    pub(crate) fn new(memory: Arc<AtomicU64>, statistics: Statistics) -> Self {
+    pub(crate) fn new(memory: Arc<Meter>, statistics: Statistics) -> Result<Self, DataError> {
         // One partition per query: the same query then returns the same rows in the same order,
         // and float sums do not depend on scheduling. Queries still run in parallel.
         let mut config = SessionConfig::new()
             .with_target_partitions(1)
             .with_default_catalog_and_schema("localrsi", "public")
-            .with_information_schema(false);
+            .with_information_schema(false)
+            .with_batch_size(BATCH_ROWS);
         let options = config.options_mut();
         options.sql_parser.dialect = Dialect::PostgreSQL;
         // Plain strings, because Python workers and the IPC encoding expect them.
@@ -336,7 +349,10 @@ impl Engine {
             options.execution.parquet.pruning = false;
             options.execution.parquet.enable_page_index = false;
         }
-        let context = SessionContext::new_with_config(config);
+        let caches = Arc::new(Caches::new());
+        memory.watch(&caches);
+        let runtime = caches.runtime().map_err(failure)?;
+        let context = SessionContext::new_with_config_rt(config, runtime);
         context.register_udf(entity_bucket_udf());
         // Names that the guard allows. DataFusion has the functions under other names.
         let sign = datafusion::functions::math::signum();
@@ -345,7 +361,11 @@ impl Engine {
         context.register_udaf(every.as_ref().clone().with_aliases(["every"]));
         // It reads `strftime` patterns and returns `YYYY-MM-DD` unchanged. An error is better.
         context.deregister_udf("to_char");
-        Self { context, memory }
+        Ok(Self {
+            context,
+            memory,
+            _caches: caches,
+        })
     }
 
     /// Registers one Parquet file. Files are only ever opened for reading.
@@ -395,22 +415,12 @@ impl Engine {
         sql: &str,
         stop: CancellationToken,
     ) -> Result<(SchemaRef, BatchStream), DataError> {
-        let pool = Metered {
-            limit: GreedyMemoryPool::new(QUERY_MEMORY_BYTES),
-            total: Arc::clone(&self.memory),
-            share: AtomicUsize::new(0),
-        };
-        // No spill files: they would put rows into the temporary directory of the system.
-        let no_disk = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
-        let runtime = RuntimeEnvBuilder::from_runtime_env(&self.context.runtime_env())
-            .with_memory_pool(Arc::new(pool))
-            .with_disk_manager_builder(no_disk)
-            .build_arc()
-            .map_err(failure)?;
-        let state = SessionStateBuilder::new_from_existing(self.context.state())
-            .with_runtime_env(runtime)
-            .with_physical_optimizer_rule(Arc::new(StopInJoins(stop)))
-            .build();
+        // No pool knows what a planner allocates, and it is more than most queries need to run. So
+        // plans are made one after another. The permit is back before the first row is read.
+        let planning = self.memory.planning.acquire().await;
+        // Shared with every other query and never changed. What belongs to this one is in the plan
+        // and in the task below, so nothing of a query is left for the next.
+        let state = self.context.state();
         let plan = state.create_logical_plan(sql).await.map_err(failure)?;
         SQLOptions::new()
             .with_allow_ddl(false)
@@ -418,11 +428,40 @@ impl Engine {
             .with_allow_statements(false)
             .verify_plan(&plan)
             .map_err(|_| execute(QueryFailure::WriteAttempt))?;
-        let rows = DataFrame::new(state, plan)
-            .execute_stream()
-            .await
+        let physical = state.create_physical_plan(&plan).await.map_err(failure)?;
+        drop(plan);
+        let physical = StopInJoins(stop)
+            .optimize(physical, state.config_options())
             .map_err(failure)?;
+        let task = self.task(state.session_id().to_owned(), state.config().clone());
+        drop((state, planning));
+        let rows = execute_stream(physical, task).map_err(failure)?;
         Ok((rows.schema(), Box::pin(rows.map_err(failure))))
+    }
+
+    /// What one query runs with: its own memory limit, and the files and caches of the engine. The
+    /// plan has its functions already, so the registries stay empty.
+    fn task(&self, session: String, config: SessionConfig) -> Arc<TaskContext> {
+        let pool = Metered {
+            limit: GreedyMemoryPool::new(QUERY_MEMORY_BYTES),
+            total: Arc::clone(&self.memory),
+            share: AtomicUsize::new(0),
+        };
+        let shared = self.context.runtime_env();
+        let runtime = RuntimeEnv {
+            memory_pool: Arc::new(pool),
+            ..RuntimeEnv::clone(&shared)
+        };
+        Arc::new(TaskContext::new(
+            None,
+            session,
+            config,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Arc::new(runtime),
+        ))
     }
 
     /// `row_limit` is that of the sealed query, whose `LIMIT` is one higher (SQL-50).
@@ -441,7 +480,8 @@ impl Engine {
         let inner = stop.clone();
         let work = async move {
             let (schema, stream) = engine.stream(&sql, inner).await?;
-            collect(schema, stream, row_limit, max_bytes).await
+            let held = Held::new(Arc::clone(&engine.memory));
+            collect(schema, stream, row_limit, max_bytes, held).await
         };
         let _stop_on_drop = stop.clone().drop_guard();
         let runtime = tokio::runtime::Handle::current();
@@ -479,6 +519,7 @@ async fn collect(
     mut stream: BatchStream,
     row_limit: u32,
     max_bytes: u64,
+    mut held: Held,
 ) -> Result<Fetched, DataError> {
     let (mut batches, mut rows, mut bytes) = (Vec::new(), 0usize, 0u64);
     let mut truncated = false;
@@ -490,7 +531,9 @@ async fn collect(
             truncated = true;
         }
         rows += batch.num_rows();
-        bytes = bytes.saturating_add(row_bytes(&batch));
+        let size = row_bytes(&batch);
+        held.grow(size);
+        bytes = bytes.saturating_add(size);
         if bytes > max_bytes {
             return Err(DataError::ResultTooLarge {
                 limit_bytes: max_bytes,
@@ -501,8 +544,16 @@ async fn collect(
             break;
         }
     }
+    // Both the parts and the whole exist until the parts are dropped.
+    held.grow(bytes);
     let batch = concat_batches(&schema, &batches)?;
-    Ok(Fetched { batch, truncated })
+    drop(batches);
+    held.shrink_to(row_bytes(&batch));
+    Ok(Fetched {
+        batch,
+        truncated,
+        held: Some(held),
+    })
 }
 
 /// SQL-63: the class comes from the variant. The text is dropped, because it can quote a value,
@@ -648,7 +699,7 @@ mod tests {
         writer.close().unwrap();
 
         for (file, statistics) in [(own, Statistics::Used), (foreign, Statistics::Ignored)] {
-            let engine = Engine::new(Arc::default(), statistics);
+            let engine = Engine::new(Arc::default(), statistics).unwrap();
             engine.register(&table("t"), &file).await.unwrap();
             for (sql, expected) in [
                 ("SELECT n FROM t", "0.5,0.5,NaN"),
@@ -675,7 +726,7 @@ mod tests {
         let batch = RecordBatch::try_from_iter([("price", price), ("count", count)]).unwrap();
         write(&file, &batch);
         for statistics in [Statistics::Used, Statistics::Ignored] {
-            let engine = Engine::new(Arc::default(), statistics);
+            let engine = Engine::new(Arc::default(), statistics).unwrap();
             engine.register(&table("t"), &file).await.unwrap();
             let sql = "SELECT price * count FROM t";
             assert_eq!(ask(&engine, sql).await.unwrap(), "6442450941,,0");
@@ -695,7 +746,7 @@ mod tests {
             &file,
             &RecordBatch::try_from_iter([("n", numbers)]).unwrap(),
         );
-        let engine = Engine::new(Arc::default(), Statistics::Used);
+        let engine = Engine::new(Arc::default(), Statistics::Used).unwrap();
         engine.register(&table("t"), &file).await.unwrap();
         let limits = QueryLimits {
             timeout_ms: 200,
@@ -716,7 +767,7 @@ mod tests {
         }
         // The queries themselves have ended too: their memory is free.
         let started = std::time::Instant::now();
-        while engine.memory.load(Ordering::Relaxed) > 0 {
+        while engine.memory.queries() > 0 {
             assert!(
                 started.elapsed() < Duration::from_secs(20),
                 "a query still runs"
@@ -725,13 +776,51 @@ mod tests {
         }
     }
 
+    /// P2-M2: 71 MiB of default caches were neither limited nor reported.
+    #[tokio::test]
+    async fn p2_m2_engine_caches_are_small_shared_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.parquet");
+        write(&file, &batch());
+        let meter = Arc::new(Meter::default());
+        let engine = Engine::new(Arc::clone(&meter), Statistics::Used).unwrap();
+        engine.register(&table("t"), &file).await.unwrap();
+        let limits = |runtime: &datafusion::execution::runtime_env::RuntimeEnv| {
+            let caches = &runtime.cache_manager;
+            [
+                caches.get_metadata_cache_limit(),
+                caches.get_file_statistic_cache_limit(),
+                caches.get_list_files_cache_limit(),
+            ]
+        };
+        let expected = [8 << 20, 2 << 20, 1 << 20];
+        assert_eq!(limits(&engine.context.runtime_env()), expected);
+
+        let limit = QueryLimits::default();
+        let fetched = engine.fetch("SELECT * FROM t", 10, &limit).await.unwrap();
+        assert_eq!(meter.queries(), row_bytes(&fetched.batch), "the result");
+        assert!(meter.take_peak() >= 2 * row_bytes(&fetched.batch));
+        drop(fetched);
+        assert_eq!(meter.queries(), 0);
+        let cached = meter.cache_bytes();
+        assert!(cached > 0, "the footer of `t` is cached");
+        // A query derives its own runtime, and that must not restore the defaults.
+        ask(&engine, "SELECT count(*) FROM t").await.unwrap();
+        assert_eq!(limits(&engine.context.runtime_env()), expected);
+        meter.clear_caches();
+        assert_eq!(meter.cache_bytes(), 0);
+        ask(&engine, "SELECT count(*) FROM t").await.unwrap();
+        drop(engine);
+        assert_eq!(meter.cache_bytes(), 0, "caches end with their engine");
+    }
+
     #[tokio::test]
     async fn only_queries_run_and_errors_carry_no_text() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("t.parquet");
         write(&file, &batch());
-        let memory = Arc::new(AtomicU64::new(0));
-        let engine = Engine::new(Arc::clone(&memory), Statistics::Used);
+        let memory = Arc::new(Meter::default());
+        let engine = Engine::new(Arc::clone(&memory), Statistics::Used).unwrap();
         engine.register(&table("t"), &file).await.unwrap();
 
         let elsewhere = dir.path().join("out").display().to_string();
@@ -769,16 +858,12 @@ mod tests {
             !text.contains("secret_column") && !text.contains("parquet"),
             "{text}"
         );
-        assert_eq!(
-            memory.load(Ordering::Relaxed),
-            0,
-            "finished queries hold no memory"
-        );
+        assert_eq!(memory.queries(), 0, "finished queries hold no memory");
     }
 
     #[tokio::test]
     async fn functions_mean_what_the_guard_takes_them_for() {
-        let engine = Engine::new(Arc::default(), Statistics::Used);
+        let engine = Engine::new(Arc::default(), Statistics::Used).unwrap();
         for (sql, expected) in [
             ("SELECT sign(-2.5)", "-1.0"),
             ("SELECT every(x > 0) FROM (VALUES (1), (2)) AS t(x)", "true"),
@@ -796,7 +881,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_bucket_function_is_the_bucket_of_the_guard() {
-        let engine = Engine::new(Arc::default(), Statistics::Used);
+        let engine = Engine::new(Arc::default(), Statistics::Used).unwrap();
         for key in ["1", "42", "customer-7", "", "žluť"] {
             let sql = format!("SELECT {ENTITY_BUCKET_FUNCTION}('salt', '{key}')");
             let expected = entity_bucket("salt", key).to_string();

@@ -34,6 +34,15 @@ pub fn pem_cut() -> String {
     .join("\n")
 }
 
+/// The lines of an encrypted key, each one in `before` and `after`.
+pub fn pem_lines(before: &str, after: &str) -> String {
+    pem("\n")
+        .lines()
+        .map(|line| format!("{before}{line}{after}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn certificate() -> String {
     pem_block("CERTIFICATE", "\n")
 }
@@ -243,6 +252,123 @@ pub fn vectors() -> Vec<(&'static str, String, String)> {
             r#"{"password":"a\\","b":"keep"}"#,
             r#"{"password":"[REDACTED:kv]","b":"keep"}"#,
         ),
+        // P2-M13
+        pair("S47", "password=}x9SECRET z", "password=[REDACTED:kv] z"),
+        pair("S48", "password=SEC)RET z", "password=[REDACTED:kv] z"),
+        pair(
+            "S49",
+            r#"f(password=SECRET) {"a":{"token":12345}}"#,
+            r#"f(password=[REDACTED:kv]) {"a":{"token":[REDACTED:kv]}}"#,
+        ),
+        // P2-M14
+        (
+            "S50",
+            format!("password:{}SECRET z", " ".repeat(17)),
+            format!("password:{}[REDACTED:kv] z", " ".repeat(17)),
+        ),
+        (
+            "S51",
+            format!("db_password{} = SECRET", " ".repeat(17)),
+            format!("db_password{} = [REDACTED:kv]", " ".repeat(17)),
+        ),
+        // P2-M15
+        (
+            "S52",
+            format!("{}\n\nBye", pem_lines("> ", "")),
+            "> [REDACTED:pem]\n\nBye".into(),
+        ),
+        (
+            "S53",
+            format!("{}\nready", pem_lines("app-1  | ", "")),
+            "app-1  | [REDACTED:pem]\nready".into(),
+        ),
+        (
+            "S54",
+            format!("{}\nport: 1", pem_lines("# ", "")),
+            "# [REDACTED:pem]\nport: 1".into(),
+        ),
+        (
+            "S55",
+            format!("key = ({})", pem_lines("    \"", "\\n\"")),
+            "key = (    \"[REDACTED:pem]\\n\")".into(),
+        ),
+        (
+            "S56",
+            format!("{}\none\ntwo\nthree\nfour", pem_cut()),
+            "[REDACTED:pem]\nfour".into(),
+        ),
+        // P2-M16: names.
+        pair(
+            "S57",
+            "SECRET_KEY_BASE=SECRET",
+            "SECRET_KEY_BASE=[REDACTED:kv]",
+        ),
+        pair(
+            "S58",
+            "DB_PASSWORD_PROD=SECRET",
+            "DB_PASSWORD_PROD=[REDACTED:kv]",
+        ),
+        pair("S59", "DB_PASS=SECRET", "DB_PASS=[REDACTED:kv]"),
+        pair("S60", "PASSWORD1=SECRET", "PASSWORD1=[REDACTED:kv]"),
+        pair(
+            "S61",
+            "AccountName=a;AccountKey=SECRET==; x",
+            "AccountName=a;AccountKey=[REDACTED:kv]; x",
+        ),
+        pair(
+            "S62",
+            "encryption_key: SECRET",
+            "encryption_key: [REDACTED:kv]",
+        ),
+        pair(
+            "S63",
+            r#"{"passwords":["SECRET","SECRET"],"api_keys":"SECRET"}"#,
+            r#"{"passwords":["[REDACTED:kv]"],"api_keys":"[REDACTED:kv]"}"#,
+        ),
+        // P2-M16: shapes.
+        pair(
+            "S64",
+            "mysql --password SECRET -h db",
+            "mysql --password [REDACTED:kv] -h db",
+        ),
+        pair(
+            "S65",
+            "<password>SECRET</password>",
+            "<password>[REDACTED:kv]</password>",
+        ),
+        pair(
+            "S66",
+            r#"{"name": "DB_PASSWORD", "value": "SECRET"}"#,
+            r#"{"name": "DB_PASSWORD", "value": "[REDACTED:kv]"}"#,
+        ),
+        pair(
+            "S67",
+            r#"{"value": "SECRET", "name": "DB_PASSWORD"}"#,
+            r#"{"value": "[REDACTED:kv]", "name": "DB_PASSWORD"}"#,
+        ),
+        pair(
+            "S68",
+            r#"[("Authorization", "Bearer SECRET"), ("Accept", "a")]"#,
+            r#"[("Authorization", "[REDACTED:auth]"), ("Accept", "a")]"#,
+        ),
+        pair(
+            "S69",
+            "db:\n  password: |\n    SECRET\n\n    SECRET\n  port: 1",
+            "db:\n  password: |\n    [REDACTED:kv]\n  port: 1",
+        ),
+        pair(
+            "S70",
+            "password: >-\n  SECRET\n  SECRET\nport: 1",
+            "password: >-\n  [REDACTED:kv]\nport: 1",
+        ),
+        same(
+            "S71",
+            r#"{"max_tokens":9,"token_count":5,"token":null,"pass":true,"access":"private"}"#,
+        ),
+        same(
+            "S72",
+            "SELECT customer_key, primary_key = 1 FROM t GROUP BY customer_key",
+        ),
     ]
 }
 
@@ -331,7 +457,7 @@ pub fn extra() -> Vec<(String, String)> {
         pair(r"password=SECRET\\\\x\\\\\y z", "password=[REDACTED:kv] z"),
         pair("password=[REDACTED:kv]SECRET z", "password=[REDACTED:kv] z"),
         same(r#"{"token":null,"secret":{"a":"b"},"token":"","password":[]}"#),
-        same("secretary: x, tokens: 3, passwords: 2, bypass: 1, secret_name: y"),
+        same("secretary: x, tokens: 3, bypass: 1, secret_name: y"),
         pair(
             "пароль password=SECRETщщ ы",
             "пароль password=[REDACTED:kv] ы",
@@ -558,6 +684,39 @@ pub fn adversarial(bytes: usize) -> Vec<(&'static str, String)> {
             ),
         ),
         ("pass_", repeat("pass_")),
+        // Long names, and every form whose end has to be looked for.
+        ("pwd_", repeat("pwd_")),
+        ("tokens", repeat("accesstokens")),
+        ("value members", repeat("\"value\":1,")),
+        ("value strings", repeat("\"value\":\"a\",\"b\":\"c\",")),
+        ("name members", repeat("\"name\":\"token\",")),
+        (
+            "nested values",
+            repeat(&format!(
+                "{}{} ",
+                r#""value":"'value':'\"value\":\"\'value\':\'\\\"value\\\":\\\""#,
+                "a".repeat(60_000)
+            )),
+        ),
+        ("header lists", repeat("[\"cookie\",\"a\",")),
+        ("elements", repeat("<password>a\n")),
+        ("elements on a line", repeat("<password>a ")),
+        ("flags", repeat("--password ")),
+        ("blanks", repeat(&format!("password:{}", " ".repeat(40)))),
+        ("only blanks", format!("password:{}", repeat(" "))),
+        ("yaml blocks", repeat("password: |\n  a\n")),
+        ("yaml lines", format!("password: |\n{}", repeat("\n    a"))),
+        ("yaml blank lines", repeat("password: |\n\n\n\n\n")),
+        ("closers", format!("password=a{}", repeat("}"))),
+        ("closers in text", format!("password=a{}", repeat(")a"))),
+        (
+            "pem quotes",
+            format!(
+                "{}{}",
+                concat!("-----BEGIN ", "PRIVATE KEY-----"),
+                repeat("\", \"aaaaaaaaaaaaaaaa")
+            ),
+        ),
         ("secret___", repeat("secret_____________")),
         ("commas", format!("password={}", repeat(",a"))),
         (

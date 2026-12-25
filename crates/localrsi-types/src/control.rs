@@ -47,7 +47,8 @@ pub enum CommandActor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandEnvelope {
     pub schema_version: u32,
-    /// Chosen by the sender. A repeated ID returns the first answer.
+    /// Chosen by the sender. A repeated ID returns the first answer, however old it is. With
+    /// another command it is refused.
     pub command_id: u64,
     pub actor: CommandActor,
     pub command: ControlCommand,
@@ -62,6 +63,8 @@ pub enum CommandRefusal {
     LastIsland,
     Frozen,
     Busy,
+    /// The ID was used before, for another command.
+    Conflict,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

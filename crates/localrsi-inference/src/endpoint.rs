@@ -151,7 +151,8 @@ pub(crate) fn is_remote_model(model: &ModelDescriptor) -> bool {
 }
 
 /// `ollama` runs some models on its own servers although the endpoint is loopback.
-pub(crate) fn is_ollama_cloud_model(model: &str) -> bool {
+#[must_use]
+pub fn is_ollama_cloud_model(model: &str) -> bool {
     model.ends_with("-cloud") || model.ends_with(":cloud")
 }
 

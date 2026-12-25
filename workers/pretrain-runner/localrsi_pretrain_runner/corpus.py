@@ -8,8 +8,9 @@ number, so no two documents share a span long enough to trip the contamination a
 `load_directory` is the only code here that touches the file system. It opens the root one path
 component at a time, each relative to the descriptor of the one before and with `O_NOFOLLOW`, then
 walks the tree depth first through directory descriptors, so a symbolic link (the root, any
-component of its path, or anything below it) is refused rather than followed. It accepts regular
-files only, holds at most one descriptor per level of the current path (never one per sibling),
+component of its path, or anything below it) is refused rather than followed. So is a mount point
+below the root: another file system may be shared, slow or without end, and no link shows that the
+walk has left the corpus. It accepts regular files only, holds at most one descriptor per level of the current path (never one per sibling),
 counts every directory entry against one budget for the whole tree, and checks the per-file,
 total-byte and document budgets against `fstat` BEFORE a byte is read into memory.
 """
@@ -182,6 +183,13 @@ def _open_root(path: str, expected: os.stat_result) -> int:
         raise
 
 
+def _on_device(st: os.stat_result, root_dev: int) -> None:
+    """Refuses a name on another file system than the corpus root, before it is opened, as the Rust
+    core does (P5-C2a-fix4 #13). What is opened later is compared with this `st`, device included."""
+    if st.st_dev != root_dev:
+        raise CorpusError("corpus_mount", "the corpus contains a mount point of another file system")
+
+
 def load_directory(
     root: str | pathlib.Path,
     domain_from_parent: bool = True,
@@ -194,7 +202,7 @@ def load_directory(
     """Every regular file below `root` is one document. Its ID is the relative path; its domain
     is the first directory below `root`, or `default`. Names starting with `.` at the top level
     are skipped, as the Rust core does. A symbolic link anywhere (the root and its path included),
-    a device, socket or FIFO, a name that is not UTF-8, a tree deeper than `MAX_DEPTH`, more than
+    a mount point below the root, a device, socket or FIFO, a name that is not UTF-8, a tree deeper than `MAX_DEPTH`, more than
     `max_entries` directory entries and any budget overrun refuse the whole corpus with
     `CorpusError`."""
     path = os.fspath(root)
@@ -215,6 +223,8 @@ def load_directory(
     docs: list[Document] = []
     total = 0
     entries_seen = 0
+    # The path above the root may cross mount points; the corpus below it may not.
+    root_dev = st.st_dev
 
     def listing(dir_fd: int) -> list[tuple[str, os.DirEntry[str]]]:
         nonlocal entries_seen
@@ -245,6 +255,7 @@ def load_directory(
             if not prefix and name.startswith("."):
                 continue
             est = entry.stat(follow_symlinks=False)
+            _on_device(est, root_dev)
             rel = (*prefix, name)
             if stat.S_ISLNK(est.st_mode):
                 raise CorpusError("corpus_symlink", "the corpus contains a symbolic link")

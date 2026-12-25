@@ -8,11 +8,14 @@ use serde_json::{Value, json};
 
 use super::rng::Stream;
 use super::*;
+use crate::host::SWARM_TEST_LOCK;
 
-/// Every scenario at Smoke scale for development seeds 1 and 2, generated once.
+/// Every scenario at Smoke scale for development seeds 1 and 2, generated once. They stay until the
+/// process ends, more than 100 MB of them, so they must not appear in the middle of a swarm's run.
 fn smoke() -> &'static [Database] {
     static CACHE: OnceLock<Vec<Database>> = OnceLock::new();
     CACHE.get_or_init(|| {
+        let _alone = SWARM_TEST_LOCK.blocking_lock();
         let mut all = Vec::new();
         for seed in [1_u64, 2] {
             for id in SCENARIOS {
@@ -299,6 +302,7 @@ fn csv_files_are_written_with_their_hashes() {
 
 #[test]
 fn full_scale_scenarios_generate_and_qualify() {
+    let _alone = SWARM_TEST_LOCK.blocking_lock();
     for id in ["S3-2", "P6"] {
         let started = Instant::now();
         let db = generate(1, id, Scale::Full).unwrap_or_else(|error| panic!("{error}"));

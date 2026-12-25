@@ -7,7 +7,7 @@ use std::{
     fs::{self, File},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicU64},
+    sync::Arc,
 };
 
 use arrow_schema::SchemaRef;
@@ -29,6 +29,7 @@ use crate::{
     engine::{Engine, Statistics},
     files::hash_file,
     isolate::{Isolation, Sides},
+    meter::Meter,
     private::{clear_dir, create_dir, create_file, replace_file},
     reason::{connect, file as file_error, lost_task},
 };
@@ -266,11 +267,11 @@ impl Partitions {
     pub(crate) async fn engine(
         &self,
         partition: Partition,
-        memory: Arc<AtomicU64>,
+        memory: Arc<Meter>,
     ) -> Result<Engine, DataError> {
         let side = self.manifest.side(partition);
         let side = side.ok_or_else(|| connect("a partition was not written"))?;
-        let engine = Engine::new(memory, Statistics::Used);
+        let engine = Engine::new(memory, Statistics::Used)?;
         for part in &side.parts {
             let file = self.root.join(&side.directory).join(&part.file);
             engine.register(&part.table, &file).await?;

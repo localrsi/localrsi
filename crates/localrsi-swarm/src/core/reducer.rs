@@ -21,9 +21,13 @@ use super::{
         ToolOutcome, ToolResult, TurnKey, TurnOutcome, TurnResult, Usage,
     },
     fsm::{self, Trigger as T},
+    hyps::Counted,
     note::{Known, Note},
     rng::Stream,
-    state::{Applied, AppliedResult, COMMANDS, Ended, Mutant, SwarmState, pause},
+    state::{
+        Answered, Applied, AppliedResult, COMMANDS, Ended, Mutant, SwarmState, pause,
+        payload_digest,
+    },
 };
 use crate::{
     scheduler::{
@@ -84,8 +88,10 @@ const fn named_slot(event: &ControlEvent) -> Option<u32> {
     match event {
         ControlEvent::Granted { key, .. }
         | ControlEvent::TurnStarted { key }
+        | ControlEvent::CallEnded { key, .. }
         | ControlEvent::TurnEnded { key, .. }
         | ControlEvent::ToolEnded { key, .. }
+        | ControlEvent::Reaped { key, .. }
         | ControlEvent::TimerFired {
             timer:
                 TimerKey::Backoff { key } | TimerKey::WarmExpired { key } | TimerKey::Reaper { key },
@@ -148,18 +154,31 @@ pub(crate) fn apply_event(
             Some(_) => drop(reduce.go(key.slot, T::Started)?),
             None => reduce.stale(),
         },
+        ControlEvent::CallEnded {
+            key,
+            usage,
+            decode_ms,
+        } => reduce.call_ended(*key, *usage, *decode_ms),
         ControlEvent::TurnEnded { key, outcome } => reduce.turn_ended(*key, outcome)?,
         ControlEvent::ToolEnded { key, outcome } => reduce.tool_ended(*key, outcome)?,
         ControlEvent::TimerFired { timer } => reduce.timer(*timer)?,
+        ControlEvent::Reaped { key, lost } => reduce.reaped(*key, *lost)?,
         ControlEvent::Backend { route, change } => reduce.backend(*route, *change)?,
         ControlEvent::Host { reading } => reduce.host(reading),
         ControlEvent::Operator { id, actor, command } => {
-            if !reduce.state.commands.iter().any(|(known, _)| known == id) {
+            // The coordinator has asked `control_commands` before it logged the event, so this
+            // finds only what one process repeats in one go.
+            if reduce.state.answered(*actor, *id).is_none() {
                 let ack = reduce.operator(command)?;
                 if reduce.state.commands.len() == COMMANDS {
                     reduce.state.commands.pop_front();
                 }
-                reduce.state.commands.push_back((*id, ack));
+                reduce.state.commands.push_back(Answered {
+                    id: *id,
+                    actor: *actor,
+                    digest: payload_digest(command),
+                    ack,
+                });
                 let command = command.clone();
                 reduce.record(Record::Command {
                     id: *id,
@@ -178,7 +197,10 @@ pub(crate) fn apply_event(
             epoch::close(&mut reduce, *epoch, *trigger, inputs)?;
         }
         ControlEvent::PhaseAdvanced { to } => reduce.advance(*to)?,
-        ControlEvent::Recovered { run_epoch } => reduce.recovered(*run_epoch)?,
+        ControlEvent::Recovered {
+            run_epoch,
+            attempts,
+        } => reduce.recovered(*run_epoch, attempts)?,
     }
     Ok(reduce.out)
 }
@@ -489,15 +511,34 @@ impl Reduce<'_> {
 
     // ------------------------------------------------------------------------ model outcomes
 
+    /// The next turn does not wait until the answer is judged. The turn itself goes on without a
+    /// lane until [`Self::turn_ended`].
+    fn call_ended(&mut self, key: TurnKey, usage: Usage, decode_ms: u32) {
+        let index = key.slot;
+        let slot = self.state.fresh(key);
+        let slot = slot.filter(|slot| slot.state == SlotState::Generating);
+        // Where the cache is in the lane, the lane may wait for this agent. The answer decides that.
+        let shared = |route: u8| !self.state.header.routes[usize::from(route)].lane_cache;
+        let lane = slot
+            .filter(|slot| shared(slot.backend))
+            .and_then(|_| self.state.lanes.held_by(index));
+        let Some(lane) = lane else {
+            self.stale();
+            return;
+        };
+        self.learn(index, lane, usage, decode_ms);
+        self.state.lanes.set(lane, LaneUse::Free);
+    }
+
     fn turn_ended(&mut self, key: TurnKey, outcome: &TurnOutcome) -> Result<(), ReducerError> {
         let index = key.slot;
         let Some(slot) = self.state.fresh(key) else {
             self.stale();
             return Ok(());
         };
-        let stopping = fsm::stop_reason(slot.stop).filter(|_| slot.has(flag::STOPPING));
+        let stopping = slot.stopping();
         let trigger = match (&outcome.result, stopping) {
-            (_, Some(reason)) => fsm::stop_triggers(reason, true).1,
+            (_, Some(stopped)) => stopped,
             (TurnResult::Query | TurnResult::Claim(_), _) => T::ToSql,
             (TurnResult::Transform, _) => T::ToTransform,
             (TurnResult::Check { .. }, _) => T::ToVerify,
@@ -515,20 +556,21 @@ impl Reduce<'_> {
 
         // A second copy of this outcome is stale from here on.
         self.state.slots[index as usize].turn = key.turn.wrapping_add(1);
+        // Without a lane, the end of the call was told before.
         let lane = self.state.lanes.held_by(index);
-        self.learn(index, lane, outcome);
         if let Some(lane) = lane {
+            self.learn(index, lane, outcome.usage, outcome.decode_ms);
             self.state.lanes.set(lane, LaneUse::Free);
         }
         let counts = self.judge(index, outcome);
 
-        if let Some(reason) = stopping {
+        if let Some(stopped) = stopping {
             self.keep_output(
                 index,
                 outcome,
                 Some((ErrorClass::Cancelled, "swarm.stopped")),
             );
-            return self.end_stopped(index, reason);
+            return self.end_stopped(index, stopped);
         }
         match &outcome.result {
             TurnResult::Error {
@@ -556,20 +598,17 @@ impl Reduce<'_> {
     }
 
     /// Cache clock, scheduler correction and cost of a finished call.
-    fn learn(&mut self, index: u32, lane: Option<u16>, outcome: &TurnOutcome) {
-        let usage = outcome.usage;
+    fn learn(&mut self, index: u32, lane: u16, usage: Usage, decode_ms: u32) {
         let state = &mut *self.state;
         let route = usize::from(state.slots[index as usize].backend);
         let estimated = drr::cost(state, &state.slots[index as usize]);
-        let (granted, dispatched) = lane
-            .and_then(|lane| state.lanes.get(lane))
+        let (granted, dispatched) = state
+            .lanes
+            .get(lane)
             .map_or((state.now, 0), |lane| (lane.since, lane.clock));
         let slot = &state.slots[index as usize];
-        let started = if slot.state == SlotState::Generating {
-            slot.state_since_ms
-        } else {
-            state.now
-        };
+        let whole_ms = state.now - granted;
+        let decode_ms = i64::from(decode_ms).min(whole_ms);
         if usage.prompt > 0 {
             let finished = Finished {
                 prompt: usage.prompt,
@@ -580,8 +619,8 @@ impl Reduce<'_> {
                 dispatched,
                 warm: slot.has(flag::WARM),
                 lingered: slot.has(flag::LINGERED),
-                prefill_ms: started - granted,
-                decode_ms: state.now - started,
+                prefill_ms: whole_ms - decode_ms,
+                decode_ms,
                 now: state.now,
             };
             let kv = &mut state.routes[route].kv;
@@ -667,13 +706,12 @@ impl Reduce<'_> {
             Fault::Refused | Fault::OutOfMemory | Fault::RateLimited | Fault::Deadline
         );
         if (class == ErrorClass::Transient || elsewhere) && slot.retries < MAX_TRIES {
-            slot.wasted_spend = slot
-                .wasted_spend
-                .saturating_add(outcome.spend.min(u64::from(u32::MAX)) as u32);
-            slot.wasted_tokens = slot
-                .wasted_tokens
-                .saturating_add(outcome.usage.total().min(u64::from(u32::MAX)) as u32);
+            slot.waste(outcome.spend, outcome.usage.total());
+            let (step, billable) = (slot.step_id, slot.reserved_spend.max(outcome.spend) > 0);
             self.state.counters.wasted_tokens += outcome.usage.total();
+            if billable {
+                self.record(Record::TurnFailed { step });
+            }
             return self.back_off(index, i64::from(retry_after_ms));
         }
         self.keep_output(index, outcome, Some((class, "swarm.model_failed")));
@@ -727,7 +765,7 @@ impl Reduce<'_> {
         if !slot.has(flag::STEP_OPEN) {
             return;
         }
-        let spend = spend + u64::from(slot.wasted_spend);
+        let spend = spend + slot.wasted_spend;
         let tokens = usage.total() + u64::from(slot.wasted_tokens);
         let reserved = (slot.reserved_spend, u64::from(slot.reserved_tokens));
         slot.set(flag::STEP_OPEN, false);
@@ -1069,7 +1107,7 @@ impl Reduce<'_> {
             return Ok(());
         };
         let stage = slot.state;
-        let stopping = fsm::stop_reason(slot.stop).filter(|_| slot.has(flag::STOPPING));
+        let stopping = slot.stopping();
         let fits = match (&outcome.result, stage) {
             (ToolResult::Queried { .. }, SlotState::AwaitSql) => true,
             (ToolResult::Transformed, SlotState::AwaitTransform) => true,
@@ -1084,13 +1122,23 @@ impl Reduce<'_> {
             _ => false,
         };
         if !fits {
-            let trigger = stopping.map_or(T::TurnDone, |reason| fsm::stop_triggers(reason, true).1);
+            let trigger = stopping.unwrap_or(T::TurnDone);
             return Err(ReducerError::Illegal {
                 state: stage,
                 trigger,
             });
         }
         let row = self.tool_row(index, stage);
+        // MT-04: the other groups count before anyone sees them. The answer of an agent that is
+        // about to stop is shown to nobody.
+        let counted = match &outcome.result {
+            ToolResult::Queried {
+                sealed, implicit, ..
+            } if *implicit > 0 && stopping.is_none() => {
+                Some((*sealed, *implicit, self.state.hyps.count_sealed(*sealed)))
+            }
+            _ => None,
+        };
         let slot = &mut self.state.slots[index as usize];
         slot.turn = key.turn.wrapping_add(1);
         let route = usize::from(slot.backend);
@@ -1113,6 +1161,8 @@ impl Reduce<'_> {
                 Some((ErrorClass::Cancelled, "swarm.stopped")),
                 outcome.deadline,
             );
+        } else if let Some((_, _, Counted::CapacityExceeded)) = counted {
+            return self.uncountable(index, &row, outcome);
         } else {
             self.end_tool(&row, Some(outcome.message), None, outcome.deadline);
         }
@@ -1128,18 +1178,11 @@ impl Reduce<'_> {
         let row = slot.claims[0];
         match &outcome.result {
             ToolResult::Queried {
-                sealed,
-                implicit,
-                dead_join,
-                receipt,
+                dead_join, receipt, ..
             } => {
-                // MT-04: the other groups count before anyone sees them.
-                if *implicit > 0 && self.state.hyps.count_sealed(*sealed) {
-                    self.state.counters.m_run += u64::from(*implicit);
-                    self.record(Record::Implicit {
-                        sealed: *sealed,
-                        count: *implicit,
-                    });
+                if let Some((sealed, count, Counted::New)) = counted {
+                    self.state.counters.m_run += u64::from(count);
+                    self.record(Record::Implicit { sealed, count });
                 }
                 if !claims {
                     self.message(index, outcome.message, outcome.message_bytes);
@@ -1206,6 +1249,32 @@ impl Reduce<'_> {
             }
             ToolResult::Error { .. } => Ok(()),
         }
+    }
+
+    /// The table of counted queries is full, so the groups of this answer cannot enter `M`. Nobody
+    /// may see them then: the agent gets no answer, and its limit is reached. `M` stays exact, and
+    /// the search ends the way any other limit ends it.
+    fn uncountable(
+        &mut self,
+        index: u32,
+        row: &StepRow,
+        outcome: &ToolOutcome,
+    ) -> Result<(), ReducerError> {
+        let error = (ErrorClass::Budget, "swarm.hypothesis_capacity");
+        self.end_tool(row, None, Some(error), outcome.deadline);
+        self.clear_suspect(index);
+        self.state.counters.uncountable += 1;
+        let slot = &self.state.slots[index as usize];
+        let claim = slot.has(flag::CLAIM).then_some(slot.claims[0]);
+        let result = claim.map_or(AppliedResult::Explored(None), |_| AppliedResult::Abandoned);
+        self.complete(
+            index,
+            Done {
+                claim: claim.unwrap_or(NONE),
+                limit: true,
+                ..Done::of(result)
+            },
+        )
     }
 
     fn end_tool(
@@ -1447,7 +1516,11 @@ impl Reduce<'_> {
         let longest = (1_000u64 << tries.min(6)).min(LONGEST_BACKOFF_MS);
         let step = u64::from(slot.rng_stream) << 32 | u64::from(slot.next_step);
         let mut stream = Stream::new(state.header.seed, "backoff", step, u64::from(slot.turn));
-        let wait = at_least_ms.max(1 + stream.below(longest) as i64);
+        // The jitter comes on top of the server's wait. As a lower bound that wait would hide it:
+        // all agents that one limit refused would come back in the same millisecond (`10b`).
+        let wait = at_least_ms
+            .max(0)
+            .saturating_add(1 + stream.below(longest) as i64);
         self.retry_after(index, wait)
     }
 
@@ -1511,8 +1584,8 @@ impl Reduce<'_> {
     }
 
     /// T-27: the effect of a stopped agent has ended. Its result is on disk and changes nothing.
-    fn end_stopped(&mut self, index: u32, reason: StopReason) -> Result<(), ReducerError> {
-        let next = self.go(index, fsm::stop_triggers(reason, true).1)?;
+    fn end_stopped(&mut self, index: u32, stopped: T) -> Result<(), ReducerError> {
+        let next = self.go(index, stopped)?;
         self.ended(index, next);
         Ok(())
     }
@@ -1526,6 +1599,15 @@ impl Reduce<'_> {
             return;
         };
         let (state, key) = (slot.state, slot.key(index));
+        let turn = matches!(state, SlotState::Leased | SlotState::Generating);
+        if turn && slot.reserved_spend > 0 {
+            // Only the end of its turn, or the journal after it, says what was billed.
+            if !slot.has(flag::STOPPING) {
+                self.state.slots[index as usize].stop = fsm::STOP_ILLEGAL;
+                self.interrupt(index, key);
+            }
+            return;
+        }
         if fsm::in_flight(state) {
             self.act(Action::Cancel { key });
         }
@@ -1637,16 +1719,16 @@ impl Reduce<'_> {
         if fsm::in_flight(state) {
             self.go(index, T::StopInFlight)?;
             self.state.mark_stop(index, reason);
-            self.state.slots[index as usize].set(flag::STOPPING, true);
-            self.act(Action::Cancel { key });
             if matches!(state, SlotState::Leased | SlotState::Generating) {
-                let at = self.state.now + REAP_MS;
-                self.arm(TimerKey::Reaper { key }, at);
+                self.interrupt(index, key);
                 if self.state.mutated(Mutant::FreeLaneOnCancel)
                     && let Some(lane) = self.state.lanes.held_by(index)
                 {
                     self.state.lanes.set(lane, LaneUse::Free);
                 }
+            } else {
+                self.state.slots[index as usize].set(flag::STOPPING, true);
+                self.act(Action::Cancel { key });
             }
             return Ok(());
         }
@@ -1659,6 +1741,44 @@ impl Reduce<'_> {
         let next = self.go(index, trigger)?;
         self.ended(index, next);
         Ok(())
+    }
+
+    /// The turn in flight ends soon, or the reaper ends it.
+    fn interrupt(&mut self, index: u32, key: TurnKey) {
+        self.state.slots[index as usize].set(flag::STOPPING, true);
+        self.act(Action::Cancel { key });
+        let at = self.state.now + REAP_MS;
+        self.arm(TimerKey::Reaper { key }, at);
+    }
+
+    /// The turn of a stopped agent did not end. `lost` is what its tries can have cost beyond the
+    /// reservation of its step.
+    fn reaped(&mut self, key: TurnKey, lost: u64) -> Result<(), ReducerError> {
+        let index = key.slot;
+        let slot = self.state.fresh(key);
+        let Some((slot, stopped)) = slot.and_then(|slot| Some((slot, slot.stopping()?))) else {
+            self.stale();
+            return Ok(());
+        };
+        let (route, spend) = (slot.backend, slot.reserved_spend.saturating_add(lost));
+        let usage = Usage {
+            prompt: slot.reserved_tokens,
+            cached: 0,
+            completion: 0,
+        };
+        self.state.slots[index as usize].turn = key.turn.wrapping_add(1);
+        if let Some(lane) = self.state.lanes.held_by(index) {
+            self.state.lanes.set(lane, LaneUse::Suspect);
+        }
+        self.act(Action::Probe { route });
+        self.settle(
+            index,
+            usage,
+            spend,
+            None,
+            Some((ErrorClass::Cancelled, "swarm.reaped")),
+        );
+        self.end_stopped(index, stopped)
     }
 
     // ------------------------------------------------------------------------ timers
@@ -1726,37 +1846,8 @@ impl Reduce<'_> {
                 }
                 Ok(())
             }
-            TimerKey::Reaper { key } => {
-                let index = key.slot;
-                let Some(slot) = self
-                    .state
-                    .fresh(key)
-                    .filter(|slot| slot.has(flag::STOPPING))
-                else {
-                    self.stale();
-                    return Ok(());
-                };
-                let (route, reason) = (slot.backend, fsm::stop_reason(slot.stop));
-                let usage = Usage {
-                    prompt: slot.reserved_tokens,
-                    cached: 0,
-                    completion: 0,
-                };
-                let spend = slot.reserved_spend;
-                self.state.slots[index as usize].turn = key.turn.wrapping_add(1);
-                if let Some(lane) = self.state.lanes.held_by(index) {
-                    self.state.lanes.set(lane, LaneUse::Suspect);
-                }
-                self.act(Action::Probe { route });
-                self.settle(
-                    index,
-                    usage,
-                    spend,
-                    None,
-                    Some((ErrorClass::Cancelled, "swarm.reaped")),
-                );
-                self.end_stopped(index, reason.unwrap_or(StopReason::Shutdown))
-            }
+            // The coordinator reads the journal first and sends `Reaped`.
+            TimerKey::Reaper { key } => self.reaped(key, 0),
             TimerKey::Breaker { route, opening } => {
                 let Some(entry) = self.state.routes.get_mut(usize::from(route)) else {
                     return Err(invalid("a timer names an unknown route"));
@@ -2173,7 +2264,11 @@ impl Reduce<'_> {
     // ------------------------------------------------------------------------ recovery
 
     /// Section 8.2. Only what is in the log exists; everything outside it is gone.
-    fn recovered(&mut self, run_epoch: u64) -> Result<(), ReducerError> {
+    fn recovered(
+        &mut self,
+        run_epoch: u64,
+        attempts: &[(StepId, u64)],
+    ) -> Result<(), ReducerError> {
         if run_epoch <= self.state.run_epoch {
             return Err(invalid("a recovery needs a newer lease"));
         }
@@ -2209,20 +2304,31 @@ impl Reduce<'_> {
                     let key = slot.key(index);
                     self.timer(TimerKey::WarmExpired { key })?;
                 }
-                state if fsm::in_flight(state) => self.orphan(index, state, limit)?,
+                state if fsm::in_flight(state) => {
+                    let lost = slot.lost(attempts);
+                    self.orphan(index, state, limit, lost)?;
+                }
                 _ => {}
             }
         }
         Ok(())
     }
 
-    fn orphan(&mut self, index: u32, state: SlotState, limit: u8) -> Result<(), ReducerError> {
+    /// `lost` is what the tries of the turn can have cost beyond the reservation of its step.
+    fn orphan(
+        &mut self,
+        index: u32,
+        state: SlotState,
+        limit: u8,
+        lost: u64,
+    ) -> Result<(), ReducerError> {
         let model = matches!(state, SlotState::Leased | SlotState::Generating);
         let slot = &mut self.state.slots[index as usize];
         slot.turn = slot.turn.wrapping_add(1);
-        if let Some(reason) = fsm::stop_reason(slot.stop).filter(|_| slot.has(flag::STOPPING)) {
+        if let Some(stopped) = slot.stopping() {
+            slot.waste(lost, 0);
             self.close_open_steps(index, (ErrorClass::Cancelled, "swarm.interrupted"));
-            return self.end_stopped(index, reason);
+            return self.end_stopped(index, stopped);
         }
         slot.attempt = slot.attempt.saturating_add(1);
         slot.set(flag::DIED, true);
@@ -2236,11 +2342,18 @@ impl Reduce<'_> {
         if model {
             // Whether the request was sent is unknown, so its reservation counts as spent.
             let slot = &mut self.state.slots[index as usize];
+            let (mut lost, mut tokens) = (lost, 0);
+            if attempt >= limit {
+                // No later end of the step pays for the turns that failed before this one.
+                lost = lost.saturating_add(std::mem::take(&mut slot.wasted_spend));
+                tokens = u64::from(std::mem::take(&mut slot.wasted_tokens));
+            }
             (slot.reserved_spend, slot.reserved_tokens) = (0, 0);
-            slot.tokens_used += reserved.1;
-            slot.spend_used += reserved.0;
-            self.state.budget.settle(reserved, reserved);
-            self.record(Record::ChargeStep { step });
+            let used = (reserved.0.saturating_add(lost), reserved.1 + tokens);
+            slot.spend_used += used.0;
+            slot.tokens_used += used.1;
+            self.state.budget.settle(reserved, used);
+            self.record(Record::ChargeStep { step, lost, tokens });
         }
         if attempt >= limit {
             self.record(Record::QuarantineStep { step });

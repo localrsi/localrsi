@@ -72,16 +72,26 @@ pub(crate) async fn blocking<T: Send + 'static>(
     }
 }
 
-/// Writes `bytes` so that a crash leaves the old file or the new one.
+/// Writes `bytes` so that a crash leaves the old file or the new one. The file is `0600` and new
+/// directories are `0700` (LOG-05, NFR-018).
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), SwarmError> {
     let folder = path
         .parent()
         .ok_or_else(|| bad("the file has no directory"))?;
-    fs::create_dir_all(folder).map_err(io("create directory"))?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    builder.create(folder).map_err(io("create directory"))?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let temporary = folder.join(format!(".{name}.{}.tmp", std::process::id()));
     let write = || {
-        let mut file = fs::File::create(&temporary)?;
+        let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;

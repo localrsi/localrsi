@@ -340,10 +340,15 @@ impl HybridRouter {
     ) -> Result<Routed, InferenceError> {
         let begun = Instant::now();
         let step = request.step_id;
+        // What the frontier has billed stays known until the cheap model is done.
+        let _open = self.governor.hold_step(step);
         let (arm, mut reason) = self.choose(work, &request);
         if arm == Arm::Frontier {
-            // The one place that keeps a second copy of a prompt, until the response starts.
-            let error = match self.send(arm, request.clone()).await {
+            // The one place that keeps a second copy of a prompt, until the response starts. The
+            // guard of the request goes with it. Without a way back there is nothing to keep.
+            let kept = (reason != RouteReason::Requirement).then(|| request.clone());
+            let deadline_ms = request.deadline_ms;
+            let error = match self.send(arm, request).await {
                 Ok(stream) => {
                     return Ok(Routed {
                         stream,
@@ -353,12 +358,14 @@ impl HybridRouter {
                 }
                 Err(error) => error,
             };
-            let left = request.deadline_ms.saturating_sub(millis(begun.elapsed()));
-            if !can_fall_back(&error) || reason == RouteReason::Requirement || left == 0 {
+            let left = deadline_ms.saturating_sub(millis(begun.elapsed()));
+            let kept = kept.filter(|_| can_fall_back(&error) && left > 0);
+            let Some(copy) = kept else {
                 self.with(|state| state.waiting.remove(step));
                 return Err(error);
-            }
+            };
             tracing::warn!(%step, %error, "the frontier model is not available; using the cheap one");
+            request = copy;
             request.deadline_ms = left;
             reason = RouteReason::Fallback;
             self.with(|state| {
@@ -423,24 +430,33 @@ impl HybridRouter {
     /// A backend for one kind of work, for callers that know only [`InferenceBackend`].
     #[must_use]
     pub fn lane(self: &Arc<Self>, work: Work) -> Arc<dyn InferenceBackend> {
+        let mut descriptor = self.cheap.descriptor().clone();
+        if work.is_high_value() {
+            let (price, frontier) = (&mut descriptor.price, self.frontier.descriptor().price);
+            price.prompt = price.prompt.max(frontier.prompt);
+            price.completion = price.completion.max(frontier.completion);
+        }
         Arc::new(Lane {
             router: self.clone(),
             work,
+            descriptor,
         })
     }
 }
 
 /// Describes itself as the cheap model: that one takes every request in the end, and it is the
-/// one that adapters are trained for.
+/// one that adapters are trained for. Only the price is that of the dearer arm that `work` may
+/// get, because whoever reserves dollars for a turn does so before an arm is chosen (`11`, H-4).
 struct Lane {
     router: Arc<HybridRouter>,
     work: Work,
+    descriptor: ModelDescriptor,
 }
 
 #[async_trait]
 impl InferenceBackend for Lane {
     fn descriptor(&self) -> &ModelDescriptor {
-        self.router.cheap.descriptor()
+        &self.descriptor
     }
 
     fn slots(&self) -> u32 {

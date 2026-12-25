@@ -6,6 +6,7 @@
 //! | `capability` | Which server is this, and what can it do (FR-036) |
 //! | `providers` | Cloud APIs by name: addresses, keys, headers |
 //! | `budget` | Dollar cap, prices, what each call cost |
+//! | `journal` | Billable tries on disk before they are sent |
 //! | `hybrid` | Cheap and frontier models in one run |
 //! | `endpoint` | Egress consent and address pinning (FR-038) |
 //! | `transport`, `http1` | TLS through `reqwest`; plain HTTP on loopback only |
@@ -41,6 +42,7 @@ mod failure;
 mod fake;
 mod http1;
 mod hybrid;
+mod journal;
 #[doc(hidden)]
 pub mod link_check;
 mod loop_guard;
@@ -64,12 +66,14 @@ pub use budget::{
     DollarBudgetGovernor, InvalidAmount, ModelPricing, NanoUsd, Reservation, catalog_price,
 };
 pub use config::{BreakerPolicy, KvCacheType, LoopPolicy, RetryPolicy, RouterConfig, Timeouts};
+pub use endpoint::is_ollama_cloud_model;
 pub use failure::CircuitOpen;
 pub use fake::{Script, ScriptEvent, ScriptedBackend, ScriptedFailure, SeenRequest};
 pub use hybrid::{
     Arm, ArmSnapshot, BanditPolicy, HybridPolicy, HybridRouter, HybridSnapshot, RouteReason,
     Routed, Routing, Work,
 };
+pub use journal::{AttemptJournal, NotRecorded};
 pub use loop_guard::DecodeLoop;
 pub use providers::{ProviderConfig, ProviderPreset};
 pub use router::Router;

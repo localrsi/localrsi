@@ -319,8 +319,12 @@ pub(crate) fn state_hash(state: &SwarmState, search: ContentHash) -> ContentHash
         counters.wasted_tokens,
         u64::from(counters.candidates) << 32 | u64::from(counters.scouts),
         u64::from(counters.quarantined),
+        counters.uncountable,
     ]);
-    mixer.words(state.commands.iter().map(|(id, _)| *id));
+    for known in &state.commands {
+        mixer.words([known.id, known.actor as u64]);
+        mixer.bytes(&known.digest.0);
+    }
     seal("localrsi.state.v1", mixer)
 }
 
@@ -402,8 +406,8 @@ fn slot_words(slot: &AgentSlot, mixer: &mut Mixer) {
             | u64::from(slot.invalid_run) << 16
             | u64::from(slot.novelty_total) << 24
             | u64::from(slot.cells_filled) << 32,
-        u64::from(slot.wasted_spend) << 32 | u64::from(slot.wasted_tokens),
-        u64::from(slot.turn_cost),
+        slot.wasted_spend,
+        u64::from(slot.wasted_tokens) << 32 | u64::from(slot.turn_cost),
     ]);
     mixer.words(slot.prefix);
     mixer.words(slot.claims.iter().map(|claim| u64::from(*claim)));
@@ -459,11 +463,13 @@ pub(crate) fn audit(state: &SwarmState) -> Result<(), &'static str> {
             .all
             .iter()
             .filter(|lane| lane.slot == index as u32 && lane.state == LaneUse::Busy);
-        let expected = usize::from(matches!(
-            slot.state,
-            SlotState::Leased | SlotState::Generating
-        ));
-        if holds.count() != expected {
+        let right = match (slot.state, holds.count()) {
+            (SlotState::Leased, held) => held == 1,
+            // Without one while its answer is being read.
+            (SlotState::Generating, held) => held <= 1,
+            (_, held) => held == 0,
+        };
+        if !right {
             return Err("an agent holds a lane exactly while a model call is in flight");
         }
         if slot.state == SlotState::Parked && !slot.is_skeptic() {

@@ -81,9 +81,7 @@ fn read(world: &World) -> Check<Script> {
             ControlEvent::TurnEnded { key, .. } | ControlEvent::ToolEnded { key, .. } => {
                 state.fresh(*key).map(|_| *key)
             }
-            ControlEvent::TimerFired {
-                timer: TimerKey::Reaper { key },
-            } => state.fresh(*key).map(|_| *key),
+            ControlEvent::Reaped { key, .. } => state.fresh(*key).map(|_| *key),
             _ => None,
         };
         let was_stopping =
@@ -382,6 +380,7 @@ impl Second {
                         spend: 0,
                         output: ContentHash([0; 32]),
                         output_bytes: 0,
+                        decode_ms: 0,
                         result: TurnResult::Cancelled,
                     });
                     return self.feed(ControlEvent::TurnEnded { key, outcome });

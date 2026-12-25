@@ -34,8 +34,9 @@ use crate::{
     core::arena::{AgentSlot, NONE, SLOTS, arena},
     snapshot_channel,
     store::{
+        access::Packed,
         recipes::Recipe,
-        sqlite::{Databases, Value, execute},
+        sqlite::{Databases, Value, change, execute},
     },
 };
 
@@ -716,7 +717,7 @@ async fn write_groups(
         let result = async {
             let mut transaction = databases.state.begin_with("BEGIN IMMEDIATE").await?;
             let fenced = log
-                .run(&mut transaction, Recipe::Fence, &[("epoch", Value::Int(1))])
+                .change(&mut transaction, Recipe::Fence, &[("epoch", Value::Int(1))])
                 .await?;
             fenced.ok_or("lease lost")?;
             for write in &group {
@@ -760,11 +761,26 @@ impl Log {
         recipe: Recipe,
         values: &[(&str, Value<'_>)],
     ) -> Result<Option<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+        execute(connection, recipe, &self.with_run(values)).await
+    }
+
+    /// `None` if it changed no row.
+    async fn change(
+        &self,
+        connection: &mut SqliteConnection,
+        recipe: Recipe,
+        values: &[(&str, Value<'_>)],
+    ) -> Result<Option<u64>, sqlx::Error> {
+        let changed = change(connection, recipe, &self.with_run(values)).await?;
+        Ok((changed > 0).then_some(changed))
+    }
+
+    fn with_run<'a>(&'a self, values: &[(&'a str, Value<'a>)]) -> Vec<(&'a str, Value<'a>)> {
         let mut all = Vec::with_capacity(values.len() + 2);
         all.extend_from_slice(values);
         all.push(("run", Value::Blob(&self.run_id.0)));
         all.push(("now", Value::Int(now().0)));
-        execute(connection, recipe, &all).await
+        all
     }
 
     async fn apply(&mut self, db: &mut SqliteConnection, op: &Op) -> Result<(), Cause> {
@@ -796,9 +812,10 @@ impl Log {
                     ("claim", Value::Text(&claim)),
                     ("claim_version", Value::Int(1)),
                 ];
-                let new = self.run(db, Recipe::RegisterHypothesis, &values).await?;
+                let new = self.change(db, Recipe::RegisterHypothesis, &values).await?;
                 new.ok_or("duplicate hypothesis")?;
-                self.run(db, Recipe::CountHypothesis, &[]).await?;
+                let one = [("new", Value::Int(1))];
+                self.change(db, Recipe::CountHypothesis, &one).await?;
                 let band = i64::from(hash.0[1] % 10);
                 let values = [
                     ("island", Value::Int(i64::from(*island))),
@@ -815,7 +832,7 @@ impl Log {
                     ("step", Value::Blob(&model_step.0)),
                     ("epoch", Value::Int(i64::from(*epoch))),
                 ];
-                let applied = self.run(db, Recipe::ApplyTurn, &values).await?;
+                let applied = self.change(db, Recipe::ApplyTurn, &values).await?;
                 applied.ok_or("turn applied twice")?;
             }
             Op::Replace {
@@ -860,7 +877,7 @@ impl Log {
         let model = step.kind == StepKind::Model;
         let tokens = if model { CALL_TOKENS } else { 0 };
         let budget = [("spend", Value::Int(0)), ("tokens", Value::Int(tokens))];
-        let reserved = self.run(db, Recipe::Reserve, &budget).await?;
+        let reserved = self.change(db, Recipe::Reserve, &budget).await?;
         reserved.ok_or("budget exhausted")?;
         let weights = [7; 32];
         let (epoch, base) = if model {
@@ -918,9 +935,9 @@ impl Log {
             ),
             ("tool_deadline", Value::Int(0)),
         ];
-        let settled = self.run(db, Recipe::SettleRun, &values).await?;
+        let settled = self.change(db, Recipe::SettleRun, &values).await?;
         settled.ok_or("the step was not open")?;
-        let closed = self.run(db, Recipe::FinishStep, &values).await?;
+        let closed = self.change(db, Recipe::FinishStep, &values).await?;
         closed.ok_or("the step was closed twice")?;
 
         let kind = SwarmEventKind::StepCompleted {
@@ -1071,6 +1088,35 @@ async fn check(state: &SqlitePool, run_id: RunId, report: &Report) -> Result<(),
         return Err("the subscriber missed events without being told".into());
     }
     Ok(())
+}
+
+/// The warm cache of the coordinator, for the test that compares what it says with what the allocator
+/// counts. Only the CLI has the allocator that can (NFR-003).
+#[derive(Default)]
+pub struct WarmCache(crate::runtime::prompt::WarmCache);
+
+impl WarmCache {
+    pub const LIMIT: usize = crate::runtime::prompt::WARM_BYTES;
+
+    /// Keeps a copy of the text, compressed if that makes it shorter, and returns its key.
+    pub fn put(&mut self, text: Vec<u8>) -> ContentHash {
+        let blob = Packed::of(text);
+        self.0.put(&blob);
+        blob.hash
+    }
+
+    pub fn get(&mut self, key: ContentHash) -> bool {
+        self.0.get(key).is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
 }
 
 const fn kind_name(kind: StepKind) -> &'static str {

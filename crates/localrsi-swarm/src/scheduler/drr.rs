@@ -184,9 +184,41 @@ pub(crate) fn plan(state: &SwarmState) -> Option<Plan> {
     if state.suspects > 0 {
         return suspect(state);
     }
-    let open = state.open_routes();
+    serve(state, state.open_routes(), state.flows.ring, &[], |slot| {
+        state.lanes.pick(slot.backend, slot.kv_lane)
+    })
+}
+
+/// Whose turns come when the next lanes become free, if nothing else changes until then. The texts of
+/// their prompts can be made ahead of time (CP-36a). A guess, and no grant depends on it.
+#[must_use]
+pub(crate) fn upcoming<const N: usize>(state: &SwarmState) -> [Option<u32>; N] {
+    let mut found = [None; N];
+    if !state.is_granting() || state.suspects > 0 {
+        return found;
+    }
+    let open = state.running_routes();
+    let (mut ring, mut taken) = (state.flows.ring, [NONE; N]);
+    for n in 0..N {
+        let Some(plan) = serve(state, open, ring, &taken[..n], |_| Some(0)) else {
+            break;
+        };
+        ring = plan.ring;
+        (found[n], taken[n]) = (Some(plan.key.slot), plan.key.slot);
+    }
+    found
+}
+
+/// The next turn on one of the routes in `open`, on the lane that `lane` has for it, if the slots in
+/// `taken` had theirs.
+fn serve(
+    state: &SwarmState,
+    open: OpenRoutes,
+    mut ring: Ring,
+    taken: &[u32],
+    lane: impl Fn(&AgentSlot) -> Option<u16>,
+) -> Option<Plan> {
     let limit = !state.mutated(Mutant::SkipAging);
-    let mut ring = state.flows.ring;
     let mut fallback = None;
     // One pass per round. A head needs at most `MAX_COST / 256` rounds.
     for _ in 0..FLOWS * 66 {
@@ -194,11 +226,11 @@ pub(crate) fn plan(state: &SwarmState) -> Option<Plan> {
         let bit = 1u128 << flow;
         let head = state.flows.head(flow);
         let served = (head != NONE && ring.finished & bit == 0)
-            .then(|| affinity::choose(&state.slots, &state.routes, head, open, limit))
+            .then(|| affinity::choose(&state.slots, &state.routes, head, open, limit, taken))
             .flatten();
         if let Some(slot) = served {
             let entry = &state.slots[slot as usize];
-            let lane = state.lanes.pick(entry.backend, entry.kv_lane)?;
+            let lane = lane(entry)?;
             if ring.visited & bit == 0 {
                 ring.visited |= bit;
                 ring.deficit[flow] += quantum(state, flow);
@@ -218,7 +250,7 @@ pub(crate) fn plan(state: &SwarmState) -> Option<Plan> {
         ring.cursor = ((flow + 1) % FLOWS) as u8;
         if ring.cursor == 0 {
             // Every flow had its turn: the next round begins.
-            if fallback.is_none() && served.is_none() && !any_backlog(state, open) {
+            if fallback.is_none() && served.is_none() && !any_backlog(state, open, taken) {
                 return None;
             }
             (ring.visited, ring.finished) = (0, 0);
@@ -228,10 +260,11 @@ pub(crate) fn plan(state: &SwarmState) -> Option<Plan> {
     fallback.map(|(key, lane)| Plan { key, lane, ring })
 }
 
-fn any_backlog(state: &SwarmState, open: OpenRoutes) -> bool {
+fn any_backlog(state: &SwarmState, open: OpenRoutes, taken: &[u32]) -> bool {
     (0..FLOWS).any(|flow| {
         let head = state.flows.head(flow);
-        head != NONE && affinity::choose(&state.slots, &state.routes, head, open, false).is_some()
+        head != NONE
+            && affinity::choose(&state.slots, &state.routes, head, open, false, taken).is_some()
     })
 }
 

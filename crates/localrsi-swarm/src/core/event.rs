@@ -64,6 +64,13 @@ pub(crate) enum ControlEvent {
     TurnStarted {
         key: TurnKey,
     },
+    /// The call of a turn has ended well and its lane is free. Its answer is still being read, which
+    /// can take milliseconds for a claim, and [`Self::TurnEnded`] brings it (NFR-011).
+    CallEnded {
+        key: TurnKey,
+        usage: Usage,
+        decode_ms: u32,
+    },
     TurnEnded {
         key: TurnKey,
         outcome: Box<TurnOutcome>,
@@ -74,6 +81,12 @@ pub(crate) enum ControlEvent {
     },
     TimerFired {
         timer: TimerKey,
+    },
+    /// [`TimerKey::Reaper`] was due and the task of the turn is gone. `lost` is what its tries can
+    /// have cost beyond the reservation of the step (`11f`, H-4).
+    Reaped {
+        key: TurnKey,
+        lost: u64,
     },
     Backend {
         route: u8,
@@ -102,6 +115,9 @@ pub(crate) enum ControlEvent {
     /// First event of a process that continues an existing log.
     Recovered {
         run_epoch: u64,
+        /// What the tries of a turn can have cost whose end nobody saw, by step (`11f`, H-4).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attempts: Vec<(StepId, u64)>,
     },
 }
 
@@ -113,9 +129,11 @@ impl ControlEvent {
             Self::Admitted { .. } => "admitted",
             Self::Granted { .. } => "granted",
             Self::TurnStarted { .. } => "turn_started",
+            Self::CallEnded { .. } => "call_ended",
             Self::TurnEnded { .. } => "turn_ended",
             Self::ToolEnded { .. } => "tool_ended",
             Self::TimerFired { .. } => "timer_fired",
+            Self::Reaped { .. } => "reaped",
             Self::Backend { .. } => "backend",
             Self::Host { .. } => "host",
             Self::Operator { .. } => "operator",
@@ -155,6 +173,8 @@ pub(crate) struct TurnOutcome {
     /// Blob of the model's message. All zero when there is none.
     pub(crate) output: ContentHash,
     pub(crate) output_bytes: u32,
+    /// From the first token to the end. The rest of the turn was prefill.
+    pub(crate) decode_ms: u32,
     pub(crate) result: TurnResult,
 }
 
@@ -165,6 +185,7 @@ impl TurnOutcome {
             spend: 0,
             output: ContentHash([0; 32]),
             output_bytes: 0,
+            decode_ms: 0,
             result: TurnResult::Error {
                 class,
                 fault,
@@ -179,6 +200,7 @@ impl TurnOutcome {
             spend,
             output: ContentHash([0; 32]),
             output_bytes: 0,
+            decode_ms: 0,
             result: TurnResult::Cancelled,
         }
     }
@@ -594,8 +616,17 @@ pub(crate) enum Record {
         hash: ContentHash,
     },
     OpenStep(Box<StepRow>),
-    /// The process died during the step, so its reservation counts as spent.
+    /// The process died during the step, so its reservation counts as spent, and so does `lost`:
+    /// what its tries can have cost beyond that. If the step ends here, `lost` and `tokens` have
+    /// what its earlier turns used too.
     ChargeStep {
+        step: StepId,
+        lost: u64,
+        tokens: u64,
+    },
+    /// A turn that can be billed has failed, and the step waits for its next one. The cost is in
+    /// the event, so the tries of the turn need not be known any more.
+    TurnFailed {
         step: StepId,
     },
     /// Same step, next attempt after a death (CP-121).
@@ -905,7 +936,7 @@ mod tests {
         assert_eq!(huge, (u32::MAX, i32::MIN, 9_999));
     }
 
-    /// 256 bytes stay far below the 1,184 places of the ingress times its 128-byte budget,
+    /// 256 bytes stay far below the 1,312 places of the ingress times its 128-byte budget,
     /// because outcomes are boxed.
     #[test]
     fn an_event_is_small() {

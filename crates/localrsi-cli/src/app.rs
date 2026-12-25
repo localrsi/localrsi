@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use localrsi_swarm::store::private;
 use localrsi_types::{
     inference::EgressClass,
     redact::Redactor,
@@ -88,6 +89,12 @@ impl App {
     pub fn run_dir(&self, run: impl std::fmt::Display) -> PathBuf {
         self.runs_dir().join(run.to_string())
     }
+
+    /// Creates a directory of the project. Every directory from the project down is `0700` after
+    /// this, also one that was open to others (NFR-018).
+    pub fn private_dir(&self, dir: &Path) -> anyhow::Result<()> {
+        Ok(private::dir_in(&self.project, dir)?)
+    }
 }
 
 /// The binary itself, which also serves as `__sandbox-worker`.
@@ -95,15 +102,10 @@ pub fn executable() -> anyhow::Result<PathBuf> {
     Ok(std::env::current_exe()?)
 }
 
-/// Writes through a temporary file and a rename, so a reader never sees half a file.
+/// Mode `0600`, whole or absent, and durable. Every file of the project is written here or by a
+/// store (NFR-018).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)?;
-    Ok(())
+    Ok(private::write_atomic(path, bytes)?)
 }
 
 pub fn hex(bytes: &[u8]) -> String {

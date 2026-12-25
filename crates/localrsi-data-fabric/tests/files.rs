@@ -11,8 +11,8 @@ use std::{
 use common::*;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use localrsi_data_fabric::{
-    DuckDb, OpenSource, Outside, SourceLocation, SplitPins, open, open_pinned, open_production,
-    open_with,
+    DuckDb, OpenSource, Outside, Population, SourceLocation, SplitPins, compare_populations, open,
+    open_pinned, open_production, open_with,
 };
 use localrsi_sql_vault::entity_bucket;
 use localrsi_types::{data::*, error::DataError, swarm::SplitPreference, verify::*};
@@ -304,6 +304,231 @@ async fn vault_rows_do_not_change_any_answer_under_an_entity_split() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn vault_rows_do_not_change_any_answer_under_a_temporal_split() {
     non_interference(SplitPreference::Temporal, Some(STATIC_CUSTOMERS), 150).await;
+}
+
+/// `rows` in a file of a new directory, opened under `name`. The directory is gone afterwards.
+async fn named(rows: &str, file: &str, name: &str, ontology: Option<&str>) -> OpenSource {
+    let dir = tempfile::tempdir().unwrap();
+    named_in(&dir, rows, file, name, ontology).await
+}
+
+async fn named_in(
+    dir: &tempfile::TempDir,
+    rows: &str,
+    file: &str,
+    name: &str,
+    ontology: Option<&str>,
+) -> OpenSource {
+    fs::write(dir.path().join(file), rows).unwrap();
+    let location = SourceLocation::Files(vec![dir.path().to_owned()]);
+    let mut config = config(location, dir.path().join("run"), ontology);
+    name.clone_into(&mut config.name);
+    open(config, deps(None)).await.unwrap()
+}
+
+fn people(rows: i64, columns: &str) -> String {
+    let rows = (0..rows).map(|id| format!("{id},{}\n", 20 + id % 50));
+    format!("{columns}\n{}", rows.collect::<String>())
+}
+
+/// Audit H-2: no name that the operator gives is in the lineage. The lineage of version 0.1 is
+/// handed on beside it, so its charges still count.
+#[tokio::test]
+async fn h2_the_lineage_follows_the_data_and_names_the_former_one() {
+    let seal = async |source: OpenSource| {
+        let split = source.propose_split(1, SplitPreference::Entity).unwrap();
+        let sealed = source.seal(split, false).await.unwrap();
+        (sealed.report.lineage, sealed.former_lineages)
+    };
+    let rows = people(300, "person_id,age");
+    let (lineage, former) = seal(named(&rows, "people.csv", "a", None).await).await;
+    // Another directory, another file name, more rows, another column order.
+    let (other, renamed) = seal(named(&rows, "staff.csv", "b", None).await).await;
+    assert_eq!((other, renamed == former), (lineage, false));
+    let more = people(301, "person_id,age");
+    assert_eq!(
+        seal(named(&more, "people.csv", "a", None).await).await,
+        (lineage, former.clone())
+    );
+    // Other columns are other data.
+    let wages = people(300, "person_id,wage");
+    assert_ne!(
+        seal(named(&wages, "people.csv", "a", None).await).await.0,
+        lineage
+    );
+    // Read from the `vault-ledger.db` that a build of version 0.1 wrote for a directory `data`.
+    let dir = tempfile::tempdir().unwrap();
+    let customers = (0..300).map(|c| format!("{c},north\n"));
+    let customers = format!("customer_id,region\n{}", customers.collect::<String>());
+    fs::write(dir.path().join("customers.csv"), customers).unwrap();
+    let orders = (0..300).map(|o| format!("{o},{o},2026-01-02T12:00:00Z,app,{o}.00,0\n"));
+    let header = "order_id,customer_id,event_ts,channel,amount,refunded";
+    let orders = format!("{header}\n{}", orders.collect::<String>());
+    fs::write(dir.path().join("orders.csv"), orders).unwrap();
+    let location = SourceLocation::Files(vec![dir.path().to_owned()]);
+    let mut config = config(location, dir.path().join("run"), None);
+    "data".clone_into(&mut config.name);
+    let (_, former) = seal(open(config, deps(None)).await.unwrap()).await;
+    assert_eq!(
+        former.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["6ad3aec2c44ffa27639c4fddb170761240084eafa75ebf4542366ab4ce0667b6"]
+    );
+}
+
+/// `11f`, H-2: the sketches of a source find the same rows under other columns, other names and with
+/// more rows, and nothing else, whatever keys the other source has.
+#[tokio::test]
+async fn h2_the_same_rows_are_found_under_other_columns() {
+    let rows = |header: &str, ids: std::ops::Range<i64>, row: &dyn Fn(i64) -> String| {
+        let rows = ids.map(|id| format!("{id},{}\n", row(id)));
+        format!("{header}\n{}", rows.collect::<String>())
+    };
+    // Looks random, and is not the same for two tables.
+    let draw =
+        |table: i64, id: i64, below: i64| (id * 7_919 + table * 104_729).pow(2) % 1_009 % below;
+    let sealed = async |text: String, file: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let source = named_in(&dir, &text, file, "a", None).await;
+        let split = source.propose_split(1, SplitPreference::Entity).unwrap();
+        let sealed = source.seal(split, false).await.unwrap();
+        (sealed.report.lineage, sealed.populations)
+    };
+    // One table each.
+    let compared = |one: &[Vec<u8>], other: &[Vec<u8>]| match (one, other) {
+        ([one], [other]) => compare_populations(one, other),
+        _ => panic!("{} and {} sketches", one.len(), other.len()),
+    };
+    let person = |id| format!("{},{}", draw(1, id, 80), draw(2, id, 2));
+    let (lineage, first) =
+        sealed(rows("person_id,age,churned", 0..900, &person), "people.csv").await;
+    assert!(!first.is_empty());
+    let wider = |id| format!("{},{}", person(id), draw(3, id, 5));
+    let fewer = |id: i64| draw(2, id, 2).to_string();
+    for (what, text) in [
+        (
+            "a new column",
+            rows("person_id,age,churned,weather", 0..900, &wider),
+        ),
+        (
+            "and new rows",
+            rows("person_id,age,churned,weather", 0..1_300, &wider),
+        ),
+        ("and new names", rows("id,years,gone,w", 0..900, &wider)),
+        ("a column less", rows("person_id,churned", 0..900, &fewer)),
+    ] {
+        let (other, found) = sealed(text, "export.csv").await;
+        assert_ne!(other, lineage, "{what}");
+        assert_eq!(compared(&first, &found), Population::Same, "{what}");
+        assert_eq!(compared(&found, &first), Population::Same, "{what}");
+    }
+    // Machines have the numbers of people, and also a column with two values.
+    let machine = |id| format!("{},{}", draw(4, id, 80), draw(5, id, 2));
+    let (_, others) = sealed(rows("machine_id,hours,failed", 0..900, &machine), "m.csv").await;
+    assert_eq!(compared(&first, &others), Population::Other);
+
+    // Constant columns, however many and wherever they are, hide nothing. This is a table with 31 of
+    // them that gets one more, and one that is wider than what is read at once.
+    let padded = |constants: usize| {
+        let names: String = (0..constants).map(|at| format!("a{at:03},")).collect();
+        let values = "1,".repeat(constants);
+        let row = move |id| format!("{values}{}", draw(1, id, 80));
+        rows(&format!("person_id,{names}age"), 0..900, &row)
+    };
+    let (_, narrow) = sealed(padded(31), "people.csv").await;
+    for constants in [32, 300] {
+        let (_, wide) = sealed(padded(constants), "people.csv").await;
+        assert_eq!(compared(&narrow, &wide), Population::Same, "{constants}");
+        assert_eq!(compared(&first, &wide), Population::Same, "{constants}");
+    }
+
+    // One attribute that is almost always the same, for as many rows as a sample has.
+    let rare = |id: i64| u8::from([17, 60, 101].contains(&id)).to_string();
+    let with_one = |id: i64| format!("{},v1", rare(id));
+    let (_, plain) = sealed(rows("person_id,died", 1..129, &rare), "people.csv").await;
+    let (_, wider) = sealed(
+        rows("person_id,died,source", 1..129, &with_one),
+        "people.csv",
+    )
+    .await;
+    assert_eq!(compared(&plain, &wider), Population::Same);
+
+    // Long numbers are not one of a kind, whatever is measured.
+    let shop = |shop: i64, header: &str| {
+        let ids = (1..1_200).map(|id| {
+            let (a, b) = (draw(shop, id, 900), draw(shop + 1, id, 7));
+            format!("{id:016},{a},{b}\n")
+        });
+        format!("{header}\n{}", ids.collect::<String>())
+    };
+    let (_, one) = sealed(shop(20, "order_id,amount,region"), "orders.csv").await;
+    for (other, header) in [
+        (30, "order_id,amount,region"),
+        (40, "order_id,temperature,wind"),
+    ] {
+        let (_, other) = sealed(shop(other, header), "orders.csv").await;
+        assert_eq!(compared(&one, &other), Population::Other, "{header}");
+    }
+
+    // Attributes that are nearly always the same, a constant more, and another file name (round 3).
+    // Nothing shows that these are the same rows, and nothing excludes it.
+    let sparse = |app: i64, web: i64, from: i64, version: &'static str| {
+        move |id: i64| {
+            let id = id - from;
+            let is_app = id % app == 0;
+            let refunded = id % if is_app { 4 * app } else { web } == 0;
+            let east = id % 101 == 0 || (is_app && id / app % 9 == 0);
+            let (region, channel) = (
+                if east { "east" } else { "west" },
+                if is_app { "app" } else { "web" },
+            );
+            format!("{region},{channel},{}{version}", u8::from(refunded))
+        }
+    };
+    let header = "order_id,region,channel,refunded";
+    for (app, web) in [(75, 59), (80, 83), (91, 79)] {
+        let ids = 1..4_001;
+        let plain = rows(header, ids.clone(), &sparse(app, web, 0, ""));
+        let wider = rows(
+            &format!("{header},version"),
+            ids,
+            &sparse(app, web, 0, ",1"),
+        );
+        let (lineage, plain) = sealed(plain, "orders.csv").await;
+        for file in ["orders.csv", "exports.csv"] {
+            let (other, found) = sealed(wider.clone(), file).await;
+            assert_ne!(other, lineage);
+            for found in [compared(&plain, &found), compared(&found, &plain)] {
+                assert_ne!(found, Population::Other, "{app} {web} {file}");
+            }
+        }
+        // Other orders in the same form.
+        let others = rows(header, 900_000..904_000, &sparse(app, web, 899_999, ""));
+        let (_, others) = sealed(others, "exports.csv").await;
+        assert_eq!(compared(&plain, &others), Population::Other, "{app} {web}");
+    }
+
+    // A new column with more values than the old key, and before it.
+    let scanned = |id| format!("{},{}", id * 7_919 % 10_007, person(id));
+    let text = rows("person_id,a_scan_id,age,churned", 0..900, &scanned);
+    let (_, found) = sealed(text, "people.csv").await;
+    assert_eq!(compared(&first, &found), Population::Same);
+}
+
+/// Audit H-1: the identity in a run ID changes with the content and the reviewed ontology, and
+/// with nothing else.
+#[tokio::test]
+async fn h1_the_identity_of_a_source_is_its_content() {
+    let rows = people(300, "person_id,age");
+    let identity = async |rows: &str, name: &str, ontology: Option<&str>| {
+        named(rows, "people.csv", name, ontology).await.identity()
+    };
+    let first = identity(&rows, "a", None).await;
+    assert_eq!(identity(&rows, "b", None).await, first);
+    let changed = rows.replace("299,69", "299,70");
+    assert_ne!(changed, rows);
+    assert_ne!(identity(&changed, "a", None).await, first);
+    let reviewed = "version: 1\ntables:\n  - {name: people, class: static, reason: reviewed}\n";
+    assert_ne!(identity(&rows, "a", Some(reviewed)).await, first);
 }
 
 #[tokio::test]

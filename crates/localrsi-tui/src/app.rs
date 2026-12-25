@@ -23,7 +23,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::{
     events::{EventLog, ack_text, command_text},
     feed::Batch,
-    model::{Finding, Grid, GridAxis, StoreView, Totals, by_p, status_rank},
+    meter,
+    model::{Finding, Grid, GridAxis, StoreView, Totals, by_p, by_place},
 };
 
 const BANNER_MS: u64 = 6_000;
@@ -131,7 +132,7 @@ impl FindingSort {
     fn compare(self, a: &Finding, b: &Finding) -> std::cmp::Ordering {
         let effect = |f: &Finding| f.effect.map_or(-1.0, f64::abs);
         match self {
-            Self::Status => status_rank(a.status).cmp(&status_rank(b.status)),
+            Self::Status => return by_place(a, b),
             Self::PValue => std::cmp::Ordering::Equal,
             Self::Effect => effect(b).total_cmp(&effect(a)),
             Self::Island => a.island.cmp(&b.island),
@@ -366,10 +367,32 @@ impl App {
         if let Some(snapshot) = &store.snapshot {
             self.on_snapshot(Arc::clone(snapshot));
         }
-        self.store = store;
-        self.sort_findings();
-        self.rebuild_grid();
+        let old = std::mem::replace(&mut self.store, store);
+        if !Arc::ptr_eq(&old.findings, &self.store.findings) {
+            self.sort_findings();
+        }
+        if !Arc::ptr_eq(&old.elites, &self.store.elites) {
+            self.rebuild_grid();
+        }
         self.dirty = true;
+    }
+
+    /// Of the collections. The snapshot of a live run belongs to the swarm, and the rows from the
+    /// store are counted where they are read.
+    pub fn heap_bytes(&self) -> usize {
+        const REFUTED: usize = size_of::<(HypothesisId, CheckId)>() + 1;
+        self.log.heap_bytes()
+            + self.refuted.capacity() * REFUTED
+            + meter::deque(&self.refuted_order)
+            + meter::deque(&self.training)
+            + meter::vec(&self.order)
+            + meter::vec(&self.grid.rows)
+            + self
+                .grid
+                .rows
+                .iter()
+                .map(|r| r.label.capacity())
+                .sum::<usize>()
     }
 
     pub fn on_events(&mut self, batch: &Batch) {
@@ -464,6 +487,7 @@ impl App {
         self.order
             .get(self.finding)
             .and_then(|i| self.store.findings.get(*i))
+            .map(Arc::as_ref)
     }
 
     /// Whether counters over the event history cover all of it.

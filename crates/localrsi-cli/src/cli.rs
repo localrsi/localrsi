@@ -191,15 +191,45 @@ pub struct BackendArgs {
     /// Hard cap on API spend for this run, in US dollars.
     #[arg(long, value_name = "USD", value_parser = dollars)]
     pub max_dollars: Option<f64>,
-    /// Frontier model for Skeptics and crossover; the swarm model stays the cheap Scout model.
+    /// Price of `--model` per million prompt tokens, in US dollars. A model that is not on this
+    /// machine and not in the built-in price table is refused without it.
+    #[arg(long, value_name = "USD", value_parser = rate, requires = "price_out")]
+    pub price_in: Option<f64>,
+    /// Price of `--model` per million completion tokens, in US dollars.
+    #[arg(long, value_name = "USD", value_parser = rate, requires = "price_in")]
+    pub price_out: Option<f64>,
+    /// Frontier model for Skeptics and crossover; the swarm model stays the cheap Scout model. It
+    /// must be in the built-in price table.
     #[arg(long, value_name = "MODEL")]
     pub hybrid_frontier: Option<String>,
+}
+
+impl BackendArgs {
+    /// A server on this machine: `endpoint`, or the first one `probe` finds.
+    pub fn local(endpoint: Option<String>) -> Self {
+        Self {
+            provider: ProviderArg::Local,
+            endpoint,
+            api_key_env: None,
+            max_dollars: None,
+            price_in: None,
+            price_out: None,
+            hybrid_frontier: None,
+        }
+    }
 }
 
 fn dollars(text: &str) -> Result<f64, String> {
     match text.parse::<f64>() {
         Ok(value) if value.is_finite() && value > 0.0 => Ok(value),
         _ => Err("a positive number of dollars".to_owned()),
+    }
+}
+
+fn rate(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() && value >= 0.0 => Ok(value),
+        _ => Err("dollars per million tokens, 0 or more".to_owned()),
     }
 }
 
@@ -313,7 +343,8 @@ pub struct TrainArgs {
 pub enum ClusterArg {
     /// Mode A: rollouts on paired nodes, one trainer.
     Lan,
-    /// Mode B: data-parallel LoRA over Thunderbolt 5.
+    /// Mode B: data-parallel LoRA over Thunderbolt 5. Checks the mesh and writes its hostfile;
+    /// the training itself is not in this version and is refused.
     Jaccl,
 }
 
@@ -374,6 +405,8 @@ pub enum JacclCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ProfileArg {
     Gate,
+    /// Like `dev`, with a soak of 45 minutes, the first 15 of them as warm-up.
+    Nightly,
     Dev,
     Smoke,
 }

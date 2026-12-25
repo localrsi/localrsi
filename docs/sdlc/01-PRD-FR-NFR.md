@@ -245,11 +245,14 @@ localrsi discover --replay <run_id>                 # no model calls
 | `--provider local\|openrouter\|sarvam\|openai\|together\|fireworks\|custom` | `local` | Model preset. Every preset but `local` needs `--allow-egress transcripts` and is refused before any name is resolved (FR-038) |
 | `--endpoint <url>` | from `probe` | OpenAI-compatible server of the model |
 | `--api-key-env <var>` | the preset's | Environment variable that holds the key. Keys are never flags or files |
-| `--max-dollars <usd>` | none | Spend cap of priced routes; required when a route is priced (ARC-40) |
-| `--hybrid-frontier <model>` | none | Route hard steps to this frontier model, within `--max-dollars` |
+| `--max-dollars <usd>` | none | Spend cap of priced routes; required when a route is priced (ARC-40). It holds for the whole run: `--resume` goes on with what is already spent (ARC-41a) |
+| `--price-in <usd>`, `--price-out <usd>` | the built-in price table | Price of `--model` per million prompt and completion tokens. Only together. Required for a model that is not on this machine and not in the table: a cloud model that is not listed, `--provider custom`, a `:cloud` model of Ollama, or a `local` server whose `--endpoint` is not on loopback. An unknown price is refused with exit 2, with and without `--max-dollars`, before the source is opened. `0` is accepted only for a model on this machine: not for a cloud provider, a `:cloud` model of Ollama or an `--endpoint` that is not on loopback |
+| `--hybrid-frontier <model>` | none | Route hard steps to this frontier model, within `--max-dollars`, at its own price. It must be in the built-in price table |
 | `--allow-private-net` | off | Accept a Postgres host on a private network (FR-026) |
 | `--template db-discovery\|classical-ml\|pretrain-research\|lora-research\|rl-env` | `db-discovery` | Research template (`09`). `lora-research` and `rl-env` are v0.2 contracts and are refused |
 | `--target <column>` | none | Label column of `--template classical-ml` |
+
+**Which run it is.** The source is opened before the run has a name, because the run ID is derived from the configuration, the seed and the data: the dataset fingerprint, the contents of the `--ontology` file, `--snapshot`, and for a server its address and database. No path, user, password or connection string is part of it. The same command on the same data finds the same run and prints its stored receipt. Another source, or new content under the same path, is a new run. `--resume` and `--replay` name the run and never derive the ID again. A stored receipt is printed only while the source is still the data it was made from; otherwise the command exits with 3. `specialize` follows the same rule.
 
 **Trust boundary on live Postgres.** With `--snapshot`, and always for files, agents query a copy that does not contain the Vault: isolation `physical`. Without it, one database holds both sides, and the separation is the query rewriter with its optimization fence and sanitized errors: isolation `rewriter`. Both are supported. A level between them, `database_role`, is reserved for a later version, so in v0.1 `--min-isolation database-role` is met only by `physical`. When a live Postgres run starts without `--snapshot`, the CLI prints this difference and recommends the flag. The level is printed in every report and recorded in every certificate.
 
@@ -335,12 +338,12 @@ The 200-example threshold is a v0.1 default stored in config. `B3` reports perfo
 localrsi train --from-runs <run_id>... --tier auto
 localrsi train --from-runs <run_id> --tier 2 --model qwen3-8b
 localrsi train --from-runs <run_id> --cluster          # Tier 4, Mode A (same as --cluster lan)
-localrsi train --from-runs <run_id> --cluster jaccl    # Tier 4, Mode B, Thunderbolt 5 only
+localrsi train --from-runs <run_id> --cluster jaccl    # Tier 4, Mode B, refused in v0.1 (FR-083)
 localrsi train --resume <train_id>
 localrsi train --rollback                              # reactivate the previous adapter (FR-077)
 ```
 
-`--tier` takes `auto`, `0`, `1`, `2` or `3`. `--from-base` lets Tier 2 start without a certified Tier 1 adapter. `train` takes the backend flags of `discover` (`--provider`, `--endpoint`, `--api-key-env`, `--max-dollars`, `--hybrid-frontier`); Tiers 1 to 3 need a local server with `/tokenize` and the model's weights on the machine.
+`--tier` takes `auto`, `0`, `1`, `2` or `3`. `--from-base` lets Tier 2 start without a certified Tier 1 adapter. `train` takes the backend flags of `discover` (`--provider`, `--endpoint`, `--api-key-env`, `--max-dollars`, `--price-in`, `--price-out`, `--hybrid-frontier`); Tiers 1 to 3 need a local server with `/tokenize` and the model's weights on the machine.
 
 | Tier | Method | Changes weights | Training signal | Entry condition |
 | :--- | :--- | :--- | :--- | :--- |
@@ -409,14 +412,14 @@ localrsi cluster status
 localrsi train --from-runs <id> --tier 2 --cluster         # Mode A
 localrsi cluster jaccl plan                   # check cabling and RDMA, print the hostfile
 localrsi cluster jaccl plan --hostfile <file> # the same, from a measured hostfile
-localrsi train --from-runs <id> --tier 1 --cluster jaccl   # Mode B
+localrsi train --from-runs <id> --tier 1 --cluster jaccl   # Mode B, refused in v0.1 (FR-083)
 localrsi cluster jaccl launch --model <m>     # Mode C
 ```
 
 | Mode | Use it for | Needs |
 | :--- | :--- | :--- |
 | 4A. Async LAN | Rollouts in parallel; the model fits on each machine | 2 or more machines, 1 GbE or better |
-| 4B. JACCL over Thunderbolt 5 | Data-parallel LoRA training with `mlx.distributed`. Every machine holds the whole model; LoRA gradients cross the link | Thunderbolt 5 on every node (for example M4 Max or M3 Ultra), macOS 26.2 or later, RDMA enabled by the user, a direct cable between every pair |
+| 4B. JACCL over Thunderbolt 5 (planned; refused in v0.1) | Data-parallel LoRA training with `mlx.distributed`. Every machine holds the whole model; LoRA gradients cross the link | Thunderbolt 5 on every node (for example M4 Max or M3 Ultra), macOS 26.2 or later, RDMA enabled by the user, a direct cable between every pair |
 | 4C. Sharded inference | A model that fits no single machine, as teacher or swarm model | As 4B, or exo |
 
 A 192 GB Mac Studio is an M2 Ultra with Thunderbolt 4. It has no RDMA over Thunderbolt and always uses Mode 4A.
@@ -453,7 +456,7 @@ Rollout workers generate text. SQL tool calls are executed by the coordinator, s
 
 | Flag | Applies to | Meaning |
 | :--- | :--- | :--- |
-| `--profile gate\|dev\|smoke` | `b1` to `b5`, `all`, `systems` | Default `dev`. Only `gate` receipts count for a release |
+| `--profile gate\|nightly\|dev\|smoke` | `b1` to `b5`, `all`, `systems` | Default `dev`. `nightly` is `dev` with the 30-minute soak of NFR-003. Only `gate` receipts count for a release |
 | `--resume` | `b1` to `b5`, `all` | Continue an interrupted attempt |
 | `--estimate` | `b1` to `b5`, `all` | Print token, time, disk and dollar ceilings, then exit |
 | `--dataset <key>`, `--model <key>` | `b2` | One dataset; one model |
@@ -615,7 +618,7 @@ Every requirement needs at least one automated test whose name contains its ID, 
 
 | ID | Requirement | Pri | Acceptance criteria |
 | :--- | :--- | :--- | :--- |
-| FR-001 | Detect chip, core counts, RAM, GPU model, VRAM, OS version and free disk | P0 | Correct on R-MAC and R-LINUX. Golden-fixture tests cover every section 3.5 row. A missing GPU yields a CPU-only plan, not an error |
+| FR-001 | Detect chip, core counts, RAM, GPU model, VRAM, OS version and free disk | P0 | Correct on R-MAC and R-LINUX. Golden-fixture tests cover every section 3.5 row. A missing GPU yields a CPU-only plan, not an error. In a Linux container the RAM is the smallest cgroup memory limit (v1 or v2) from the own group to the root, if that is below the physical RAM |
 | FR-002 | Read the GPU memory ceiling from the platform | P0 | On macOS, within 1% of Metal `recommendedMaxWorkingSetSize`, honoring a user-set `iogpu.wired_limit_mb`. On NVIDIA, uses free VRAM. Falls back to the section 3.1 fractions and labels the value `estimated` |
 | FR-003 | Compute tier, model and slots with a pure function `plan(profile, catalog)` | P0 | No I/O or clock access. Reproduces every cell of sections 3.4 and 3.5 from fixtures. Names the binding constraint for the next tier |
 | FR-004 | Detect `mlx-lm`, `llama.cpp`, `muse-inference`, vLLM and Ollama | P0 | Finds binaries on `PATH` and servers on default loopback ports. Each port check times out at 200 ms, checks run concurrently. No non-loopback traffic |
@@ -661,7 +664,7 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | FR-029 | Redact nested JSON iteratively | P0 | redact | 100,000 levels of nesting do not overflow the stack. Output is valid JSON |
 | FR-030 | Apply redaction at every boundary | P0 | redact | Transcripts, logs, receipts, TUI, HTTP responses and model requests accept only a `Redacted<T>` type. Passing a raw string does not compile |
 | FR-031 | Run generated transforms with hard limits | P0 | sandbox | No filesystem, network, environment, clock or subprocess access. Defaults: 2 s CPU, 5 s wall time, 128 MiB, 16 MiB output. Exceeding a limit returns a typed error to the agent |
-| FR-032 | Contain sandbox crashes | P0 | sandbox | All `monty` code, from agents and from compiled programs, runs in a supervised worker process: the `localrsi` binary re-executed with a hidden subcommand. It is never run in the host process. A dead worker is replaced, and code that kills two workers is blocked. A corpus of crashing and resource-exhausting programs never terminates the host. The `monty` version is pinned exactly |
+| FR-032 | Contain sandbox crashes | P0 | sandbox | All `monty` code, from agents and from compiled programs, runs in a supervised worker process: the `localrsi` binary re-executed with a hidden subcommand. It is never run in the host process. A dead worker is replaced, and code that kills two workers is blocked for the run, also if the run was resumed in between. A corpus of crashing and resource-exhausting programs never terminates the host. The `monty` version is pinned exactly |
 
 ### 4.5 Inference router (`localrsi-inference`)
 
@@ -742,7 +745,7 @@ Every requirement needs at least one automated test whose name contains its ID, 
 | FR-080 | Broadcast adapters | P0 | Transfers are `blake3`-verified and applied atomically. Rounds are sized to meet NFR-033 on the measured link |
 | FR-081 | Bound staleness | P0 | Every rollout carries its adapter version. Rollouts older than the limit (default 2 versions) are dropped and counted |
 | FR-082 | Tolerate node loss and return | P0 | A lost worker's tasks are reassigned within 30 s. A returning node syncs the current adapter first. Coordinator loss is recoverable from its checkpoint |
-| FR-083 | Launch JACCL jobs | P1 | `cluster jaccl plan` validates Thunderbolt 5, macOS version, RDMA state and full mesh, and names each missing cable. `train --cluster jaccl` (Mode B, data-parallel LoRA) and `cluster jaccl launch` (Mode C, sharded inference) run the same checks, write the hostfile and call `mlx.launch --backend jaccl`. All refuse with exit 5 if any check fails |
+| FR-083 | Launch JACCL jobs | P1 | `cluster jaccl plan` validates Thunderbolt 5, macOS version, RDMA state and full mesh, and names each missing cable. `train --cluster jaccl` (Mode B, data-parallel LoRA) and `cluster jaccl launch` (Mode C, sharded inference) run the same checks and write `<project>/cluster/jaccl-hosts.json`. All refuse with exit 5 if any check fails. Mode C then calls `mlx.launch --backend jaccl`. Mode B is not in v0.1, because its trainer cannot add gradients across Macs: the command names the hostfile and refuses with exit 3. It never trains on one Mac instead. Known gap: no command measures the MLX version of each Mac, and an unknown version fails the check, so in v0.1 all three end with exit 5 |
 | FR-084 | Keep data on the coordinator | P0 | Workers receive prompts and adapters only. A capture of worker traffic contains no connection string, partition file or Vault value |
 
 ### 4.11 Compile and watch (`localrsi-swarm`)
@@ -804,7 +807,7 @@ Thresholds are gated on R-MAC and R-LINUX. CI runs the model-free subset on ever
 | NFR-015 | No egress by default | P0 | 0 packets beyond loopback, the data source and paired nodes. No telemetry of any kind | Packet capture during a full run |
 | NFR-016 | Secret redaction | P0 | 100% recall on the fixture corpus. Doubling adversarial input raises time by no more than 2.2× | Corpus and scaling tests |
 | NFR-017 | Memory safety and supply chain | P0 | `forbid(unsafe_code)` in every crate without FFI. No known vulnerable or license-incompatible dependency | `cargo deny` and `cargo audit` in CI |
-| NFR-018 | Local file protection | P0 | Run directories are `0700`, files `0600` | Permission test |
+| NFR-018 | Local file protection | P0 | The project directory, `runs/`, each run and every other directory below it are `0700`, files `0600`, also after a project that was open to others is used again. A directory above the project, and a project that is or holds the working or home directory, keeps its mode | Permission test |
 
 ### 5.4 Statistical rigor
 

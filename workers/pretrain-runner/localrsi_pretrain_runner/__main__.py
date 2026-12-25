@@ -50,6 +50,7 @@ USAGE_CODES = ("config_invalid", "request_invalid", "genome_invalid", "lock_inva
 # A link or special file is a policy refusal (exit 3), a corpus over budget a resource refusal (5).
 CORPUS_CLASSES = {
     "corpus_symlink": "security",
+    "corpus_mount": "security",
     "corpus_special_file": "security",
     "corpus_changed": "security",
     "corpus_too_large": "budget",

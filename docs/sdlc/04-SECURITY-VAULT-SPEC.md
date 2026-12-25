@@ -489,9 +489,14 @@ With no finalists, step 2 still records `M_run` (with `finalists = 0`), the Vaul
 | Rule | Requirement |
 | :--- | :--- |
 | VLT-50 | The ledger is charged **before** the first Vault read. A crash between steps 2 and 5 costs the charge. Otherwise killing the process would give free looks |
-| VLT-51 | The ledger key is the Vault fingerprint: schema, split policy, salt and content hash or boundaries. M and looks accumulate across runs (D-2). If a new seed or cutoff produces a Vault that overlaps earlier Vault rows of the same dataset, the prior M and looks are carried over too, because changing the seed must not reset the count |
+| VLT-51 | The ledger key is the Vault fingerprint: schema, split policy, salt and content hash or boundaries. M and looks accumulate across runs (D-2). If a new seed or cutoff produces a Vault that overlaps earlier Vault rows of the same dataset, the prior M and looks are carried over too, because changing the seed must not reset the count. "The same dataset" is a lineage: the column names of every table, in any order. It holds no name of a source, directory, file or table and no column type, because those can change without the data. An earlier charge counts if it was on the same Vault fingerprint, or if it has the same lineage and does not state a disjoint time range. That exception is only for the lineage itself: a time range of a lineage that was joined to it says nothing about these rows. A dataset with a column more or less has another lineage, which VLT-55 joins to this one. Two datasets with the same columns in one project therefore share M and looks; use another `--project` for an unrelated one. `pretrain-research` uses the content fingerprint of its corpus instead of columns |
 | VLT-52 | No Gate output enters a prompt, an archive, a memo entry or a reward. `r_vault` in training is computed on `Partition::InnerHoldout` or on synthetic data, never on `Partition::SealedVault` (`05`, section 9.6) |
 | VLT-53 | A resumed run whose digest is already in the ledger may finish the evaluation of the same finalists. A different digest is a new charge |
+| VLT-54 | Ledgers of earlier versions keep counting. Up to version 0.1 a lineage was made of the source name and the schema. No charge is rewritten: before it charges, a command records the lineage that the old rule gives to its source in the append-only table `former_lineages`. The sum then takes in every charge with that lineage, every charge on the same Vault fingerprint, and, step by step, every charge that shares a lineage or a Vault with one of those. So a ledger never yields fewer looks than the version that wrote it would have |
+| VLT-55 | **A new column does not reset the count.** When a source is sealed, before the first model call, each divided table is sampled. The sample has up to 6 handles: the reviewed key of the split first, then the primary key, then the columns with the most distinct values, and the event time last. For each handle it has the 128 values that a fixed order puts first, and for each of them the attributes of its row. Every visible column is read. A constant and a copy of the key are dropped **before** the 24 attributes with the most entropy are kept, so neither the alphabet nor the number of new columns decides what is kept. The ledger keeps the sample in the append-only table `populations`, as hashes. If there is not enough memory to read a sample, a sample without rows is kept instead, which excludes nothing |
+| VLT-55a | Two samples are compared handle by handle and have one of three verdicts. **Same rows:** at least 8 keys are common, and one attribute agrees for them with at least 16 bits of evidence if it has the same name in both, or 40 bits if not; a value counts by how rare it is. Common keys alone are evidence only if they are one of a kind, as a UUID is: at least 16 characters with at least 48 bits of entropy over their positions, so an order number with leading zeros is not. **Other rows:** the tables do not have most of the columns of the smaller one in common, or they have another name and none of what names their rows is in both, or no key is common, or the keys are common and an attribute with enough entropy to agree does not. **Not excluded:** everything else, for example a table whose informative columns were all replaced. Another name of a table is never a reason by itself, because it is the name of a file: with most columns in common, a key column that both have, sampled or not, or the same keys under another column name leave the question open |
+| VLT-55b | **When nobody can tell, the count goes on.** A lineage that has the same rows *or is not excluded* is joined to the new one in both directions in `former_lineages`, and VLT-54 sums over them. The new sample is compared with every sample in the ledger, not with the newest ones, and samples that another process added in the meantime are compared inside of the transaction. Each join is kept in the append-only table `population_links` with its verdict and the version of the comparison. The command says how many lineages were joined without proof. A lineage that was charged before there were samples has a marker that excludes nothing, until its data is sealed again |
+| VLT-56 | Limits of VLT-55. It errs towards a stricter test: two datasets that share one divided table share M and looks, and so do two that nobody can tell apart; use another `--project` for unrelated data. The sample is taken from both sides of the split, and only the ledger and the command that seals see it. It is a hash without a key, so someone with the ledger can test a guess about a short value; the file has mode 0600 like the partitions beside it. A dataset whose table got another name **and** whose values all changed, or whose keys were all replaced, is another dataset. So is one whose table and at least half of its columns got other names, if its values are too uniform to show that they are the same |
 
 ### 3.10 Invariant and proof sketch
 
@@ -663,7 +668,7 @@ NFR-006 sets two limits for parse, validate and rewrite:
 
 **[tested]** For a 330-byte query with a CTE, join, scalar subquery and three guards, parsing took 25 µs, cloning 3 µs and rendering 1 µs. The prototype's full `seal` took 140 µs at p50, because it re-parsed predicate text for every guard and also ran the round-trip check. VLT-16 removes the first cost.
 
-Parsing takes roughly 0.1 µs per byte (`06`, section 5.2), so a 2 KB query needs about 200 µs before any validation. That is why it has its own band. Neither limit has been measured on a quiet machine. Two rules apply: look up `blake3(input text)` before parsing, and report the round-trip check as a separate metric, `seal_verify`. The check runs on every memo miss, where a database round trip dominates. `B4` measures with the lookup switched off.
+Parsing takes roughly 0.1 µs per byte (`06`, section 5.2), so a 2 KB query needs about 200 µs before any validation. That is why it has its own band. Neither limit has been measured on a quiet machine. Two rules apply: look up `blake3(input text)` before parsing, in 2 MiB of sealed queries and 512 KiB of the longer analysis that a claim needs (P2-C1), and report the round-trip check as a separate metric, `seal_verify`. The check runs on every memo miss, where a database round trip dominates. `B4` measures with the lookup switched off.
 
 ---
 
@@ -698,7 +703,7 @@ impl Redactor {
 | :--- | :--- |
 | RED-01 | **Chunk invariance.** Any split of the input into chunks gives the same bytes as one call |
 | RED-02 | **Linear time.** Total byte visits are at most `c · N` for a fixed `c`, for every input. No backtracking and no regular expression |
-| RED-03 | **Bounded memory.** At most `HOLD_MAX = 64 KiB` of undecided input plus 128 bytes of look-behind |
+| RED-03 | **Bounded memory.** At most `HOLD_MAX = 64 KiB` of undecided input plus 256 bytes of look-behind |
 | RED-04 | **Idempotence.** Redacting redacted output changes nothing |
 | RED-05 | The marker is `[REDACTED:<class>]` with class `pem`, `auth`, `cookie`, `kv`, `url`, `jwt`, `vendor` or `overflow`. It contains no quote or backslash, so it is safe inside JSON. It never includes a prefix, suffix, length or hash of the secret |
 | RED-06 | Cuts happen only next to ASCII bytes, so valid UTF-8 stays valid |
@@ -710,10 +715,10 @@ impl Redactor {
 
 | Rule | Requirement |
 | :--- | :--- |
-| RED-10 | Process input in 32 KiB blocks that overlap by the longest anchor. Copy each block to a scratch buffer with ASCII letters lowercased. This is a branch-free loop the compiler vectorizes, and it makes matching case-insensitive at negligible cost (about 48 GB/s **[tested]**) |
-| RED-11 | Search the lowercased block with `aho_corasick::packed::Searcher` (Teddy). **Every literal in this set MUST have at least 4 bytes** |
-| RED-12 | Anchors of 3 bytes (`://`, `eyj`, `pwd`, `sk-`, `hf_`) use separate `memchr::memmem` searchers |
-| RED-13 | `token` is common in LLM transcripts (`max_tokens`, `total_tokens`). Test the byte after the anchor first: `s` followed by a non-key byte rejects in constant time |
+| RED-10 | Process input in 32 KiB blocks that overlap by the longest anchor. Copy each block to a scratch buffer with ASCII letters lowercased. This makes matching case-insensitive at negligible cost. The copy MUST NOT rely on the vectorizer: it handles 8 bytes at a time in one `u64`. The release binary is linked with fat LTO at `opt-level = "z"`, and that step does not vectorize loops |
+| RED-11 | Search the lowercased block with two `aho_corasick::packed::Searcher` (Teddy), one for the anchors that occur in ordinary text and one for the rare ones. **Every literal in these two sets MUST have at least 4 bytes** |
+| RED-12 | Anchors of 3 bytes (`://`, `eyj`, `pwd`, `sk-`, `hf_`) share a third Teddy searcher of their own. One pass over five literals is faster than five `memchr::memmem` passes in the release binary |
+| RED-13 | `token` is common in LLM transcripts (`max_tokens`, `total_tokens`). Test the byte after the anchor first: a letter that ends no word of the lexicon rejects in constant time. The plural `tokens` counts only after `access`, `api`, `auth`, `bearer`, `refresh` or `session` |
 
 **[tested]** Single thread, 16 MiB, best of 25 runs, on synthetic JSON log lines:
 
@@ -727,6 +732,8 @@ impl Redactor {
 
 The bold row plus `memmem` implies about 3 to 4 GB/s on clean text before stage 2, which leaves room above the 1.5 GB/s that NFR-007 asks for on ordinary and mixed transcripts. The dense case has an anchor every 25 to 30 bytes and does not meet 1.5 GB/s in any design tried. There NFR-007 asks for something else: time linear in the input, with no backtracking, and at least 0.3 GB/s. `B4` reports anchors per KiB of each corpus and always publishes the dense figure.
 
+**[tested]** The table is the design study. In the release binary the first version of this scanner reached only 1.2 GB/s on the transcripts of `B4`. The same code ran at 2.2 GB/s when linked at level 3, as Cargo does for the tests and benches of the crate. The byte-by-byte lowercase copy was the cause. With the copy of RED-10 alone it reached 2.0 GB/s, and with the third searcher of RED-12 2.3 GB/s (Apple M3 Pro, one thread, 128 MiB).
+
 ### 6.3 Shared primitives
 
 **Cached runs.** `run(i, class)` returns the end of the longest run of bytes in `class` starting at `i`. The last run per class is cached, so a later call inside the same run returns at once. Each byte is visited at most once per class. This is what makes recognizers linear on input such as `eyJeyJeyJ...` or `redis://a@redis://a@...`.
@@ -739,6 +746,10 @@ r mod 2(k + 1) == k     or     r < k
 
 The first case is the matching quote. The second is an enclosing quote, which the value cannot outlive. With `k = 0` this is the usual rule that an even number of backslashes leaves the quote active. If `q` is `'` and `k = r = 0`, a following `'` is a doubled quote and scanning continues, as libpq and SQL require.
 
+**Blanks** are spaces and tabs. A recognizer skips up to 16 of them itself. When more follow, the scanner lets all of them through, keeps only what it knows about the name (`Waiting`, section 6.5), and decides at the first byte that is no blank. Any number of blanks therefore changes nothing.
+
+**Line breaks** are `\n`, `\r` and `\r\n`, and the letters `n` or `r` after backslashes, as in JSON strings.
+
 **Character classes**
 
 | Class | Bytes |
@@ -746,7 +757,8 @@ The first case is the matching quote. The second is an enclosing quote, which th
 | `KEY` | `A-Z a-z 0-9 _ - .` |
 | `B64U` | `A-Z a-z 0-9 - _` |
 | `T68` | `A-Z a-z 0-9 - . _ ~ + / =` |
-| `PEMB` | `A-Z a-z 0-9 + / = \ : , . - _ ( )` and whitespace |
+| `CLOSER` | `< > ) } ]` |
+| `STOP` | White space, `"`, `'` and the backtick |
 
 ### 6.4 Recognizers
 
@@ -756,37 +768,94 @@ Each returns `No`, `NeedMore`, or a span to replace.
 
 | State | Input | Next |
 | :--- | :--- | :--- |
-| `Label` | Up to 80 bytes ending in `-----` | If the label contains `PRIVATE KEY`, go to `Body`. Else `No`: certificates and public keys are not secret |
-| `Body` | Byte in `PEMB` | Stay. Emit the marker once and drop bytes |
+| `Label` | Up to 80 bytes ending in `-----` | If the label contains `PRIVATE KEY`, emit the marker and go to `Body`. Else `No`: certificates and public keys are not secret |
 | `Body` | `-----END` | `Tail` |
-| `Body` | Any other byte, or end of input | Done. A truncated key is still redacted |
+| `Body` | The end of the third line in a row with letters or digits but without a key run | Done, before that line break |
+| `Body` | A quote that ends the text around the key | Done, before the quote and its backslashes |
+| `Body` | Any other byte | Stay, and drop it |
+| `Body` | End of input | Done. A truncated key is still redacted |
 | `Tail` | Through the closing `-----` | Done |
 
-`\` is in `PEMB`, so real newlines, `\n` in JSON and `\\n` in nested JSON follow the same path.
+- A key run is 16 bytes in a row of `A-Z a-z 0-9 + / =`. A line that has one sets the count of other lines back to zero. Lines without a letter or digit are not counted.
+- No byte ends the body by itself, so the key may have a prefix on each line (`> `, `| `, `# `, a log prefix), and its lines may be string literals that a program joins. After a key that was cut off, up to three following lines go as well (RED-07).
+- A quote ends the text around the key if, after at most 64 blanks, the input ends or one of `}`, `]`, `)`, `;` follows. It also does if a comma follows and then something other than one more string element, for example the next member of a JSON object.
+- Real newlines, `\n` in JSON and `\\n` in nested JSON follow the same path.
 
 **Authorization (`auth`).** Anchor `authorization`, which also covers `proxy-authorization`.
 
 | State | Input | Next |
 | :--- | :--- | :--- |
-| `KeyEnd` | Optional closing quote with backslashes, then up to 16 spaces or tabs | `Sep` |
-| `Sep` | `:`, `=`, `=>` or `:=`, then up to 16 spaces or tabs | `Value`. Anything else is `No` |
+| `KeyEnd` | Optional closing quote with backslashes, then any number of blanks | `Sep` |
+| `Sep` | `:`, `=`, `=>`, `:=`, `==` or `===`, then any number of blanks | `Value`. Anything else is `No` |
 | `Value` | Opens with a quote | Redact to its closing quote |
 | `Value` | No quote, but the key was preceded by an open quote, as in `curl -H 'Authorization: ...'` | Redact to that quote or end of line |
 | `Value` | No quote | Redact to end of line |
 
-The whole value goes, scheme included, so `Bearer`, `Basic`, `Token`, `ApiKey`, `Digest`, `AWS4-HMAC-SHA256`, `Negotiate` and unknown schemes are handled alike.
+The whole value goes, scheme included, so `Bearer`, `Basic`, `Token`, `ApiKey`, `Digest`, `AWS4-HMAC-SHA256`, `Negotiate` and unknown schemes are handled alike. Empty values and existing markers stay, and so does `null`, `true`, `false` or `none` as the value of a quoted name.
 
-**Bare schemes (`auth`).** Outside a header, `bearer` plus at least 8 `T68` bytes is redacted. `basic` additionally requires that the token decodes as Base64 and contains `:`, so "Basic training" is left alone. `AWS4-HMAC-SHA256` followed by `Credential=` is redacted to the closing quote or end of line.
+**Bare schemes (`auth`).** Outside a header, `bearer`, any number of blanks and at least 8 `T68` bytes are redacted. `basic` additionally requires that the token decodes as Base64 and contains `:`, so "Basic training" is left alone. `AWS4-HMAC-SHA256` followed by `Credential=` is redacted to the closing quote or end of line.
 
 **Cookies (`cookie`).** Anchor `cookie`, which also covers `set-cookie`. Same states as Authorization. The full value is redacted, because session cookies have arbitrary names.
 
+**Secret names.** The byte scanner and the JSON walker share these rules. A name is a run of `KEY` bytes. In a JSON key, spaces count as `_`. Its words are separated by `_`, `-`, `.`, digits and changes of case (`passwordHash`, `DBPASSWORDHash`).
+
+1. A name is secret if it contains a word of the lexicon, wherever it stands. So `SECRET_KEY_BASE`, `DB_PASSWORD_PROD` and `PASSWORD1` match.
+   - The lexicon is `password passphrase passwd pass pwd secret token credential`, and `key` after `api`, `private`, `access`, `signing`, `subscription`, `encryption` or `account`. The parts may be joined by `_`, `-` or `.`; after `account` at most one of them.
+   - Letters directly before the word do not matter (`dbpassword`). After it a word of the name must end: `keyboard`, `secretary` and `tokenizer` do not match. A plural `s` is allowed, with RED-13 for `tokens`. So are `hash`, `value`, `base64` and `b64` without a joint (`passwordhash`).
+   - `pass` alone counts only as a part of a longer name (`DB_PASS`, `smtpPass`) or in a flag (`--pass`). It does not count after a word of the list `before pass`.
+2. The name is not secret if its last word after the lexicon word, without digits, is in a list below. Such a value describes the secret and is none: `token_count`, `secret_name`, `password_reset_url`. An unknown last word leaves the name secret.
+3. The name is not secret either if it ends in a file extension after a `.` (`token.rs`), if `::` follows it, if more than 48 bytes follow the lexicon word, or if it ends in `authorization` or `cookie`. Those two have their own recognizers.
+
+```text
+describing          age arn at attempts bytes changed chars column columns count counts created date
+                    description dir disabled enabled endpoint env error expiration expired expires expiry
+                    failures field fields file filename files format help host id ids index kind label len
+                    length level limit limits manager max message min missing ms name names path paths
+                    placeholder policy present prompt provider rate ratio ref required resets rule rules
+                    score seconds size state status stdin store strength table time title total ttl type
+                    types updated uri url usage used valid var variable verified
+after token         budget class classes cost dim dims distribution embedding embeddings end entropy kl
+                    lemma logit logits logprob logprobs mask of offset offsets ok per pos position positions
+                    price prob probability probs range scores span spans start stream tag tags text texts
+                    trace traces vocab weight weights
+after pass          fail filter percent start through yield
+before pass         all backward band by compiler double false final first forward fourth high last low max
+                    min multi n next num one optimizer per previous redaction render rewrite second single
+                    test tests third three total true two validation
+file extensions     cpp cs csv go hpp html java js json jsx kt lock log md php py rb rs sh sql swift toml ts
+                    tsv tsx txt xml yaml yml
+```
+
 **Key-value secrets (`kv`).** Anchors are fragments of the lexicon.
 
-1. Extend to the full key: up to 64 `KEY` bytes back and forward.
-2. Lowercase, then drop `_`, `-` and `.`. The result must end with one of `password passphrase passwd pwd secret token apikey privatekey accesskey signingkey secretkey credential credentials`, optionally followed by `hash value b64 base64`. `max_tokens`, `tokenizer` and `secret_name` do not match. `AWS_SECRET_ACCESS_KEY` does.
-3. Require a separator as in `Sep`, or a single quote directly after whitespace, as in `ALTER ROLE u PASSWORD 'x'`.
-4. A quoted value is redacted between its quotes. An unquoted value ends at whitespace, a quote, a backtick, `<`, `>`, `)`, `}`, `]` or an escaped quote or newline. `&`, `,` and `;` end it only when followed by whitespace (`,` and `;`) or by another `key=` or `key:` within 64 bytes. A password containing a comma is therefore redacted in full.
-5. Empty values, `null`, `true`, `false`, `none` and existing markers are left alone.
+1. Find the end of the name, and decide with the rules above. Look back up to 64 `KEY` bytes for its start.
+2. Require a separator as in `Sep`. Without one, a value counts only after blanks, and only in two cases: a single-quoted literal, as in `ALTER ROLE u PASSWORD 'x'`, and the word after a command-line flag, as in `--password x`. A flag is a name that starts with `-` but not with `--no-`. The word after it is no value if it is a flag itself: `-`, one letter after `-`, or anything that starts with `--`.
+3. A quoted value is redacted between its quotes. A literal prefix of up to two of the bytes `b r u f e n @ $`, in any case, may precede the quote (`b'..'`, `E'..'`).
+4. The first byte of an unquoted value belongs to it, also if it is in `CLOSER`: in `password=}x9` the value is `}x9`. Later bytes end it as follows.
+
+   | Byte | Ends the value |
+   | :--- | :--- |
+   | `STOP`, or an escaped quote or line break | Always |
+   | A run of up to 32 `CLOSER` bytes | If white space, a comma, a quote, an escaped quote or line break, or the end of input follows the run. So `password=ab)rest` is redacted in full, and the brackets of `{"a":{"token":1}}` stay |
+   | `,` or `;` | If `STOP`, an escaped quote or line break, or a `CLOSER` run that ends the value follows, or another `key=` or `key:` within 64 bytes. A password containing a comma is therefore redacted in full |
+   | `&` | If another `key=` or `key:` follows within 64 bytes |
+   | `-----BEGIN` | Always. The PEM recognizer takes over |
+
+   If the value starts with an authorization scheme (`bearer basic token apikey digest negotiate aws4-hmac-sha256`) and blanks, as in `token: Bearer x`, the word after them goes too.
+5. Empty values, `null`, `true`, `false`, `none`, opening brackets alone and existing markers are left alone. Text glued to a marker is redacted with it.
+
+**Other shapes of a named secret.** The class follows the name.
+
+| Shape | Rule |
+| :--- | :--- |
+| List, `"api_keys": ["x", "y"]` | In plain text, everything from the first string to the end of the list becomes one marker in one string. The JSON walker keeps the elements (RED-43) |
+| Flag in a list, `["--password", "x"]` | The next string is the value, unless it is a flag |
+| Header tuple, `("Authorization", "Bearer x")` | The second string is redacted. The tuple must have exactly two elements, and its first one must be a header name: one that ends in `authorization` or `cookie`, or a secret name with a `-` such as `X-Api-Key`. Lists of column names therefore stay readable |
+| XML element, `<password>x</password>` | The text is redacted, without the white space around it. A namespace prefix is allowed. The closing tag of the same name must follow after at most 4 line breaks and before any other tag, because help texts write `<token>` for a placeholder. If the input ends first, the text is redacted if it has no blank |
+| YAML block, <code>password: &#124;</code> or `password: >-` | All following lines that are empty or indented deeper than the name become one marker. `- ` before the name counts as indentation. This also works inside a JSON string, where the block ends at the closing quote at the latest |
+| Name and value in two members, `{"name": "DB_PASSWORD", "value": "x"}` | The member `value` or `parametervalue` is redacted if a member `name`, `key`, `header`, `variable` or `parameterkey` of the same object holds a secret name. Either may come first. In plain text at most 256 bytes may stand between the name and the value, and only strings, numbers and constants, no second `value` and no marker. The JSON walker has no such limits |
+
+Not covered in v0.1: secrets in XML attributes and `CDATA`, YAML list items with `name:` and `value:` on two lines, and names inside brackets or calls such as `environ["DB_PASSWORD"] = "x"` or `getenv("DB_PASSWORD", "x")`. The recognizers that need no name (PEM, JWT, URL, vendor keys) still apply there.
 
 **URLs and DSNs (`url`).** Anchor `://`.
 
@@ -806,18 +875,21 @@ segment := B64U* "="{0,2}         token := segment "." segment "." segment ( "."
 
 Three segments are required and the third may be empty, which covers `alg:none`. Padding is accepted although the standard forbids it. Five segments cover JWE.
 
-**Vendor keys (`vendor`).** Case-sensitive prefix at a token boundary, with a minimum length: `ghp_ gho_ ghs_ github_pat_ sk- hf_` 20; `glpat-` 16; `xox` followed by one of `a b p r s` and `-` 12; `AKIA` and `ASIA` exactly 20 uppercase letters and digits.
+**Vendor keys (`vendor`).** Case-sensitive prefix at a token boundary, with a minimum length: `ghp_ gho_ ghs_ ghu_ ghr_ github_pat_ sk- hf_` 20; `glpat-` 16; `xox` followed by one of `a b p r s` and `-` 12; `AKIA` and `ASIA` exactly 20 uppercase letters and digits.
 
 ### 6.5 Streaming state
 
 ```text
-Idle       emit all but the last 12 bytes (longest anchor minus one); keep 128 bytes of history
+Idle       emit all but the last 12 bytes (longest anchor minus one); keep 256 bytes of history
 Undecided  hold from the anchor onward
+Waiting    more than 16 blanks after a name, a separator or a scheme: emit them as they come,
+           decide at the next other byte; constant memory
 Dropping   marker already emitted; discard until the terminator; constant memory
 ```
 
-- PEM bodies, quoted values and header values enter `Dropping` as soon as the class is certain, so long secrets need no buffer.
+- PEM bodies, quoted values, unquoted values, lists, YAML blocks and header values enter `Dropping` as soon as the class is certain, so long secrets need no buffer.
 - JWT and URL recognizers stay `Undecided` until the second `.` or the end of the region. If `HOLD_MAX` is reached, emit `[REDACTED:overflow]` and enter `Dropping` until the run ends. The limit counts bytes from the anchor, not chunks, so RED-01 still holds.
+- Three shapes need the end of a string or element before they can decide: a `value` member that comes before its name, the second string of a header tuple, and an XML element. They stay `Undecided` for at most `HOLD_MAX - 2 KiB`, then emit `[REDACTED:overflow]` and drop the rest of the string, or of the line for an element.
 - SSE writers also hold an incomplete UTF-8 sequence of up to 3 bytes at the end of a chunk.
 
 ### 6.6 Nested JSON
@@ -827,12 +899,15 @@ Dropping   marker already emitted; discard until the terminator; constant memory
 | RED-40 | Traversal uses an explicit `Vec<Frame>`, never recursion. 100,000 levels must succeed (FR-029) |
 | RED-41 | Do not build a `serde_json::Value` from untrusted input. Its parser stops at 128 levels, and dropping a deep value recurses. Use a token-level reader and writer with the explicit stack |
 | RED-42 | Decode each string, redact, then re-encode. A raw byte scan would miss `{"\u0070assword": "x"}` |
-| RED-43 | If a decoded key matches the lexicon, redact every scalar beneath it, including numbers and all members of nested arrays and objects |
+| RED-43 | If a decoded key is a secret name (section 6.4), redact every scalar beneath it, including numbers and all members of nested arrays and objects. Empty strings, `true`, `false`, `null` and existing markers stay |
 | RED-44 | A string whose decoded content is itself a JSON object or array is processed as JSON up to 4 levels, then as plain text |
+| RED-45 | Read the document twice. The first pass finds the objects and header tuples in which one member or element names the secret that another one holds, because the name may come last. The second pass rewrites, and also redacts the element after a flag such as `"--password"` |
 
 ### 6.7 Conformance vectors
 
-**[tested]** A reference scanner of about 200 lines passed all 46 vectors, was idempotent on each, and gave identical output over 2,431 chunkings, including every two-way split. On 15 adversarial inputs, byte visits per input byte were at most 2.0 and did not change when the input doubled.
+**[tested]** A reference scanner of about 200 lines passed the vectors S01 to S46, was idempotent on each, and gave identical output over 2,431 chunkings, including every two-way split. On 15 adversarial inputs, byte visits per input byte were at most 2.0 and did not change when the input doubled.
+
+S47 to S72 come from the audit items P2-M13 to P2-M16. The tests of `localrsi-redact` run all 72 vectors whole and in chunks, with every two-way split, and check that a second pass changes nothing. They compare the JSON walker with a naive recursive one on random documents. On every adversarial input they require at most 20 byte visits per input byte for whole buffers, and at most 1.1 times as many per byte when the input doubles.
 
 Inputs and outputs are JSON-encoded strings. `SECRET` marks bytes that must not survive. To keep key-shaped text out of the repository, tests build these tokens at run time:
 
@@ -841,6 +916,9 @@ Inputs and outputs are JSON-encoded strings. `SECRET` marks bytes that must not 
 | `{PEM_LF}` | `"-----BEGIN " + "RSA PRIVATE KEY-----"`, an encrypted-key header line, two Base64 lines, and the matching END line, joined by newlines |
 | `{PEM_ESC}`, `{PEM_ESC2}` | The same, joined by `\n` as two characters, and by `\\n` as three |
 | `{PEM_CUT}` | An OpenSSH private key header line and one Base64 line, with no END line |
+| `{PEM_GT}`, `{PEM_LOG}`, `{PEM_HASH}` | `{PEM_LF}` with `> `, `app-1  \| ` or `# ` before each line |
+| `{PEM_CODE}` | `{PEM_LF}` with four spaces and `"` before each line, and `\n"` after it, as in source code that joins string literals |
+| `{B17}` | 17 spaces |
 | `{CERT}` | A certificate block |
 | `{JWT}` | Base64url header, payload and signature joined by `.` |
 | `{JWT_NONE}`, `{JWT_PAD}` | `alg:none` with an empty third segment; the same with `=` padding on each segment |
@@ -893,6 +971,32 @@ Inputs and outputs are JSON-encoded strings. `SECRET` marks bytes that must not 
 | S44 | `"task-force risk-averse disk-usage-reporting-tool-x"` | Unchanged |
 | S45 | `"password=[REDACTED:kv]"` | Unchanged |
 | S46 | `"{\"password\":\"a\\\\\",\"b\":\"keep\"}"` | `"{\"password\":\"[REDACTED:kv]\",\"b\":\"keep\"}"` |
+| S47 | `"password=}x9SECRET z"` | `"password=[REDACTED:kv] z"` |
+| S48 | `"password=SEC)RET z"` | `"password=[REDACTED:kv] z"` |
+| S49 | `"f(password=SECRET) {\"a\":{\"token\":12345}}"` | `"f(password=[REDACTED:kv]) {\"a\":{\"token\":[REDACTED:kv]}}"` |
+| S50 | `"password:{B17}SECRET z"` | `"password:{B17}[REDACTED:kv] z"` |
+| S51 | `"db_password{B17} = SECRET"` | `"db_password{B17} = [REDACTED:kv]"` |
+| S52 | `"{PEM_GT}\n\nBye"` | `"> [REDACTED:pem]\n\nBye"` |
+| S53 | `"{PEM_LOG}\nready"` | <code>"app-1  &#124; [REDACTED:pem]\nready"</code> |
+| S54 | `"{PEM_HASH}\nport: 1"` | `"# [REDACTED:pem]\nport: 1"` |
+| S55 | `"key = ({PEM_CODE})"` | `"key = (    \"[REDACTED:pem]\\n\")"` |
+| S56 | `"{PEM_CUT}\none\ntwo\nthree\nfour"` | `"[REDACTED:pem]\nfour"` |
+| S57 | `"SECRET_KEY_BASE=SECRET"` | `"SECRET_KEY_BASE=[REDACTED:kv]"` |
+| S58 | `"DB_PASSWORD_PROD=SECRET"` | `"DB_PASSWORD_PROD=[REDACTED:kv]"` |
+| S59 | `"DB_PASS=SECRET"` | `"DB_PASS=[REDACTED:kv]"` |
+| S60 | `"PASSWORD1=SECRET"` | `"PASSWORD1=[REDACTED:kv]"` |
+| S61 | `"AccountName=a;AccountKey=SECRET==; x"` | `"AccountName=a;AccountKey=[REDACTED:kv]; x"` |
+| S62 | `"encryption_key: SECRET"` | `"encryption_key: [REDACTED:kv]"` |
+| S63 | `"{\"passwords\":[\"SECRET\",\"SECRET\"],\"api_keys\":\"SECRET\"}"` | `"{\"passwords\":[\"[REDACTED:kv]\"],\"api_keys\":\"[REDACTED:kv]\"}"` |
+| S64 | `"mysql --password SECRET -h db"` | `"mysql --password [REDACTED:kv] -h db"` |
+| S65 | `"<password>SECRET</password>"` | `"<password>[REDACTED:kv]</password>"` |
+| S66 | `"{\"name\": \"DB_PASSWORD\", \"value\": \"SECRET\"}"` | `"{\"name\": \"DB_PASSWORD\", \"value\": \"[REDACTED:kv]\"}"` |
+| S67 | `"{\"value\": \"SECRET\", \"name\": \"DB_PASSWORD\"}"` | `"{\"value\": \"[REDACTED:kv]\", \"name\": \"DB_PASSWORD\"}"` |
+| S68 | `"[(\"Authorization\", \"Bearer SECRET\"), (\"Accept\", \"a\")]"` | `"[(\"Authorization\", \"[REDACTED:auth]\"), (\"Accept\", \"a\")]"` |
+| S69 | <code>"db:\n  password: &#124;\n    SECRET\n\n    SECRET\n  port: 1"</code> | <code>"db:\n  password: &#124;\n    [REDACTED:kv]\n  port: 1"</code> |
+| S70 | `"password: >-\n  SECRET\n  SECRET\nport: 1"` | `"password: >-\n  [REDACTED:kv]\nport: 1"` |
+| S71 | `"{\"max_tokens\":9,\"token_count\":5,\"token\":null,\"pass\":true,\"access\":\"private\"}"` | Unchanged |
+| S72 | `"SELECT customer_key, primary_key = 1 FROM t GROUP BY customer_key"` | Unchanged |
 
 ### 6.8 Benchmarks
 
@@ -904,6 +1008,8 @@ Inputs and outputs are JSON-encoded strings. `SECRET` marks bytes that must not 
 | Dense keywords, 32 to 40 anchors per KiB, 1 GB | ≥ 0.3 GB/s, always published |
 
 The adversarial suite doubles each input from 1 MiB to 64 MiB and requires time to grow by at most 2.2 times, with a log-log slope of at most 1.05 (NFR-016).
+
+The gate is the speed of the release binary. Cargo links the tests and benches of the crate at level 3, so they do not show it (RED-10). `crates/localrsi-redact/examples/sys4.rs`, built with `-C opt-level=z`, measures the same corpora at the level of the binary without building the CLI.
 
 ---
 
@@ -943,7 +1049,7 @@ The result is still one binary with no container and no Python.
 
 ### 7.4 Outcomes
 
-`Ok | SyntaxError | RuntimeError(type) | CpuLimit | WallLimit | MemoryLimit | OutputLimit | RecursionLimit | HostCallDenied | NonDeterministic | WorkerCrashed`. Exception messages can contain cell values, so they pass through redaction and the 256-character limit. The parent replaces a dead worker and records the program hash. A program that crashes twice is blocked for the run.
+`Ok | SyntaxError | RuntimeError(type) | CpuLimit | WallLimit | MemoryLimit | OutputLimit | RecursionLimit | HostCallDenied | NonDeterministic | WorkerCrashed`. Exception messages can contain cell values, so they pass through redaction and the 256-character limit. The parent replaces a dead worker and records the program hash. A program that crashes twice is blocked for the run. The number of crashes of each program is in `state.db`, so a run that is resumed goes on with it, and a program whose number cannot be read is not run. The parent remembers the 4,096 programs that were used last and asks the store for the others. A crash that could not be written is never forgotten.
 
 **Test corpus:** infinite loop, deep recursion, deeply nested literals, `[0] * 10**12`, string doubling, large integer powers, huge `print`, `open`, `__import__('os')`, `eval` chains, attribute walks through `__class__` and `__subclasses__`, `sleep`, clock reads, and a set that forces a worker stack overflow. The host must survive all of them.
 
@@ -989,7 +1095,7 @@ The result is still one binary with no container and no Python.
 | LOG-04 | Training exporters read only redacted transcripts and check each record again. Any new match stops the export, because it means a sink was bypassed |
 | LOG-05 | Adapters may memorize training text. They are stored with mode `0600`. No v0.1 command uploads one to a model hub. Cloud burst requires egress consent |
 | LOG-06 | The HTTP server binds to loopback unless `--bind` names another address. On every bind, loopback included, it requires a random bearer token, checks `Host` against an allowlist and sends no permissive CORS header. The `Host` check stops a web page from reaching it through DNS rebinding |
-| LOG-07 | Panic messages and backtraces pass through redaction before printing |
+| LOG-07 | Panic messages and backtraces pass through redaction before printing. `main` installs the hook before anything else, also in the sandbox worker. The location stays. The TUI restores the terminal first and prints nothing itself |
 
 ---
 

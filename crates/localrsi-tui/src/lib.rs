@@ -9,7 +9,9 @@
 )]
 
 use std::{
+    future::Future,
     io::{self, IsTerminal},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -45,7 +47,9 @@ mod feed;
 mod fmt;
 #[doc(hidden)]
 pub mod link_check;
+mod meter;
 mod model;
+mod reader;
 mod terminal;
 #[cfg(test)]
 mod tests;
@@ -53,14 +57,21 @@ mod view;
 
 use app::{App, Machine};
 use feed::{Batch, Follower};
+use meter::Meter;
 use model::StoreView;
 use terminal::{TerminalGuard, Tty};
+
+pub use meter::resident_bytes;
 
 /// 60 frames per second (NFR-010).
 const FRAME: Duration = Duration::from_millis(16);
 /// Batches applied per frame, so a long history cannot delay a key.
 const BATCHES_PER_FRAME: usize = 4;
 const COMMANDS: usize = 16;
+/// Between the terminal's library and the terminal.
+const WRITE_BUFFER: usize = 1 << 16;
+/// Between two counts of the bytes that the screen holds.
+const MEASURE: Duration = Duration::from_secs(1);
 /// How long a dropped [`run`] waits for the drawing thread to give the terminal back.
 const HANDOVER: Duration = Duration::from_millis(500);
 
@@ -69,7 +80,13 @@ pub struct LiveView {
     pub events: broadcast::Receiver<SwarmEvent>,
     pub snapshots: Arc<dyn SnapshotSource>,
     pub control: Arc<dyn ControlPort>,
+    pub shutdown: Shutdown,
 }
+
+/// Completes when the owner of the run wants the terminal back, for example because the run was
+/// cancelled or has failed: `CancellationToken::cancelled_owned`. The view then ends as after a
+/// signal. Without it nothing but a key or a signal would end it (`11f`).
+pub type Shutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// What the training view shows beyond the run store. Every part is optional, and the view
 /// names the parts it did not get.
@@ -86,9 +103,9 @@ pub struct FleetContext {
 /// never slows the swarm. With `live = None` it follows a run of another process from the store,
 /// read-only.
 ///
-/// `SIGINT`, `SIGTERM` and `SIGHUP` end the view and restore the terminal, nothing else. The owner
-/// of the run has its own handler, which drains it (CP-164). Without a terminal, a live view
-/// returns at once, so a run in the background is not affected.
+/// `SIGINT`, `SIGTERM`, `SIGHUP` and [`LiveView::shutdown`] end the view and restore the terminal,
+/// nothing else. The owner of the run has its own handler, which drains it (CP-164). Without a
+/// terminal, a live view returns at once, so a run in the background is not affected.
 pub async fn run(run_id: RunId, runs: Arc<dyn RunStore>, live: Option<LiveView>) -> io::Result<()> {
     run_with(run_id, runs, live, FleetContext::default()).await
 }
@@ -97,9 +114,13 @@ pub async fn run(run_id: RunId, runs: Arc<dyn RunStore>, live: Option<LiveView>)
 pub async fn run_with(
     run_id: RunId,
     runs: Arc<dyn RunStore>,
-    live: Option<LiveView>,
+    mut live: Option<LiveView>,
     fleet: FleetContext,
 ) -> io::Result<()> {
+    let shutdown: Shutdown = match &mut live {
+        Some(live) => std::mem::replace(&mut live.shutdown, Box::pin(std::future::pending())),
+        None => Box::pin(std::future::pending()),
+    };
     let has_terminal = io::stdout().is_terminal();
     let is_live = live.is_some();
     if !is_live {
@@ -122,14 +143,36 @@ pub async fn run_with(
         plan: fleet.plan,
     };
     let app = App::new(run_id, is_live, machine);
-    let inlets = attach(&mut tasks, run_id, runs, live, fleet.project);
+    let inlets = attach(
+        &mut tasks,
+        run_id,
+        runs,
+        live,
+        fleet.project,
+        Meter::install(),
+    );
 
     let mut signals = Signals::listen()?;
-    let (done, mut finished) = oneshot::channel();
-    let screen = ScreenThread::start(app, inlets, done)?;
+    let (screen, finished) = ScreenThread::start(move |stop| draw_until_quit(app, inlets, stop))?;
+    let leave = async {
+        tokio::select! {
+            () = signals.any() => {}
+            () = shutdown => {}
+        }
+    };
+    until_over(screen, finished, leave).await
+}
+
+/// Waits until the thread has ended by itself, or until `leave`. Then it has [`HANDOVER`] to give
+/// the terminal back.
+async fn until_over(
+    screen: ScreenThread,
+    mut finished: oneshot::Receiver<io::Result<()>>,
+    leave: impl Future<Output = ()>,
+) -> io::Result<()> {
     let result = tokio::select! {
         result = &mut finished => result,
-        () = signals.any() => {
+        () = leave => {
             screen.stop.store(true, Ordering::SeqCst);
             match tokio::time::timeout(HANDOVER, finished).await {
                 Ok(result) => result,
@@ -153,6 +196,7 @@ struct Inlets {
     store: watch::Receiver<Arc<StoreView>>,
     commands: mpsc::Sender<CommandEnvelope>,
     acks: mpsc::Receiver<(u64, CommandAck)>,
+    meter: Arc<Meter>,
 }
 
 fn attach(
@@ -161,6 +205,7 @@ fn attach(
     runs: Arc<dyn RunStore>,
     live: Option<LiveView>,
     project: Option<Arc<dyn ProjectStore>>,
+    meter: Arc<Meter>,
 ) -> Inlets {
     let (batch_out, batches) = mpsc::channel(8);
     let (store_out, store) = watch::channel(Arc::default());
@@ -174,9 +219,15 @@ fn attach(
         }
         None => (None, None),
     };
-    tasks.spawn(Follower::new(run_id, Arc::clone(&runs), batch_out).run(events));
-    tasks.spawn(feed::poll_store(
-        run_id, runs, project, read_only, store_out,
+    let follower = Follower::new(run_id, Arc::clone(&runs), batch_out, Arc::clone(&meter));
+    tasks.spawn(follower.run(events));
+    tasks.spawn(reader::poll_store(
+        run_id,
+        runs,
+        project,
+        read_only,
+        store_out,
+        Arc::clone(&meter),
     ));
     Inlets {
         snapshots,
@@ -184,6 +235,7 @@ fn attach(
         store,
         commands,
         acks,
+        meter,
     }
 }
 
@@ -201,6 +253,7 @@ impl Inlets {
                 break;
             };
             app.on_events(&batch);
+            self.meter.batch_applied(batch.heap_bytes());
         }
         if self.store.has_changed().unwrap_or(false) {
             let view = Arc::clone(&self.store.borrow_and_update());
@@ -228,18 +281,23 @@ struct ScreenThread {
 }
 
 impl ScreenThread {
-    fn start(app: App, inlets: Inlets, done: oneshot::Sender<io::Result<()>>) -> io::Result<Self> {
+    /// `draw` returns soon after its flag is set. The receiver gets what it returned.
+    fn start(
+        draw: impl FnOnce(&AtomicBool) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<(Self, oneshot::Receiver<io::Result<()>>)> {
+        let (done, finished) = oneshot::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("localrsi-tui".to_owned())
             .spawn(move || {
-                let _ = done.send(draw_until_quit(app, inlets, &flag));
+                let _ = done.send(draw(&flag));
             })?;
-        Ok(Self {
+        let screen = Self {
             stop,
             thread: Some(thread),
-        })
+        };
+        Ok((screen, finished))
     }
 
     /// Lets the thread end by itself.
@@ -272,13 +330,23 @@ fn draw_until_quit(mut app: App, mut inlets: Inlets, stop: &AtomicBool) -> io::R
     let started = Instant::now();
     // Declared first, so it is dropped after the last write of `terminal`.
     let _guard = TerminalGuard::enter(Tty)?;
-    let out = io::BufWriter::with_capacity(1 << 16, io::stdout());
+    let out = io::BufWriter::with_capacity(WRITE_BUFFER, io::stdout());
     let mut terminal = Terminal::new(CrosstermBackend::new(out))?;
     let mut next_frame = started;
+    let mut next_measure = started;
     while !app.quit && !stop.load(Ordering::SeqCst) && terminal::is_active() {
         app.on_tick(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         inlets.drain(&mut app);
         let now = Instant::now();
+        if now >= next_measure {
+            // The library keeps the last frame and the next one.
+            let cells = terminal.current_buffer_mut().content.capacity();
+            let frames = 2 * cells * size_of::<ratatui::buffer::Cell>();
+            inlets
+                .meter
+                .set_screen(app.heap_bytes() + frames + WRITE_BUFFER);
+            next_measure = now + MEASURE;
+        }
         if app.dirty && now >= next_frame {
             app.dirty = false;
             queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;

@@ -60,7 +60,7 @@ pub(crate) fn expected_cached(route: &RouteState, slot: &AgentSlot) -> u32 {
 }
 
 /// The entry of the flow to serve next, among the routes in `open`. Ties go to the entry that
-/// waits longest. `None` when no entry can run on an open route.
+/// waits longest. Those in `taken` count as gone. `None` when no entry can run on an open route.
 #[must_use]
 pub(crate) fn choose(
     slots: &[AgentSlot],
@@ -68,6 +68,7 @@ pub(crate) fn choose(
     head: u32,
     open: OpenRoutes,
     limit_bypass: bool,
+    taken: &[u32],
 ) -> Option<u32> {
     let mut best: Option<(u32, u32)> = None;
     let mut at = head;
@@ -79,6 +80,7 @@ pub(crate) fn choose(
             break;
         };
         if open.allows(slot)
+            && !taken.contains(&at)
             && let Some(route) = routes.get(usize::from(slot.backend))
         {
             if limit_bypass && slot.bypassed >= MAX_BYPASS {

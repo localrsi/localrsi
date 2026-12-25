@@ -460,6 +460,7 @@ impl Worker {
             adapter,
             deadline_ms: turn.deadline_ms,
             hint: None,
+            guard: Default::default(),
         };
         let job = Job {
             client: client.clone(),

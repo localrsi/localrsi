@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import pathlib
+import sys
 import tempfile
 import time
 import unittest
@@ -12,6 +14,7 @@ from unittest import mock
 from _support import parts  # noqa: F401  (adds the package to sys.path)
 
 from localrsi_pretrain_runner import corpus as C
+from localrsi_pretrain_runner.__main__ import CORPUS_CLASSES
 
 
 class DirectoryTest(unittest.TestCase):
@@ -121,6 +124,50 @@ class DirectoryTest(unittest.TestCase):
         self.write("a.txt", b"x")
         os.mkfifo(self.root / "pipe")
         self.refused("corpus_special_file")
+
+    def test_a_mount_point_is_known_by_its_device(self):
+        # Astra 10b, as `fix4_13_a_mount_point_below_the_root_is_refused_by_its_device` in Rust: on
+        # every machine /dev (macOS) or /proc (Linux) is another file system than /.
+        root = os.stat("/")
+        mounted = os.lstat("/proc" if sys.platform == "linux" else "/dev")
+        self.assertNotEqual(mounted.st_dev, root.st_dev)
+        with self.assertRaises(C.CorpusError) as ctx:
+            C._on_device(mounted, root.st_dev)
+        self.assertEqual(ctx.exception.code, "corpus_mount")
+        C._on_device(mounted, mounted.st_dev)
+        self.assertEqual(CORPUS_CLASSES["corpus_mount"], "security")
+
+    def test_mounts_below_the_root_are_refused_before_they_are_opened(self):
+        self.write("a.txt", b"x")
+        self.write("prose/b.txt", b"y")
+        self.assertEqual(len(C.load_directory(self.root)), 2)
+        real, really_open, opened = os.scandir, os.open, []
+
+        def opening(path, *args, **kwargs):
+            opened.append(path)
+            return really_open(path, *args, **kwargs)
+
+        class Mounted:
+            """A directory entry that lies on another device."""
+
+            def __init__(self, entry: os.DirEntry[str]) -> None:
+                self.name, self._entry = entry.name, entry
+
+            def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                st = self._entry.stat(follow_symlinks=follow_symlinks)
+                return os.stat_result((*st[:2], st.st_dev + 1, *st[3:]))
+
+        for mount in ("a.txt", "prose"):
+
+            @contextlib.contextmanager
+            def scandir(fd: int, mount: str = mount):
+                with real(fd) as entries:
+                    yield (Mounted(e) if e.name == mount else e for e in entries)
+
+            with mock.patch.object(C.os, "scandir", scandir), mock.patch.object(C.os, "open", opening):
+                self.refused("corpus_mount")
+            self.assertNotIn(mount, opened)
+            opened.clear()
 
     def test_budgets_are_checked_before_reading(self):
         self.write("a.txt", b"x" * 1000)

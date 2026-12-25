@@ -6,13 +6,13 @@ pub const KEY: u8 = 1;
 pub const B64U: u8 = 1 << 1;
 /// RFC 6750 `token68`.
 pub const T68: u8 = 1 << 2;
-/// Everything between the lines of a PEM block, escaped or not.
-pub const PEMB: u8 = 1 << 3;
+/// Brackets that may close the text around an unquoted value.
+pub const CLOSER: u8 = 1 << 3;
 /// Base64url plus the `.` and `=` of a compact JWT.
 pub const JWT: u8 = 1 << 4;
 /// `"`, `'` and the backtick.
 pub const QUOTE: u8 = 1 << 5;
-/// Ends an unquoted value.
+/// White space and quotes, which always end an unquoted value.
 pub const STOP: u8 = 1 << 6;
 /// Ends the region a URL can occupy.
 pub const URL_END: u8 = 1 << 7;
@@ -31,14 +31,8 @@ const fn classes(b: u8) -> u8 {
     if alnum || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+' | b'/' | b'=') {
         set |= T68;
     }
-    if alnum
-        || space
-        || matches!(
-            b,
-            b'+' | b'/' | b'=' | b'\\' | b':' | b',' | b'.' | b'-' | b'_' | b'(' | b')'
-        )
-    {
-        set |= PEMB;
+    if matches!(b, b'<' | b'>' | b')' | b'}' | b']') {
+        set |= CLOSER;
     }
     if alnum || matches!(b, b'-' | b'_' | b'.' | b'=') {
         set |= JWT;
@@ -46,7 +40,7 @@ const fn classes(b: u8) -> u8 {
     if quote {
         set |= QUOTE;
     }
-    if space || quote || matches!(b, b'<' | b'>' | b')' | b'}' | b']') {
+    if space || quote {
         set |= STOP;
     }
     if space || quote || matches!(b, b'<' | b'>' | b'\\') {
@@ -80,8 +74,13 @@ pub struct NeedMore;
 
 /// Longest accepted backslash run before a quote: JSON nested six levels deep.
 pub const MAX_ESCAPES: usize = 63;
-/// Longest accepted run of spaces and tabs around a separator.
+/// Spaces and tabs a recognizer skips by itself. After more, the engine skips the rest and asks
+/// again ([`Wait`](crate::value::Wait)).
 const MAX_BLANKS: usize = 16;
+
+pub fn is_joint(b: u8) -> bool {
+    matches!(b, b'_' | b'-' | b'.')
+}
 
 /// A window of the input. Reading past the end is "no byte" at the end of the input and
 /// [`NeedMore`] anywhere else, so no recognizer can decide on a chunk boundary.
@@ -139,12 +138,45 @@ impl View<'_> {
         }
     }
 
-    pub fn skip_blanks(&self, mut i: usize) -> Result<usize, NeedMore> {
+    /// The end of the blanks at `i`, or of the first [`MAX_BLANKS`], and whether more follow.
+    pub fn blanks(&self, mut i: usize) -> Result<(usize, bool), NeedMore> {
         let limit = i + MAX_BLANKS;
-        while i < limit && self.at(i)?.is_some_and(is_blank) {
+        while self.at(i)?.is_some_and(is_blank) {
+            if i == limit {
+                return Ok((i, true));
+            }
             i += 1;
         }
+        Ok((i, false))
+    }
+
+    /// The end of the white space at `i`, but at most `limit`. Escaped line breaks and tabs count,
+    /// as in JSON inside a JSON string.
+    pub fn space(&self, mut i: usize, limit: usize) -> Result<usize, NeedMore> {
+        while i < limit {
+            match self.at(i)? {
+                Some(b' ' | b'\t' | b'\n' | b'\r') => i += 1,
+                Some(b'\\') => match self.escapes(i)? {
+                    Some((n, Some(b'n' | b'r' | b't'))) => i += n + 1,
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
         Ok(i)
+    }
+
+    /// Length of the line break at `i`, and the backslashes that escape it: 0 for a real one.
+    pub fn line_break(&self, i: usize) -> Result<Option<(usize, usize)>, NeedMore> {
+        match self.at(i)? {
+            Some(b'\n') => Ok(Some((1, 0))),
+            Some(b'\r') => Ok(Some((1 + usize::from(self.at(i + 1)? == Some(b'\n')), 0))),
+            Some(b'\\') => Ok(match self.escapes(i)? {
+                Some((n, Some(b'n' | b'r'))) => Some((n + 1, n)),
+                _ => None,
+            }),
+            _ => Ok(None),
+        }
     }
 
     /// Backslashes at `i`, and the byte after them. `None` when there are too many to be quoting.

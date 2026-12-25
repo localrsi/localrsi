@@ -11,9 +11,10 @@ use localrsi_types::{
     hardware::HostPort,
     id::{ContentHash, HypothesisId},
     inference::{BackendKind, ModelDescriptor},
+    num::MicroUsd,
     redact::Redactor,
     schema,
-    store::{Lease, RunRecord},
+    store::{Lease, RunRecord, SpendSummary},
     swarm::{
         HypothesisStatus, RunConfig, RunPhase, RunReceipt, RunStatus, SwarmConfig, SwarmEvent,
     },
@@ -27,14 +28,15 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    CommandInbox, Gate, Route, SnapshotWriter, Stores, SwarmDeps,
+    AttemptLedger, CommandInbox, Gate, Route, SnapshotWriter, SpendMeter, Stores, SwarmDeps,
     core::{
+        arena::flag,
         hyps::mark,
         state::{REDUCER_VERSION, RouteHeader, RunHeader, SwarmState},
     },
     frame::{ArrowBatches, Batches},
     gate::screen,
-    report,
+    is_free, report,
     runtime::{
         coordinator::{Coordinator, Halt, LEASE_MS, Ports},
         engine::{Engines, Served, Shared},
@@ -110,6 +112,7 @@ pub(crate) struct Report {
 struct Tools {
     discovery: DiscoveryHandle,
     routes: Vec<Route>,
+    meter: Option<Arc<dyn SpendMeter>>,
     batches: Arc<dyn Batches>,
     redactor: Arc<dyn Redactor>,
     clock: Arc<dyn Clock>,
@@ -122,6 +125,7 @@ pub(crate) struct Deps {
     pub(crate) lease: Lease,
     pub(crate) discovery: DiscoveryHandle,
     pub(crate) routes: Vec<Route>,
+    pub(crate) meter: Option<Arc<dyn SpendMeter>>,
     pub(crate) batches: Arc<dyn Batches>,
     pub(crate) verifier: Arc<dyn Verifier>,
     pub(crate) redactor: Arc<dyn Redactor>,
@@ -140,6 +144,7 @@ impl From<SwarmDeps> for Deps {
             lease,
             discovery,
             routes,
+            meter,
             sandbox,
             verifier,
             redactor,
@@ -156,6 +161,7 @@ impl From<SwarmDeps> for Deps {
             lease,
             discovery,
             routes,
+            meter,
             batches,
             verifier,
             redactor,
@@ -169,7 +175,9 @@ impl From<SwarmDeps> for Deps {
     }
 }
 
-/// Runs or resumes.
+/// Runs or resumes. Every stage is boxed: the state machine of the whole run is several times a
+/// frame, and below the deepest stage the engine still has to plan the queries of the Vault. In an
+/// unoptimized build the two did not fit together into the 2 MiB of a test thread (`11b`, P2-M2).
 pub(crate) async fn drive(
     config: SwarmConfig,
     deps: Deps,
@@ -182,6 +190,7 @@ pub(crate) async fn drive(
         lease,
         discovery,
         routes,
+        meter,
         batches,
         verifier,
         redactor,
@@ -244,7 +253,7 @@ pub(crate) async fn drive(
         // CP-86: whatever the crash interrupted, the finalists stay the same.
         Some(frozen) => {
             drop((discovery, routes, batches));
-            let front = Front::start(ports, &ctx.lease, Vec::new()).await?;
+            let front = Front::start(ports, &ctx.lease).await?;
             Stage {
                 ctx,
                 data: Freeze { frozen, front },
@@ -254,30 +263,28 @@ pub(crate) async fn drive(
             let tools = Tools {
                 discovery,
                 routes,
+                meter,
                 batches,
                 redactor,
                 clock,
                 nonce_key: ContentHash(nonce_key),
             };
-            Stage::open(ctx, tools, ports, &run)
-                .await?
-                .finish()
-                .await?
-                .freeze()
-                .await?
+            let scout = Box::pin(Stage::open(ctx, tools, ports, &run)).await?;
+            let challenge = Box::pin(scout.finish()).await?;
+            Box::pin(challenge.freeze()).await?
         }
     };
-    freeze.commit().await?.certify(gate).await?.write().await
+    let gating = Box::pin(freeze.commit()).await?;
+    let report = Box::pin(gating.certify(gate)).await?;
+    Box::pin(report.write()).await
 }
 
 /// Rejects what no layer below checks. Exit code 2.
-fn check(config: &SwarmConfig, routes: &[Route]) -> Result<(), SwarmError> {
+pub(crate) fn check(config: &SwarmConfig, routes: &[Route]) -> Result<(), SwarmError> {
     schema::check("swarm_config", config.schema_version, schema::SWARM_CONFIG)
         .map_err(StoreError::from)?;
-    let priced = routes.iter().any(|route| {
-        let price = route.backend.descriptor().price;
-        price.prompt.0 > 0 || price.completion.0 > 0
-    });
+    let known = |route: &Route| route.known_price().is_some_and(|price| !is_free(price));
+    let priced = routes.iter().any(known);
     let lanes: u64 = routes
         .iter()
         .map(|route| u64::from(route.max_lanes.max(1)))
@@ -316,7 +323,11 @@ fn check(config: &SwarmConfig, routes: &[Route]) -> Result<(), SwarmError> {
             limits.max_step_attempts == 0,
             "max_step_attempts must be at least 1",
         ),
-        // ARC-40.
+        // ARC-40. An unknown price is not a price of zero.
+        (
+            routes.iter().any(|route| route.known_price().is_none()),
+            "the price of a remote model is not known",
+        ),
         (
             priced && config.budget.max_spend.is_none(),
             "a priced model needs max_spend",
@@ -339,6 +350,7 @@ fn model_hash(model: &ModelDescriptor) -> Result<ContentHash, StoreError> {
 fn route_header(routes: &[Route], index: usize) -> Result<RouteHeader, StoreError> {
     let route = &routes[index];
     let model = route.backend.descriptor();
+    let price = route.known_price().unwrap_or(model.price);
     // Routes to one address share its cache and its memory.
     let server = |other: &Route| {
         let other = other.backend.descriptor();
@@ -365,8 +377,8 @@ fn route_header(routes: &[Route], index: usize) -> Result<RouteHeader, StoreErro
         server: routes.iter().position(server).unwrap_or(index) as u8,
         // A server that nobody here started answers `restart` with `Unsupported`.
         owned: !matches!(model.backend, BackendKind::RemoteApi | BackendKind::Replay),
-        price_prompt: model.price.prompt.0,
-        price_completion: model.price.completion.0,
+        price_prompt: price.prompt.0,
+        price_completion: price.completion.0,
     })
 }
 
@@ -406,9 +418,8 @@ impl RunContext {
     /// Writes what is left of the search and lets go of everything an agent could use.
     async fn close(&self, coordinator: Coordinator) -> Result<Front, SwarmError> {
         let (state, engines, ports) = coordinator.finish().await?;
-        let known = state.commands.iter().copied().collect();
         drop((state, engines));
-        Ok(Front::start(ports, &self.lease, known).await?)
+        Ok(Front::start(ports, &self.lease).await?)
     }
 
     /// The run ends early, because `why`. Everything done so far is kept, and it can go on later.
@@ -526,6 +537,7 @@ impl Stage<Scout> {
         let Tools {
             discovery,
             routes,
+            meter,
             batches,
             redactor,
             clock,
@@ -548,8 +560,22 @@ impl Stage<Scout> {
                 let reason = "the run was started with other models".to_owned();
                 return Err(SwarmError::Config { reason });
             }
+            let attempts = store.attempts(ctx.lease.run_id).await?;
+            if let Some(meter) = &meter {
+                // `11`, H-4: the failed turns of an open step are in the store when it ends. Of
+                // the turn in flight, the store has every try (`11f`, H-4).
+                let open = state.slots.iter().filter(|slot| slot.has(flag::STEP_OPEN));
+                let tries: u64 = open
+                    .map(|slot| slot.wasted_spend + slot.lost(&attempts))
+                    .sum();
+                let SpendSummary {
+                    settled, reserved, ..
+                } = run.spend;
+                meter.carry_over(MicroUsd(settled.0 + reserved.0 + tries));
+            }
             let levels = Levels::load(&*store, &header.levels).await?;
-            (header, levels, Kernel::resume(state, ctx.lease.epoch, now)?)
+            let kernel = Kernel::resume(state, ctx.lease.epoch, attempts, now)?;
+            (header, levels, kernel)
         } else {
             let config = &ctx.config;
             let islands = island_count(config.islands, config.trajectories);
@@ -580,6 +606,9 @@ impl Stage<Scout> {
             let kernel = Kernel::open(header.clone(), now, Some(Box::new(side)))?;
             (header, levels, kernel)
         };
+        if let Some(meter) = &meter {
+            meter.record_in(AttemptLedger::new(&ctx.stores, ctx.lease.clone()));
+        }
         let engines = Engines {
             store,
             header: Arc::new(header),
@@ -588,6 +617,7 @@ impl Stage<Scout> {
                 .into_iter()
                 .map(|route| Served::new(route.backend, route.adapter))
                 .collect(),
+            meter,
             discovery,
             batches,
             verifier: Arc::clone(&ctx.verifier),
@@ -624,13 +654,12 @@ impl Stage<Challenge> {
             .await?;
         let (state, engines, ports) = coordinator.finish().await?;
         let frozen = self.ctx.finalists(&state, &engines).await?;
-        let known = state.commands.iter().copied().collect();
         drop(state);
         // A second owner would be an effect of an agent that still runs.
         let engines = Arc::into_inner(engines)
             .ok_or_else(|| conflict("a quiet run", "a freeze with work in flight"))?;
         drop(engines);
-        let front = Front::start(ports, &self.ctx.lease, known).await?;
+        let front = Front::start(ports, &self.ctx.lease).await?;
         Ok(Stage {
             ctx: self.ctx,
             data: Freeze { frozen, front },

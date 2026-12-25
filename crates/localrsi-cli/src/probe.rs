@@ -171,13 +171,7 @@ fn table(hardware: &HardwareProfile, plan: &TierPlan, decode: Option<&Decode>) -
 
 /// One request of 128 tokens to the planned model on the first running server (`--bench`).
 async fn decode(app: &App, hardware: &HardwareProfile, plan: &TierPlan) -> anyhow::Result<Decode> {
-    let args = crate::cli::BackendArgs {
-        provider: crate::cli::ProviderArg::Local,
-        endpoint: None,
-        api_key_env: None,
-        max_dollars: None,
-        hybrid_frontier: None,
-    };
+    let args = crate::cli::BackendArgs::local(None);
     let backends = crate::model::connect(app, &args, None, Some(hardware), Some(plan)).await?;
     let backend = backends.primary;
     let model = backend.descriptor().clone();
@@ -202,6 +196,7 @@ async fn decode(app: &App, hardware: &HardwareProfile, plan: &TierPlan) -> anyho
         adapter: None,
         deadline_ms: 120_000,
         hint: None,
+        guard: Default::default(),
     };
     let started = Instant::now();
     let mut stream = backend.complete(request).await?;

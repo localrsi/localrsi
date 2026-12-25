@@ -9,11 +9,11 @@ use localrsi_types::{
     id::{AgentId, ContentHash},
     inference::{
         BackendKind, CompletionRequest, CompletionStream, EgressClass, InferenceBackend,
-        LoraAdapterRef, ModelDescriptor,
+        LoraAdapterRef, ModelDescriptor, PromptGuard,
     },
 };
 use serde_json::json;
-use tokio::time::{Instant, sleep, timeout_at};
+use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 
 use crate::{
     AdapterStatus, CircuitOpen, CircuitState, ConnectOptions, KvTelemetry, StopCause, TurnReport,
@@ -24,7 +24,7 @@ use crate::{
     capability::{self, LlamaAdapter, Logprobs, llama_adapters},
     config::RouterConfig,
     connection::Connection,
-    endpoint::{Endpoint, is_ollama_cloud_model},
+    endpoint::{Endpoint, is_ollama_cloud_model, is_remote_model},
     failure::{Failure, millis},
     providers::{Provider, ProviderConfig, ProviderPreset},
     retry,
@@ -77,6 +77,61 @@ fn fp16_slots(planned: u32, model: &ModelDescriptor) -> u32 {
     u32::try_from(slots).unwrap_or(planned).clamp(1, planned)
 }
 
+/// The serialized prompt. It has the guard of its request, because the network may hold it longer
+/// than the router does.
+pub(crate) struct Prompt {
+    body: Vec<u8>,
+    _guard: PromptGuard,
+}
+
+impl Prompt {
+    pub(crate) const fn new(body: Vec<u8>, guard: PromptGuard) -> Self {
+        Self {
+            body,
+            _guard: guard,
+        }
+    }
+}
+
+impl AsRef<[u8]> for Prompt {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
+}
+
+/// The body of a turn, kept for a retry until a fixed time after it was first sent (ARC-20). The time
+/// goes on while a server does not answer, while the turn waits for its next try and while it waits
+/// for a slot. When it is over, the body is dropped, and the caller decides about another try: the
+/// swarm has a backoff that needs no prompt in memory (`11f`, P2-M2).
+struct Kept {
+    body: Option<Bytes>,
+    until: Option<Instant>,
+}
+
+impl Kept {
+    /// `None` before the body was sent, when no time runs yet.
+    fn until(&self, deadline: Instant) -> Instant {
+        self.until.map_or(deadline, |until| until.min(deadline))
+    }
+
+    fn is_over(&self) -> bool {
+        self.until.is_some_and(|until| Instant::now() >= until)
+    }
+
+    /// Waits for `work`, and drops the body if its time is over before that.
+    async fn during<T>(&mut self, work: impl Future<Output = T>) -> T {
+        let mut work = std::pin::pin!(work);
+        if let (Some(until), true) = (self.until, self.body.is_some()) {
+            tokio::select! {
+                biased;
+                done = &mut work => return done,
+                () = sleep_until(until) => self.body = None,
+            }
+        }
+        work.await
+    }
+}
+
 impl Router {
     /// Checks egress, pins the address and runs the capability test.
     pub async fn connect(
@@ -114,7 +169,10 @@ impl Router {
         if let (Some(name), None) = (provider.preset.api_key_env(), &options.api_key) {
             return Err(unsupported(format!("this provider without a key ({name})")));
         }
-        let billing = Billing::new(&config.cost, provider.preset, &model)?;
+        let remote = is_remote_model(&model) || !endpoint.is_loopback();
+        let billing = Billing::new(&config.cost, provider.preset, &model, remote)?;
+        // Whoever plans with this model has to plan with the price it is billed at.
+        model.price = billing.pricing.token_price();
         let provider = Provider::new(&provider, &billing)?;
         let scrubber = Arc::new(Scrubber {
             redactor: options.redactor,
@@ -132,7 +190,7 @@ impl Router {
         let measured = tokio::select! {
             biased;
             () = config.shutdown.cancelled() => Err(Failure::Shutdown),
-            measured = capability::measure(&connection, &model, &config) => measured,
+            measured = capability::measure(&connection, &model, &config, billing.is_billable()) => measured,
         }
         .map_err(fail)?;
         let llama = match measured.dialect {
@@ -264,20 +322,27 @@ impl Router {
         headers
     }
 
-    /// Sends the body. Keeps a copy for a retry only as long as the policy says (ARC-20).
+    /// Sends the body. Keeps a copy only if there can be another try, and only as long as the policy
+    /// says since the first one (ARC-20).
     async fn dispatch(
         &self,
-        body: &mut Option<Bytes>,
+        kept: &mut Kept,
+        attempt: u32,
         headers: Vec<(&'static str, String)>,
     ) -> Result<HttpResponse, Failure> {
-        let bytes = body.clone().unwrap_or_default();
-        let mut send = std::pin::pin!(self.shared.connection.chat(bytes, headers));
-        tokio::select! {
-            biased;
-            response = &mut send => return response,
-            () = sleep(self.shared.config.retry.keep_body) => *body = None,
-        }
-        send.await
+        let retry = &self.shared.config.retry;
+        kept.until
+            .get_or_insert_with(|| Instant::now() + retry.effective_keep_body());
+        let bytes = if attempt < retry.attempts {
+            kept.body.clone()
+        } else {
+            kept.body.take()
+        };
+        let send = self
+            .shared
+            .connection
+            .chat(bytes.unwrap_or_default(), headers);
+        kept.during(send).await
     }
 
     async fn start(&self, request: CompletionRequest) -> Result<Turn, Failure> {
@@ -291,6 +356,8 @@ impl Router {
         let broke = |reason: BudgetExhausted| Failure::Refused(reason.into_error(redactor));
         let most = self.billing.upper_bound(&request);
         self.billing.governor.check(most).map_err(broke)?;
+        // Between two tries nothing is in flight, and what the first one cost must stay known.
+        let _open = self.billing.governor.hold_step(step);
         // Slot first: a waiting request must not hold a second copy of its prompt.
         let permit = timeout_at(deadline, shared.admission.acquire(step));
         let mut permit = Some(permit.await.map_err(late)?);
@@ -332,18 +399,34 @@ impl Router {
         let body = chat_body(&request, &target).map_err(Failure::Refused)?;
         let (max_tokens, trace) = (request.sampling.max_tokens, request.token_logprobs);
         let prompt_bytes: usize = request.messages.iter().map(|m| m.content.get().len()).sum();
+        let guard = request.guard.clone();
         drop(request);
-        let mut body = Some(Bytes::from(body));
+        let mut kept = Kept {
+            body: Some(Bytes::from_owner(Prompt::new(body, guard))),
+            until: None,
+        };
         let headers = self.affinity_headers(agent, prefix);
 
         let mut attempts = 0;
         let mut charged = NanoUsd::ZERO;
+        // Why there is another try, and what the caller hears if there is no time for it.
+        let mut last: Option<(Failure, CostSource)> = None;
         loop {
+            // No turn waits for a slot with a prompt that it may not send any more.
+            let limit = kept.until(deadline);
+            let given = |last: Option<(Failure, CostSource)>, charged| match last {
+                Some((failure, source)) if Instant::now() < deadline => {
+                    self.report_failure(step, tag, prefix, attempts, begun, (charged, source));
+                    failure
+                }
+                _ => Failure::Deadline,
+            };
             let held = match permit.take() {
                 Some(permit) => permit,
-                None => timeout_at(deadline, shared.admission.acquire(step))
-                    .await
-                    .map_err(late)?,
+                None => match timeout_at(limit, shared.admission.acquire(step)).await {
+                    Ok(permit) => permit,
+                    Err(_) => return Err(given(last, charged)),
+                },
             };
             let pass = shared.breaker.admit().map_err(|wait| {
                 Failure::CircuitOpen(CircuitOpen {
@@ -351,14 +434,37 @@ impl Router {
                 })
             })?;
             if pass.trial {
-                let health = timeout_at(deadline, self.check_health()).await;
+                let health = kept.during(timeout_at(deadline, self.check_health())).await;
                 if let Err(failure) = health.unwrap_or(Err(Failure::Deadline)) {
                     shared.settle(&failure, &held, pass);
                     return Err(failure);
                 }
             }
             // Last, so that no failure above holds or costs anything.
-            let bill = self.billing.reserve(step, most).map_err(broke)?;
+            let mut bill = self.billing.reserve(step, most).map_err(broke)?;
+            // `11f`, H-4: this try is on disk before a byte of it leaves.
+            let record = timeout_at(deadline, self.billing.record(step, most));
+            let recorded = kept.during(record).await;
+            let entry = match recorded {
+                Ok(Ok(entry)) => entry,
+                failed => {
+                    let failure = match failed {
+                        Ok(Err(error)) => Failure::Refused(error),
+                        _ => Failure::Deadline,
+                    };
+                    shared.settle(&failure, &held, pass);
+                    return Err(failure);
+                }
+            };
+            if kept.is_over() {
+                // Nothing was sent: no cost, no verdict, and the slot is free.
+                drop((kept, bill, pass, held));
+                if let Some(entry) = entry {
+                    entry.settle(NanoUsd::ZERO).await;
+                }
+                return Err(given(last, charged));
+            }
+            bill.sent();
             attempts += 1;
             let kv_clock = shared.telemetry(|telemetry| telemetry.kv_clock());
             let first_token = if stream {
@@ -369,7 +475,7 @@ impl Router {
             let first_token_at = Instant::now() + first_token;
             let response = timeout_at(
                 first_token_at.min(deadline),
-                self.dispatch(&mut body, headers.clone()),
+                self.dispatch(&mut kept, attempts, headers.clone()),
             )
             .await
             .unwrap_or_else(|_| {
@@ -411,6 +517,7 @@ impl Router {
                         slot: slot.take(),
                         adapter,
                         bill,
+                        entry,
                     };
                     let assembler = Assembler::new(
                         &shared.connection.scrubber,
@@ -440,6 +547,11 @@ impl Router {
             shared.settle(&failure, &held, pass);
             // Others may use the slot during the wait.
             drop(held);
+            // The disk may be slow, and the time of the body goes on (`11f` round 3). The entry is
+            // settled in any case. Without a body there is no other try.
+            if let Some(entry) = entry.filter(|_| source == CostSource::Nothing) {
+                kept.during(entry.settle(NanoUsd::ZERO)).await;
+            }
             let wait = retry::delay(
                 &config.retry,
                 config.seed,
@@ -448,13 +560,15 @@ impl Router {
                 failure.retry_after(),
             )
             .filter(|wait| {
-                failure.retryable() && body.is_some() && Instant::now() + *wait < deadline
+                let next = Instant::now() + *wait;
+                failure.retryable() && kept.body.is_some() && next < kept.until(deadline)
             });
             let Some(wait) = wait else {
                 self.report_failure(step, tag, prefix, attempts, begun, (charged, source));
                 return Err(failure);
             };
             tracing::debug!(step = %step, attempts, wait_ms = millis(wait), "retry");
+            last = Some((failure, source));
             sleep(wait).await;
         }
     }

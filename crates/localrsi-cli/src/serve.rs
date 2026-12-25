@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use crate::{
     app::{App, hex},
-    cli::{BackendArgs, Exit, ProviderArg},
+    cli::{BackendArgs, Exit},
 };
 
 const TOKEN_VARIABLE: &str = "LOCALRSI_SERVE_TOKEN";
@@ -58,13 +58,7 @@ fn token() -> anyhow::Result<String> {
 
 pub async fn run(app: &App, bind: SocketAddr) -> anyhow::Result<Exit> {
     let token = token()?;
-    let local = BackendArgs {
-        provider: ProviderArg::Local,
-        endpoint: std::env::var("LOCALRSI_ENDPOINT").ok(),
-        api_key_env: None,
-        max_dollars: None,
-        hybrid_frontier: None,
-    };
+    let local = BackendArgs::local(std::env::var("LOCALRSI_ENDPOINT").ok());
     let (hardware, plan) = crate::probe::detect().await?;
     let backend = match crate::model::connect(app, &local, None, Some(&hardware), Some(&plan)).await
     {
@@ -223,6 +217,7 @@ async fn chat(State(state): State<Shared>, body: Json<ChatBody>) -> Response {
         adapter: None,
         deadline_ms: 300_000,
         hint: None,
+        guard: Default::default(),
     };
     let mut stream = match backend.complete(request).await {
         Ok(stream) => stream,

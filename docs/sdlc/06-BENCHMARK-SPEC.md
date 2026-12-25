@@ -167,7 +167,7 @@ One receipt per suite, per host class, per attempt. This is the normative schema
     "schema_version": {"const": 1},
     "receipt_id": {"type": "string", "pattern": "^blake3:[0-9a-f]{64}$"},
     "bench": {"enum": ["b1", "b2", "b3a", "b3b", "b4", "b5a", "b5b"]},
-    "profile": {"enum": ["gate", "dev", "smoke"]},
+    "profile": {"enum": ["gate", "nightly", "dev", "smoke"]},
     "attempt": {"type": "integer", "minimum": 1},
     "git_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
     "git_dirty": {"type": "boolean"},
@@ -772,8 +772,8 @@ Runs on R-MAC and R-LINUX, release profile, quiet machine (section 1.6). Every g
 | SYS-4 | Streaming redaction | One thread. Section 5.3 | GB/s, anchors per KiB, matches, growth ratios | NFR-007, NFR-016 |
 | SYS-5 | `monty` transforms | 10,000 transforms: 20 feature programs × 500 inputs, through the supervised worker processes of `04` section 7 | Transforms/s, p50 and p99, peak RSS, wrong results, host crashes | FR-031, FR-032 |
 | SYS-6 | SQL memo cache | Section 5.4 | Query reduction, hit rate, bytes, wrong results | NFR-008, FR-025 |
-| SYS-7 | Scheduler overhead | From the SYS-1 trace at 1,000 agents: time per step minus fake model and query time | p50, p99 | NFR-011 |
-| SYS-8 | Soak | 1,000 agents for 8 hours | RSS slope after the first hour | NFR-003 |
+| SYS-7 | Scheduler overhead | From the SYS-8 run: time from the end of a model call to the start of the next one on the free lane. Section 5.5 | p50, p99 | NFR-011 |
+| SYS-8 | Soak | One discovery of the real swarm with 1,000 agents for 8 hours. Section 5.5 | RSS slope after the first hour, with its 95% interval | NFR-003 |
 
 **SYS-3 corpus.** The first 10,000 distinct Scout queries of at most 2 KB from the gate run of `B1`, in seeded order. Before `B1` exists, CI uses a fixed synthetic corpus with the same size bands. The result is labeled with the corpus used, and only the `B1` corpus can satisfy the gate. A p95 needs enough samples, so each gated band has at least 1,000 queries. If `B1` yields fewer in the stress band, the fixed synthetic corpus fills it up to 1,000 and the receipt states how many were added. The typical band is never filled.
 
@@ -825,6 +825,44 @@ A synthetic workload would let its author choose the answer, so none is used. If
 `benchmarks/baselines/python_ref` implements the same functions: `asyncio` agents with SQLite state, `sqlglot` rewriting, `re`-based redaction with patterns compiled once, and a dictionary memo cache keyed on `sqlglot`'s canonical SQL. Python 3.12, locked dependencies.
 
 Fairness rules: it passes the same functional fixtures as the Rust code, it is warmed up, its source is public, and a reviewer other than its author approves it before the freeze. For SYS-5 the baseline is CPython running each transform in a fresh `python3 -I` process, which is the usual way to isolate generated code; a persistent worker pool is also published. Ratios are published. Only SYS-5 is gated against the baseline.
+
+### 5.5 Soak of the real swarm (SYS-7, SYS-8)
+
+**Load.** A process of its own runs one `discover` on the path of the command line: the coordinator with 1,000 agents and 128 lanes, `state.db` and the Vault ledger on disk, a temporal split, a small DataFusion source, `monty` workers and the memory governor. Only the model is a fake. A call takes half to one and a half times its mean, 6 s or more. Of 100 answers, 60 ask for one of 400 results, 15 for a new one, 15 make a claim, 5 run a transform and 5 are not an action. The memo budget is 4 MiB, because the 64 MiB of a normal run take hours to fill. The parent makes the data and the answers before it starts the process, so what a generator leaves in the allocator is not weighed. The load has to last for the whole window: pruning and the novelty gate are off, because the model has 600 claims and the gate would end every agent as stalled after some 45 turns. Each of the 15 claims is therefore measured and examined again, which is more work than a refusal. An agent then has 196 turns on average before its context is full, and a profile plans at most 128,400 for all 1,000, burst included. A run that ends before its window measures nothing, and both gates are void.
+
+| Profile | Short turns | Warm-up in total | Window |
+| :--- | ---: | ---: | ---: |
+| `gate` | 60 s | 1 hour | 7 hours |
+| `nightly` | 60 s | 15 minutes | 30 minutes |
+| `dev` | 20 s | 30 s | 60 s |
+| `smoke` | 5 s | 10 s | 20 s |
+
+**SYS-7.** There are always more agents ready than lanes, so a lane that becomes free is filled at once. What lies between the end of one call and the start of the next is the scheduler alone: the end of the call, the reducer, the grant, the commit with both, and the dispatch of a prompt whose messages were made while the lanes were busy (`08`, CP-36a). If two others were expected instead, they are made during the commit, and what takes longer is a part of the gap. The answer is read while the lane has its next call already (`CallEnded`, `08`, CP-37). When 4 others are being read, and on a route whose cache is in the lane, reading it is a part of the gap. The process counts these gaps in buckets that are 1% wide, and the receipt has the buckets. The percentiles are recomputed from them. Fewer than 100 gaps are void.
+
+**SYS-8.** The parent reads the resident set every 5 s with `ps`, and the receipt has every sample. The slope is a least-squares line through the samples of the window. Neighbouring samples are alike, so its 95% interval uses the standard error of Newey and West over `1.3 sqrt(n)` lags with the quantiles of Kiefer and Vogelsang, and it is never narrower than the 16 KiB pages allow.
+
+| Interval | Verdict of G-B4-10 |
+| :--- | :--- |
+| Upper end below 1 MB per hour | Pass |
+| Lower end at 1 MB per hour or more, and at least 1 MB grown in the window | Fail |
+| Anything else | Void. The window is too short to tell |
+
+**The samples must cover the window.** Four values that agree are a flat line and prove nothing. The window is `[warm-up, warm-up + window)`, one interval for the coverage and for the line. The last sample of a run comes at its end or a moment later. It shows that the process was still there. It is in no slot, and the line does not go through it or through any later one. In every profile, a slope exists only if all of this holds:
+
+| Rule | Limit |
+| :--- | :--- |
+| Order | The time of each sample is after that of the one before, also in the warm-up |
+| Number | At least 10 in the window |
+| Coverage | At least 80% of the 5 s slots of the window hold a sample: 10 of 12 in `dev`, 288 of 360 in `nightly`, 4,032 of 5,040 in `gate` |
+| Largest gap | 60 s, including the gaps at both ends of the window |
+
+Otherwise there is no slope: G-B4-10 is void, and so is the receipt as evidence for a release. The values of both rows, SYS-7 and SYS-8, state what explains a run: `model_calls`, `expected_samples`, `missing_samples`, `unread_samples` (where `ps` gave no answer), `max_gap_seconds`, `suspended_seconds`, and `diagnostics` of the process itself, with its pauses, the seconds at each memory level, the peak of the governed bytes, battery, thermal state and free disk.
+
+The diagnostic log of the soak, `stderr.log`, is created with mode 0600, whatever the umask.
+
+**The load must have been there.** A swarm that pauses, for example on a low battery, has no overhead and flat memory. Neither gate can pass unless the window had at least 80% of its planned model calls, counted from the gaps. A failure counts in any case.
+
+A minute cannot show 1 MB per hour: that is one page. `dev` finds gross leaks only, and its receipt says `void` when it cannot tell more.
 
 ---
 
@@ -912,6 +950,7 @@ localrsi bench gate --release v0.1.0   # Go/No-Go over all receipts; runs no ben
 | Flag | Meaning |
 | :--- | :--- |
 | `--profile gate` | Seeds from the beacon, all protocol rules enforced. Trial counts cannot be overridden |
+| `--profile nightly` | `dev`, with the 30-minute soak of NFR-003 (section 5.5). Exit 8 when the soak cannot tell |
 | `--profile dev` | **Default.** Development seeds, any size. The receipt can never satisfy a gate |
 | `--profile smoke` | Fake backend, 2 units per suite, runs in CI on every merge |
 | `--resume` | Continues an interrupted attempt from committed trials only |
@@ -919,7 +958,7 @@ localrsi bench gate --release v0.1.0   # Go/No-Go over all receipts; runs no ben
 
 **Order.** `b4` (all except SYS-3, SYS-4 and SYS-6 on gate corpora), `b1`, `b2`, the remaining `b4` benchmarks, `b3`, `b5`. The corpora of `B4` come from `B1` and `B2`.
 
-**Exit codes.** 0: all gates evaluated here passed. 7: at least one gate failed. 8: void or incomplete. 5: preflight refused, for example wrong host class. All codes are defined in `01` section 2.2 and in `Exit` in `03` section 5.12.
+**Exit codes.** 0: all gates evaluated here passed. 7: at least one gate failed. 8: void or incomplete: for `gate` and `bench gate`, any required gate that is void or missing; for `nightly`, G-B4-09 or G-B4-10. 5: preflight refused, for example wrong host class. All codes are defined in `01` section 2.2 and in `Exit` in `03` section 5.12.
 
 **Layout**
 
@@ -980,8 +1019,8 @@ benchmarks/v0.1/
 | G-B4-06 | Doubling ratio ≤ 2.2 for every input family, and slope ≤ 1.05 | NFR-016 |
 | G-B4-07 | 10,000 `monty` transforms: 0 wrong results, 0 host crashes, at least 10× the throughput of a fresh CPython process per transform | `06` |
 | G-B4-08 | Memo cache reduces database queries by at least 10×, with 0 wrong results | NFR-008 |
-| G-B4-09 | Scheduler overhead p99 < 5 ms per step | NFR-011 |
-| G-B4-10 | RSS growth < 1 MB per hour over the 8-hour soak | NFR-003 |
+| G-B4-09 | Scheduler overhead p99 < 5 ms per step, from the gaps of the soak | NFR-011 |
+| G-B4-10 | RSS growth < 1 MB per hour over the 8-hour soak: the upper end of the 95% interval of the slope. A receipt with a shorter soak is void for a release | NFR-003 |
 | **B5** | | |
 | G-B5A-01 | Speedup ≥ 1.85 on 2 Macs and ≥ 3.4 on 4 | NFR-032 |
 | G-B5A-02 | Broadcast overhead < 2% for 2 and 4 Macs | NFR-033 |

@@ -384,18 +384,69 @@ async fn a_call_without_a_bill_is_charged_only_if_it_may_have_run() {
 }
 
 #[tokio::test]
-async fn a_cap_needs_a_price() {
+async fn h3_a_remote_model_needs_a_price_with_and_without_a_cap() {
     let server = Arc::new(Model::new(Kind::Muse));
     let url = serve_axum(server.clone()).await;
-    let model = on_loopback(ProviderPreset::OpenRouter, "some/new-model", &url);
-    let config = cloud_config(ProviderPreset::OpenRouter, Some(1.0));
-    let error = Router::connect(model, keyed(EgressClass::Transcripts), config).await;
-    let error = error.err().unwrap();
-    assert!(
-        matches!(error, InferenceError::Unsupported { .. }),
-        "{error}"
-    );
+    for provider in [ProviderPreset::OpenRouter, ProviderPreset::Together] {
+        for cap in [Some(1.0), None] {
+            let model = on_loopback(provider, "some/new-model", &url);
+            let config = cloud_config(provider, cap);
+            let error = Router::connect(model, keyed(EgressClass::Transcripts), config).await;
+            let error = error.err().unwrap();
+            assert!(
+                matches!(&error, InferenceError::Unsupported { capability }
+                    if capability.contains("price is not known")),
+                "{error}"
+            );
+        }
+    }
     assert!(server.seen.lock().unwrap().is_empty());
+}
+
+/// `11f`, H-4a: a model that somebody sends a bill for gets no test request, whatever server it is
+/// on. The first completion is one that the budget and the journal know about.
+#[tokio::test]
+async fn h4_a_billable_model_is_connected_without_a_completion() {
+    let price = ModelPricing::per_million(0.5, None, 1.5).unwrap();
+    for kind in [
+        Kind::Ollama,
+        Kind::Llama,
+        Kind::Vllm,
+        Kind::Sglang,
+        Kind::Mlx,
+    ] {
+        for (hosted, priced) in [(true, true), (true, false), (false, true), (false, false)] {
+            // Only Ollama passes a request on to a service, and only by the name of the model.
+            if hosted && kind != Kind::Ollama {
+                continue;
+            }
+            let server = Arc::new(Model::new(kind));
+            let url = serve_axum(server.clone()).await;
+            let mut model = descriptor(kind, &url);
+            if hosted {
+                "mock-model:cloud".clone_into(&mut model.backend_model);
+            }
+            let mut config = config();
+            config.cost.pricing = Some(if priced { price } else { ModelPricing::FREE });
+            // One micro-dollar.
+            config.cost.governor = DollarBudgetGovernor::new(Some(0.000_001)).unwrap();
+            let governor = config.cost.governor.clone();
+            let allowed = ConnectOptions {
+                egress: EgressClass::Transcripts,
+                ..options(4)
+            };
+            let router = Router::connect(model, allowed, config).await.unwrap();
+            let what = format!("{kind:?}, hosted: {hosted}, priced: {priced}");
+            let asked = server.take_chats().len();
+            assert_eq!(asked == 0, hosted || priced, "{what}: {asked}");
+            assert_eq!(governor.snapshot().spent_usd.get(), 0.0);
+            if priced {
+                let refused = router.complete(request(1)).await;
+                assert!(refused.is_err(), "{what}: more than the budget");
+                assert!(server.take_chats().is_empty(), "{what}");
+            }
+        }
+    }
 }
 
 struct Pair {
@@ -433,6 +484,34 @@ async fn turn(pair: &Pair, work: Work, n: u32) -> (Arm, RouteReason, String) {
     let routed = pair.hybrid.complete(work, request(n)).await.unwrap();
     let text = collect(routed.stream).await.unwrap().text;
     (routed.arm, routed.reason, text)
+}
+
+/// Audit H-4: whoever reserves dollars for a lane sees the price of the arm that it may use, and
+/// the governor knows what the turn really cost.
+#[tokio::test]
+async fn h4_a_frontier_turn_is_priced_as_one() {
+    let pair = pair(100.0, HybridPolicy::default()).await;
+    let price = |work| pair.hybrid.lane(work).descriptor().price;
+    assert_eq!(price(Work::scout(0)), TokenPrice::default());
+    for work in [Work::skeptic(), Work::crossover(), Work::scout(2)] {
+        assert_eq!(price(work), quarter().token_price(), "{work:?}");
+    }
+    let lane = pair.hybrid.lane(Work::skeptic());
+    let mut named = lane.descriptor().clone();
+    named.price = TokenPrice::default();
+    // The rest names the model that takes every request in the end, so no step ID changes.
+    assert_eq!(&named, pair.hybrid.backend(Arm::Cheap).descriptor());
+
+    pair.cloud.push(openrouter_answer("deep", json!(0.02)));
+    let stream = lane.complete(request(1)).await.unwrap();
+    collect(stream).await.unwrap();
+    assert_eq!(pair.governor.step_cost(request(1).step_id), Some(usd(0.02)));
+    let stream = pair.hybrid.lane(Work::scout(0)).complete(request(2)).await;
+    collect(stream.unwrap()).await.unwrap();
+    assert_eq!(
+        pair.governor.step_cost(request(2).step_id),
+        Some(NanoUsd::ZERO)
+    );
 }
 
 #[tokio::test]
@@ -576,4 +655,49 @@ async fn the_bandit_learns_reward_per_dollar_from_real_costs() {
         assert_eq!((arm, reason), (Arm::Cheap, RouteReason::Exploratory));
         assert!(!pair.hybrid.reward(step(999), FiniteF64::ZERO));
     }
+}
+
+/// `11f`, P2-M2: whoever limits the prompts in memory hears of the end of one when its last copy is
+/// dropped: neither after a fixed time while a hybrid route keeps one for its fallback, nor later
+/// than that.
+#[tokio::test]
+async fn p2_m2_the_copy_for_the_fallback_holds_the_guard() {
+    let pair = pair(100.0, HybridPolicy::default()).await;
+    let guarded = |n| {
+        let held = Arc::new(());
+        let copies = Arc::downgrade(&held);
+        let request = CompletionRequest {
+            guard: PromptGuard::new(held),
+            ..request(n)
+        };
+        (request, move || copies.strong_count() > 0)
+    };
+    let freed = async |held: &(dyn Fn() -> bool + Sync)| {
+        while held() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let arrived = async |model: &Model| {
+        while model.take_chats().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+
+    // The frontier needs 2.5 s to say that it is busy. The router lets go of its body after 1 s.
+    let (first, held) = guarded(1);
+    pair.cloud
+        .push(Reply::json(503, &json!({ "error": "busy" })).after(2_500));
+    pair.local.push(Reply::say("late").after(4_000));
+    let hybrid = pair.hybrid.clone();
+    let turn = tokio::spawn(async move { hybrid.complete(Work::skeptic(), first).await });
+    arrived(&pair.cloud).await;
+    tokio::time::sleep(Duration::from_millis(1_700)).await;
+    assert!(held(), "the copy for the fallback is still here");
+    arrived(&pair.local).await;
+    assert!(held(), "and so is the body for a retry of the cheap model");
+    let limit = Duration::from_secs(2);
+    tokio::time::timeout(limit, freed(&held)).await.unwrap();
+    assert!(!turn.is_finished(), "nobody has waited for the answer");
+    let routed = turn.await.unwrap().unwrap();
+    assert_eq!(routed.reason, RouteReason::Fallback);
 }

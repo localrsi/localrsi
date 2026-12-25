@@ -4,6 +4,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
+use futures_util::StreamExt;
 use localrsi_types::{
     data::{QueryFingerprint, QueryReceipt, TableRef},
     error::{ErrorClass, StoreError, VerifyError},
@@ -24,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     action::{self, Action},
-    engine::{Answer, Engines, Failed, Fetched, millis_since, steady},
-    pool::Priority,
+    engine::{Answer, Engines, Failed, Fetched, SQL_PLACES, millis_since, steady},
+    pool::{Place, Priority},
     prompt::{Spoken, falsifier_name},
     turn::claim_hash,
 };
@@ -130,7 +131,7 @@ pub(crate) async fn run(
         found = work(engines, job) => found,
     };
     let packed = match found {
-        Ok(found) => {
+        Ok((found, _place)) => {
             let message = found.message.pack();
             message
                 .map(|message| (message, found.result, found.memo, found.side))
@@ -186,7 +187,15 @@ fn permanent(cause: Cause) -> Failed {
     Failed::new(ErrorClass::Permanent, cause)
 }
 
-async fn work(engines: &Arc<Engines>, job: &ToolJob) -> Result<Found, Failed> {
+async fn work(engines: &Arc<Engines>, job: &ToolJob) -> Result<(Found, Place), Failed> {
+    // Until then only the job is in memory, however many agents wait (CP-109). The box is part of
+    // that: without it each of them has room for everything that the tool will do, 4 KB.
+    let place = engines.shared.tools.enter(job.priority).await;
+    let found = Box::pin(act(engines, job)).await?;
+    Ok((found, place))
+}
+
+async fn act(engines: &Arc<Engines>, job: &ToolJob) -> Result<Found, Failed> {
     let stored = |error: StoreError| Failed::from(&error);
     let blob = engines.packed(job.output).await.map_err(stored)?;
     let Spoken::Assistant { text } = Spoken::unpack(&blob).map_err(stored)? else {
@@ -630,13 +639,15 @@ async fn battery(
             .await?
             .map_err(|error| Failed::from(&error))?
     };
-    // The pool lets 4 of them run at once, and a lost caller drops them all.
-    let fetches = plan
-        .queries
-        .iter()
-        .map(|query| async { (query.key.clone(), engines.fetch(&query.sql, priority).await) });
+    // As many at once as the pool can run. The plan of a claim has dozens, and each one that waits in
+    // the pool has been analysed already (CP-109). A lost caller drops them all.
+    let fetches = plan.queries.into_iter().map(|query| {
+        let engines = Arc::clone(engines);
+        async move { (query.key, engines.fetch(&query.sql, priority).await) }
+    });
+    let mut answers = futures_util::stream::iter(fetches).buffered(SQL_PLACES);
     let mut evidence = BTreeMap::new();
-    for (key, answer) in futures_util::future::join_all(fetches).await {
+    while let Some((key, answer)) = answers.next().await {
         match answer {
             Ok(answer) => {
                 receipts.push(query_receipt(&answer.data.result.receipt)?);
@@ -864,4 +875,116 @@ pub(crate) fn stored<T: Serialize>(
         schema_version,
         body_json,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::*;
+    use crate::{runtime::engine::TOOL_PLACES, sim::live};
+
+    /// Gives every task that can go on the time to do so.
+    async fn settle(what: impl Fn() -> bool) {
+        for _ in 0..2_000 {
+            if what() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        // Whoever has no place must not go on, however long it takes.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(what());
+    }
+
+    /// `11f`, B4: hundreds of agents wait for a query. Eight of them have begun. The others have
+    /// their job, and nothing has been read, analysed or queued for them (CP-109).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cp_109_an_agent_that_waits_has_only_its_job() {
+        const AGENTS: usize = 200;
+        let (_site, engines, data) = live::engines().await;
+        let mut places = Vec::new();
+        for _ in 0..SQL_PLACES {
+            places.push(engines.shared.sql.enter(Priority::Usual).await);
+        }
+        let jobs = (0..AGENTS).map(|agent| {
+            let text = format!(
+                r#"{{"action":"query","sql":"SELECT m000_1 FROM t000 LIMIT {}"}}"#,
+                agent + 1
+            );
+            let output = Spoken::Assistant { text }.pack().unwrap();
+            engines.keep_warm(&output);
+            ToolJob {
+                key: TurnKey {
+                    slot: agent as u32,
+                    generation: 0,
+                    turn: 0,
+                },
+                tool: Tool::Query { claim: false },
+                output: output.hash,
+                archetype: Archetype::HypothesisScout,
+                priority: Priority::Usual,
+            }
+        });
+        let tools: Vec<_> = jobs
+            .map(|job| {
+                let engines = Arc::clone(&engines);
+                tokio::spawn(async move {
+                    run(&engines, &job, &CancellationToken::new()).await;
+                })
+            })
+            .collect();
+        let begun = (TOOL_PLACES as u32, (AGENTS - TOOL_PLACES) as u32);
+        settle(|| {
+            engines.shared.tools.load() == begun
+                && engines.shared.sql.load() == (SQL_PLACES as u32, TOOL_PLACES as u32)
+        })
+        .await;
+        assert_eq!(data.queries.load(Ordering::Relaxed), 0);
+        drop(places);
+        for tool in tools {
+            tool.await.unwrap();
+        }
+        assert_eq!(data.queries.load(Ordering::Relaxed), AGENTS as u32);
+        assert_eq!(engines.shared.tools.load(), (0, 0));
+        assert_eq!(engines.shared.sql.load(), (0, 0));
+    }
+
+    /// The plan of a claim has more queries than run at once. The others are not even analysed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cp_109_a_battery_asks_for_as_many_queries_as_can_run() {
+        let (_site, engines, data) = live::engines().await;
+        let claim = live::a_claim(&engines);
+        let registration = Registration {
+            hypothesis_id: HypothesisId::derive(&[b"battery"]),
+            claim_hash: claim_hash(&claim).unwrap(),
+        };
+        let mut places = Vec::new();
+        for _ in 0..SQL_PLACES {
+            places.push(engines.shared.sql.enter(Priority::Usual).await);
+        }
+        let battery = {
+            let engines = Arc::clone(&engines);
+            tokio::spawn(async move {
+                let mut receipts = Vec::new();
+                let found = battery(
+                    &engines,
+                    Priority::Usual,
+                    &registration,
+                    &claim,
+                    None,
+                    &mut receipts,
+                );
+                found.await.is_ok()
+            })
+        };
+        settle(|| engines.shared.sql.load() == (SQL_PLACES as u32, SQL_PLACES as u32)).await;
+        assert_eq!(data.queries.load(Ordering::Relaxed), 0);
+        drop(places);
+        assert!(battery.await.unwrap());
+        // The fake verifier asks one question for each falsifier.
+        let asked = data.queries.load(Ordering::Relaxed) as usize;
+        assert_eq!(asked, FalsifierKind::ALL.len());
+        assert!(asked > SQL_PLACES);
+    }
 }

@@ -240,9 +240,9 @@ impl Provider {
 /// Under a dollar cap OpenRouter must not pick an endpoint that costs more than what was
 /// reserved. A lower limit of the user stays.
 fn routing(chosen: Option<&Value>, billing: &Billing) -> Option<Value> {
-    let Some(pricing) = billing.pricing.filter(|_| billing.governor.has_cap()) else {
+    if !billing.governor.has_cap() {
         return chosen.cloned();
-    };
+    }
     let mut routing: Map<String, Value> = chosen
         .and_then(Value::as_object)
         .cloned()
@@ -252,8 +252,8 @@ fn routing(chosen: Option<&Value>, billing: &Billing) -> Option<Value> {
         _ => Map::new(),
     };
     for (name, ours) in [
-        ("prompt", pricing.prompt.usd()),
-        ("completion", pricing.completion.usd()),
+        ("prompt", billing.pricing.prompt.usd()),
+        ("completion", billing.pricing.completion.usd()),
         // A fee per request is not in the reservation.
         ("request", 0.0),
     ] {
@@ -282,7 +282,7 @@ mod tests {
             tier: None,
         };
         let model = ProviderPreset::OpenRouter.descriptor("m", "a/b", 1000);
-        Billing::new(&policy, ProviderPreset::OpenRouter, &model).unwrap()
+        Billing::new(&policy, ProviderPreset::OpenRouter, &model, true).unwrap()
     }
 
     #[test]

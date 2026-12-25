@@ -1,6 +1,7 @@
 //! `localrsi train`: Tier 0 prompt evolution and Tiers 1 to 3 LoRA training (FR-070 to FR-077),
 //! on one machine or with rollouts on paired nodes (`--cluster lan`, FR-080). Mode B
-//! (`--cluster jaccl`) starts only after the Thunderbolt 5 mesh preflight (FR-083).
+//! (`--cluster jaccl`) checks the Thunderbolt 5 mesh, writes its hostfile and then refuses: no
+//! trainer of this version adds gradients across Macs (FR-083).
 //!
 //! Environments are the Discovery side of earlier runs, sealed again with their four inner folds,
 //! and TrapBench signal databases with planted truth. The Vault ticket of every source is
@@ -9,6 +10,7 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use async_trait::async_trait;
+use localrsi_cluster::jaccl::MeshPlan;
 use localrsi_data_fabric as fabric;
 use localrsi_sandbox::WorkerSandbox;
 use localrsi_specialize::{
@@ -38,7 +40,7 @@ use crate::{
     cli::{ClusterArg, Exit, TierArg, TrainArgs},
     discover,
     exit::refuse,
-    model, weights,
+    model, opening, weights,
 };
 
 /// Signal scenarios used as planted environments, skin by skin.
@@ -117,17 +119,27 @@ pub async fn run(app: &App, args: TrainArgs) -> anyhow::Result<Exit> {
         return rollback(app, &args).await;
     }
     if args.cluster == Some(ClusterArg::Jaccl) {
-        // Mode B needs the mesh first; without RDMA this refuses with exit 5 (FR-083).
-        let plan = crate::cluster::mesh(app, None).await?;
-        let hostfile = app.project.join("cluster").join("jaccl-hostfile.json");
-        plan.write_hostfile(&hostfile)?;
-        app.note(format!(
-            "Thunderbolt 5 mesh ready; hostfile {}. Mode B runs the trainer on every node: start \
-             it with `localrsi cluster jaccl launch`",
-            hostfile.display()
-        ));
+        // Without the mesh this refuses with exit 5 (FR-083).
+        return mode_b(app, &crate::cluster::mesh(app, None).await?);
     }
     train(app, args, Machine::detect(app)).await
+}
+
+/// What `--cluster jaccl` does with a checked mesh: writes its hostfile and refuses. `rlvr-mlx`
+/// cannot add gradients across Macs, and to train on this one alone is not what was asked for
+/// (`11`, M-3).
+fn mode_b(app: &App, plan: &MeshPlan) -> anyhow::Result<Exit> {
+    let hostfile = crate::cluster::write_hostfile(app, plan)?;
+    Err(refuse(
+        Exit::Policy,
+        format!(
+            "the Thunderbolt 5 mesh of {} Macs is ready, and its hostfile is {}. Nothing was \
+             trained: data-parallel training over the mesh (Mode B) is not in this version. \
+             `--cluster lan` spreads the rollouts over the paired Macs and trains on this one",
+            plan.ranks,
+            hostfile.display()
+        ),
+    ))
 }
 
 /// Starts or resumes one job. The machine is asked only after the stored job is known to be the
@@ -162,6 +174,7 @@ async fn train(
     }
     .or_else(|| plan.swarm_model.clone())
     .ok_or_else(|| refuse(Exit::Preflight, "no model fits this machine; pass --model"))?;
+    let priced = model::check_spend(&backend, &model_key)?;
     if tier != ResearchTier::Tier0Gepa {
         localrsi_specialize::check_tier(&plan, tier, &model_key).map_err(|error| {
             refuse(
@@ -234,7 +247,7 @@ async fn train(
     let run_id = run_of(request.job_id);
     let seed = request.seed;
     let run_dir = app.run_dir(run_id);
-    std::fs::create_dir_all(&run_dir)?;
+    app.private_dir(&run_dir)?;
     let stores = localrsi_swarm::open_sqlite(&app.project, run_id, app.clock.clone()).await?;
     let record = stores
         .runs
@@ -250,9 +263,18 @@ async fn train(
     // Prompt evolution trains nothing, so its run has no closing receipt in the store; the file is
     // written last.
     let closed = record.status == RunStatus::Completed || tier == ResearchTier::Tier0Gepa;
+    if record.status == RunStatus::Completed
+        && let Some(stored) = stores.closing_receipt(run_id).await?
+    {
+        // Without its file a run that is complete was trained again (`11f`, H-1).
+        opening::restore(&run_dir, &serde_json::from_str(&stored)?)?;
+    }
     if closed && run_dir.join("receipt.json").exists() {
         app.note(format!("training run {run_id} is complete"));
         return Ok(Exit::Success);
+    }
+    if priced && run_dir.join(TRAIN_LAUNCH).exists() {
+        return Err(model::refuse_restart(run_id));
     }
     let lease = stores.runs.acquire_lease(run_id, "cli", 15_000).await?;
     // Only now: the run exists and is ours (`11e`, M-4).
@@ -706,7 +728,7 @@ async fn planted_environment(
         .map_err(|error| refuse(Exit::Failure, error.to_string()))?;
     let dir = run_dir.join("synthetic").join(scenario);
     let data = dir.join("data");
-    std::fs::create_dir_all(&data)?;
+    app.private_dir(&data)?;
     db.write_csv(&data)?;
     let ontology = dir.join("ontology.yaml");
     write_atomic(&ontology, crate::bench::b1::ontology(&db).as_bytes())?;
@@ -887,6 +909,39 @@ mod tests {
         assert!(tier_name(ResearchTier::Tier3SelfPlay).starts_with('3'));
     }
 
+    /// M-3: Mode B writes the hostfile where `cluster jaccl launch` does, names that path, and
+    /// refuses. It does not go on as training on one Mac.
+    #[test]
+    fn m3_mode_b_writes_the_hostfile_and_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("p");
+        let cli = [
+            "localrsi",
+            "--project",
+            project.to_str().unwrap(),
+            "train",
+            "--from-runs",
+            "00000000000000000000000000000000",
+            "--cluster",
+            "jaccl",
+        ];
+        let cli = <crate::cli::Cli as clap::Parser>::try_parse_from(cli).unwrap();
+        let app = App::new(cli.global, tokio_util::sync::CancellationToken::new());
+        let plan = MeshPlan {
+            hostfile_json: r#"[{"ssh": "mac-a.local"}, {"ssh": "mac-b.local"}]"#.to_owned(),
+            ranks: 2,
+            launch_args: vec![],
+        };
+        let error = mode_b(&app, &plan).unwrap_err();
+        assert_eq!(crate::exit::exit_of(&error), Exit::Policy, "{error}");
+        let hostfile = project.join("cluster").join("jaccl-hosts.json");
+        let text = error.to_string();
+        assert!(text.contains(&hostfile.display().to_string()), "{text}");
+        assert!(text.contains("not in this version"), "{text}");
+        let written = std::fs::read_to_string(&hostfile).unwrap();
+        assert_eq!(written, plan.hostfile_json);
+    }
+
     fn adapter(weights: u8) -> LoraAdapterRef {
         LoraAdapterRef {
             schema_version: 1,
@@ -934,6 +989,8 @@ mod tests {
                 endpoint: Some("http://127.0.0.1:8080".to_owned()),
                 api_key_env: None,
                 max_dollars: None,
+                price_in: None,
+                price_out: None,
                 hybrid_frontier: None,
                 model: Some("m".to_owned()),
             },

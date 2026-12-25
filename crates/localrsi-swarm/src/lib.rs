@@ -13,8 +13,8 @@ use localrsi_types::{
     data::*,
     error::*,
     hardware::HostPort,
-    id::RunId,
-    inference::{InferenceBackend, LoraAdapterRef},
+    id::{ContentHash, RunId, StepId},
+    inference::{BackendKind, InferenceBackend, LoraAdapterRef, TokenPrice},
     num::MicroUsd,
     program::*,
     redact::Redactor,
@@ -67,6 +67,62 @@ impl Stores {
     pub async fn grounding(&self, run: RunId) -> Result<Grounding, StoreError> {
         self.control.grounding(run).await
     }
+
+    /// The JSON of the receipt that closed `run`. This is the receipt; the file in the directory of
+    /// the run is a copy that anybody can move or change (`11f`, H-1).
+    pub async fn closing_receipt(&self, run: RunId) -> Result<Option<String>, StoreError> {
+        let stored = self.control.run_receipt(run).await?;
+        Ok(stored.map(|receipt| receipt.body_json))
+    }
+
+    /// Records in `vault-ledger.db` which lineages an earlier version gave to the data that
+    /// `lineage` now names. Their charges then count in `M` and in the looks. No charge is
+    /// rewritten. Call it before the Vault Gate charges (VLT-51; `11`, H-2).
+    pub async fn inherit_lineages(
+        &self,
+        lineage: ContentHash,
+        former: &[ContentHash],
+    ) -> Result<(), StoreError> {
+        self.control.inherit_lineages(lineage, former).await
+    }
+
+    /// Joins `lineage` to every other lineage in `vault-ledger.db` whose rows `rule` finds to be the
+    /// same or cannot tell apart, in both directions, and keeps `sketches` for the ones to come. A
+    /// lineage is made of column names, so without this a new column would start `M` and the looks
+    /// again (VLT-51, VLT-55; `11f`, H-2). Call it before the Vault Gate charges.
+    pub async fn inherit_populations(
+        &self,
+        lineage: ContentHash,
+        sketches: &[Vec<u8>],
+        rule: PopulationRule,
+    ) -> Result<Inherited, StoreError> {
+        let control = &self.control;
+        control.inherit_populations(lineage, sketches, rule).await
+    }
+}
+
+/// What two sketches say about the rows behind them, the strongest last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Population {
+    Other,
+    /// Nobody can tell. The charges are carried over.
+    NotExcluded,
+    Same,
+}
+
+/// How sketches are compared. Whoever makes them knows.
+#[derive(Debug, Clone, Copy)]
+pub struct PopulationRule {
+    /// Goes into the ledger with every link.
+    pub version: u32,
+    pub compare: fn(&[u8], &[u8]) -> Population,
+}
+
+/// Lineages with other columns whose charges count for this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Inherited {
+    pub same_rows: u64,
+    pub not_excluded: u64,
 }
 
 /// Opens `runs/<run_id>/state.db`, `vault-ledger.db`, `memo.db` and `project.db` below
@@ -88,6 +144,8 @@ pub async fn open_sqlite(
     })
 }
 
+pub use store::sqlite::copy_vault_ledger;
+
 /// One place that can generate text.
 pub struct Route {
     pub backend: Arc<dyn InferenceBackend>,
@@ -98,6 +156,97 @@ pub struct Route {
     pub cost_milli: u32,
     /// `false` keeps Skeptics off this route.
     pub falsify: bool,
+    /// What a turn is reserved at. `None` takes the price of the descriptor, where 0 on a
+    /// `RemoteApi` means that nobody knows it: such a route is refused (`11`, H-3).
+    pub price: Option<TokenPrice>,
+}
+
+impl Route {
+    pub(crate) fn known_price(&self) -> Option<TokenPrice> {
+        let model = self.backend.descriptor();
+        let stated = model.backend != BackendKind::RemoteApi || !is_free(model.price);
+        self.price.or_else(|| stated.then_some(model.price))
+    }
+}
+
+pub(crate) const fn is_free(price: TokenPrice) -> bool {
+    price.prompt.0 == 0 && price.completion.0 == 0
+}
+
+/// Counts the real dollars of a run, over all of its routes (ARC-40). The run store records what
+/// the meter says, and tells it on a resume.
+pub trait SpendMeter: Send + Sync {
+    /// Called once, before the first turn: what the run has spent, and what the turns whose end
+    /// nobody saw can have cost.
+    fn carry_over(&self, spent: MicroUsd);
+    /// Called once, before the first turn. From then on every try that a provider may bill has to
+    /// be in `attempts` before its request is sent: a retry inside of a router, and a fallback to
+    /// another model too (`11f`, H-4).
+    fn record_in(&self, attempts: AttemptLedger);
+    /// A turn of `step` begins. Returns [`Self::step_cost`], which the meter must not forget from
+    /// here to [`Self::settle_step`], however many other steps there are.
+    fn open_step(&self, step: StepId) -> MicroUsd;
+    /// What `step` has cost in this process, over all tries and models. A turn that broke off
+    /// counts with all that was reserved for it.
+    fn step_cost(&self, step: StepId) -> MicroUsd;
+    /// The cost of `step` is on disk. Nobody asks for it again.
+    fn settle_step(&self, step: StepId);
+}
+
+/// The durable tries of the model turns of one run, in micro-dollars. A run that is resumed counts
+/// the ones whose turn has no end in the log against its cap.
+#[derive(Clone)]
+pub struct AttemptLedger {
+    store: Arc<dyn store::control::ControlStore>,
+    lease: Lease,
+}
+
+impl AttemptLedger {
+    #[must_use]
+    pub fn new(stores: &Stores, lease: Lease) -> Self {
+        Self {
+            store: Arc::clone(&stores.control),
+            lease,
+        }
+    }
+
+    /// Returns the ID of the try once it survives a crash. No other try of the run ever gets it.
+    /// After an error nothing may be sent.
+    pub async fn reserve(&self, step: StepId, most: MicroUsd) -> Result<u64, StoreError> {
+        self.store.reserve_attempt(&self.lease, step, most).await
+    }
+
+    /// What the try did cost, and 0 if it was not billed. Without this it counts with `most`.
+    pub async fn settle(&self, attempt: u64, cost: MicroUsd) -> Result<(), StoreError> {
+        self.store.settle_attempt(&self.lease, attempt, cost).await
+    }
+}
+
+/// How many worker processes each program of one run has killed. A run that is resumed goes on with
+/// the numbers of the process before (FR-032; `11f`, P2-L2).
+#[derive(Clone)]
+pub struct ProgramCrashes {
+    store: Arc<dyn store::control::ControlStore>,
+    lease: Lease,
+}
+
+impl ProgramCrashes {
+    #[must_use]
+    pub fn new(stores: &Stores, lease: Lease) -> Self {
+        Self {
+            store: Arc::clone(&stores.control),
+            lease,
+        }
+    }
+
+    pub async fn of(&self, code: ContentHash) -> Result<u32, StoreError> {
+        self.store.crashes(self.lease.run_id, code).await
+    }
+
+    /// Adds one, and returns the number with it once it survives a crash of the machine.
+    pub async fn add(&self, code: ContentHash) -> Result<u32, StoreError> {
+        self.store.count_crash(&self.lease, code).await
+    }
 }
 
 pub struct SwarmDeps {
@@ -106,6 +255,9 @@ pub struct SwarmDeps {
     pub discovery: DiscoveryHandle,
     /// 1 to 8, in a fixed order.
     pub routes: Vec<Route>,
+    /// `None` prices the tokens that the server reports, and a turn that broke off with all that
+    /// was reserved for it.
+    pub meter: Option<Arc<dyn SpendMeter>>,
     pub sandbox: Arc<dyn SandboxExecutor>,
     pub verifier: Arc<dyn Verifier>,
     pub redactor: Arc<dyn Redactor>,

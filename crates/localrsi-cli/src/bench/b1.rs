@@ -38,13 +38,14 @@ use super::{
 use crate::{
     app::{App, write_atomic},
     cli::{B1Args as SuiteArgs, DiscoverArgs, Exit, ProfileArg},
-    discover::{self, Launch, Mode, SourceRecord},
+    discover::{self, Launch, Memory, Mode, Source, SourceRecord},
     exit::refuse,
+    host::Footprint,
     model::{self, BackendChoice},
 };
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// Section 2.5: the gate needs 5 data seeds of all 50 scenarios.
 const GATE_SIGNALS: u64 = 125;
@@ -79,7 +80,7 @@ fn plan(profile: ProfileArg, seed: u64) -> Plan {
         // traps stay unresolved Candidates, never reach the Vault and count as missed
         // (`a_noise_claim_on_smoke_tables_is_undecided_and_never_certified`). The full tables of
         // the gate resolve them, but a full-size unit here outgrows the swarm's 48 MB governor.
-        ProfileArg::Dev => Plan {
+        ProfileArg::Dev | ProfileArg::Nightly => Plan {
             units: trapbench::SCENARIOS.to_vec(),
             seeds: vec![seed],
             scale: Scale::Smoke,
@@ -245,7 +246,7 @@ const AMOUNT: usize = 7;
 
 /// The claim as an analyst would register it, with a lineage that names every column of its
 /// segment, whatever table it is in.
-fn claim_action(tag: &str, db: &Database, claim: &Claim) -> String {
+pub(super) fn claim_action(tag: &str, db: &Database, claim: &Claim) -> String {
     // The first column of the calendar is the day of the event, which the lineage has a field for.
     let calendar = db.tables.get(5);
     let day = |condition: &&trapbench::Condition| {
@@ -417,7 +418,10 @@ struct Ran {
 /// process also holds the generated databases, earlier units and the pages its allocator kept,
 /// so only what a run grows after opening is governed (`08` section 7.3). B4 measures the swarm's
 /// own footprint.
-const HARNESS: Option<u64> = Some(0);
+const HARNESS: Memory = Memory {
+    own: Some(Footprint::NOTHING),
+    memo_bytes: discover::MEMO_BYTES,
+};
 
 async fn run_unit(
     app: &App,
@@ -428,7 +432,7 @@ async fn run_unit(
     plan: &Plan,
 ) -> anyhow::Result<Ran> {
     let data = dir.join("data");
-    std::fs::create_dir_all(&data)?;
+    app.private_dir(&data)?;
     db.write_csv(&data)?;
     let ontology_file = dir.join("ontology.yaml");
     write_atomic(&ontology_file, ontology.as_bytes())?;
@@ -501,17 +505,19 @@ async fn run_unit(
             max_lanes: 16,
             cost_milli: 1_000,
             falsify: true,
+            price: None,
         };
         (
             Mode::Given {
                 routes: vec![route],
+                meter: None,
                 nonce_key: None,
+                observer: None,
             },
             "trapbench-scripted".to_owned(),
         )
     };
     let config = discover::swarm_config(&unit_app, &unit, model_key.clone())?;
-    let (run_id, _) = discover::run_id_of(&config)?;
     let launch = Launch {
         schema_version: discover::LAUNCH_SCHEMA,
         name: db.scenario.clone(),
@@ -527,7 +533,11 @@ async fn run_unit(
         backend: BackendChoice::new(&unit.backend, Some(&model_key)),
         routes: Vec::new(),
     };
-    let receipt = discover::execute(&unit_app, run_id, config, launch, mode, None, HARNESS).await?;
+    let opened = discover::open_source(&unit_app, &launch, None, HARNESS).await?;
+    let run_id = discover::run_id_of(&config, &opened)?;
+    let source = Source::Opened(Box::new(opened));
+    let receipt =
+        discover::execute(&unit_app, run_id, config, launch, mode, source, HARNESS).await?;
     let stores = localrsi_swarm::open_sqlite(&unit_app.project, run_id, app.clock.clone()).await?;
     let hypotheses = stores.runs.hypotheses(run_id, None).await?;
     let vault_p = stores
@@ -659,6 +669,9 @@ pub async fn run(app: &App, suite: &SuiteArgs) -> anyhow::Result<Exit> {
     }
     if live(suite) {
         model::check_egress(app, &suite.backend)?;
+        if let Some(model) = &suite.model {
+            model::check_spend(&suite.backend, model)?;
+        }
     }
     let plan = plan(suite.suite.profile, app.seed);
     let mut envelope = Envelope::new("b1", suite.suite.profile);

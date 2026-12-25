@@ -1,4 +1,6 @@
-//! A naive recursive JSON parser and printer, written without looking at the crate's own.
+//! A naive recursive JSON parser and printer, and the rules of `04` §6.6 on top of them, written
+//! without looking at the crate's own.
+#![allow(dead_code)]
 
 use std::fmt;
 
@@ -141,5 +143,103 @@ fn string(input: &mut Input) -> Option<String> {
             c => c,
         };
         units.extend(c.encode_utf16(&mut [0; 2]).iter());
+    }
+}
+
+/// The words of a name: split at `_`, `-`, `.`, spaces, digits and small-to-capital changes.
+fn words(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut previous = ' ';
+    for c in name.chars() {
+        if !c.is_ascii_alphabetic() || c.is_ascii_uppercase() && previous.is_ascii_lowercase() {
+            words.push(String::new());
+        }
+        if c.is_ascii_alphabetic() {
+            words.last_mut().unwrap().push(c.to_ascii_lowercase());
+        }
+        previous = c;
+    }
+    words.retain(|word| !word.is_empty());
+    words
+}
+
+/// `04` §6.4, "Secret names", for names made of whole words.
+pub fn class_of(name: &str) -> Option<&'static str> {
+    for (word, class) in [("authorization", "auth"), ("cookie", "cookie")] {
+        if name.to_lowercase().ends_with(word) {
+            return Some(class);
+        }
+    }
+    let words = words(name);
+    if ["count", "name", "type", "id", "path", "env"].contains(&words.last()?.as_str()) {
+        return None;
+    }
+    let single = [
+        "password",
+        "passwords",
+        "passphrase",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "credentials",
+    ];
+    let before_key = [
+        "api",
+        "private",
+        "access",
+        "signing",
+        "account",
+        "encryption",
+    ];
+    let secret = words.iter().any(|word| single.contains(&word.as_str()))
+        || words.windows(2).any(|pair| {
+            before_key.contains(&pair[0].as_str()) && ["key", "keys"].contains(&pair[1].as_str())
+        })
+        || words
+            .windows(2)
+            .any(|pair| pair[1] == "pass" && !["forward", "max"].contains(&pair[0].as_str()));
+    secret.then_some("kv")
+}
+
+/// What `redact_json` must make of a document whose strings hold no secret by themselves.
+pub fn redact(value: &Value, class: Option<&'static str>) -> Value {
+    let marker = |class| Value::Text(format!("[REDACTED:{class}]"));
+    match value {
+        Value::Raw(raw) => match class {
+            Some(class) if is_number(raw) => marker(class),
+            _ => value.clone(),
+        },
+        Value::Text(text) => match class {
+            Some(class) if !["", "null", "true", "false", "none"].contains(&text.as_str()) => {
+                marker(class)
+            }
+            _ => value.clone(),
+        },
+        Value::Array(items) => {
+            // `["Authorization", "Bearer x"]`
+            let second = match items.as_slice() {
+                [Value::Text(name), Value::Text(_)] => {
+                    class_of(name).filter(|class| *class != "kv" || name.contains('-'))
+                }
+                _ => None,
+            };
+            let item = |(i, item)| redact(item, class.or(second.filter(|_| i == 1)));
+            Value::Array(items.iter().enumerate().map(item).collect())
+        }
+        Value::Object(members) => {
+            let named = members.iter().find_map(|(key, value)| match value {
+                Value::Text(name) if ["name", "key"].contains(&key.to_lowercase().as_str()) => {
+                    class_of(name)
+                }
+                _ => None,
+            });
+            let member = |(key, value): &(String, Value)| {
+                let named = named.filter(|_| key.eq_ignore_ascii_case("value"));
+                let class = class.or(class_of(key)).or(named);
+                (key.clone(), redact(value, class))
+            };
+            Value::Object(members.iter().map(member).collect())
+        }
     }
 }

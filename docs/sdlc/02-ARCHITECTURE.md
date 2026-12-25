@@ -236,7 +236,7 @@ Every channel is bounded. A full channel slows its producer or drops data that c
 
 NFR-001 covers the engine with a fake backend, an empty memo cache and no open data source. Query execution, the memo cache and model memory have their own limits (section 5.3).
 
-`08`, section 2.3, replaces the table below with the account of the arena design: 39.82 MB at 128 lanes, without the libraries that this baseline leaves out. This table is the Phase 2 estimate that section 5.2 was measured against.
+`08`, section 2.3, replaces the table below with the account of the arena design: 40.49 MB at 128 lanes, without the libraries that this baseline leaves out. This table is the Phase 2 estimate that section 5.2 was measured against.
 
 | Component | Bound | Worst case (MB) | Basis |
 | :--- | :--- | :--- | :--- |
@@ -272,10 +272,11 @@ The harness runs the real `localrsi-types` structs, the real `state.db` schema, 
 
 | Rule | Requirement |
 | :--- | :--- |
-| ARC-20 | At most 8 full prompts exist at once. A prompt is built from blobs, sent and dropped before generation is awaited. Backends MUST NOT keep `CompletionRequest` after the body is written |
+| ARC-20 | At most 8 full prompts exist at once. A prompt is built from blobs, sent and dropped before generation is awaited. Backends MUST NOT keep `CompletionRequest` after the body is written. Two exceptions are bounded: a router keeps the body for a retry for at most 1 s, counted from the first time it is sent and through every answer, settlement, backoff and wait for a slot after that, and a hybrid route keeps the request for its fallback until the frontier model answers. `CompletionRequest::guard` is shared by all copies and by the body, so the permit of the prompt is given back when the last of them is dropped, not after a fixed time. A turn that ends or is cancelled waits up to 1 s for the last copy, so that a transport that still holds the body holds the permit too |
 | ARC-21 | Transcripts live in memory as 32-byte hashes. Text is stored once in `blobs`, compressed with `zstd` level 1. Decompression allocates exactly `raw_bytes` |
 | ARC-22 | No unbounded channel, `Vec` or map in a loop that runs for the life of a swarm. Archive size, recent-event history and calibration windows have fixed capacities |
-| ARC-23 | DataFusion is initialized on the first query. Each query gets a `GreedyMemoryPool` of 512 MiB. Results over `max_result_bytes` fail instead of truncating silently |
+| ARC-23 | DataFusion is initialized on the first query. Each query gets a `GreedyMemoryPool` of 512 MiB. Results over `max_result_bytes` fail instead of truncating silently. All queries of an engine share one immutable session; the memory limit and the stop signal of a query are in its own task and plan, so nothing of it is left for the next one |
+| ARC-23a | What a query allocates outside of its pool is bounded by numbers, because an allocator keeps the pages of the highest peak. Of the 4 queries that run at once, one at a time makes its plan. Operators work on batches of 512 rows, since most of them allocate for a whole batch before they see a row. Both are constants: the last bits of a sum depend on the batch. Nothing spills to disk |
 | ARC-24 | The memo cache has an exact byte budget: 512 MiB in total by default (FR-025), of which 64 MiB is in memory and the rest in `memo.db` |
 | ARC-25 | Memory limits for models and training come from `TierPlan`, never from constants (NFR-004) |
 
@@ -314,6 +315,8 @@ Phase 3B on R-MAC: **37.16 MB** against NFR-035 (35 MB target, 40 MB limit), and
   memo.db                          disposable
   adapters/<hash>/                 LoRA safetensors
   cluster/                         CA and node certificates
+  opening/<n>/                     copies of a source until its run has an ID; one process each
+  replays/<run_id>/                scratch project of the last `--replay` of a run
   runs/<run_id>/                   0700
     state.db                       everything needed to resume this run
     lock                           held while a process writes this run
@@ -322,7 +325,7 @@ Phase 3B on R-MAC: **37.16 MB** against NFR-035 (35 MB target, 40 MB limit), and
     artifacts/                     exported models, model cards, checkpoints
 ```
 
-Files are `0600` (NFR-018). One database per run keeps a run movable and deletable, and keeps two runs from sharing a write lock. `transcripts.jsonl` is exported from `blobs` and is enough for `--replay` on another machine.
+Files are `0600`, databases with their `-wal` and `-shm` files included. A directory that exists with a wider mode is closed when a command uses the project. One helper creates all of them (`localrsi-swarm`, `store::private`); it writes a document through a temporary file, syncs the file and the directory, and renames in between (NFR-018). It never opens a database that exists, and changes its mode by path: closing any handle to a file ends every lock that SQLite holds on it in this process, and the next process that looks at the run would then cut the index of its WAL or delete the WAL. One database per run keeps a run movable and deletable, and keeps two runs from sharing a write lock. `transcripts.jsonl` is exported from `blobs` and is enough for `--replay` on another machine.
 
 **Backends.** SQLite is the default. The feature `postgres-store` puts the same tables in one Postgres schema named `localrsi`, for users who want run history in a shared database. Both pass the same transaction tests (`03`, section 7).
 
@@ -331,7 +334,7 @@ Files are `0600` (NFR-018). One database per run keeps a run movable and deletab
 | Setting | Value | Reason |
 | :--- | :--- | :--- |
 | `journal_mode` | `WAL` | Readers and the writer do not block each other |
-| `synchronous` | `NORMAL`; `FULL` for a barrier transaction | Section 6.3 |
+| `synchronous` | `NORMAL`; `FULL` for a barrier transaction | Section 6.3. The setting belongs to the connection, so it is part of the command that begins each transaction |
 | `fullfsync` | On for `vault-ledger.db` on macOS | Plain `fsync` on macOS does not flush the drive cache |
 | `foreign_keys` | On | Receipts cannot point at missing hypotheses |
 | `busy_timeout` | 5,000 ms | Another process may read or check the lock |
@@ -343,15 +346,15 @@ Files are `0600` (NFR-018). One database per run keeps a run movable and deletab
 | Class | Survives | Used for |
 | :--- | :--- | :--- |
 | Ordinary commit | `kill -9`, panic, out-of-memory kill (NFR-025) | Steps, events, archive, receipts |
-| **Barrier** commit (synced) | The above, plus power loss and kernel panic | Phase changes, epoch closes, freeze, certification, adapter promotion, checkpoints, and `begin_step` with a price above zero |
+| **Barrier** commit (synced) | The above, plus power loss and kernel panic | Phase changes, epoch closes, freeze, certification, adapter promotion, checkpoints, `begin_step` with a price above zero, and the entry of a try that may be billed (ARC-41b) |
 | Vault ledger commit (`FULL`, plus `fullfsync` on macOS) | The above, plus loss of the drive cache | Every charge, before the first Vault read |
 
 | Rule | Requirement |
 | :--- | :--- |
 | ARC-30 | The store writer commits up to 64 events or 50 ms of them together, and at once when it is idle and something waits. An effect starts only after the commit that announces it |
-| ARC-31 | If any operation in the group is a barrier, the writer sets `synchronous = FULL` for that transaction. A sync of the WAL also makes all earlier ordinary commits durable. The close of an epoch is a barrier too (ARC-42) |
+| ARC-31 | If any operation in the group is a barrier, the writer sets `synchronous = FULL` for that transaction, in one command with its `BEGIN IMMEDIATE`. It does so every time and remembers no level, so a caller that gives up a write cannot leave the next barrier without its sync. A sync of the WAL also makes all earlier ordinary commits durable. The close of an epoch is a barrier too (ARC-42) |
 
-After power loss, the database is consistent and may miss the last ordinary steps. They run again. Money is still safe: a paid step's reservation was a barrier, so the lost attempt is charged in full.
+After power loss, the database is consistent and may miss the last ordinary steps. They run again. Money is still safe: the reservation of a paid step and the entry of each of its tries were barriers, so all that was lost is charged in full.
 
 ### 6.4 Run state machine
 
@@ -468,7 +471,12 @@ interrupted:  reserved -= reservation;  settled += reservation
 | :--- | :--- |
 | ARC-39 | The check and the reservation are one conditional `UPDATE`. 128 concurrent steps cannot overshoot together |
 | ARC-40 | A priced backend without `max_spend` is a configuration error. A local model has price 0 and needs no limit |
+| ARC-40a | A model that is not on this machine has a price only if the built-in table or the operator (`--price-in`, `--price-out`) says so. Without one the run is refused, with and without a limit: unknown is not zero. `localrsi_swarm::discover` refuses a `RemoteApi` route with price 0 unless `Route::price` states it |
+| ARC-40b | A route is reserved at the price of the dearest model that may serve it, so Skeptics of a hybrid run are reserved at the frontier price. A step is settled at what the governor counted for it: the cost the provider reports, else its tokens at the price of the model that answered, else, for a turn that broke off, the whole reservation |
 | ARC-41 | Provider usage above the reservation is recorded as reported, and the run pauses if that crosses the limit. `max_tokens` is always sent, so this happens only if a provider ignores it |
+| ARC-41a | The spend of a run is in `state.db`. Before the first call of a resumed run, the dollar governor of the new process is given what is settled, and for each step whose end nobody saw the larger of its reservation and the sum of its tries (ARC-41b). `specialize` and `train` record no spend per call, so with a priced model they refuse to go on after an interruption (exit 3) |
+| ARC-41b | **One entry per request.** A router may send several requests for one step: a retry after a failure that is billed, and a fallback from the frontier model to the cheap one. Before each request that may be billed, its largest cost is in `step_attempts`, and that commit is a barrier. If the entry cannot be written, the request is not sent. A try that was not billed is settled at 0 before the next one begins, and the commit with the end of the step deletes its entries. So a crash during the second try charges both. The governor keeps the cost of an open step until that commit, however many other steps end meanwhile. An entry has an ID that is unique in the run and never used again, also after the entry is deleted: a cost that comes late changes its own entry or nothing. **Every** end of a step counts all of its tries: a result, a turn that the reaper ends (CP-37), a step that is quarantined after a crash (CP-123), and an agent that is stopped by an illegal event (CP-08). What such a step cost beyond its reservation is in micro-dollars with 64 bits |
+| ARC-41c | **Connecting costs nothing.** The startup test (FR-036) sends completions only to a model that is free and on this machine. A model with a price, or one that its server runs somewhere else, is asked only what a server answers without a completion, and every feature that would need one stays off. This is the same test that decides whether a request goes into `step_attempts`, so there is no request that costs something and that no budget has seen |
 
 ### 6.10 Replay
 
@@ -632,7 +640,7 @@ NFR-032 asks for 3.4 on four Macs, which requires `τ ≤ 0.417`. If training is
 
 ### 8.2 Mode B
 
-Started with `train --cluster jaccl`. It needs Thunderbolt 5 on every Mac, for example M4 Max or M3 Ultra. A 192 GB M2 Ultra has Thunderbolt 4 and uses Mode A.
+Planned. In v0.1 `train --cluster jaccl` checks the mesh, writes the hostfile and refuses with exit 3, because `rlvr-mlx` trains on one Mac. The rest of this section is the design. It needs Thunderbolt 5 on every Mac, for example M4 Max or M3 Ultra. A 192 GB M2 Ultra has Thunderbolt 4 and uses Mode A.
 
 `mlx.distributed` runs one Python process per Mac. Each holds the full frozen base and the same adapter. Each computes gradients on its share of the batch, and `all_sum` adds the LoRA gradients once per step.
 
@@ -648,7 +656,7 @@ Only gradients cross the link: `4 bytes × P`, or 61 MB per step for Qwen3-8B at
 | :--- | :--- |
 | ARC-65 | `cluster jaccl plan` MUST verify, and name each failure: macOS 26.2 or later; Thunderbolt 5 on every node; a cable between **every pair** (JACCL needs a full mesh); equal MLX versions; RDMA devices in `ibv_devices` on each node (TR-46) |
 | ARC-66 | The user enables RDMA by hand (TR-47). `localrsi` checks and explains, and never changes the setting |
-| ARC-67 | `train --cluster jaccl` (Mode B) and `cluster jaccl launch` (Mode C) run the same checks as `plan`, exit 5 if one fails, then write the hostfile and run `mlx.launch --backend jaccl --hostfile <file>` with an argument list, never through a shell |
+| ARC-67 | `train --cluster jaccl` (Mode B) and `cluster jaccl launch` (Mode C) run the same checks as `plan`, exit 5 if one fails, then write `<project>/cluster/jaccl-hosts.json`. Mode C runs `mlx.launch --backend jaccl --hostfile <file>` with an argument list, never through a shell. Mode B refuses with exit 3 in v0.1, names the hostfile, and never trains on one Mac instead. The MLX versions are not measured yet, so the checks do not pass from the command line (`01`, FR-083) |
 | ARC-68 | `MLX_METAL_FAST_SYNCH` stays unset. MLX documents possible deadlocks |
 | ARC-69 | All ranks compare a hash of the adapter every 50 steps (TR-48). A difference stops the job |
 | ARC-70 | Rank 0 is the ordinary `rlvr-mlx` worker and talks to the core. Other ranks have no socket and no data access. If any rank dies, all stop, and the job resumes from the last checkpoint, on fewer Macs if the user chooses |
@@ -869,7 +877,7 @@ Decided in the Phase 3 review. `07-SPEC-REVIEW.md`, section 2, lists every file 
 | R-6 | `04` named `tokio-postgres`, and NET-09 wanted the password cleared on drop | `sqlx` 0.9.1 is the only SQL client. It keeps the password for pool refills, so clearing covers only our own copy. Both rules are reworded |
 | R-7 | `04` SBX-13 allowed only Discovery data in the sandbox | Exception added: the gate runs the frozen code on Vault rows in a worker process, and output goes only to the verifier |
 | R-8 | Finding codes such as `F-0007` | Confirmed: assigned at the freeze, because registration order depends on timing and would break replay. Earlier phases show hypothesis IDs |
-| R-9 | NFR-011 (5 ms p99) was not reachable on a busy machine with a sync per step | ARC-31 accepted: ordinary commits are not synced, barriers are. `SYS-7` still has to confirm the 5 ms on a quiet machine |
+| R-9 | NFR-011 (5 ms p99) was not reachable on a busy machine with a sync per step | ARC-31 accepted: ordinary commits are not synced, barriers are. `SYS-7` confirms the 5 ms in the real process (`G-B4-09`, `06`, section 5.5) |
 | R-10 | HiGHS compiles from C++ source | Accepted for source builds. NFR-036 lists the prerequisites of `cargo install`. Release binaries and Homebrew need none |
 | R-11 | The crate map in `CLAUDE.md` lacked `watch` and `tui` | Added |
 | R-12 | `rustls` 0.23.49 marks its `ring` provider as deprecated, because `ring` has no post-quantum key exchange | Keep `ring` in v0.1, with one documented `#[expect(deprecated)]` in `cli`. Revisit after v0.1: `aws-lc-rs` would change features of `sqlx`, `reqwest`, `tonic`, `rcgen` and `object_store` together, and add to binary size |

@@ -2,6 +2,10 @@
 //!
 //! Every capability is measured with a request, never read off the server's name. A name can only
 //! take a capability away, where the source of a server shows that it has a cost.
+//!
+//! A completion of a model that costs something, or that runs on a machine of somebody else, is
+//! money before any budget and any journal exists (ARC-41c; `11f`, H-4a). Such a model is only asked
+//! what a server answers for free, and what would need a completion stays off.
 
 use std::{collections::VecDeque, time::Duration};
 
@@ -71,10 +75,13 @@ struct Prober<'a> {
     model: String,
 }
 
+/// `billable` is what the bills of this model go by ([`crate::budget::Billing::is_billable`]), and
+/// with it no completion is sent.
 pub(crate) async fn measure(
     connection: &Connection,
     model: &ModelDescriptor,
     config: &RouterConfig,
+    billable: bool,
 ) -> Result<Measured, Failure> {
     let list = connection.get("/v1/models").await?;
     // Some APIs have no model list. A key that is refused here is refused everywhere.
@@ -83,19 +90,8 @@ pub(crate) async fn measure(
     }
     let list = list.json();
     if model.backend == BackendKind::RemoteApi {
-        // Test requests would spend money before any budget exists (ARC-38). Remote services run
-        // requests concurrently; everything else stays off.
-        return Ok(Measured {
-            dialect: Dialect::Generic,
-            model: model.backend_model.clone(),
-            capabilities: BackendCapabilities {
-                batching: true,
-                ..none()
-            },
-            logprobs: Logprobs::None,
-            slots: None,
-            context_tokens: None,
-        });
+        let name = model.backend_model.clone();
+        return Ok(untested(Dialect::Generic, name, None, None));
     }
     let dialect = identify(connection, &list, model.backend).await?;
     let name = served_model(&list, model, dialect)?;
@@ -115,6 +111,10 @@ pub(crate) async fn measure(
         .get("total_slots")
         .and_then(Value::as_u64)
         .map(saturate);
+
+    if billable {
+        return Ok(untested(dialect, name, slots, context_tokens));
+    }
 
     let prober = Prober {
         connection,
@@ -145,6 +145,27 @@ pub(crate) async fn measure(
         slots,
         context_tokens,
     })
+}
+
+/// What is known without a completion. Services that are paid for run requests concurrently, unless
+/// their server says that it has one slot.
+fn untested(
+    dialect: Dialect,
+    model: String,
+    slots: Option<u32>,
+    context_tokens: Option<u32>,
+) -> Measured {
+    Measured {
+        dialect,
+        model,
+        capabilities: BackendCapabilities {
+            batching: slots != Some(1),
+            ..none()
+        },
+        logprobs: Logprobs::None,
+        slots,
+        context_tokens,
+    }
 }
 
 const fn none() -> BackendCapabilities {
@@ -305,6 +326,7 @@ fn request(prompt: &str, seed: Option<u64>) -> CompletionRequest {
         adapter: None,
         deadline_ms: 0,
         hint: None,
+        guard: Default::default(),
     }
 }
 

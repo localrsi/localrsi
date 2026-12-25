@@ -2,8 +2,9 @@
 //!
 //! SYS-1 peak RSS with 0, 100 and 1,000 agents, SYS-2 cold start, SYS-3 Vault rewrite latency per
 //! size band, SYS-4 single-thread redaction throughput and linearity, SYS-5 `monty` transforms in
-//! supervised workers against fresh CPython processes, SYS-6 the SQL memo cache. Every gated
-//! value is recomputed from `raw_trials` by [`evaluate`].
+//! supervised workers against fresh CPython processes, SYS-6 the SQL memo cache, and in [`soak`]
+//! SYS-7 scheduler overhead and SYS-8 memory slope of the real swarm. Every gated value is
+//! recomputed from `raw_trials` by [`evaluate`].
 
 use std::{
     num::NonZeroUsize,
@@ -24,7 +25,7 @@ use localrsi_types::{
 };
 use serde_json::{Map, Value, json};
 
-use super::{Envelope, Evaluated, GateRow, Trial, metric, number, values};
+use super::{Envelope, Evaluated, GateRow, Trial, metric, number, soak, values};
 use crate::{
     app::{App, executable},
     cli::{Exit, ProfileArg},
@@ -53,7 +54,7 @@ const fn scale(profile: ProfileArg) -> Scale {
             transforms_per_program: 500,
             memo_submissions: 20_000,
         },
-        ProfileArg::Dev => Scale {
+        ProfileArg::Dev | ProfileArg::Nightly => Scale {
             soak_seconds: 10,
             launches: 100,
             queries_per_band: 1_000,
@@ -84,7 +85,7 @@ pub async fn run(app: &App, profile: ProfileArg) -> anyhow::Result<Exit> {
         .seeds
         .insert("bench".to_owned(), json!([app.seed.to_string()]));
     let scratch = app.project.join("bench").join("scratch");
-    std::fs::create_dir_all(&scratch)?;
+    app.private_dir(&scratch)?;
     let exe = executable()?;
 
     app.note("SYS-2 cold start");
@@ -111,6 +112,14 @@ pub async fn run(app: &App, profile: ProfileArg) -> anyhow::Result<Exit> {
     envelope
         .trials
         .extend(agents(&exe, &scratch, scale.soak_seconds, app.seed).await?);
+    let load = soak::Load::of(profile, app.seed);
+    app.note(format!(
+        "SYS-7 and SYS-8 overhead and soak of the real swarm, {} s",
+        load.seconds()
+    ));
+    envelope
+        .trials
+        .extend(soak::measure(&exe, &scratch, load).await?);
     let _ = std::fs::remove_dir_all(&scratch);
     super::finish(app, envelope).await
 }
@@ -693,7 +702,7 @@ async fn monty(exe: &Path, per_program: usize) -> anyhow::Result<Vec<Trial>> {
 
 async fn memo(app: &App, scratch: &Path, submissions: usize) -> anyhow::Result<Vec<Trial>> {
     let data = scratch.join("memo");
-    std::fs::create_dir_all(&data)?;
+    app.private_dir(&data)?;
     let csv = data.join("orders.csv");
     let mut random = Mix(3);
     let mut text = String::from("order_id,customer_id,event_ts,amount,status\n");
@@ -708,7 +717,7 @@ async fn memo(app: &App, scratch: &Path, submissions: usize) -> anyhow::Result<V
             ["paid", "pending", "refunded"][random.below(3) as usize]
         ));
     }
-    std::fs::write(&csv, text)?;
+    crate::app::write_atomic(&csv, text.as_bytes())?;
     let project = scratch.join("memo-project");
     let run_id = localrsi_types::id::RunId::derive(&[b"sys6"]);
     let stores = localrsi_swarm::open_sqlite(&project, run_id, app.clock.clone()).await?;
@@ -806,7 +815,7 @@ async fn agents(exe: &Path, scratch: &Path, seconds: u64, seed: u64) -> anyhow::
     for count in [0u32, 100, 1_000] {
         let dir: PathBuf = scratch.join(format!("soak-{count}"));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
+        localrsi_swarm::store::private::build(&dir)?;
         let mut child = tokio::process::Command::new(exe)
             .arg("__scaffold-gate")
             .arg("soak")
@@ -1039,20 +1048,54 @@ pub fn evaluate(raw: &[Value]) -> Evaluated {
         },
     ));
 
-    // SYS-7 and SYS-8 need the 10-minute and 8-hour traces of `bench b4 --profile gate`.
-    let overhead = single(raw, "sys7/overhead").and_then(|v| number(v, "p99_ms"));
+    // SYS-7 and SYS-8: from the gaps and the samples, not from the summary next to them.
+    let overhead =
+        single(raw, "sys7/overhead").and_then(|v| soak::Overhead::read(v.get("gap_buckets_ms")));
+    let steps = overhead.map_or(0, |o| o.steps) as usize;
+    let values = single(raw, "sys8/soak");
+    let load = values.and_then(|v| soak::load_share(overhead, v));
+    // A good value counts only if the swarm had its load. A bad one always does.
+    let under_load = |good: bool| {
+        let busy = load.is_some_and(|load| load >= soak::MIN_LOAD);
+        (busy || !good).then_some(good)
+    };
+    metrics.insert("sys8_load_share".into(), metric(load, "ratio", steps));
+    metrics.insert(
+        "sys7_overhead_p50_ms".into(),
+        metric(overhead.map(|o| o.p50_ms), "ms", steps),
+    );
+    metrics.insert(
+        "sys7_overhead_p99_ms".into(),
+        metric(overhead.map(|o| o.p99_ms), "ms", steps),
+    );
     gates.push(GateRow::new(
         "G-B4-09",
-        "p99 < 5 ms per step",
-        overhead,
-        overhead.map(|v| v < 5.0),
+        "p99 < 5 ms per step; void below 80% of the planned load",
+        overhead.map(|o| o.p99_ms),
+        overhead.and_then(|o| under_load(o.p99_ms < soak::MAX_OVERHEAD_MS)),
     ));
-    let soak = single(raw, "sys8/soak").and_then(|v| number(v, "mb_per_hour"));
+    let fit = values.and_then(soak::Fit::read);
+    let samples = values
+        .and_then(|v| v.get("samples")?.as_array())
+        .map_or(&[][..], Vec::as_slice);
+    let peak = samples
+        .iter()
+        .filter_map(|sample| sample.get(1)?.as_f64())
+        .reduce(f64::max);
+    for (name, value, unit) in [
+        ("sys8_mb_per_hour", fit.map(|f| f.mb_per_hour), "MB/h"),
+        ("sys8_mb_per_hour_low", fit.map(|f| f.low), "MB/h"),
+        ("sys8_mb_per_hour_high", fit.map(|f| f.high), "MB/h"),
+        ("sys8_window_hours", fit.map(|f| f.hours), "h"),
+        ("sys8_peak_rss_mb", peak.map(|bytes| bytes / 1e6), "MB"),
+    ] {
+        metrics.insert(name.into(), metric(value, unit, samples.len()));
+    }
     gates.push(GateRow::new(
         "G-B4-10",
-        "< 1 MB per hour over 8 hours",
-        soak,
-        soak.map(|v| v < 1.0),
+        "slope < 1 MB per hour, 95% confidence; void if the window is too short to tell, or below 80% of the planned load",
+        fit.map(|f| f.mb_per_hour),
+        fit.and_then(|f| f.verdict()).and_then(under_load),
     ));
     Evaluated { metrics, gates }
 }

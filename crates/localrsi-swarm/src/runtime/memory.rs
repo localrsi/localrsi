@@ -24,6 +24,10 @@ pub(crate) struct Governor {
     reported: bool,
 }
 
+/// Prompts whose messages are made before their turn is granted (CP-36a). With one, the second of
+/// two calls that end at about the same time would wait for its prompt.
+pub(crate) const AHEAD: usize = 2;
+
 impl Governor {
     /// Returns the new level when it changed.
     pub(crate) fn sample(&mut self, governed: u64, now: i64) -> Option<MemoryLevel> {
@@ -49,6 +53,11 @@ impl Governor {
             MemoryLevel::Soft => 4,
             MemoryLevel::Hard | MemoryLevel::Emergency => 2,
         }
+    }
+
+    /// Whether there is memory for [`AHEAD`] more prompts, whose turns are not granted yet.
+    pub(crate) const fn works_ahead(&self) -> bool {
+        matches!(self.level, MemoryLevel::Normal | MemoryLevel::Soft)
     }
 
     pub(crate) const fn lane_limit(&self) -> u32 {
@@ -106,7 +115,7 @@ pub(crate) struct LedgerInputs {
 #[must_use]
 pub(crate) const fn ledger(inputs: &LedgerInputs) -> u64 {
     const BASELINE: u64 = 7_200_000;
-    const INGRESS: u64 = 1_184 * 128;
+    const INGRESS: u64 = 1_312 * 128;
     const PAGE_CACHES: u64 = 3 * 2_048 * 1_024 + 3 * 512 * 1_024;
     const OBSERVERS: u64 = 300_000 + 4 * 40_000 + 1_000_000;
     const COMPLETION: u64 = 32 * 1_024;
@@ -119,6 +128,8 @@ pub(crate) const fn ledger(inputs: &LedgerInputs) -> u64 {
         + OBSERVERS
         + inputs.state
         + inputs.lanes * (COMPLETION + HOLD_BACK)
+        // Answers that are read after their lane has a new call.
+        + super::turn::READERS as u64 * COMPLETION
         + inputs.builders * PROMPT
         + inputs.islands * SHARED_PREFIX
         + inputs.warm_cache
@@ -160,8 +171,10 @@ mod tests {
         );
         governor.sample(36 * MB, 0);
         assert_eq!((governor.builders(), governor.lane_limit()), (4, u32::MAX));
+        assert!(governor.works_ahead());
         governor.sample(45 * MB, 0);
         assert_eq!((governor.builders(), governor.lane_limit()), (2, 16));
+        assert!(!governor.works_ahead());
         assert!(!governor.wants_report(299_999) && governor.wants_report(300_000));
         assert!(!governor.wants_report(900_000), "once");
         governor.sample(50 * MB, 1_000);
@@ -175,13 +188,13 @@ mod tests {
         let inputs = |lanes| LedgerInputs {
             state: 4_905_000,
             lanes,
-            builders: 8,
+            builders: 8 + AHEAD as u64,
             islands: 16,
             warm_cache: 2 * 1_024 * 1_024,
             batches: 2 * 64 * 8 * 1_024,
         };
         let (many, few) = (ledger(&inputs(128)), ledger(&inputs(16)));
-        assert!((39_500_000..40_000_000).contains(&many), "{many}");
-        assert!((28_500_000..29_000_000).contains(&few), "{few}");
+        assert!((40_000_000..41_000_000).contains(&many), "{many}");
+        assert!((29_000_000..30_000_000).contains(&few), "{few}");
     }
 }
