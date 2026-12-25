@@ -276,6 +276,7 @@ struct FakeModel {
     flaky: bool,
     seen: Mutex<HashMap<localrsi_types::id::StepId, u32>>,
     crowd: Option<Crowd>,
+    sticky: Option<Arc<Sticky>>,
 }
 
 /// No call gets its first token before `size` calls are in flight.
@@ -286,6 +287,30 @@ struct Crowd {
     here: tokio::sync::watch::Sender<u32>,
     /// Keeps the prompts of its calls until this is `false`, as a hybrid route does for a fallback.
     keeps: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+/// A transport that still has the body for a while when its call is over.
+#[derive(Default)]
+struct Sticky {
+    calls: AtomicU32,
+    bodies: Arc<AtomicU32>,
+    most: AtomicU32,
+}
+
+impl Sticky {
+    const KEEPS: std::time::Duration = std::time::Duration::from_millis(100);
+
+    fn keep(&self, request: &CompletionRequest) {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let (body, bodies) = (request.clone(), Arc::clone(&self.bodies));
+        let now = bodies.fetch_add(1, Ordering::SeqCst) + 1;
+        self.most.fetch_max(now, Ordering::SeqCst);
+        tokio::spawn(async move {
+            tokio::time::sleep(Self::KEEPS).await;
+            bodies.fetch_sub(1, Ordering::SeqCst);
+            drop(body);
+        });
+    }
 }
 
 impl Crowd {
@@ -303,6 +328,7 @@ impl FakeModel {
             flaky,
             seen: Mutex::default(),
             crowd: None,
+            sticky: None,
         }
     }
 }
@@ -385,6 +411,9 @@ impl InferenceBackend for FakeModel {
         request: CompletionRequest,
     ) -> Result<CompletionStream, InferenceError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(sticky) = &self.sticky {
+            sticky.keep(&request);
+        }
         let tries = {
             let mut seen = self.seen.lock().unwrap();
             let tries = seen.entry(request.step_id).or_default();
@@ -964,6 +993,36 @@ async fn p2_m2_a_kept_prompt_keeps_its_permit() {
     // No call has an answer yet, and none gets one: only 24 lanes are there for a crowd of 25.
     kept.send_replace(false);
     assert_eq!(wait_for(24).await.unwrap(), 24);
+    cancel.cancel();
+    let stopped = run.await.unwrap();
+    assert!(matches!(stopped, Err(SwarmError::Cancelled)), "{stopped:?}");
+}
+
+/// `11f`, P2-M2: the end of a turn gave its permit back also when the transport still had the body of
+/// the call. With 24 lanes and quick answers there were more than eight prompts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn arc_20_a_body_that_outlives_its_call_keeps_the_permit() {
+    let sticky = Arc::new(Sticky::default());
+    let model = FakeModel {
+        sticky: Some(Arc::clone(&sticky)),
+        ..FakeModel::new(descriptor(), false)
+    };
+    let site = Site {
+        model: Arc::new(model),
+        lanes: 24,
+        ..Site::new(64)
+    };
+    let Started { deps, gate, .. } = site.start().await;
+    let cancel = CancellationToken::new();
+    let run = tokio::spawn(drive(site.config.clone(), deps, gate, cancel.clone()));
+    let done = async {
+        while sticky.calls.load(Ordering::SeqCst) < 48 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let done = tokio::time::timeout(std::time::Duration::from_secs(25), done).await;
+    assert!(done.is_ok(), "no permit is lost");
+    assert_eq!(sticky.most.load(Ordering::SeqCst), 8);
     cancel.cancel();
     let stopped = run.await.unwrap();
     assert!(matches!(stopped, Err(SwarmError::Cancelled)), "{stopped:?}");

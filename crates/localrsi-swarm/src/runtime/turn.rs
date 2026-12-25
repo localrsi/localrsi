@@ -2,7 +2,7 @@
 //! `08`, sections 2.3 and 3.7).
 
 use std::{
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -21,7 +21,7 @@ use localrsi_types::{
     verify::{Claim, FalsifierKind},
 };
 use tokio::{
-    sync::oneshot,
+    sync::{Notify, oneshot},
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -50,6 +50,9 @@ const OUTPUT_BYTES: usize = 32 * 1_024;
 const SHOWN_BYTES: usize = 1_024;
 /// Section 8.3: between two tokens.
 const GAP: Duration = Duration::from_secs(10);
+/// How long a turn that is over waits until the last copy of its prompt is dropped. Less than the
+/// time after which a cancelled turn is given up.
+const LAST_COPY: Duration = Duration::from_secs(1);
 /// The estimate of the reducer (section 3.4).
 const BYTES_PER_TOKEN: u32 = 3;
 
@@ -167,7 +170,7 @@ pub(crate) async fn run(
         ended = timeout_at(deadline, listen(served, request, Duration::from_millis(first), &mut heard)) =>
             ended.unwrap_or(Err(Broken::Failed(ErrorClass::Transient, Fault::Deadline, 0))),
     };
-    permit.end();
+    permit.end().await;
     let usage = heard.usage(job.prompt_tokens);
     let decode_ms = heard.first.map_or(0, millis_since);
     // The stream is gone by now, and with it the reservation of a turn that broke off.
@@ -243,34 +246,60 @@ async fn by_grant<T, E, F: Future<Output = Result<T, E>>>(
 /// request, the copy that a hybrid route keeps for its fallback, or the body on its way to the
 /// server. Only a few prompts exist at a time, and any number of calls can wait for their answer
 /// (ARC-20). A timer cannot know that (`11f`, P2-M2).
-struct Permit(Arc<Mutex<Option<GiveBack>>>);
+struct Permit(Arc<Copies>);
 
 type GiveBack = Box<dyn FnOnce() + Send>;
 
+struct Copies {
+    give_back: Mutex<Option<GiveBack>>,
+    /// The last copy is gone.
+    gone: Notify,
+}
+
 impl Permit {
     fn new(give_back: impl FnOnce() + Send + 'static) -> Self {
-        Self(Arc::new(Mutex::new(Some(Box::new(give_back)))))
+        Self(Arc::new(Copies {
+            give_back: Mutex::new(Some(Box::new(give_back))),
+            gone: Notify::new(),
+        }))
     }
 
     fn guard(&self) -> Arc<dyn Send + Sync> {
         Arc::new(LastCopy(Arc::clone(&self.0)))
     }
 
-    /// The end of the turn gives the permit back too, so nothing may do it after that.
-    fn end(self) {
-        drop(self.0.lock().unwrap_or_else(PoisonError::into_inner).take());
+    /// The end of the turn gives the permit back too, so nothing may do it after that. A turn that
+    /// is cancelled or breaks off drops its call, but the connection may still have the body for a
+    /// moment. The turn has not ended before that is gone too, or there would be one prompt more
+    /// than there are permits. A transport that never lets go holds up nothing for ever.
+    async fn end(self) {
+        let held = self.0.lock().is_some();
+        if held && timeout(LAST_COPY, self.0.gone.notified()).await.is_err() {
+            tracing::warn!("a backend keeps a prompt after the end of its turn (ARC-20)");
+        }
+        drop(self.0.lock().take());
     }
 }
 
-struct LastCopy(Arc<Mutex<Option<GiveBack>>>);
+impl Copies {
+    fn lock(&self) -> MutexGuard<'_, Option<GiveBack>> {
+        self.give_back
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct LastCopy(Arc<Copies>);
 
 impl Drop for LastCopy {
     fn drop(&mut self) {
         // Called under the lock, so that it comes before the end of the turn or not at all.
-        let mut permit = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut permit = self.0.lock();
         if let Some(give_back) = permit.take() {
             give_back();
         }
+        drop(permit);
+        self.0.gone.notify_one();
     }
 }
 
@@ -831,6 +860,40 @@ mod tests {
             (Some(Err(())), 1)
         );
         assert_eq!((run(Ok(3), Ok(7), None).await, times()), (None, 1));
+    }
+
+    /// `11f`, P2-M2: a cancelled turn whose transport still has the body gives its permit back once,
+    /// and not before the body is gone, unless that takes for ever.
+    #[tokio::test(start_paused = true)]
+    async fn arc_20_a_turn_has_not_ended_while_its_prompt_is_kept() {
+        // How long the transport has the body, how long the end of the turn takes, and how many
+        // permits the drop of the last copy gives back.
+        for (keeps_ms, ends_ms, told) in [(0, 0, 1), (400, 400, 1), (5_000, 1_000, 0)] {
+            let back = Arc::new(AtomicU32::new(0));
+            let count = Arc::clone(&back);
+            let permit = Permit::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            });
+            let call = PromptGuard::new(permit.guard());
+            let transport = call.clone();
+            // The end of a cancelled call.
+            drop(call);
+            assert_eq!(back.load(Ordering::SeqCst), 0, "one copy is left");
+            let start = Instant::now();
+            let kept = tokio::spawn(async move {
+                if keeps_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(keeps_ms)).await;
+                }
+                drop(transport);
+            });
+            permit.end().await;
+            let waited = start.elapsed().as_millis() as u64;
+            assert!((ends_ms..ends_ms + 10).contains(&waited), "{waited}");
+            assert_eq!(back.load(Ordering::SeqCst), told);
+            // Later than the end, nothing is given back a second time.
+            kept.await.unwrap();
+            assert_eq!(back.load(Ordering::SeqCst), told);
+        }
     }
 
     /// Audit H-4: what a turn cost when no meter counts it.

@@ -321,3 +321,89 @@ async fn a_failure_after_the_body_was_dropped_is_not_retried() {
     );
     assert_eq!(model.take_chats().len(), 1);
 }
+
+/// A request whose guard says whether a copy of its prompt is left.
+fn guarded(n: u32) -> (CompletionRequest, impl Fn() -> bool) {
+    let held = Arc::new(());
+    let copies = Arc::downgrade(&held);
+    let request = CompletionRequest {
+        guard: PromptGuard::new(held),
+        ..request(n)
+    };
+    (request, move || copies.strong_count() > 0)
+}
+
+/// `11f`, P2-M2: the time of the body began again with every answer. A quick refusal ended it, and
+/// the wait for the next try, and then for a slot, kept the prompt for seconds.
+#[tokio::test]
+async fn arc_20_the_time_of_a_body_goes_on_between_two_tries() {
+    let mut config = config();
+    config.retry.keep_body = Duration::from_millis(400);
+    let (model, router) = llama(1, config).await;
+    let router = Arc::new(router);
+
+    // The server asks for a longer wait than that. The caller hears of it at once, without a prompt.
+    model.push(busy(429).header("retry-after", "3"));
+    let (first, held) = guarded(1);
+    let begun = Instant::now();
+    let error = run(&*router, first).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            InferenceError::Saturated {
+                retry_after_ms: 3_000
+            }
+        ),
+        "{error}"
+    );
+    assert!(!held() && begun.elapsed() < Duration::from_millis(300));
+    assert_eq!(model.take_chats().len(), 1);
+
+    // A shorter one is waited for here. Meanwhile somebody else takes the only slot and keeps it.
+    model.push(busy(429).header("retry-after", "0.2"));
+    model.push(Reply::say("slow").after(1_500));
+    let (second, held) = guarded(2);
+    let begun = Instant::now();
+    let retried = tokio::spawn({
+        let router = router.clone();
+        async move { run(&*router, second).await }
+    });
+    eventually("the first try", || !model.seen.lock().unwrap().is_empty()).await;
+    let other = tokio::spawn({
+        let router = router.clone();
+        async move { run(&*router, request(3)).await }
+    });
+    let error = retried.await.unwrap().unwrap_err();
+    let waited = begun.elapsed();
+    assert!(!held(), "nothing is left of the prompt");
+    assert!(
+        matches!(
+            error,
+            InferenceError::Saturated {
+                retry_after_ms: 200
+            }
+        ),
+        "{error}"
+    );
+    assert!(
+        (Duration::from_millis(300)..Duration::from_millis(1_000)).contains(&waited),
+        "{waited:?}"
+    );
+    assert_eq!(other.await.unwrap().unwrap().text, "slow");
+    assert_eq!(model.take_chats().len(), 2, "one try, and the other turn");
+
+    // Two quick refusals fit, and then the copy for the third try is the one that is sent.
+    for _ in 0..2 {
+        model.push(busy(503));
+    }
+    model.push(Reply::say("late").after(700));
+    let (third, held) = guarded(4);
+    let turn = tokio::spawn({
+        let router = router.clone();
+        async move { run(&*router, third).await }
+    });
+    eventually("the last try", || model.seen.lock().unwrap().len() == 3).await;
+    eventually("the end of the prompt", || !held()).await;
+    assert!(!turn.is_finished(), "nobody has waited for the answer");
+    assert_eq!(turn.await.unwrap().unwrap().text, "late");
+}

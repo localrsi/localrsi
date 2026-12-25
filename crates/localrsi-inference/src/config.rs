@@ -92,8 +92,9 @@ pub struct RetryPolicy {
     pub cap: Duration,
     /// A server that asks for more than this gets no retry here: the caller sees `Saturated`.
     pub max_wait: Duration,
-    /// The request body is kept this long after dispatch, then dropped (ARC-20). A failure after
-    /// that goes to the caller.
+    /// The request body is kept this long after it was first sent, then dropped, whatever the turn
+    /// waits for by then (ARC-20). A failure after that goes to the caller, and so does one whose
+    /// next try would come later than that.
     pub keep_body: Duration,
 }
 
