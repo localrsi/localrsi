@@ -663,3 +663,183 @@ The supplied full-workspace and release-build results remain valuable evidence. 
 **P5-C2b should remain on its remediation branch until these blockers are resolved.**
 
 VERDICT: BLOCKERS_REMAIN
+
+
+---
+
+# Round 3 pre-merge verification
+
+**Merge recommendation — hold.** I independently reviewed all 21 remediation commits at `6e8b80c`, reran the workspace verification, exercised the existing release binary, and reproduced four remaining defects.
+
+
+## 1. Remaining blockers
+
+| Severity | Finding | Independent reproduction |
+|---|---|---|
+| **High** | H-2 population lineage | Three renamed 100,000-row datasets with an added constant column silently reset prior M and charged looks. |
+| **High** | SQLite barrier durability | Cancelling an ordinary settlement left the next billable reservation at `synchronous=NORMAL` in three consecutive trials. |
+| **Medium** | ARC-20 prompt retention | A delayed journal settlement retained the retry prompt beyond the one-second deadline. |
+| **Medium** | Warm-cache accounting | Actual live allocations exceeded the 2 MiB contract by 43,644 bytes. |
+
+### H-2 — population lineage still resets
+
+The supplied 31→32 constant-column regression passes. The combined rename, sparse identifiers and constant-column case fails.
+
+| Second discovery | Prior M | Look | Alpha |
+|---|---:|---:|---:|
+| Wide-table regression | 1 | 2 | 0.0125 |
+| Sparse control, unchanged filename | 1 | 2 | 0.0125 |
+| Identical sparse rows, renamed filename | **0** | **1** | **0.025** |
+
+I verified all 100,000 original rows remained identical in each of three trials. The old charges remained in SQLite, but no population links connected them to the new discovery.
+
+The table-name check returns `Other` before uncertainty can produce `NotExcluded`.
+
+- `crates/localrsi-data-fabric/src/population.rs:392-396,416-425`
+- `crates/localrsi-swarm/src/store/ledger.rs:223-232`
+- `crates/localrsi-swarm/src/store/recipes.sql:214-238`
+
+This violates MT-06 at `docs/sdlc/05-VERIFICATION-RLVR-SPEC.md:258`.
+
+
+### SQLite — cancellation invalidates the cached durability mode
+
+The connection lifetime fix works. A separate cancellation path leaves the writer's cached durability state inconsistent with SQLite.
+
+I reserved an attempt under FULL, began an ordinary settlement, allowed SQLite to execute the downgrade, cancelled the pending future, then reserved another attempt.
+
+All three trials returned durability levels **`[2, 1]`**, where `[2, 2]` was required.
+
+- `crates/localrsi-swarm/src/store/access.rs:278-289`
+- `crates/localrsi-swarm/src/store/control.rs:1026-1056`
+
+The cached boolean updates after the asynchronous PRAGMA completes. Cancellation can interrupt that sequence. Invalidate the cached mode before transitioning and ensure FULL on the connection executing each barrier.
+
+I confirmed the incorrect durability setting without simulating physical power loss.
+
+
+### ARC-20 — settlement wait escapes the deadline
+
+With a priced HTTP 503 and an intentionally delayed 1.8-second journal settlement, the prompt guard remained live at **1,252 ms** and was released at approximately **1,805 ms**.
+
+The direct settlement await bypasses the existing deadline-aware helper.
+
+- `crates/localrsi-inference/src/router.rs:550-563`
+- `crates/localrsi-inference/src/router.rs:121-132`
+
+
+### Warm cache — estimated overhead understates actual allocations
+
+I replayed 6,252 synthetic nightly blob hashes and stored lengths through the actual cache implementation using Monty's live allocation counter.
+
+| Measurement | Bytes |
+|---|---:|
+| Contract limit | 2,097,152 |
+| Reported cache usage | 2,097,144 |
+| Actual live allocation | **2,140,796** |
+| Excess above limit | **43,644** |
+
+The fixed tree-occupancy estimate undercounts allocated nodes. Clearing the cache returned memory to baseline. The replay establishes undercounting, without demonstrating a permanent leak or reproducing the precise live LRU access order.
+
+- `crates/localrsi-swarm/src/runtime/prompt.rs:542-548,559-575`
+- `crates/localrsi-swarm/src/runtime/coordinator.rs:775`
+- `docs/sdlc/08-SWARM-CONTROL-PLANE-SPEC.md:241`
+
+
+## 2. Round 2 acceptance matrix
+
+| Acceptance criterion | Round 3 result |
+|---|---|
+| H-1 missing receipt | **PASS** — exit 3, zero model calls, original receipt recoverable byte-for-byte |
+| H-2 wide-table fixture | **PASS** |
+| H-2 weak and displaced identifiers | **FAIL** — combined rename regression |
+| H-4a billable capability suppression | **PASS** |
+| H-4b delayed settlement | **PASS** — old ID updated zero rows, subsequent reservation preserved |
+| H-4c reaper and quarantine | **PASS** for reconciliation, separate durability blocker above |
+| P2-H6 boundary coverage | **PASS** — all three insufficient-coverage cases rejected |
+| ARC-20 prompt lifetime | **FAIL** — delayed settlement |
+| P2-L2 durable crash history | **PASS** |
+| P2-M2 effective pressure floor | **PASS** |
+| Native-growth negative tests | **PASS** |
+| DataFusion cancellation and pool isolation | **PASS** |
+| SQLite POSIX lock preservation | **PASS** |
+| SQLite connection lifetime | **PASS**, cancellation defect remains |
+| Physical memory reduction | **Improved**, resident fragmentation attribution remains incomplete |
+| Repeated real-swarm dev runs | **PASS** |
+| G-B4-09 | **PASS** |
+| Nightly G-B4-09 and G-B4-10 | **INCONCLUSIVE** — G-B4-10 void |
+| Existing automation | **PASS** |
+
+The independent SQL tests also preserved **5,000,000,620 µUSD** through quarantine with zero remaining reservation. Monotonic attempt allocation and delayed settlement behaved correctly.
+
+## 3. Independent release-binary soak
+
+I ran the existing `target/release/localrsi` with 1,000 agents and 128 lanes, verified all three receipts, and independently recomputed load, latency, coverage and slope from their raw observations.
+
+| Metric | Dev 1 | Dev 2 | Nightly |
+|---|---:|---:|---:|
+| Peak RSS | 83.15 MB | 83.44 MB | 96.08 MB |
+| Peak governed | 36.93 MB | 36.90 MB | 37.68 MB |
+| Model calls | 6,782 | 6,821 | 79,996 |
+| Planned load achieved | 98.17% | 98.49% | 99.70% |
+| Emergency | 0 s | 0 s | 0 s |
+| Paused | 0 s | 0 s | 0 s |
+| **G-B4-09 p99** | **3.326 ms** | **3.041 ms** | **4.619 ms** |
+| G-B4-01–07 | PASS | PASS | PASS |
+| G-B4-10 | Void | Void | **Void** |
+
+**The real-swarm Emergency stall is resolved in my measurements.** Every run sustained meaningful load and passed the 5 ms p99 requirement.
+
+The nightly slope produced a different result from the supplied measurement.
+
+- Observed slope was −5.408 MB/h.
+- The 95% upper bound was +4.619 MB/h.
+- All 360 required sampling slots were present.
+- The benchmark correctly exited 8 with an inconclusive verdict.
+
+The checked-in nightly profile runs for **45 minutes**, including 15 minutes of warm-up and 30 minutes of measurement, at `crates/localrsi-cli/src/bench/soak.rs:109-117`.
+
+Workspace tests and diagnostic builds overlapped part of this measurement. I cannot independently confirm the reported one-hour result or conclude that a leak exists. A quiet-host repeat with a passing confidence bound remains necessary for this acceptance criterion.
+
+
+## 4. DataFusion and physical memory
+
+Four independent cancellation rounds each ran a timed-out join alongside three successful queries, followed by a successful subsequent query. Every round recovered the planner permit and returned metered query allocations to zero.
+
+Two independent query pools each accepted 512 MiB accounting reservations. An additional byte was refused by the saturated pool.
+
+Separate comparative release builds also showed measurable improvement.
+
+| Diagnostic | Round 2 | Round 3 |
+|---|---:|---:|
+| Final sampled process RSS | 98.62 MB | 83.53 MB |
+| Allocator zone space at 35 s | 83.89 MB | 75.50 MB |
+| Unused allocator zone space | 69.43 MB | 56.16 MB |
+
+Direct `vmmap` region inspection timed out. The allocator measurements support reduced unused space, although reserved space includes uncommitted pages and cannot establish the exact resident fragmentation reduction.
+
+I confirmed no new unsafe code, dependency changes, changes to `host.rs`, or increases to the 48 MB Emergency threshold in the remediation diff.
+
+## 5. Automation and binary verification
+
+| Verification | Independent result |
+|---|---|
+| Cargo format | PASS |
+| Locked offline workspace Clippy | PASS |
+| Workspace invariants | PASS |
+| Template validation | PASS |
+| Rust workspace tests | **1,574 passed, 0 failed, 0 ignored, 63 suites** |
+| Python worker tests | **174 passed, 7 skipped** |
+| Release identity and spend regressions | **12 passed** |
+| Release binary size | **39,475,136 bytes** |
+| Embedded `/Users/` strings | **0** |
+
+The working tree remains clean. All additional regression probes and diagnostic builds were kept outside the checkout. The eight-hour release gate was not run.
+
+## Final assessment
+
+The remediation substantially improves runtime behavior, model accounting, recovery, and sustained swarm performance. The original Emergency failure no longer reproduced.
+
+Approval remains blocked by the population-lineage reset, cancellation-sensitive SQLite durability, prompt-retention violation, warm-cache accounting discrepancy, and outstanding nightly slope evidence.
+
+VERDICT: BLOCKERS_REMAIN
