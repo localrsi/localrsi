@@ -325,7 +325,7 @@ Phase 3B on R-MAC: **37.16 MB** against NFR-035 (35 MB target, 40 MB limit), and
     artifacts/                     exported models, model cards, checkpoints
 ```
 
-Files are `0600`, databases with their `-wal` and `-shm` files included. A directory that exists with a wider mode is closed when a command uses the project. One helper creates all of them (`localrsi-swarm`, `store::private`); it writes a document through a temporary file, syncs the file and the directory, and renames in between (NFR-018). One database per run keeps a run movable and deletable, and keeps two runs from sharing a write lock. `transcripts.jsonl` is exported from `blobs` and is enough for `--replay` on another machine.
+Files are `0600`, databases with their `-wal` and `-shm` files included. A directory that exists with a wider mode is closed when a command uses the project. One helper creates all of them (`localrsi-swarm`, `store::private`); it writes a document through a temporary file, syncs the file and the directory, and renames in between (NFR-018). It never opens a database that exists, and changes its mode by path: closing any handle to a file ends every lock that SQLite holds on it in this process, and the next process that looks at the run would then cut the index of its WAL or delete the WAL. One database per run keeps a run movable and deletable, and keeps two runs from sharing a write lock. `transcripts.jsonl` is exported from `blobs` and is enough for `--replay` on another machine.
 
 **Backends.** SQLite is the default. The feature `postgres-store` puts the same tables in one Postgres schema named `localrsi`, for users who want run history in a shared database. Both pass the same transaction tests (`03`, section 7).
 

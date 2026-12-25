@@ -5,7 +5,10 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Write as _},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// What `localrsi` itself creates directly below a project directory.
@@ -76,16 +79,24 @@ pub fn create(path: &Path) -> io::Result<File> {
 
 /// Makes a file and its SQLite side files `0600` before a database opens them. SQLite gives the
 /// side files that it creates the mode of the database.
+///
+/// A file that exists is never opened here, only its mode is changed. The locks of SQLite belong to
+/// the process, and closing any handle to the file ends all of them. Another connection of this
+/// process may have it open, and the next process would then take the database for abandoned.
 pub fn database(path: &Path) -> io::Result<()> {
-    let options = &mut OpenOptions::new();
-    narrow(&private(options.append(true).create(true)).open(path)?)?;
+    // Between the creation of a file and its close nobody else in this process may open it.
+    static CREATING: Mutex<()> = Mutex::new(());
+    let _creating = CREATING.lock().unwrap_or_else(PoisonError::into_inner);
+    match private(OpenOptions::new().append(true).create_new(true)).open(path) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => narrow_at(path)?,
+        done => drop(done?),
+    }
     for side in ["-wal", "-shm"] {
         let mut name = path.as_os_str().to_owned();
         name.push(side);
-        match File::open(PathBuf::from(name)) {
-            Ok(file) => narrow(&file)?,
+        match narrow_at(Path::new(&name)) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            done => done?,
         }
     }
     Ok(())
@@ -173,6 +184,16 @@ fn tighten(dir: &Path) -> io::Result<()> {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
+/// As [`narrow`], for a file that must not be opened.
+#[cfg(unix)]
+fn narrow_at(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if fs::metadata(path)?.permissions().mode() & 0o077 == 0 {
+        return Ok(());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
 #[cfg(unix)]
 fn narrow(file: &File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -185,6 +206,11 @@ fn narrow(file: &File) -> io::Result<()> {
 #[cfg(not(unix))]
 fn tighten(_: &Path) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn narrow_at(path: &Path) -> io::Result<()> {
+    fs::metadata(path).map(|_| ())
 }
 
 #[cfg(not(unix))]
@@ -270,6 +296,10 @@ mod tests {
             assert_eq!(mode(&home.path().join(side)), 0o600, "{side}");
             assert_eq!(fs::read(home.path().join(side)).unwrap(), b"kept");
         }
+        // Nobody can open this one, and it need not be opened (see `database`).
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o000)).unwrap();
+        database(&base).unwrap();
+        assert_eq!(mode(&base), 0o000);
         fs::set_permissions(&base, fs::Permissions::from_mode(0o644)).unwrap();
         create(&base).unwrap();
         assert_eq!(mode(&base), 0o600);

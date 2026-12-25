@@ -1,7 +1,12 @@
 //! Every migration and every named statement of `03` section 7 on real SQLite files, with the
 //! failure cases that the stores rely on.
 
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    os::unix::fs::MetadataExt as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use localrsi_swarm::{
     AttemptLedger, copy_vault_ledger, open_sqlite,
@@ -16,7 +21,7 @@ use localrsi_types::{
     num::MicroUsd,
     time::{Clock, UnixMillis},
 };
-use sqlx::{AssertSqlSafe, Row, SqlitePool, sqlite::SqliteRow};
+use sqlx::{AssertSqlSafe, Connection as _, Row, SqliteConnection, SqlitePool, sqlite::SqliteRow};
 use tempfile::TempDir;
 
 const RUN: [u8; 16] = [1; 16];
@@ -68,6 +73,70 @@ async fn p2_m3_a_blocked_checkpoint_is_noticed_and_idle_readers_are_released() {
     sqlx::query(count).fetch_one(&db.readers).await.unwrap();
     busy.commit().await.unwrap();
     assert!(db.checkpoint(false).await.unwrap().is_complete());
+}
+
+/// Names the project directory for [`visitor`].
+const VISITED: &str = "LOCALRSI_VISITED_PROJECT";
+
+/// The process of [`m1_a_visitor_finds_the_files_of_a_running_swarm_in_use`]. Does nothing in a usual
+/// run of the tests.
+#[tokio::test]
+async fn visitor() {
+    let Some(project) = std::env::var_os(VISITED) else {
+        return;
+    };
+    for file in files_of(Path::new(&project)) {
+        let options = settings(&file, 512).create_if_missing(false);
+        let mut visit = SqliteConnection::connect_with(&options).await.unwrap();
+        let count = "SELECT COUNT(*) FROM sqlite_schema";
+        sqlx::query(count).fetch_one(&mut visit).await.unwrap();
+        visit.close().await.unwrap();
+    }
+}
+
+fn files_of(project: &Path) -> [PathBuf; 4] {
+    let run = project.join("runs").join(RunId(RUN).to_string());
+    [
+        run.join("state.db"),
+        project.join("vault-ledger.db"),
+        project.join("memo.db"),
+        project.join("project.db"),
+    ]
+}
+
+/// The locks of SQLite belong to the process. They are all gone as soon as it closes any handle to
+/// the same file. The check of the file modes (M-1) did that to `state.db`, which has three pools.
+/// The next process that looked at the run took it for abandoned: it cut the index of the WAL, under
+/// which the swarm died with `SIGBUS`, or deleted the WAL with everything in it.
+#[tokio::test]
+async fn m1_a_visitor_finds_the_files_of_a_running_swarm_in_use() {
+    let fixture = Fixture::new().await;
+    // Another run of the same process shares the files of the project.
+    let other = Databases::open(fixture.dir.path(), RunId([9; 16])).await;
+    let other = other.unwrap();
+    let sides = || {
+        files_of(fixture.dir.path()).map(|file| {
+            ["-wal", "-shm"].map(|side| {
+                let mut name = file.clone().into_os_string();
+                name.push(side);
+                std::fs::metadata(&name)
+                    .map(|found| (found.ino(), found.len()))
+                    .ok()
+            })
+        })
+    };
+    let before = sides();
+    assert!(before.iter().flatten().all(Option::is_some), "{before:?}");
+    let mut visit = std::process::Command::new(std::env::current_exe().unwrap());
+    visit.args(["--exact", "visitor"]);
+    let visit = visit.env(VISITED, fixture.dir.path()).output().unwrap();
+    assert!(visit.status.success(), "{visit:?}");
+    assert_eq!(sides(), before, "the visitor has changed files in use");
+    // What was only in the WAL is still there, and it can be written.
+    let write = "UPDATE runs SET updated_ms = updated_ms + 1";
+    let done = sqlx::query(write).execute(&fixture.db.state).await.unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    other.close().await;
 }
 
 /// `replay_run` copied the ledger file by file. When another process closed the ledger in between,
