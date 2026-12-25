@@ -843,3 +843,185 @@ The remediation substantially improves runtime behavior, model accounting, recov
 Approval remains blocked by the population-lineage reset, cancellation-sensitive SQLite durability, prompt-retention violation, warm-cache accounting discrepancy, and outstanding nightly slope evidence.
 
 VERDICT: BLOCKERS_REMAIN
+
+
+---
+
+# Round 4 pre-merge verification — P5-C2b
+
+**Merge recommendation — hold.** All four supplied regressions pass, and the fresh nightly receipt is valid. Independent regression testing uncovered two remaining contract violations, including a reproducible High-severity population-lineage reset.
+
+I reviewed the four commits in `6c4cc3c..c4c778a`, reran the workspace gates, and tested the existing release binary. The working tree remains clean.
+
+## 1. Remediation assessment
+
+| Commit | Finding | Round 4 result |
+|---|---|---|
+| `12791e6` | H-2 population lineage | **Partial — High blocker** |
+| `b49e65d` | ARC-20 delayed settlement | **Partial — Medium blocker** |
+| `16688a8` | SQLite barrier durability | **Closed** |
+| `c4c778a` | Warm-cache allocation bound | **Closed** |
+| Nightly receipt | G-B4-09 and G-B4-10 | **PASS** |
+
+## 2. Remaining blockers
+
+### High — H-2 still resets when a renamed entity key repeats
+
+The supplied 100,000-row regression passes with `(M_prior = 1, look = 2, alpha = 0.0125)`.
+
+I extended that fixture by retaining all 100,000 original rows, appending one duplicate of the final row, adding the constant column and renaming `order_id` to `purchase_id`.
+
+The first discovery registered one hypothesis and charged one finalist. Both sketches contained the same 128 sampled keys.
+
+| Second discovery | Prior M | Look | Alpha |
+|---|---:|---:|---:|
+| Renamed file, original key name | 1 | 2 | 0.0125 |
+| Original file name, renamed key | 1 | 2 | 0.0125 |
+| Renamed file and renamed key | **0** | **1** | **0.025** |
+
+The failing case produced zero population links. I also reproduced the prior-M reset with identical 100,000-row populations containing one repeated identifier in both discoveries.
+
+**Root cause**
+
+- `crates/localrsi-data-fabric/src/population.rs:437-442` excludes repeated handles from the `renamed` evidence.
+- `crates/localrsi-data-fabric/src/population.rs:448-455` consequently returns `Population::Other`.
+- `crates/localrsi-swarm/src/store/ledger.rs:223-232` skips linking that population.
+- `crates/localrsi-swarm/src/store/recipes.sql:214-238` consequently excludes its historical charges.
+
+This violates MT-06 and the uncertainty-preservation requirement in `docs/sdlc/05-VERIFICATION-RLVR-SPEC.md:258` and `docs/sdlc/04-SECURITY-VAULT-SPEC.md:497-498`.
+
+**Required fix:** Preserve credible shared-key evidence across renamed repeated handles. Retain the existing disjoint-population negative tests.
+
+
+### Medium — ARC-20's one-second maximum remains configurable beyond its contract
+
+The delayed-settlement fix works correctly with the default configuration. My instrumented replay measured prompt release while the journal was still pending.
+
+| Configured `keep_body` | Observed release |
+|---|---:|
+| 600 ms | 606 ms |
+| Default 1,000 ms | 1,003 ms |
+| 1,500 ms | **1,507 ms** |
+
+Setting the public retry policy to 1,500 ms also reproduced a failure of the existing guard assertion at 1,100 ms.
+
+- `crates/localrsi-inference/src/config.rs:95-108`
+- `crates/localrsi-inference/src/router.rs:333-335`
+- `crates/localrsi-inference/tests/journal.rs:235-245`
+- `docs/sdlc/02-ARCHITECTURE.md:275`
+
+The production CLI inherits the compliant default at `crates/localrsi-cli/src/model.rs:412-419`. The remaining defect affects callers using the public library configuration.
+
+**Required fix:** Clamp the effective retention deadline to one second or reject configurations exceeding it. Preserve shorter configured deadlines.
+
+
+## 3. Verified closed
+
+### SQLite cancellation and durability
+
+**PASS.** I independently repeated the cancellation regression three times, covering 48 cancellation rounds.
+
+Every subsequent barrier satisfied `[2, 2]`. Ordinary settlements returned to NORMAL.
+
+The cached writer mode is gone. I also inspected the locked SQLx 0.9.1 worker implementation and confirmed that the combined PRAGMA and BEGIN execute through one worker command, including rollback handling for abandoned begin acknowledgements.
+
+Relevant implementation is at `crates/localrsi-swarm/src/store/access.rs:29,313-324` and `crates/localrsi-swarm/src/store/project.rs:72`.
+
+Physical power loss was not simulated.
+
+### Warm-cache allocation
+
+**PASS.** Independent instrumentation of the process-isolated allocator regression produced the following results.
+
+| Replay | Peak live bytes |
+|---|---:|
+| 6,252 blobs, no reuse | 1,805,572 |
+| 6,252 blobs, reuse factor 1 | 1,786,465 |
+| 6,252 blobs, reuse factor 4 | 1,782,588 |
+| Largest peak across all eight scenarios | 2,096,899 |
+| Contract limit | 2,097,152 |
+| Residual allocation after clear | **0** |
+
+Every measured step satisfied `allocated <= cache.bytes() <= 2,097,152`.
+
+I checked the accounting against the installed Rust 1.97.1 B-tree implementation. The conservative bound and eviction order are sound for this toolchain. The allocator regression should remain mandatory when upgrading Rust because the node layout is an implementation detail.
+
+## 4. Independent nightly receipt verification
+
+**PASS.** Verified `/tmp/fix3-nightly-receipt.json` without repeating the soak.
+
+- Full Git SHA matches `c4c778a1b1dcf605836f248680adddec72b8910e`.
+- `git_dirty = false`.
+- Cargo.lock SHA-256 matches the checkout.
+- All 53 raw trials have unique units and successful status.
+- Release `bench verify` returned `verified`.
+- Independent ECMAScript canonicalization and BLAKE3 hashing matched the recorded receipt ID.
+
+```text
+blake3:7f4b31dfd92045195ea6310a1c7bd7cb401b30672256953584e0aae22b78f879
+```
+
+I independently recalculated the gate values from the raw trial data, including nearest-rank latency and the corrected Newey–West slope interval.
+
+| Gate | Independently calculated | Verdict |
+|---|---:|---|
+| G-B4-01 | 27.656 MB | PASS |
+| G-B4-02 | 0.728 KB/agent | PASS |
+| G-B4-03 | 5.512 ms | PASS |
+| G-B4-04 | 38.875 / 170.666 µs | PASS |
+| G-B4-05 | 2.438 / 0.454 GB/s | PASS |
+| G-B4-06 | 2.103 ratio, 1.018 slope | PASS |
+| G-B4-07 | 179.534× | PASS |
+| G-B4-08 | Synthetic workload | VOID, expected |
+| **G-B4-09** | **4.438533 ms** | **PASS** |
+| **G-B4-10** | **0.277002 MB/h** | **PASS** |
+
+### Soak integrity
+
+| Measurement | Verified result |
+|---|---:|
+| Warm-up / measurement | 900 / 1,800 s |
+| Agents / lanes | 1,000 / 128 |
+| Model calls | 81,812 |
+| Eligible steps | 37,687 |
+| Planned load achieved | 99.7011% |
+| RSS samples | 541 |
+| Measurement slots | 360/360 |
+| Maximum gap | 5.002041 s |
+| Missing / unread samples | 0 / 0 |
+| 95% slope interval | [0.181770, 0.372235] MB/h |
+| Peak RSS | 87.392256 MB |
+| Peak governed memory | 37.683283 MB |
+| Emergency / paused | 0 / 0 s |
+
+The Round 3 inconclusive nightly slope is resolved. The receipt supports nightly acceptance. The separate eight-hour release gate remains outstanding, as designed.
+
+## 5. Workspace and binary verification
+
+| Check | Independent result |
+|---|---|
+| Cargo format | PASS |
+| Locked offline workspace Clippy, warnings denied | PASS |
+| Workspace invariants | PASS |
+| Template validation | PASS — 5/5 |
+| Rust workspace | **1,579 passed, 0 failed, 0 ignored** |
+| Python pretrain runner | **174 passed, 7 skipped** |
+| Release identity and spend tests | **13/13 passed** |
+| Existing release binary | **39,475,120 bytes** |
+| Embedded `/Users/` strings | 0 |
+| New unsafe code or crates | 0 |
+| Changes to `host.rs`, `localrsi-types`, 48 MB threshold | None |
+| Working tree | Clean |
+
+The Rust test build emitted a non-fatal macOS linker warning about compact unwind information. The workspace completed successfully.
+
+
+## Final assessment
+
+The SQLite durability fix, warm-cache accounting and nightly performance evidence satisfy their Round 3 acceptance criteria. All reported automation results were independently confirmed.
+
+The remaining population-lineage reset independently warrants holding the merge. The public retry-policy maximum should also be enforced before approval.
+
+Both additional failing regression patches were tested outside the checkout and verified to apply cleanly. No repository files were modified.
+
+VERDICT: BLOCKERS_REMAIN
