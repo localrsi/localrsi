@@ -1025,3 +1025,94 @@ The remaining population-lineage reset independently warrants holding the merge.
 Both additional failing regression patches were tested outside the checkout and verified to apply cleanly. No repository files were modified.
 
 VERDICT: BLOCKERS_REMAIN
+
+
+---
+
+# Round 5 — P5-C2b final pre-merge verification
+
+**Merge recommendation — hold.** ARC-20 is closed. The supplied H-2 regressions pass, but an independent regression reproduces a population-lineage reset when a new surrogate column reuses the original key name.
+
+Verified `HEAD = 3dce191` on `fix/p5-c2b-runtime-security-nfr`. The working tree remains clean.
+
+## 1. Remediation assessment
+
+| Commit | Finding | Round 5 result |
+|---|---|---|
+| `c34e9df` | H-2 population lineage | **Partial — High blocker** |
+| `3dce191` | ARC-20 retention ceiling | **Closed** |
+
+## 2. Remaining blocker
+
+### High — H-2 resets when a new surrogate reuses the original key name
+
+I extended the supplied 100,000-row regression at `crates/localrsi-cli/tests/identity_and_spend.rs:719-770`.
+
+The second dataset retains every original row, repeats the final row, renames `orders` to `exports`, renames `order_id` to `purchase_id`, adds the constant column, and adds a unique surrogate containing values `700001..800001`.
+
+Changing only the surrogate's column name produces different accounting.
+
+| Surrogate name | Prior M | Look | Alpha | Population links |
+|---|---:|---:|---:|---:|
+| `batch_id` | 1 | 2 | 0.0125 | 2 |
+| `order_id` | **0** | **1** | **0.025** | **0** |
+
+I reproduced the failure with both debug and release binaries. Independent inspection of the SQLite ledger confirmed that both discoveries registered one hypothesis and charged one finalist, yet both recorded `(m_prior, uses_prior, m_run, finalists) = (0, 0, 1, 1)`.
+
+All **128 original sampled keys** survived under `purchase_id`. The replacement `order_id` shared zero keys.
+
+#### Root cause
+
+- `crates/localrsi-data-fabric/src/population.rs:453-463` records the shared renamed repeating key as `renamed_rough` and the replacement same-name surrogate as `Finding::Disjoint`.
+- `crates/localrsi-data-fabric/src/population.rs:468-479` uses `renamed_rough` to establish kinship, but does not preserve that evidence in the subsequent verdict.
+- `crates/localrsi-data-fabric/src/population.rs:489-491` considers only same-name findings, concludes they are all disjoint, and returns `Population::Other`.
+- `crates/localrsi-swarm/src/store/ledger.rs:223-232` consequently omits the historical lineage link.
+
+This violates MT-06 at `docs/sdlc/05-VERIFICATION-RLVR-SPEC.md:258` and the uncertainty-preservation requirements at `docs/sdlc/04-SECURITY-VAULT-SPEC.md:497-498`.
+
+**Required fix.** Preserve credible renamed-key evidence through the final disjointness decision. Retain the existing genuinely disjoint and refuted population controls.
+
+
+## 3. ARC-20 — verified closed
+
+**PASS.** The effective retention duration is correctly bounded.
+
+- `crates/localrsi-inference/src/config.rs:85-86,105-110` defines the one-second maximum and applies `min`.
+- `crates/localrsi-inference/src/router.rs:333-335` establishes the clamped deadline once, at first dispatch.
+- `crates/localrsi-inference/src/router.rs:550-564` preserves deadline-aware settlement and retry eligibility.
+
+| Configured retention | Verified behavior |
+|---|---|
+| 1,500 ms | Guard released by 1,100 ms during delayed settlement |
+| 1,000 ms default | Existing delayed-settlement regression passes |
+| 400 ms | Guard released by 550 ms |
+| Shorter retry deadlines | Existing resilience regressions pass |
+
+Both journal timing regressions also passed independently in isolation.
+
+## 4. Focused verification
+
+| Check | Independent result |
+|---|---:|
+| Data-fabric tests | 110 passed |
+| Inference tests | 146 passed |
+| CLI identity and spend | 14 passed |
+| **Total checked-in tests** | **270 passed, 0 failed, 0 ignored** |
+| Release CLI identity and spend | 14/14 passed |
+| Additional H-2 regression | **FAILED — debug and release** |
+| Release binary | 39,475,136 bytes |
+| Embedded `/Users/` strings | 0 |
+| Git diff whitespace | PASS |
+| Working tree | Clean |
+
+The diff contains exactly five code/test files and the Round 4 archive. None of the excluded crates, `host.rs` or `soak.rs` changed.
+
+The existing non-fatal macOS compact-unwind linker warning remains. I did not repeat unchanged workspace suites or the nightly soak, as requested.
+
+## Final assessment
+
+The ARC-20 blocker is resolved. The original Round 4 H-2 reproduction and asymmetric truncation regression both pass. However, the independently reproduced surrogate-name collision still resets historical multiplicity and charged looks, which independently warrants holding the merge.
+
+No repository files were modified.
+
+VERDICT: BLOCKERS_REMAIN
