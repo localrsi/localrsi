@@ -1385,7 +1385,8 @@ rank 0  ingress permit
 rank 1  lane + prompt builder        taken together by the coordinator or not at all
 rank 2  store reader                 by the prompt builder
 rank 3  query permit                 by a flight leader. A battery job waits here without a CPU permit
-rank 4  CPU permit, sandbox worker   held for bounded computation only
+rank 4  planning permit              by a query that runs, until its plan is made
+rank 5  CPU permit, sandbox worker   held for bounded computation only
 ```
 
 The store writer needs none of them. A cycle would need a request against this order, and there is none. A lingering lane (section 3.3) is held without any request, for at most 200 ms.

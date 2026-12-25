@@ -15,10 +15,12 @@ use datafusion::{
             },
             default_cache::DefaultCache,
         },
+        disk_manager::{DiskManagerBuilder, DiskManagerMode},
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
     },
 };
 use object_store::path::Path;
+use tokio::sync::Semaphore;
 
 /// Limits per engine. The defaults of DataFusion add up to 71 MiB, more than the whole swarm may
 /// use (NFR-001), and nothing reported them.
@@ -42,8 +44,8 @@ impl Caches {
         }
     }
 
-    /// The runtime of an engine. Runtimes of single queries are derived from it and keep its
-    /// caches and their limits.
+    /// The runtime of an engine. Queries share its files and caches and bring their own memory
+    /// limit. No spill files: they would put rows into the temporary directory of the system.
     pub(crate) fn runtime(&self) -> Result<Arc<RuntimeEnv>, DataFusionError> {
         let config = CacheManagerConfig::default()
             .with_file_metadata_cache(Some(self.footers.clone()))
@@ -52,8 +54,10 @@ impl Caches {
             .with_file_statistics_cache_limit(STATISTICS)
             .with_list_files_cache(Some(self.lists.clone()))
             .with_list_files_cache_limit(FILE_LISTS);
+        let no_disk = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
         RuntimeEnvBuilder::new()
             .with_cache_manager(config)
+            .with_disk_manager_builder(no_disk)
             .build_arc()
     }
 
@@ -73,13 +77,28 @@ impl Caches {
     }
 }
 
+/// Plans that all engines of one data plane make at once. The queries run in parallel after that.
+const PLANNING: usize = 1;
+
 /// Bytes of running queries, their highest value, and the caches of the engines.
-#[derive(Default)]
 pub(crate) struct Meter {
     queries: AtomicU64,
     peak: AtomicU64,
+    /// The part of a query that nothing can measure is limited by its number instead.
+    pub(crate) planning: Semaphore,
     /// Weak, so an engine and its caches still end with their source.
     caches: Mutex<Vec<Weak<Caches>>>,
+}
+
+impl Default for Meter {
+    fn default() -> Self {
+        Self {
+            queries: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            planning: Semaphore::new(PLANNING),
+            caches: Mutex::default(),
+        }
+    }
 }
 
 impl std::fmt::Debug for Meter {

@@ -6,6 +6,7 @@
 //! sources, and the rewriter is the second layer.
 
 use std::{
+    collections::HashMap,
     fmt,
     hash::{Hash, Hasher},
     path::Path,
@@ -27,22 +28,21 @@ use datafusion::{
         config::{ConfigOptions, Dialect},
         tree_node::{Transformed, TreeNode},
     },
-    dataframe::DataFrame,
     error::DataFusionError,
     execution::{
-        SessionStateBuilder,
+        TaskContext,
         context::SQLOptions,
-        disk_manager::{DiskManagerBuilder, DiskManagerMode},
         memory_pool::{
             GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
         },
-        runtime_env::RuntimeEnvBuilder,
+        runtime_env::RuntimeEnv,
     },
     logical_expr::{ColumnarValue, ScalarUDF, Volatility, create_udf},
     physical_optimizer::PhysicalOptimizerRule,
     physical_plan::{
         ExecutionPlan, PhysicalExpr,
         coop::CooperativeExec,
+        execute_stream,
         joins::{HashJoinExec, NestedLoopJoinExec, NestedLoopJoinExecBuilder, utils::JoinFilter},
     },
     prelude::{ParquetReadOptions, SessionConfig, SessionContext},
@@ -62,6 +62,10 @@ use crate::{
 
 /// SQL-54.
 const QUERY_MEMORY_BYTES: usize = 512 * 1024 * 1024;
+/// Rows that operators hand to each other at once. Most of them allocate their buffers for a whole
+/// batch before they see a row, so this is what a small query costs. It is no setting: the last bits
+/// of a sum depend on it.
+const BATCH_ROWS: usize = 512;
 
 pub(crate) type BatchStream = Pin<Box<dyn Stream<Item = Result<RecordBatch, DataError>> + Send>>;
 
@@ -333,7 +337,8 @@ impl Engine {
         let mut config = SessionConfig::new()
             .with_target_partitions(1)
             .with_default_catalog_and_schema("localrsi", "public")
-            .with_information_schema(false);
+            .with_information_schema(false)
+            .with_batch_size(BATCH_ROWS);
         let options = config.options_mut();
         options.sql_parser.dialect = Dialect::PostgreSQL;
         // Plain strings, because Python workers and the IPC encoding expect them.
@@ -410,22 +415,12 @@ impl Engine {
         sql: &str,
         stop: CancellationToken,
     ) -> Result<(SchemaRef, BatchStream), DataError> {
-        let pool = Metered {
-            limit: GreedyMemoryPool::new(QUERY_MEMORY_BYTES),
-            total: Arc::clone(&self.memory),
-            share: AtomicUsize::new(0),
-        };
-        // No spill files: they would put rows into the temporary directory of the system.
-        let no_disk = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
-        let runtime = RuntimeEnvBuilder::from_runtime_env(&self.context.runtime_env())
-            .with_memory_pool(Arc::new(pool))
-            .with_disk_manager_builder(no_disk)
-            .build_arc()
-            .map_err(failure)?;
-        let state = SessionStateBuilder::new_from_existing(self.context.state())
-            .with_runtime_env(runtime)
-            .with_physical_optimizer_rule(Arc::new(StopInJoins(stop)))
-            .build();
+        // No pool knows what a planner allocates, and it is more than most queries need to run. So
+        // plans are made one after another. The permit is back before the first row is read.
+        let planning = self.memory.planning.acquire().await;
+        // Shared with every other query and never changed. What belongs to this one is in the plan
+        // and in the task below, so nothing of a query is left for the next.
+        let state = self.context.state();
         let plan = state.create_logical_plan(sql).await.map_err(failure)?;
         SQLOptions::new()
             .with_allow_ddl(false)
@@ -433,11 +428,40 @@ impl Engine {
             .with_allow_statements(false)
             .verify_plan(&plan)
             .map_err(|_| execute(QueryFailure::WriteAttempt))?;
-        let rows = DataFrame::new(state, plan)
-            .execute_stream()
-            .await
+        let physical = state.create_physical_plan(&plan).await.map_err(failure)?;
+        drop(plan);
+        let physical = StopInJoins(stop)
+            .optimize(physical, state.config_options())
             .map_err(failure)?;
+        let task = self.task(state.session_id().to_owned(), state.config().clone());
+        drop((state, planning));
+        let rows = execute_stream(physical, task).map_err(failure)?;
         Ok((rows.schema(), Box::pin(rows.map_err(failure))))
+    }
+
+    /// What one query runs with: its own memory limit, and the files and caches of the engine. The
+    /// plan has its functions already, so the registries stay empty.
+    fn task(&self, session: String, config: SessionConfig) -> Arc<TaskContext> {
+        let pool = Metered {
+            limit: GreedyMemoryPool::new(QUERY_MEMORY_BYTES),
+            total: Arc::clone(&self.memory),
+            share: AtomicUsize::new(0),
+        };
+        let shared = self.context.runtime_env();
+        let runtime = RuntimeEnv {
+            memory_pool: Arc::new(pool),
+            ..RuntimeEnv::clone(&shared)
+        };
+        Arc::new(TaskContext::new(
+            None,
+            session,
+            config,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            Arc::new(runtime),
+        ))
     }
 
     /// `row_limit` is that of the sealed query, whose `LIMIT` is one higher (SQL-50).
