@@ -516,7 +516,7 @@ async fn files_are_migrated_and_have_the_specified_settings() {
     let fixture = Fixture::new().await;
     let db = &fixture.db;
     for (pool, migrations, synchronous, cache) in [
-        (&db.state, 6, 1, -2048),
+        (&db.state, 7, 1, -2048),
         (&db.vault_ledger, 5, 2, -512),
         (&db.memo, 1, 1, -512),
         (&db.project, 1, 1, -512),

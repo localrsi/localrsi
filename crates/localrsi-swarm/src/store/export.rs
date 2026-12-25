@@ -271,6 +271,7 @@ pub(super) async fn others(store: &Databases, run: RunId) -> Result<Vec<Other>, 
     let sql = "SELECT hypothesis_id, status, p_log10, effect, claim_json ->> '$.lineage.entity.name' AS entity, \
                       claim_json ->> '$.lineage.measure' AS measure, claim_json -> '$.test' AS test \
                FROM hypotheses WHERE run_id = ?1 AND status IN ('candidate', 'refuted', 'survived') \
+                   AND status <> 'implicit' \
                ORDER BY p_log10 IS NULL, p_log10, hypothesis_id";
     let rows = sqlx::query(sql)
         .bind(run.0.as_slice())
@@ -301,7 +302,8 @@ pub(super) async fn totals(store: &Databases, run: RunId) -> Result<Totals, Stor
                       (SELECT COUNT(*) FROM steps WHERE run_id = ?1 AND applied_epoch IS NOT NULL) AS turns, \
                       (SELECT COUNT(*) FROM epochs WHERE run_id = ?1) AS epochs, \
                       (SELECT COUNT(*) FROM hypotheses WHERE run_id = ?1 AND status IN \
-                          ('candidate', 'refuted', 'survived', 'finalist', 'certified', 'vault_rejected')) AS candidates";
+                          ('candidate', 'refuted', 'survived', 'finalist', 'certified', 'vault_rejected') \
+                          AND status <> 'implicit') AS candidates";
     let row = sqlx::query(sql)
         .bind(run.0.as_slice())
         .fetch_one(&store.readers)

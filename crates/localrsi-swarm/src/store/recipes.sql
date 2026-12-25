@@ -127,9 +127,13 @@ ON CONFLICT DO NOTHING;
 
 -- name: register_implicit
 -- Once per unseen group, after register_hypothesis, in the same transaction. Many of them run in one text and
--- are counted together, so the last ordinal comes from the table and not from m_run.
+-- are counted together, so the last ordinal comes from the table and not from m_run. The run comes from its own
+-- table: SQLite compiles the statement again for every row if MAX() stands beside a parameter.
 INSERT INTO hypotheses (hypothesis_id, run_id, ordinal, status)
-VALUES (:hypothesis, :run, (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM hypotheses WHERE run_id = :run), 'implicit')
+VALUES (:hypothesis, :run,
+        (SELECT COALESCE((SELECT MAX(h.ordinal) FROM hypotheses AS h WHERE h.run_id = r.run_id), 0) + 1
+         FROM runs AS r WHERE r.run_id = :run),
+        'implicit')
 ON CONFLICT DO NOTHING;
 
 -- name: count_hypothesis

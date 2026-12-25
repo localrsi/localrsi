@@ -2731,7 +2731,7 @@ INSERT INTO vault_tests (freeze_hash, hypothesis_id) VALUES (:freeze, :hypothesi
 | Close of an epoch | `fence`, archive and card rows, agent rows, `close_epoch`; barrier |
 | `VaultLedger::charge` | `read_charge`. Without a row: `list_test` per hypothesis, `charge_vault`, `read_charge` |
 
-The statements of a commit wait in this process and go to SQLite together, in as few texts as possible, because a trip to the thread of the connection takes longer than most of them and every lane waits for the end of the commit. A text is either one recipe, 4 or 16 copies of one, or one of 10 fixed sequences (`PHRASES`): the driver keeps each text prepared that it has seen, at up to 200 KB, and free combinations of statements took 60 MB (`11f`, section 10). A statement that must change a row and changes none ends the transaction with its own error, whatever came with it.
+The statements of a commit wait in this process and go to SQLite together, in as few texts as possible, because a trip to the thread of the connection takes longer than most of them and every lane waits for the end of the commit. A text is either one recipe, 4 or 16 copies of one, or one of 14 fixed sequences (`PHRASES`): the driver keeps each text prepared that it has seen, at up to 200 KB, and free combinations of statements took 60 MB (`11f`, section 10). A statement that must change a row and changes none ends the transaction with its own error, whatever came with it.
 
 Plain writes of one row (`agents`, `blackboard_cards`, receipts) are not listed, as in `03`. Postgres receives the same tables under the mapping of `03` section 7.3. `partition` is a non-reserved word in both dialects.
 
@@ -2855,7 +2855,8 @@ message Cancel {
 crates/localrsi-swarm/
 ├── migrations/
 │   ├── state/          0001_init.sql, 0002_control_plane.sql, 0003_control_commands.sql,
-│   │                   0004_step_attempts.sql, 0005_attempt_ids.sql, 0006_program_crashes.sql
+│   │                   0004_step_attempts.sql, 0005_attempt_ids.sql, 0006_program_crashes.sql,
+│   │                   0007_indexes_of_a_commit.sql
 │   ├── vault_ledger/   0001_init.sql, 0002_manifest.sql, 0003_former_lineages.sql,
 │   │                   0004_populations.sql, 0005_population_links.sql
 │   ├── memo/, project/, postgres/                                      as in 03

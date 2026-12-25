@@ -17,7 +17,8 @@ use super::{
     sqlite::{Databases, backend},
 };
 
-/// `FindingRow::STATUSES`.
+/// `FindingRow::STATUSES`. The queries say `status <> 'implicit'` too, although it follows from these:
+/// SQLite reads the index `hypotheses_by_status` only for a query that has the condition of it.
 macro_rules! statuses {
     () => {
         "('certified', 'finalist', 'vault_rejected', 'survived', 'candidate', 'refuted')"
@@ -42,7 +43,8 @@ macro_rules! findings {
             $from,
             " WHERE run_id = ?1 AND status IN ",
             statuses!(),
-            " ORDER BY place, p_log10 IS NULL, p_log10, hypothesis_id LIMIT ?2) \
+            " AND status <> 'implicit' \
+             ORDER BY place, p_log10 IS NULL, p_log10, hypothesis_id LIMIT ?2) \
              SELECT h.hypothesis_id, h.island, h.status, h.effect, \
                  h.claim_json -> '$.test' AS test, \
                  json_quote(substr(h.claim_json ->> '$.statement', 1, 480)) AS statement, \
@@ -87,7 +89,8 @@ const CHANGED_AND_FROZEN: &str = findings!(
         "changed (changed_id) AS (",
         named!(),
         " UNION SELECT hypothesis_id FROM hypotheses \
-           WHERE run_id = ?1 AND status IN ('certified', 'finalist', 'vault_rejected')), "
+           WHERE run_id = ?1 AND status IN ('certified', 'finalist', 'vault_rejected') \
+             AND status <> 'implicit'), "
     ),
     "changed CROSS JOIN hypotheses ON hypothesis_id = changed_id"
 );
@@ -178,7 +181,7 @@ pub(crate) async fn finding_counts(
     let sql = concat!(
         "SELECT status, COUNT(*) AS findings FROM hypotheses WHERE run_id = ?1 AND status IN ",
         statuses!(),
-        " GROUP BY status"
+        " AND status <> 'implicit' GROUP BY status"
     );
     let rows = sqlx::query(sql)
         .bind(run.0.as_slice())
@@ -477,6 +480,8 @@ mod tests {
         let found = lines.iter().filter(by_status).collect::<Vec<_>>();
         assert_eq!(found.len(), 1, "{lines:#?}");
         assert!(found[0].contains("(run_id=? AND status=?)"), "{lines:#?}");
+        let all = plan(BEST).await;
+        assert_eq!(all.iter().filter(by_status).count(), 1, "{all:#?}");
         let others = of_findings(&lines);
         let keyed = others
             .iter()

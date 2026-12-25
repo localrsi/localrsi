@@ -113,22 +113,30 @@ static SCRIPTS: LazyLock<Vec<Script>> = LazyLock::new(|| {
 /// with triggers, SQLite makes a temporary table, and reading rows from JSON takes longer than
 /// writing them.
 #[derive(Debug)]
-pub(crate) struct Copies([(usize, Script); 3]);
+pub(crate) struct Copies {
+    /// The recipe itself, so that it can be a part of a [`Phrase`].
+    one: &'static Script,
+    four: Script,
+    sixteen: Script,
+}
 
 impl Copies {
     pub(crate) fn of(recipe: Recipe) -> Self {
-        Self([1, 4, 16].map(|copies| (copies, recipe.script().repeated(copies))))
+        let one = recipe.script();
+        Self {
+            one,
+            four: one.repeated(4),
+            sixteen: one.repeated(16),
+        }
     }
 
     /// The text that the next rows of `left` go into, and how many it takes.
     pub(crate) fn fitting(&self, left: usize) -> (usize, &Script) {
-        let [one, four, sixteen] = &self.0;
-        let (copies, script) = match left {
-            0..=1 => one,
-            2..=4 => four,
-            _ => sixteen,
-        };
-        (*copies, script)
+        match left {
+            0..=1 => (1, self.one),
+            2..=4 => (4, &self.four),
+            _ => (16, &self.sixteen),
+        }
     }
 }
 
@@ -145,10 +153,35 @@ pub(crate) struct Phrase {
 pub(crate) static PHRASES: LazyLock<Vec<Phrase>> = LazyLock::new(|| {
     use Recipe::{
         AppendControl, AppendEvent, ApplyTurn, Fence, FinishStep, ForgetAttempts, MoveAgent,
-        OpenStep, PutBlob, PutMessage, Reserve, SettleRun,
+        OpenStep, PutBlob, PutMessage, PutReceipt, Reserve, SettleRun,
     };
-    let phrases: [&[Recipe]; 10] = [
+    let phrases: [&[Recipe]; 14] = [
         // The answer of a model that asks for a tool, and the step of that tool.
+        &[
+            Fence,
+            AppendControl,
+            PutBlob,
+            SettleRun,
+            FinishStep,
+            ForgetAttempts,
+            AppendEvent,
+            PutMessage,
+            OpenStep,
+            MoveAgent,
+        ],
+        // The end of a tool with one receipt, and that of its turn.
+        &[
+            PutBlob,
+            PutReceipt,
+            SettleRun,
+            FinishStep,
+            ForgetAttempts,
+            AppendEvent,
+            PutMessage,
+            ApplyTurn,
+            MoveAgent,
+        ],
+        // The same answer, behind other events.
         &[
             PutBlob,
             SettleRun,
@@ -177,6 +210,15 @@ pub(crate) static PHRASES: LazyLock<Vec<Phrase>> = LazyLock::new(|| {
             AppendEvent,
             PutMessage,
         ],
+        // The end of a tool that found new groups. They need an answer of their own.
+        &[
+            PutBlob,
+            PutReceipt,
+            SettleRun,
+            FinishStep,
+            ForgetAttempts,
+            AppendEvent,
+        ],
         // The end of a tool, after its receipts.
         &[SettleRun, FinishStep, ForgetAttempts, AppendEvent],
         &[PutMessage, ApplyTurn, MoveAgent],
@@ -184,6 +226,7 @@ pub(crate) static PHRASES: LazyLock<Vec<Phrase>> = LazyLock::new(|| {
         &[Reserve, OpenStep, MoveAgent],
         &[OpenStep, MoveAgent],
         // Every transaction begins like this.
+        &[Fence, AppendControl, AppendControl, AppendControl],
         &[Fence, AppendControl, AppendControl],
         &[Fence, AppendControl],
         &[AppendControl, AppendControl],
@@ -409,7 +452,7 @@ mod tests {
     /// up on the way (`11f`, 10).
     #[test]
     fn phrases_are_few_and_the_longest_is_found_first() {
-        assert!(PHRASES.len() <= 12);
+        assert!(PHRASES.len() <= 14);
         let same = |a: &&Script, b: &&Script| std::ptr::eq(*a, *b);
         for (at, phrase) in PHRASES.iter().enumerate() {
             let params: usize = phrase

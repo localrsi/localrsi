@@ -9030,6 +9030,18 @@ CREATE TABLE program_crashes (
 ) STRICT, WITHOUT ROWID;
 ```
 
+**`crates/localrsi-swarm/migrations/state/0007_indexes_of_a_commit.sql`**
+
+```sql
+-- `11f`, section 11 (SYS-7): every turn changes the phase of an agent a few times and registers the
+-- groups of its queries, so these two indexes were a sixth of the pages of a commit.
+-- No reader needs the first one: the agents of a run are at most a few thousand rows.
+DROP INDEX agents_by_phase;
+-- Nobody asks for the rows that only count for M (`implicit`), and nearly all rows are such ones.
+DROP INDEX hypotheses_by_status;
+CREATE INDEX hypotheses_by_status ON hypotheses (run_id, status, p_log10) WHERE status <> 'implicit';
+```
+
 **`crates/localrsi-swarm/migrations/vault_ledger/0001_init.sql`**
 
 ```sql
@@ -9921,6 +9933,17 @@ CREATE TABLE program_crashes (
 );
 ```
 
+**`crates/localrsi-swarm/migrations/postgres/0010_indexes_of_a_commit.sql`**
+
+```sql
+-- `state/0007_indexes_of_a_commit.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+DROP INDEX agents_by_phase;
+DROP INDEX hypotheses_by_status;
+CREATE INDEX hypotheses_by_status ON hypotheses (run_id, status, p_log10) WHERE status <> 'implicit';
+```
+
 ### 7.4 Transactions
 
 These statements carry the guarantees of `02`, section 6. `localrsi-swarm` keeps them as named constants. Parameters are written `:name`; `sqlx` binds them by position.
@@ -10057,9 +10080,13 @@ ON CONFLICT DO NOTHING;
 
 -- name: register_implicit
 -- Once per unseen group, after register_hypothesis, in the same transaction. Many of them run in one text and
--- are counted together, so the last ordinal comes from the table and not from m_run.
+-- are counted together, so the last ordinal comes from the table and not from m_run. The run comes from its own
+-- table: SQLite compiles the statement again for every row if MAX() stands beside a parameter.
 INSERT INTO hypotheses (hypothesis_id, run_id, ordinal, status)
-VALUES (:hypothesis, :run, (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM hypotheses WHERE run_id = :run), 'implicit')
+VALUES (:hypothesis, :run,
+        (SELECT COALESCE((SELECT MAX(h.ordinal) FROM hypotheses AS h WHERE h.run_id = r.run_id), 0) + 1
+         FROM runs AS r WHERE r.run_id = :run),
+        'implicit')
 ON CONFLICT DO NOTHING;
 
 -- name: count_hypothesis
