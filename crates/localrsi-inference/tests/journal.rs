@@ -8,8 +8,9 @@ use std::{
     error::Error,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -18,7 +19,12 @@ use localrsi_inference::{
     AttemptJournal, DollarBudgetGovernor, HybridPolicy, HybridRouter, ModelPricing, NanoUsd,
     NotRecorded, Router, RouterConfig, Work,
 };
-use localrsi_types::{error::InferenceError, id::StepId, inference::InferenceBackend as _};
+use localrsi_types::{
+    error::InferenceError,
+    id::StepId,
+    inference::{InferenceBackend as _, PromptGuard},
+};
+use tokio::time::{Instant, sleep, sleep_until};
 
 #[derive(Debug, Clone, PartialEq)]
 struct Entry {
@@ -34,6 +40,8 @@ struct Journal {
     servers: Mutex<Vec<Arc<Model>>>,
     entries: Mutex<Vec<Entry>>,
     broken: AtomicBool,
+    /// How long the disk takes to write a cost.
+    slow_ms: AtomicU64,
 }
 
 impl Journal {
@@ -73,6 +81,10 @@ impl AttemptJournal for Journal {
         attempt: u64,
         cost: NanoUsd,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let slow = self.slow_ms.load(Ordering::Relaxed);
+        if slow > 0 {
+            tokio::time::sleep(Duration::from_millis(slow)).await;
+        }
         self.entries.lock().unwrap()[attempt as usize - 1].cost = Some(cost);
         Ok(())
     }
@@ -199,4 +211,54 @@ async fn h4_nothing_is_sent_that_could_not_be_recorded() {
     let (_server, router) = llama(8, free).await;
     run(&router, request(2)).await.unwrap();
     assert_eq!(journal.entries().len(), 1);
+}
+
+/// `11f` round 3, ARC-20: a refusal that costs nothing is settled before the next try, and a slow
+/// disk kept the body for that try as long as it took. The body goes when its second is over, and
+/// the entry is settled all the same.
+#[tokio::test]
+async fn arc_20_a_slow_settlement_does_not_keep_the_prompt() {
+    let (server, router, _governor, journal) = start(true).await;
+    let router = Arc::new(router);
+    let busy = || Reply::json(503, &serde_json::json!({ "error": "busy" }));
+    journal.slow_ms.store(1_800, Ordering::Relaxed);
+    server.push(busy());
+    let guard = Arc::new(());
+    let copies = Arc::downgrade(&guard);
+    let mut guarded = request(1);
+    guarded.guard = PromptGuard::new(guard);
+    let begun = Instant::now();
+    let turn = tokio::spawn({
+        let router = router.clone();
+        async move { router.complete(guarded).await.err() }
+    });
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(chats(&server), 1);
+    assert_eq!(copies.strong_count(), 1, "there may be another try");
+    sleep_until(begun + Duration::from_millis(1_100)).await;
+    // If the whole process was stopped for a moment, both times are over at once.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(copies.strong_count(), 0, "a second after it was sent");
+    assert_eq!(journal.costs(), [None], "the disk is not done");
+    assert!(!turn.is_finished());
+
+    let error = turn.await.unwrap().unwrap();
+    assert!(
+        matches!(error, InferenceError::Http { status: 503, .. }),
+        "{error}"
+    );
+    assert!(begun.elapsed() >= Duration::from_millis(1_800));
+    assert_eq!(journal.costs(), [Some(NanoUsd::ZERO)]);
+    assert_eq!(chats(&server), 1, "nothing is left that could be sent");
+
+    // If the disk is done in time, there is another try.
+    journal.slow_ms.store(200, Ordering::Relaxed);
+    server.push(busy());
+    server.push(Reply::say("four orders"));
+    let answer = run(&*router, request(2)).await.unwrap();
+    assert_eq!(answer.text, "four orders");
+    assert_eq!(chats(&server), 3);
+    assert_eq!(journal.costs()[1], Some(NanoUsd::ZERO));
 }

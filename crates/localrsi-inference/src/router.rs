@@ -547,8 +547,10 @@ impl Router {
             shared.settle(&failure, &held, pass);
             // Others may use the slot during the wait.
             drop(held);
+            // The disk may be slow, and the time of the body goes on (`11f` round 3). The entry is
+            // settled in any case. Without a body there is no other try.
             if let Some(entry) = entry.filter(|_| source == CostSource::Nothing) {
-                entry.settle(NanoUsd::ZERO).await;
+                kept.during(entry.settle(NanoUsd::ZERO)).await;
             }
             let wait = retry::delay(
                 &config.retry,
