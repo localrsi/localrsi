@@ -73,8 +73,14 @@ const MAX_GAP_SECONDS: f64 = if 6 * SAMPLE_SECONDS > 60 {
 /// `08` section 2.5: 128 lanes with turns of 6 s, which is more than one Mac can serve.
 const LANES: u32 = 128;
 const TURNS_PER_SECOND: f64 = 21.0;
-/// Turns that all agents together have before their contexts are full, with a margin.
+/// Turns that are planned at most, after the burst. All agents together have [`AGENT_TURNS`] each.
 const TURNS: f64 = 90_000.0;
+/// Turns until the context of an agent is full. With this model the first one ends after 175, and the
+/// mean is 196.
+#[cfg(test)]
+const AGENT_TURNS: f64 = 175.0;
+/// Mean length of a call in the burst, in milliseconds.
+const BURST_CALL_MS: f64 = 200.0;
 /// The caches have to be full before the slope is measured. The memo of a run holds 64 MiB, which
 /// takes hours to fill at this rate, so it is smaller here. What it does at its limit is the same.
 const MEMO_BYTES: u64 = 4 << 20;
@@ -123,7 +129,7 @@ impl Load {
     /// Mean length of a model call at `since` the start, in milliseconds.
     fn call_ms(self, since: Duration) -> f64 {
         if since.as_secs() < self.burst_seconds {
-            return 200.0;
+            return BURST_CALL_MS;
         }
         f64::from(LANES) * 1e3 / turns_per_second(self.seconds() as f64)
     }
@@ -228,8 +234,12 @@ async fn swarm(dir: &Path, load: Load) -> anyhow::Result<Value> {
     };
     let name = "soak-fake".to_owned();
     let mut config = discover::swarm_config(&app, &args, name.clone())?;
-    // All agents stay until their contexts are full: 1,000 agents is the load that is specified.
+    // All agents stay until their contexts are full: 1,000 agents is the load that is specified. The
+    // model has 600 claims. With the gate, each agent would end as stalled after some 45 turns, and
+    // the run 15 minutes later. Without it every claim is measured and examined again, so the window
+    // has more work than with it.
     config.control.pruning = false;
+    config.control.novelty_gate = false;
     config.agent.max_steps = 1_000;
     config.agent.max_tool_calls = 2_000;
     let launch = Launch {
@@ -1396,6 +1406,25 @@ mod tests {
     fn gaps_start() -> Instant {
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         *START.get_or_init(Instant::now)
+    }
+
+    /// A run that has used up its agents ends before its window, and nothing is measured.
+    #[test]
+    fn the_agents_last_until_the_end_of_every_profile() {
+        for profile in [
+            ProfileArg::Smoke,
+            ProfileArg::Dev,
+            ProfileArg::Nightly,
+            ProfileArg::Gate,
+        ] {
+            let load = Load::of(profile, 1);
+            let seconds = load.seconds() as f64;
+            // No machine is faster than its lanes.
+            let burst = load.burst_seconds as f64 * f64::from(LANES) * 1e3 / BURST_CALL_MS;
+            let turns = burst + turns_per_second(seconds) * seconds;
+            let there = f64::from(load.agents) * AGENT_TURNS;
+            assert!(1.25 * turns < there, "{turns} of {there}");
+        }
     }
 
     /// `11f`, section 10: the process that is weighed reads what its parent has made: the claims it
