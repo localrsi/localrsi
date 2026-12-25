@@ -762,11 +762,29 @@ fn h2_a_renamed_repeated_key_keeps_m_and_the_looks() {
     let last = csv.lines().next_back().unwrap().to_owned();
     csv.push_str(&last);
     csv.push('\n');
-    std::fs::write(path, csv).unwrap();
+    std::fs::write(&path, csv).unwrap();
     let (_, receipt) = discovered(&project, &new, &mock);
     assert_eq!(account(&receipt), [1.0, 2.0, 0.0125]);
     let joined = vec![("not_excluded".to_owned(), 3); 2];
     assert_eq!(links(&project), joined);
+
+    // `11f` round 5, H-2: a new surrogate can reuse the original key name while all original IDs
+    // survive under `purchase_id`.
+    let rows = std::fs::read_to_string(&path).unwrap();
+    for surrogate in ["batch_id", "order_id"] {
+        let project = dir.path().join(surrogate);
+        let (_, first) = discovered(&project, &dir.path().join("old"), &mock);
+        assert_eq!(account(&first), [0.0, 1.0, 0.025]);
+        let mut lines = rows.lines();
+        let mut export = format!("{},{surrogate}\n", lines.next().unwrap());
+        for (at, row) in lines.enumerate() {
+            export.push_str(&format!("{row},{}\n", 700_001 + at));
+        }
+        std::fs::write(&path, export).unwrap();
+        let (_, second) = discovered(&project, &new, &mock);
+        assert_eq!(account(&second), [1.0, 2.0, 0.0125], "{surrogate}");
+        assert_eq!(links(&project), joined);
+    }
 }
 
 fn reader() -> tokio::runtime::Runtime {

@@ -487,7 +487,11 @@ impl Sketch {
             }
         }
         let mut all = exact.iter().chain(&rough).peekable();
-        if all.peek().is_some() && all.all(|finding| *finding == Finding::Disjoint) {
+        if !renamed
+            && !renamed_rough
+            && all.peek().is_some()
+            && all.all(|finding| *finding == Finding::Disjoint)
+        {
             Population::Other
         } else {
             Population::NotExcluded
@@ -1045,8 +1049,21 @@ mod tests {
         let wide_renamed = table("exports", &cols, vec![wide_rep]);
         assert_eq!(verdict(&first, &wide_renamed), Population::NotExcluded);
 
-        // 5. Negative checks: disjoint keys or refuted attributes remain Other even when repeating.
+        // 5. Surrogate reusing the original key name while original IDs survive under a new name
+        //    (both unique and repeating renamed handles).
         let disjoint_ids: Vec<String> = (5_001..6_000).map(|n| n.to_string()).collect();
+        for repeats in [false, true] {
+            let mut kept_old = by(&ids, "purchase_id", &weak);
+            kept_old.repeats = repeats;
+            let reused = table(
+                "exports",
+                &["order_id", "purchase_id", "region", "refunded"],
+                vec![by(&disjoint_ids, "order_id", &weak), kept_old],
+            );
+            assert_eq!(verdict(&first, &reused), Population::NotExcluded);
+        }
+
+        // 6. Negative checks: disjoint keys or refuted attributes remain Other even when repeating.
         let mut disjoint_rep = by(&disjoint_ids, "purchase_id", &weak);
         disjoint_rep.repeats = true;
         let disjoint = table(
