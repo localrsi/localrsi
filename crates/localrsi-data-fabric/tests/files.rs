@@ -11,8 +11,8 @@ use std::{
 use common::*;
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
 use localrsi_data_fabric::{
-    DuckDb, OpenSource, Outside, SourceLocation, SplitPins, open, open_pinned, open_production,
-    open_with, same_population,
+    DuckDb, OpenSource, Outside, Population, SourceLocation, SplitPins, compare_populations, open,
+    open_pinned, open_production, open_with,
 };
 use localrsi_sql_vault::entity_bucket;
 use localrsi_types::{data::*, error::DataError, swarm::SplitPreference, verify::*};
@@ -393,9 +393,10 @@ async fn h2_the_same_rows_are_found_under_other_columns() {
         let sealed = source.seal(split, false).await.unwrap();
         (sealed.report.lineage, sealed.populations)
     };
-    let related = |one: &[Vec<u8>], other: &[Vec<u8>]| {
-        one.iter()
-            .any(|one| other.iter().any(|other| same_population(one, other)))
+    // One table each.
+    let compared = |one: &[Vec<u8>], other: &[Vec<u8>]| match (one, other) {
+        ([one], [other]) => compare_populations(one, other),
+        _ => panic!("{} and {} sketches", one.len(), other.len()),
     };
     let person = |id| format!("{},{}", draw(1, id, 80), draw(2, id, 2));
     let (lineage, first) =
@@ -417,12 +418,62 @@ async fn h2_the_same_rows_are_found_under_other_columns() {
     ] {
         let (other, found) = sealed(text, "export.csv").await;
         assert_ne!(other, lineage, "{what}");
-        assert!(related(&first, &found) && related(&found, &first), "{what}");
+        assert_eq!(compared(&first, &found), Population::Same, "{what}");
+        assert_eq!(compared(&found, &first), Population::Same, "{what}");
     }
     // Machines have the numbers of people, and also a column with two values.
     let machine = |id| format!("{},{}", draw(4, id, 80), draw(5, id, 2));
     let (_, others) = sealed(rows("machine_id,hours,failed", 0..900, &machine), "m.csv").await;
-    assert!(!others.is_empty() && !related(&first, &others));
+    assert_eq!(compared(&first, &others), Population::Other);
+
+    // Constant columns, however many and wherever they are, hide nothing. This is a table with 31 of
+    // them that gets one more, and one that is wider than what is read at once.
+    let padded = |constants: usize| {
+        let names: String = (0..constants).map(|at| format!("a{at:03},")).collect();
+        let values = "1,".repeat(constants);
+        let row = move |id| format!("{values}{}", draw(1, id, 80));
+        rows(&format!("person_id,{names}age"), 0..900, &row)
+    };
+    let (_, narrow) = sealed(padded(31), "people.csv").await;
+    for constants in [32, 300] {
+        let (_, wide) = sealed(padded(constants), "people.csv").await;
+        assert_eq!(compared(&narrow, &wide), Population::Same, "{constants}");
+        assert_eq!(compared(&first, &wide), Population::Same, "{constants}");
+    }
+
+    // One attribute that is almost always the same, for as many rows as a sample has.
+    let rare = |id: i64| u8::from([17, 60, 101].contains(&id)).to_string();
+    let with_one = |id: i64| format!("{},v1", rare(id));
+    let (_, plain) = sealed(rows("person_id,died", 1..129, &rare), "people.csv").await;
+    let (_, wider) = sealed(
+        rows("person_id,died,source", 1..129, &with_one),
+        "people.csv",
+    )
+    .await;
+    assert_eq!(compared(&plain, &wider), Population::Same);
+
+    // Long numbers are not one of a kind, whatever is measured.
+    let shop = |shop: i64, header: &str| {
+        let ids = (1..1_200).map(|id| {
+            let (a, b) = (draw(shop, id, 900), draw(shop + 1, id, 7));
+            format!("{id:016},{a},{b}\n")
+        });
+        format!("{header}\n{}", ids.collect::<String>())
+    };
+    let (_, one) = sealed(shop(20, "order_id,amount,region"), "orders.csv").await;
+    for (other, header) in [
+        (30, "order_id,amount,region"),
+        (40, "order_id,temperature,wind"),
+    ] {
+        let (_, other) = sealed(shop(other, header), "orders.csv").await;
+        assert_eq!(compared(&one, &other), Population::Other, "{header}");
+    }
+
+    // A new column with more values than the old key, and before it.
+    let scanned = |id| format!("{},{}", id * 7_919 % 10_007, person(id));
+    let text = rows("person_id,a_scan_id,age,churned", 0..900, &scanned);
+    let (_, found) = sealed(text, "people.csv").await;
+    assert_eq!(compared(&first, &found), Population::Same);
 }
 
 /// Audit H-1: the identity in a run ID changes with the content and the reviewed ontology, and

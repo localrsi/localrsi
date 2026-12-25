@@ -40,6 +40,7 @@ pub enum Recipe {
     ListTest,
     LinkLineage,
     AddPopulation,
+    LinkPopulation,
     ChargeVault,
     ReadCharge,
     EvictMemo,
@@ -202,7 +203,7 @@ static STATEMENTS: LazyLock<Vec<Vec<Statement>>> = LazyLock::new(|| {
 });
 
 impl Recipe {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::AcquireLease,
         Self::Fence,
         Self::ReadEnds,
@@ -236,6 +237,7 @@ impl Recipe {
         Self::ListTest,
         Self::LinkLineage,
         Self::AddPopulation,
+        Self::LinkPopulation,
         Self::ChargeVault,
         Self::ReadCharge,
         Self::EvictMemo,
@@ -281,6 +283,7 @@ impl Recipe {
             Self::ListTest => "list_test",
             Self::LinkLineage => "link_lineage",
             Self::AddPopulation => "add_population",
+            Self::LinkPopulation => "link_population",
             Self::ChargeVault => "charge_vault",
             Self::ReadCharge => "read_charge",
             Self::EvictMemo => "evict_memo",

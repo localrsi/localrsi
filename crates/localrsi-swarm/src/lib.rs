@@ -79,23 +79,44 @@ impl Stores {
         self.control.inherit_lineages(lineage, former).await
     }
 
-    /// Joins `lineage` to every other lineage in `vault-ledger.db` that `same` finds to have the
-    /// same rows, in both directions, and keeps `sketches` for the ones to come. A lineage is made
-    /// of column names, so without this a new column would start `M` and the looks again (VLT-51;
-    /// `11f`, H-2). Returns how many there are. Call it before the Vault Gate charges.
+    /// Joins `lineage` to every other lineage in `vault-ledger.db` whose rows `rule` finds to be the
+    /// same or cannot tell apart, in both directions, and keeps `sketches` for the ones to come. A
+    /// lineage is made of column names, so without this a new column would start `M` and the looks
+    /// again (VLT-51, VLT-55; `11f`, H-2). Call it before the Vault Gate charges.
     pub async fn inherit_populations(
         &self,
         lineage: ContentHash,
         sketches: &[Vec<u8>],
-        same: SamePopulation,
-    ) -> Result<u32, StoreError> {
+        rule: PopulationRule,
+    ) -> Result<Inherited, StoreError> {
         let control = &self.control;
-        control.inherit_populations(lineage, sketches, same).await
+        control.inherit_populations(lineage, sketches, rule).await
     }
 }
 
-/// Whether two sketches were taken from the same rows. Whoever makes the sketches knows.
-pub type SamePopulation = fn(&[u8], &[u8]) -> bool;
+/// What two sketches say about the rows behind them, the strongest last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Population {
+    Other,
+    /// Nobody can tell. The charges are carried over.
+    NotExcluded,
+    Same,
+}
+
+/// How sketches are compared. Whoever makes them knows.
+#[derive(Debug, Clone, Copy)]
+pub struct PopulationRule {
+    /// Goes into the ledger with every link.
+    pub version: u32,
+    pub compare: fn(&[u8], &[u8]) -> Population,
+}
+
+/// Lineages with other columns whose charges count for this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Inherited {
+    pub same_rows: u64,
+    pub not_excluded: u64,
+}
 
 /// Opens `runs/<run_id>/state.db`, `vault-ledger.db`, `memo.db` and `project.db` below
 /// `project_dir`, running migrations and taking the file lock on the run.

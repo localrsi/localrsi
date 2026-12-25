@@ -189,10 +189,18 @@ INSERT INTO former_lineages (lineage, former) VALUES (:lineage, :former) ON CONF
 INSERT INTO populations (lineage, sketch_hash, sketch) VALUES (:lineage, :sketch_hash, :sketch)
 ON CONFLICT (lineage, sketch_hash) DO NOTHING;
 
+-- name: link_population
+-- vault-ledger.db. Why link_lineage joined these two, in the same transaction. The first reason stays.
+INSERT INTO population_links (lineage, other, verdict, version, population_id, linked_ms)
+VALUES (:lineage, :other, :verdict, :version, :population, :now)
+ON CONFLICT (lineage, other) DO NOTHING;
+
 -- name: charge_vault
 -- Its own transaction, taken with BEGIN IMMEDIATE. Durable before the first vault read.
 -- An earlier charge counts if it was for this very vault, or for one of its kin: the same lineage, a
--- lineage that an earlier version gave to it, or, step by step, any lineage charged for the same vault.
+-- lineage that an earlier version gave to it, one with the same rows, or, step by step, any lineage
+-- charged for the same vault. A time range excludes a charge of the same lineage only: with other columns
+-- it may be the range of another column.
 WITH RECURSIVE linked (lineage, other) AS (
     SELECT f.lineage, f.former FROM former_lineages AS f
     UNION
@@ -208,7 +216,7 @@ WITH RECURSIVE linked (lineage, other) AS (
     SELECT COALESCE(SUM(c.m_run), 0) AS m, COUNT(*) FILTER (WHERE c.finalists > 0) AS uses FROM vault_charges AS c
     WHERE c.vault_fingerprint = :vault
        OR (c.lineage IN (SELECT kin.lineage FROM kin)
-           AND NOT (c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
+           AND NOT (c.lineage = :lineage AND c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
                     AND (c.range_end_ms < :range_start OR c.range_start_ms > :range_end)))
 )
 INSERT INTO vault_charges (freeze_hash, run_id, vault_fingerprint, lineage, range_start_ms, range_end_ms,

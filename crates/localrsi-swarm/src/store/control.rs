@@ -32,7 +32,7 @@ use super::{
     },
 };
 use crate::{
-    SamePopulation,
+    Inherited, PopulationRule,
     core::{
         event::{AgentRow, ControlEvent, EpochSummary, Method, Record, Stamped, StepEnd, StepRow},
         note::Note,
@@ -135,8 +135,8 @@ pub(crate) trait ControlStore: Send + Sync {
         &self,
         lineage: ContentHash,
         sketches: &[Vec<u8>],
-        same: SamePopulation,
-    ) -> Result<u32, StoreError>;
+        rule: PopulationRule,
+    ) -> Result<Inherited, StoreError>;
 
     /// Writes one batch in one transaction, after the fence. Returns what observers may see.
     async fn commit(
@@ -851,9 +851,9 @@ impl ControlStore for Databases {
         &self,
         lineage: ContentHash,
         sketches: &[Vec<u8>],
-        same: SamePopulation,
-    ) -> Result<u32, StoreError> {
-        ledger::relate(self, lineage, sketches, same).await
+        rule: PopulationRule,
+    ) -> Result<Inherited, StoreError> {
+        ledger::relate(self, lineage, sketches, rule).await
     }
 
     async fn commit(

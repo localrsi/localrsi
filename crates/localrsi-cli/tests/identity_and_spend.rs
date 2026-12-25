@@ -540,6 +540,60 @@ fn h2_an_added_column_keeps_m_and_the_looks() {
     assert_eq!(receipt["certification"]["look"], 1);
 }
 
+/// `11f`, H-2: a table with 31 constant columns gets one more. The constants come before everything
+/// that says something about the rows, and used to be all that the ledger looked at.
+#[test]
+fn h2_a_constant_column_more_in_a_wide_table_keeps_m_and_the_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let project = dir.path().join("p");
+    let wide = |constants: usize| {
+        let data = dir.path().join(format!("with-{constants}"));
+        write_data(&data, 1);
+        let file = data.join("orders.csv");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let lines = text.lines().enumerate().map(|(row, line)| {
+            let (id, rest) = line.split_once(',').unwrap();
+            let constants = (0..constants).map(|at| match row {
+                0 => format!("a_constant_{at:02},"),
+                _ => "1,".to_owned(),
+            });
+            format!("{id},{}{rest}\n", constants.collect::<String>())
+        });
+        std::fs::write(&file, lines.collect::<String>()).unwrap();
+        // No other table can say that this is the same shop.
+        std::fs::remove_file(data.join("customers.csv")).unwrap();
+        data
+    };
+    let (first, receipt) = discovered(&project, &wide(31), &mock);
+    assert_eq!(receipt["certification"]["look"], 1);
+    assert_eq!(receipt["m_run"], 1);
+    let output = run(&mut discover(&project, &wide(32), &mock));
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    assert!(
+        said(&output).contains("(prior M on this Vault: 1, look 2)"),
+        "{}",
+        said(&output)
+    );
+    assert!(first.exists());
+
+    // The ledger says why.
+    let ledger = format!("sqlite://{}", project.join("vault-ledger.db").display());
+    let links = reader().block_on(async {
+        let mut db = sqlx::SqliteConnection::connect(&ledger).await.unwrap();
+        let sql = "SELECT verdict, version FROM population_links";
+        let links: Vec<(String, i64)> = sqlx::query_as(sql).fetch_all(&mut db).await.unwrap();
+        db.close().await.unwrap();
+        links
+    });
+    assert_eq!(links, vec![("same_rows".to_owned(), 2); 2]);
+}
+
+fn reader() -> tokio::runtime::Runtime {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_all().build().unwrap()
+}
+
 /// H-3: a remote model without a known price is refused before a key is read or a file is opened,
 /// with and without a cap.
 #[test]
@@ -680,11 +734,7 @@ fn h4_a_killed_process_leaves_no_try_unpaid() {
 
     let run_dir = only_run(&project);
     let state = format!("sqlite://{}", run_dir.join("state.db").display());
-    let reader = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let steps: Vec<(i64, i64, i64)> = reader.block_on(async {
+    let steps: Vec<(i64, i64, i64)> = reader().block_on(async {
         let mut db = sqlx::SqliteConnection::connect(&state).await.unwrap();
         let steps = "SELECT s.reserved_spend, COUNT(*), \
                             SUM(COALESCE(a.billed_micro_usd, a.reserved_micro_usd)) \

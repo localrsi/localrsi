@@ -255,7 +255,7 @@ To choose which dimension explains a change, score each by the Jensen-Shannon di
 | MT-03 | No API returns a p-value, effect or test statistic without a registration. The registry write commits before the result is returned |
 | MT-04 | Implicit comparisons count. A query that returns a metric by 50 segments, from which the agent picks one, registers 50. The sealer reports the number of groups returned, and the scheduler registers `max(1, groups)` when a claim selects a segment from it |
 | MT-05 | Model search counts each distinct feature set and model family compared |
-| MT-06 | `M = M_prior + M_run`, where `M_prior` comes from `vault-ledger.db` for this Vault and every other Vault of the same data (`04`, VLT-51). M is never reset, also not when a directory, a file or a table gets another name, or when a column is added or left out (`04`, VLT-55). It is used three times: it sets the Discovery screen (MT-12), it is the denominator from the second look on (MT-13), and it is printed in every report |
+| MT-06 | `M = M_prior + M_run`, where `M_prior` comes from `vault-ledger.db` for this Vault and every other Vault of the same data (`04`, VLT-51). M is never reset, also not when a directory, a file or a table gets another name, or when a column is added or left out (`04`, VLT-55), or when nobody can tell whether the rows are the same (VLT-55b). It is used three times: it sets the Discovery screen (MT-12), it is the denominator from the second look on (MT-13), and it is printed in every report |
 
 ---
 

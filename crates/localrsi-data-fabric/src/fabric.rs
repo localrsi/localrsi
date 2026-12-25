@@ -946,8 +946,8 @@ pub struct SealedSource {
     /// (`11`, H-2).
     pub former_lineages: Vec<ContentHash>,
     /// Samples of the rows behind the lineage, hashes only, from both sides of the split. The
-    /// ledger finds earlier lineages of the same rows with them and [`crate::same_population`],
-    /// when a column was added or left out (`11f`, H-2).
+    /// ledger finds earlier lineages of the same rows with them and [`crate::compare_populations`],
+    /// when a column was added or left out (`11f`, H-2). One per table that the split divides.
     pub populations: Vec<Vec<u8>>,
     pub discovery: DiscoveryHandle,
     /// Four entries when `with_inner_folds` was set, else empty.

@@ -7240,7 +7240,8 @@ pub struct SealedSource {
     pub report: VaultSplitReport,
     /// Lineages of this data under the rule of version 0.1, for `Stores::inherit_lineages` (VLT-54).
     pub former_lineages: Vec<ContentHash>,
-    /// Samples of the rows, hashes only, for `Stores::inherit_populations` (VLT-51).
+    /// Samples of the rows, hashes only, for `Stores::inherit_populations` (VLT-51). One per table
+    /// that the split divides.
     pub populations: Vec<Vec<u8>>,
     /// Shared values of the `--group` column: `Some(0)`, or `None` without one.
     pub groups_shared: Option<u64>,
@@ -7252,9 +7253,20 @@ pub struct SealedSource {
     pub data_plane: DataPlane,
 }
 
-/// Whether two entries of `SealedSource::populations` were taken from the same rows (VLT-51).
+/// Version of the rule of [`compare_populations`]. It is kept with every link in the ledger.
+pub const POPULATION_VERSION: u32 = 2;
+
+/// What two entries of `SealedSource::populations` say about the rows behind them (VLT-51).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Population {
+    Same,
+    /// The samples do not show that they differ. The charges are carried over.
+    NotExcluded,
+    Other,
+}
+
 #[must_use]
-pub fn same_population(one: &[u8], other: &[u8]) -> bool;
+pub fn compare_populations(one: &[u8], other: &[u8]) -> Population;
 
 /// Memory account of queries and the memo cache.
 #[derive(Clone)]
@@ -7397,20 +7409,40 @@ impl Stores {
         lineage: ContentHash,
         former: &[ContentHash],
     ) -> Result<(), StoreError>;
-    /// Joins `lineage` to every other lineage that `same` finds to have the same rows, in both
-    /// directions, and keeps `sketches` for the ones to come. Returns how many there are. Called
-    /// before the Vault Gate charges (VLT-51).
+    /// Joins `lineage` to every other lineage whose rows `rule` finds to be the same or cannot tell
+    /// apart, in both directions, and keeps `sketches` for the ones to come. Called before the Vault
+    /// Gate charges (VLT-51, VLT-55).
     pub async fn inherit_populations(
         &self,
         lineage: ContentHash,
         sketches: &[Vec<u8>],
-        same: SamePopulation,
-    ) -> Result<u32, StoreError>;
+        rule: PopulationRule,
+    ) -> Result<Inherited, StoreError>;
 }
 
-/// `localrsi_data_fabric::same_population`. The CLI hands it over, since `swarm` does not depend on
-/// `data-fabric`.
-pub type SamePopulation = fn(&[u8], &[u8]) -> bool;
+/// What two sketches say about the rows behind them, the strongest last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Population {
+    Other,
+    /// Nobody can tell. The charges are carried over.
+    NotExcluded,
+    Same,
+}
+
+/// `localrsi_data_fabric::{POPULATION_VERSION, compare_populations}`. The CLI hands it over, since
+/// `swarm` does not depend on `data-fabric`.
+#[derive(Debug, Clone, Copy)]
+pub struct PopulationRule {
+    pub version: u32,
+    pub compare: fn(&[u8], &[u8]) -> Population,
+}
+
+/// Lineages with other columns whose charges count for this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Inherited {
+    pub same_rows: u64,
+    pub not_excluded: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Grounding {
@@ -8534,6 +8566,7 @@ Because `specialize` and `cluster` see stores, sidecars and backends only as tra
 | `vault_tests` | `vault-ledger.db` | Hypothesis that a charge stands for | **Append-only** |
 | `former_lineages` | `vault-ledger.db` | Lineage that an earlier version gave to the same data, or that the same rows have under other columns | **Append-only** |
 | `populations` | `vault-ledger.db` | Sample of the rows behind a lineage, as hashes | **Append-only** |
+| `population_links` | `vault-ledger.db` | Verdict that two lineages have the same rows or cannot be told apart, with the version of the rule | **Append-only** |
 | `sql_memo` | `memo.db` | Cached Discovery result | Disposable |
 | `programs`, `adapters`, `cluster_nodes` | `project.db` | Program; adapter; paired node | Yes |
 | `predictions`, `prediction_outcomes` | `project.db` | Prediction; outcome | **Append-only** |
@@ -9043,6 +9076,37 @@ CREATE TRIGGER populations_no_update BEFORE UPDATE ON populations
 BEGIN SELECT RAISE(ABORT, 'populations is append-only'); END;
 CREATE TRIGGER populations_no_delete BEFORE DELETE ON populations
 BEGIN SELECT RAISE(ABORT, 'populations is append-only'); END;
+```
+
+**`crates/localrsi-swarm/migrations/vault_ledger/0005_population_links.sql`**
+
+```sql
+-- `11f`, H-2: which lineages were joined because of their rows, by which sketch and by which version of
+-- the comparison. `not_excluded` means that nobody could tell whether the rows are the same: the
+-- charges are carried over, because a count must never start again without a reason.
+CREATE TABLE population_links (
+    lineage        BLOB    NOT NULL CHECK (length(lineage) = 32),
+    other          BLOB    NOT NULL CHECK (length(other) = 32),
+    verdict        TEXT    NOT NULL CHECK (verdict IN ('same_rows', 'not_excluded')),
+    -- Of the comparison, not of the sketch.
+    version        INTEGER NOT NULL CHECK (version > 0),
+    -- The earlier sketch that was compared.
+    population_id  INTEGER NOT NULL REFERENCES populations (population_id),
+    linked_ms      INTEGER NOT NULL,
+    PRIMARY KEY (lineage, other)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX former_lineages_by_former ON former_lineages (former);
+
+-- A lineage that was charged before there were sketches. Nothing is known about its rows, so nothing
+-- excludes that they are the ones of a lineage to come. A real sketch of the lineage replaces this one.
+INSERT INTO populations (lineage, sketch_hash, sketch)
+SELECT DISTINCT c.lineage, c.lineage, x'00' FROM vault_charges AS c
+WHERE NOT EXISTS (SELECT 1 FROM populations AS p WHERE p.lineage = c.lineage);
+
+CREATE TRIGGER population_links_no_update BEFORE UPDATE ON population_links
+BEGIN SELECT RAISE(ABORT, 'population_links is append-only'); END;
+CREATE TRIGGER population_links_no_delete BEFORE DELETE ON population_links
+BEGIN SELECT RAISE(ABORT, 'population_links is append-only'); END;
 ```
 
 **`crates/localrsi-swarm/migrations/memo/0001_init.sql`**
@@ -9769,6 +9833,33 @@ ALTER TABLE step_attempts_by_id RENAME TO step_attempts;
 CREATE INDEX step_attempts_step ON step_attempts (step_id);
 ```
 
+**`crates/localrsi-swarm/migrations/postgres/0008_population_links.sql`**
+
+```sql
+-- `vault_ledger/0005_population_links.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE population_links (
+    lineage        BYTEA    NOT NULL CHECK (octet_length(lineage) = 32),
+    other          BYTEA    NOT NULL CHECK (octet_length(other) = 32),
+    verdict        TEXT     NOT NULL CHECK (verdict IN ('same_rows', 'not_excluded')),
+    version        BIGINT   NOT NULL CHECK (version > 0),
+    population_id  BIGINT   NOT NULL REFERENCES populations (population_id),
+    linked_ms      BIGINT   NOT NULL,
+    PRIMARY KEY (lineage, other)
+);
+CREATE INDEX former_lineages_by_former ON former_lineages (former);
+
+INSERT INTO populations (lineage, sketch_hash, sketch)
+SELECT DISTINCT c.lineage, c.lineage, CAST('\x00' AS BYTEA) FROM vault_charges AS c
+WHERE NOT EXISTS (SELECT 1 FROM populations AS p WHERE p.lineage = c.lineage);
+
+CREATE TRIGGER population_links_no_update BEFORE UPDATE ON population_links
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+CREATE TRIGGER population_links_no_delete BEFORE DELETE ON population_links
+FOR EACH ROW EXECUTE FUNCTION reject_mutation();
+```
+
 
 ### 7.4 Transactions
 
@@ -9968,10 +10059,18 @@ INSERT INTO former_lineages (lineage, former) VALUES (:lineage, :former) ON CONF
 INSERT INTO populations (lineage, sketch_hash, sketch) VALUES (:lineage, :sketch_hash, :sketch)
 ON CONFLICT (lineage, sketch_hash) DO NOTHING;
 
+-- name: link_population
+-- vault-ledger.db. Why link_lineage joined these two, in the same transaction. The first reason stays.
+INSERT INTO population_links (lineage, other, verdict, version, population_id, linked_ms)
+VALUES (:lineage, :other, :verdict, :version, :population, :now)
+ON CONFLICT (lineage, other) DO NOTHING;
+
 -- name: charge_vault
 -- Its own transaction, taken with BEGIN IMMEDIATE. Durable before the first vault read.
 -- An earlier charge counts if it was for this very vault, or for one of its kin: the same lineage, a
--- lineage that an earlier version gave to it, or, step by step, any lineage charged for the same vault.
+-- lineage that an earlier version gave to it, one with the same rows, or, step by step, any lineage
+-- charged for the same vault. A time range excludes a charge of the same lineage only: with other columns
+-- it may be the range of another column.
 WITH RECURSIVE linked (lineage, other) AS (
     SELECT f.lineage, f.former FROM former_lineages AS f
     UNION
@@ -9987,7 +10086,7 @@ WITH RECURSIVE linked (lineage, other) AS (
     SELECT COALESCE(SUM(c.m_run), 0) AS m, COUNT(*) FILTER (WHERE c.finalists > 0) AS uses FROM vault_charges AS c
     WHERE c.vault_fingerprint = :vault
        OR (c.lineage IN (SELECT kin.lineage FROM kin)
-           AND NOT (c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
+           AND NOT (c.lineage = :lineage AND c.range_start_ms IS NOT NULL AND :range_start IS NOT NULL
                     AND (c.range_end_ms < :range_start OR c.range_start_ms > :range_end)))
 )
 INSERT INTO vault_charges (freeze_hash, run_id, vault_fingerprint, lineage, range_start_ms, range_end_ms,
@@ -10041,7 +10140,7 @@ WHERE batch_id = :batch AND state = 'accepted' RETURNING rollouts;
 | Close of an epoch | Archive and card rows, agent rows, `close_epoch`; barrier |
 | `VaultLedger::charge` | `read_charge`. Without a row: `list_test` per hypothesis, `charge_vault`, `read_charge` |
 | `Stores::inherit_lineages` | `link_lineage` per former lineage, before the Vault Gate charges |
-| `Stores::inherit_populations` | Reads the newest 64 sketches of every other lineage, `link_lineage` in both directions per lineage with the same rows, `add_population` per sketch |
+| `Stores::inherit_populations` | Compares every sketch in the ledger, 64 at a time, before the transaction, and in it the ones that came since; `link_population` and `link_lineage` in both directions per lineage that is the same or not excluded; `add_population` per sketch |
 | `put_checkpoint` after a GRPO step | Insert checkpoint, `consume_batch` per batch |
 | `promote_adapter` | `promote_adapter` |
 

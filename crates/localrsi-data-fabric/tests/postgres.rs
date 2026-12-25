@@ -14,7 +14,7 @@ use std::{
 
 use common::*;
 use localrsi_data_fabric::{
-    Dsn, OpenSource, SourceLocation, open, open_production, same_population,
+    Dsn, OpenSource, Population, SourceLocation, compare_populations, open, open_production,
 };
 use localrsi_sql_vault::entity_bucket;
 use localrsi_types::{data::*, error::*, swarm::SplitPreference};
@@ -319,9 +319,13 @@ async fn h2_the_same_rows_are_found_on_a_server_and_in_an_export() {
         let dsn = server.dsn("reader", database);
         sealed(opened(dsn, &dir.path().join(run), snapshot, None).await).await
     };
-    let related = |one: &[Vec<u8>], other: &[Vec<u8>]| {
-        one.iter()
-            .any(|one| other.iter().any(|other| same_population(one, other)))
+    let compared = |one: &[Vec<u8>], other: &[Vec<u8>]| {
+        let pairs = one
+            .iter()
+            .flat_map(|one| other.iter().map(move |other| (one, other)));
+        let found: Vec<_> = pairs.map(|(a, b)| compare_populations(a, b)).collect();
+        assert!(!found.contains(&Population::NotExcluded), "{found:?}");
+        found.contains(&Population::Same)
     };
     let (lineage, first) = served("shop", "first", false).await;
 
@@ -333,7 +337,7 @@ async fn h2_the_same_rows_are_found_on_a_server_and_in_an_export() {
     let files = SourceLocation::Files(vec![export]);
     let files = config(files, dir.path().join("files"), None);
     let (exported, found) = sealed(open(files, deps(None)).await.unwrap()).await;
-    assert!(exported != lineage && related(&first, &found));
+    assert!(exported != lineage && compared(&first, &found));
 
     server.psql(
         "shop",
@@ -341,7 +345,7 @@ async fn h2_the_same_rows_are_found_on_a_server_and_in_an_export() {
     );
     for (run, snapshot) in [("live", false), ("copy", true)] {
         let (other, found) = served("shop", run, snapshot).await;
-        assert!(other != lineage && related(&first, &found), "{run}");
+        assert!(other != lineage && compared(&first, &found), "{run}");
     }
 
     for order in &mut shop.orders {
@@ -360,7 +364,7 @@ async fn h2_the_same_rows_are_found_on_a_server_and_in_an_export() {
     }
     server.database("other", &shop.sql());
     let (_, found) = served("other", "other", false).await;
-    assert!(!related(&first, &found), "another shop");
+    assert!(!compared(&first, &found), "another shop");
 }
 
 const KINDS: &str = "CREATE TYPE mood AS ENUM ('calm', 'loud');

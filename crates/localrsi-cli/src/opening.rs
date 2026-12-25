@@ -11,7 +11,7 @@ use std::{
 
 use localrsi_data_fabric as fabric;
 use localrsi_sandbox::WorkerSandbox;
-use localrsi_swarm::store::private;
+use localrsi_swarm::{Population, PopulationRule, Stores, store::private};
 use localrsi_types::{
     id::{ContentHash, RunId},
     store::{MemoStore, RunRecord},
@@ -119,6 +119,40 @@ pub fn run_id(config_hash: ContentHash, seed: u64, command: u32, source: Content
         &command.to_le_bytes(),
         &source.0,
     ])
+}
+
+/// Joins the lineage of a sealed source to every earlier one of the same data, before anything is
+/// charged (VLT-51, VLT-55).
+pub async fn inherit(
+    app: &App,
+    stores: &Stores,
+    sealed: &fabric::SealedSource,
+) -> anyhow::Result<()> {
+    let lineage = sealed.report.lineage;
+    stores
+        .inherit_lineages(lineage, &sealed.former_lineages)
+        .await?;
+    let rule = PopulationRule {
+        version: fabric::POPULATION_VERSION,
+        compare: |one, other| match fabric::compare_populations(one, other) {
+            fabric::Population::Same => Population::Same,
+            fabric::Population::NotExcluded => Population::NotExcluded,
+            fabric::Population::Other => Population::Other,
+        },
+    };
+    let kin = stores
+        .inherit_populations(lineage, &sealed.populations, rule)
+        .await?;
+    // Not how many tests, and nothing about the rows.
+    if kin.not_excluded > 0 {
+        app.note(format!(
+            "the Vault ledger cannot tell whether this data is new or {} earlier version(s) of it \
+             with other columns, so their tests and looks count here too (VLT-55); use another \
+             `--project` for unrelated data",
+            kin.not_excluded
+        ));
+    }
+    Ok(())
 }
 
 /// What a command that would return a stored receipt has in front of it.

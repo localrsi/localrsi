@@ -661,13 +661,7 @@ pub async fn execute(
     // The copies of the raw source are gone with it.
     drop(slot);
     let report = sealed.report.clone();
-    stores
-        .inherit_lineages(report.lineage, &sealed.former_lineages)
-        .await?;
-    let rows = &sealed.populations;
-    stores
-        .inherit_populations(report.lineage, rows, fabric::same_population)
-        .await?;
+    opening::inherit(app, &stores, &sealed).await?;
     // Strongest level first in the ordering.
     if report.isolation > config.min_isolation {
         return Err(refuse(
