@@ -847,13 +847,13 @@ Fairness rules: it passes the same functional fixtures as the Rust code, it is w
 | Lower end at 1 MB per hour or more, and at least 1 MB grown in the window | Fail |
 | Anything else | Void. The window is too short to tell |
 
-**The samples must cover the window.** Four values that agree are a flat line and prove nothing. In every profile, a slope exists only if all of this holds for the samples after the warm-up, counted from its end to the end of the run:
+**The samples must cover the window.** Four values that agree are a flat line and prove nothing. The window is `[warm-up, warm-up + window)`, one interval for the coverage and for the line. The last sample of a run comes at its end or a moment later. It shows that the process was still there. It is in no slot, and the line does not go through it or through any later one. In every profile, a slope exists only if all of this holds:
 
 | Rule | Limit |
 | :--- | :--- |
 | Order | The time of each sample is after that of the one before, also in the warm-up |
-| Number | At least 10 |
-| Coverage | At least 80% of the 5 s slots of the window hold a sample |
+| Number | At least 10 in the window |
+| Coverage | At least 80% of the 5 s slots of the window hold a sample: 10 of 12 in `dev`, 288 of 360 in `nightly`, 4,032 of 5,040 in `gate` |
 | Largest gap | 60 s, including the gaps at both ends of the window |
 
 Otherwise there is no slope: G-B4-10 is void, and so is the receipt as evidence for a release. The values of both rows, SYS-7 and SYS-8, state what explains a run: `model_calls`, `expected_samples`, `missing_samples`, `unread_samples` (where `ps` gave no answer), `max_gap_seconds`, `suspended_seconds`, and `diagnostics` of the process itself, with its pauses, the seconds at each memory level, the peak of the governed bytes, battery, thermal state and free disk.

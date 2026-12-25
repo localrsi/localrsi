@@ -699,12 +699,13 @@ pub(super) async fn measure(exe: &Path, scratch: &Path, load: Load) -> anyhow::R
     let status = if trace.is_some() { "ok" } else { "failed" };
     let buckets = trace.as_ref().map(|trace| trace["buckets"].clone());
     let overhead = Overhead::read(buckets.as_ref());
-    let (warmup, window) = (load.warmup_seconds as f64, load.window_seconds as f64);
-    let fit = Fit::of(&samples, warmup, window);
+    let window = Window::new(load.warmup_seconds as f64, load.window_seconds as f64);
+    let window = window.context("a soak without a window")?;
+    let fit = Fit::of(&samples, window);
     // Both trials say what the load was and how well it was seen.
     let conditions = conditions(
         trace.as_ref(),
-        Coverage::of(&samples, warmup, window),
+        Coverage::of(&samples, window),
         unread,
         suspended,
     );
@@ -769,6 +770,44 @@ fn conditions(
     entries.into_iter().collect()
 }
 
+/// The interval that is measured: from the end of the warm-up to the planned end, which is not in it
+/// any more. Coverage and slope take their samples from here, so that no sample can be good for one
+/// and not for the other (`11f`, P2-H6).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Window {
+    begins: f64,
+    ends: f64,
+}
+
+impl Window {
+    /// `None` if this is no interval. The numbers may come from a receipt.
+    pub(super) fn new(warmup_seconds: f64, window_seconds: f64) -> Option<Self> {
+        let ends = warmup_seconds + window_seconds;
+        let is_one = warmup_seconds >= 0.0 && window_seconds > 0.0 && ends.is_finite();
+        is_one.then_some(Self {
+            begins: warmup_seconds,
+            ends,
+        })
+    }
+
+    /// Whole intervals of [`SAMPLE_SECONDS`].
+    fn slots(&self) -> u64 {
+        ((self.ends - self.begins) / SAMPLE_SECONDS as f64) as u64
+    }
+
+    fn slot(&self, at: f64) -> u64 {
+        ((at - self.begins) / SAMPLE_SECONDS as f64) as u64
+    }
+
+    /// The samples of the window. The last one of a soak comes a moment after the end. It shows that
+    /// the process was still there, and it is no measurement of the time before.
+    fn samples<'a>(&self, all: &'a [(f64, u64)]) -> impl Iterator<Item = (f64, u64)> + 'a {
+        let Self { begins, ends } = *self;
+        let inside = move |(at, _): &(f64, u64)| (begins..ends).contains(at);
+        all.iter().copied().filter(inside)
+    }
+}
+
 /// How much of a window the samples show.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Coverage {
@@ -782,23 +821,22 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
-    /// `samples` are seconds and bytes. The window begins with the end of the warm-up.
-    fn of(samples: &[(f64, u64)], warmup_seconds: f64, window_seconds: f64) -> Self {
-        let every = SAMPLE_SECONDS as f64;
-        let end = warmup_seconds + window_seconds;
+    /// `samples` are seconds and bytes.
+    fn of(samples: &[(f64, u64)], window: Window) -> Self {
+        let expected = window.slots();
         let (mut seen, mut slot) = (0, None);
-        let (mut last, mut gap) = (warmup_seconds, 0.0f64);
-        for (at, _) in samples.iter().filter(|(at, _)| *at >= warmup_seconds) {
+        let (mut last, mut gap) = (window.begins, 0.0f64);
+        for (at, _) in window.samples(samples) {
             gap = gap.max(at - last);
-            last = *at;
-            let this = ((at - warmup_seconds) / every) as u64;
-            seen += u64::from(slot != Some(this));
+            last = at;
+            let this = window.slot(at);
+            seen += u64::from(slot != Some(this) && this < expected);
             slot = Some(this);
         }
         Self {
             seen,
-            expected: (window_seconds / every) as u64,
-            max_gap_seconds: gap.max(end - last),
+            expected,
+            max_gap_seconds: gap.max(window.ends - last),
             ordered: samples.iter().all(|(at, _)| at.is_finite())
                 && samples.is_sorted_by(|a, b| a.0 < b.0),
         }
@@ -858,7 +896,7 @@ impl Overhead {
     }
 }
 
-/// Least-squares line through the resident set after the warm-up, with the 95% confidence interval
+/// Least-squares line through the resident set in the window, with the 95% confidence interval
 /// of its slope.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Fit {
@@ -876,19 +914,14 @@ impl Fit {
     /// weights over `1.3 sqrt(n)` lags. An estimate over so many lags varies itself, and the wider
     /// quantile of Kiefer and Vogelsang (2005) allows for that. The resident set moves in pages,
     /// which is an error of its own.
-    pub(super) fn of(
-        samples: &[(f64, u64)],
-        warmup_seconds: f64,
-        window_seconds: f64,
-    ) -> Option<Self> {
+    pub(super) fn of(samples: &[(f64, u64)], window: Window) -> Option<Self> {
         const PAGE_MB: f64 = 16_384.0 / 1e6;
-        if !Coverage::of(samples, warmup_seconds, window_seconds).holds() {
+        if !Coverage::of(samples, window).holds() {
             return None;
         }
-        let points: Vec<(f64, f64)> = samples
-            .iter()
-            .filter(|(at, _)| *at >= warmup_seconds)
-            .map(|(at, rss)| (at / 3_600.0, *rss as f64 / 1e6))
+        let points: Vec<(f64, f64)> = window
+            .samples(samples)
+            .map(|(at, rss)| (at / 3_600.0, rss as f64 / 1e6))
             .collect();
         let n = points.len() as f64;
         let mean = |of: fn(&(f64, f64)) -> f64| points.iter().map(of).sum::<f64>() / n;
@@ -928,11 +961,9 @@ impl Fit {
         let read = |sample: &Value| Some((sample.get(0)?.as_f64()?, sample.get(1)?.as_u64()?));
         let samples = values.get("samples")?.as_array()?;
         let samples: Vec<(f64, u64)> = samples.iter().map(read).collect::<Option<_>>()?;
-        Self::of(
-            &samples,
-            super::number(values, "warmup_seconds")?,
-            super::number(values, "window_seconds")?,
-        )
+        let warmup = super::number(values, "warmup_seconds")?;
+        let window = Window::new(warmup, super::number(values, "window_seconds")?)?;
+        Self::of(&samples, window)
     }
 
     /// `None` if the window is too short to tell. One page of 16 KiB in a minute is 1 MB per hour,
@@ -1005,6 +1036,10 @@ mod tests {
             .collect()
     }
 
+    fn window(warmup: f64, seconds: f64) -> Window {
+        Window::new(warmup, seconds).unwrap()
+    }
+
     fn wobble(n: u64) -> f64 {
         mix(3, n) as f64 / u64::MAX as f64 - 0.5
     }
@@ -1016,8 +1051,8 @@ mod tests {
             // 20 MB in the first quarter of an hour, and nothing after it.
             *rss += (20e6 * (*at).min(900.0) / 900.0) as u64;
         }
-        assert!(Fit::of(&grown, 0.0, 3_600.0).unwrap().low > MAX_MB_PER_HOUR);
-        let fit = Fit::of(&grown, 900.0, 2_700.0).unwrap();
+        assert!(Fit::of(&grown, window(0.0, 3_600.0)).unwrap().low > MAX_MB_PER_HOUR);
+        let fit = Fit::of(&grown, window(900.0, 2_700.0)).unwrap();
         assert!(fit.mb_per_hour.abs() < 0.5 && (fit.hours - 0.75).abs() < 0.01);
         assert!(fit.low < 0.0 && 0.0 < fit.high && fit.high < 1.0, "{fit:?}");
         assert_eq!(fit.verdict(), Some(true));
@@ -1026,19 +1061,19 @@ mod tests {
     #[test]
     fn sys8_a_leak_fails_and_a_short_window_does_not_pretend() {
         // The nightly window: 3 MB per hour, under noise of 1 MB.
-        let leak = Fit::of(&samples(1_800, 3.0, wobble), 0.0, 1_800.0).unwrap();
+        let leak = Fit::of(&samples(1_800, 3.0, wobble), window(0.0, 1_800.0)).unwrap();
         assert!((leak.mb_per_hour - 3.0).abs() < 1.0, "{leak:?}");
         assert_eq!(leak.verdict(), Some(false));
         // The same in a minute is lost in the noise, and that is no pass.
-        let short = Fit::of(&samples(60, 3.0, wobble), 0.0, 60.0).unwrap();
+        let short = Fit::of(&samples(60, 3.0, wobble), window(0.0, 60.0)).unwrap();
         assert_eq!(short.verdict(), None, "{short:?}");
         // A gross leak shows in a minute too: 2 MB of it.
-        let gross = Fit::of(&samples(60, 120.0, |n| wobble(n) / 10.0), 0.0, 60.0).unwrap();
+        let gross = Fit::of(&samples(60, 120.0, |n| wobble(n) / 10.0), window(0.0, 60.0)).unwrap();
         assert_eq!(gross.verdict(), Some(false), "{gross:?}");
         // The interval never gets narrower than the pages of the resident set.
-        let flat = Fit::of(&samples(60, 0.0, |_| 0.0), 0.0, 60.0).unwrap();
+        let flat = Fit::of(&samples(60, 0.0, |_| 0.0), window(0.0, 60.0)).unwrap();
         assert!(flat.high > 0.2 && flat.verdict() == Some(true), "{flat:?}");
-        assert_eq!(Fit::of(&samples(10, 0.0, |_| 0.0), 0.0, 10.0), None);
+        assert_eq!(Fit::of(&samples(10, 0.0, |_| 0.0), window(0.0, 10.0)), None);
     }
 
     /// `11f`, P2-H6: a flat line through a few samples is no proof that memory was flat.
@@ -1047,13 +1082,14 @@ mod tests {
         const HOURS_7: f64 = 7.0 * 3_600.0;
         let flat = |at: &[f64]| at.iter().map(|at| (*at, 40_000_000)).collect::<Vec<_>>();
         let every = |seconds: u64| (0..=seconds / 5).map(|n| (n * 5) as f64);
-        let read = |samples: &[(f64, u64)], window: f64| {
-            let values = json!({"warmup_seconds": 0, "window_seconds": window, "samples": samples});
+        let read = |samples: &[(f64, u64)], seconds: f64| {
+            let values =
+                json!({"warmup_seconds": 0, "window_seconds": seconds, "samples": samples});
             Fit::read(values.as_object().unwrap())
         };
-        let refused = |samples: &[(f64, u64)], window: f64| {
-            assert_eq!(Fit::of(samples, 0.0, window), None);
-            assert_eq!(read(samples, window), None);
+        let refused = |samples: &[(f64, u64)], seconds: f64| {
+            assert_eq!(Fit::of(samples, window(0.0, seconds)), None);
+            assert_eq!(read(samples, seconds), None);
         };
         let whole = flat(&every(7 * 3_600).collect::<Vec<_>>());
         assert_eq!(read(&whole, HOURS_7).unwrap().verdict(), Some(true));
@@ -1073,8 +1109,8 @@ mod tests {
         for (at, seconds) in [(700, 3_490.0), (700, 3_495.0), (700, f64::NAN)] {
             let mut samples = whole.clone();
             samples[at].0 = seconds;
-            assert_eq!(Fit::of(&samples, 0.0, HOURS_7), None, "{seconds}");
-            assert_eq!(Fit::of(&samples, 3_600.0, HOURS_7 - 3_600.0), None);
+            assert_eq!(Fit::of(&samples, window(0.0, HOURS_7)), None, "{seconds}");
+            assert_eq!(Fit::of(&samples, window(3_600.0, HOURS_7 - 3_600.0)), None);
         }
         // Without a minute in the middle, at the beginning or at the end, although 99% are there.
         for hole in [600.0..665.0, -1.0..65.0, HOURS_7 - 65.0..HOURS_7 + 1.0] {
@@ -1094,12 +1130,78 @@ mod tests {
         assert!(read(&minute, 60.0).is_some());
         refused(&minute[..9], 60.0);
 
-        let coverage = Coverage::of(&some(4), 0.0, HOURS_7);
+        let coverage = Coverage::of(&some(4), window(0.0, HOURS_7));
         assert_eq!((coverage.expected, coverage.missing()), (5_040, 1_260));
         assert!(
             (coverage.max_gap_seconds - 10.0).abs() < 1e-9,
             "{coverage:?}"
         );
+    }
+
+    /// `11f`, P2-H6: one slot too few, and the last sample 1 ms after the end. That one used to be a
+    /// slot of its own, and the slope passed.
+    #[test]
+    fn p2_h6_a_sample_after_the_end_is_not_in_the_window() {
+        for (profile, seen, slots) in [
+            (ProfileArg::Dev, 9, 12),
+            (ProfileArg::Nightly, 287, 360),
+            (ProfileArg::Gate, 4_031, 5_040),
+        ] {
+            let load = Load::of(profile, 1);
+            let (warmup, seconds) = (load.warmup_seconds as f64, load.window_seconds as f64);
+            let here = window(warmup, seconds);
+            assert_eq!(here.slots(), slots);
+            // Spread out, so that no gap is longer than two slots.
+            let left_out = |missing: u64| {
+                let slot = move |n: u64| n * slots / missing + 1;
+                (0..missing).map(slot).collect::<Vec<_>>()
+            };
+            let with = |seen: u64| {
+                let left_out = left_out(slots - seen);
+                let before = (0..load.warmup_seconds / 5).map(|n| (n * 5) as f64);
+                let kept = (0..slots).filter(|slot| !left_out.contains(slot));
+                let kept = kept.map(|slot| warmup + (slot * 5) as f64);
+                let at = before.chain(kept).chain([warmup + seconds + 0.001]);
+                at.map(|at| (at, 40_000_000)).collect::<Vec<_>>()
+            };
+            let read = |samples: &[(f64, u64)]| {
+                let values = json!({"warmup_seconds": warmup, "window_seconds": seconds,
+                    "samples": samples});
+                Fit::read(values.as_object().unwrap())
+            };
+            let few = with(seen);
+            let coverage = Coverage::of(&few, here);
+            assert_eq!((coverage.seen, coverage.expected), (seen, slots));
+            assert!(coverage.max_gap_seconds <= 10.0 && coverage.ordered);
+            assert!(!coverage.holds(), "{coverage:?}");
+            assert_eq!((Fit::of(&few, here), read(&few)), (None, None));
+            // As many more as you like do not help, nor does one at the very end.
+            let mut more = few.clone();
+            more.extend((1..100).map(|n| (warmup + seconds + (n * 5) as f64, 40_000_000)));
+            assert_eq!(Coverage::of(&more, here), coverage);
+            let last = few.len() - 1;
+            more = few.clone();
+            more[last].0 = warmup + seconds;
+            assert_eq!(Coverage::of(&more, here), coverage);
+
+            // One slot more is enough, and what comes after the end does not move the line.
+            let enough = with(seen + 1);
+            assert!(Coverage::of(&enough, here).holds());
+            let fit = read(&enough).unwrap();
+            assert!(fit.hours * 3_600.0 < seconds);
+            let mut grown = enough.clone();
+            grown.extend((1..9).map(|n| (warmup + seconds + (n * 5) as f64, n * 1_000_000_000)));
+            assert_eq!(Fit::of(&grown, here), Some(fit));
+        }
+        // What a receipt may say, and what is no interval.
+        for (warmup, seconds) in [
+            (-1.0, 60.0),
+            (0.0, 0.0),
+            (0.0, f64::NAN),
+            (f64::MAX, f64::MAX),
+        ] {
+            assert_eq!(Window::new(warmup, seconds), None);
+        }
     }
 
     /// `11f`, P2-H6: a receipt without a verdict says why the load was missing.
@@ -1130,7 +1232,7 @@ mod tests {
         watch.host(5.0, &host(None, None));
         let trace = json!({"calls": 77, "buckets": [], "diagnostics": watch});
         let samples = samples(60, 0.0, |_| 0.0);
-        let coverage = Coverage::of(&samples[..11], 0.0, 60.0);
+        let coverage = Coverage::of(&samples[..11], window(0.0, 60.0));
         let said = Value::Object(conditions(Some(&trace), coverage, 2, 0.5));
         assert_eq!(
             said,
@@ -1189,7 +1291,7 @@ mod tests {
                     ((n * 5) as f64, ((40.0 + level) * 1e6) as u64)
                 })
                 .collect();
-            let fit = Fit::of(&points, 0.0, 1_800.0).unwrap();
+            let fit = Fit::of(&points, window(0.0, 1_800.0)).unwrap();
             alarms += u32::from(fit.low > 0.0 || fit.high < 0.0);
         }
         // In 3,000 walks of this length it is 8.5%, and 5.8% at the length of a release.
