@@ -398,9 +398,25 @@ impl Sketch {
             || self.samples.iter().any(|sample| sample.name == name)
     }
 
-    /// Whether more than half of the columns of the smaller one are in the other one too. A name that
-    /// one of them may have left out is not counted.
+    /// Whether more than half of the columns of the smaller one are in the other one too. When only
+    /// one sketch hit the [`NAMES`] ceiling, columns of the smaller sketch that could have been
+    /// truncated out of the larger one are treated conservatively via [`Self::may_have`].
     fn shares_columns(&self, other: &Self) -> bool {
+        let overlap = |smaller: &[u32], larger: &Self| {
+            smaller.is_empty()
+                || smaller
+                    .iter()
+                    .filter(|name| larger.may_have(**name))
+                    .count()
+                    * 2
+                    > smaller.len()
+        };
+        if self.names.len() < NAMES && other.names.len() == NAMES {
+            return overlap(&self.names, other);
+        }
+        if other.names.len() < NAMES && self.names.len() == NAMES {
+            return overlap(&other.names, self);
+        }
         let kept = |names: &[u32], by: &[u32]| {
             let all = by.len() < NAMES;
             names
@@ -427,7 +443,7 @@ impl Sketch {
         // Findings by the same key, first of keys that name one row.
         let (mut exact, mut rough) = (Vec::new(), Vec::new());
         // The rows have the same keys in columns of different names, and nothing speaks against it.
-        let mut renamed = false;
+        let (mut renamed, mut renamed_rough) = (false, false);
         for mine in &self.samples {
             for theirs in &other.samples {
                 let finding = mine.compare(theirs);
@@ -438,8 +454,12 @@ impl Sketch {
                 if nameless || mine.name == theirs.name {
                     let findings = if repeats { &mut rough } else { &mut exact };
                     findings.push(finding);
-                } else {
-                    renamed |= finding == Finding::Open && !repeats;
+                } else if finding == Finding::Open {
+                    if repeats {
+                        renamed_rough = true;
+                    } else {
+                        renamed = true;
+                    }
                 }
             }
         }
@@ -447,8 +467,10 @@ impl Sketch {
         // excludes nothing: the columns have to differ, or what names the rows (`11f`, H-2).
         let kin = || {
             let named_alike = self.table == other.table;
+            let open_key = exact.contains(&Finding::Open) || rough.contains(&Finding::Open);
             let keyed_alike = || self.has_a_key_of(other) || other.has_a_key_of(self);
-            self.shares_columns(other) && (named_alike || renamed || keyed_alike())
+            self.shares_columns(other)
+                && (named_alike || renamed || renamed_rough || open_key || keyed_alike())
         };
         if !nameless && !kin() {
             return Population::Other;
@@ -722,7 +744,7 @@ mod tests {
         let names: BTreeSet<u32> = columns.iter().map(|name| named(name)).collect();
         let sketch = Sketch {
             table: named(name),
-            names: names.into_iter().collect(),
+            names: names.into_iter().take(NAMES).collect(),
             samples,
         };
         sketch.encode()
@@ -956,6 +978,83 @@ mod tests {
         let many: Vec<String> = numbers(5_000).split_off(100);
         let customers = sketch("customers", "customer_id", &many, &weak);
         assert_eq!(verdict(&stores, &customers), Population::Other);
+    }
+
+    /// `11f` round 4, H-2: a renamed table whose entity key was also renamed and now repeats
+    /// (e.g. one duplicate row or a repeating split key) still preserves uncertainty instead of
+    /// silently resetting the ledger. Disjoint populations remain `Other`.
+    #[test]
+    fn h2_renamed_repeated_key_and_wide_truncation_exclude_nothing() {
+        let ids = numbers(1_000);
+        let rare = |id: &str| u8::from(id == "17").to_string();
+        let region = |id: &str| if id == "101" { "east" } else { "west" }.to_owned();
+        let constant = |_: &str| "1".to_owned();
+        let weak: [Column<'_>; 2] = [("region", &region), ("refunded", &rare)];
+
+        // 1. Unique key -> renamed repeating key on a renamed table.
+        let first = table(
+            "orders",
+            &["order_id", "region", "refunded"],
+            vec![by(&ids, "order_id", &weak)],
+        );
+        let mut repeated = by(&ids, "purchase_id", &weak);
+        repeated.repeats = true;
+        let second = table(
+            "exports",
+            &["purchase_id", "region", "refunded", "version"],
+            vec![repeated.clone()],
+        );
+        assert_eq!(verdict(&first, &second), Population::NotExcluded);
+
+        // 2. Repeating key on both sides, renamed table and renamed key.
+        let mut first_rep = by(&ids, "order_id", &weak);
+        first_rep.repeats = true;
+        let first_repeating = table(
+            "orders",
+            &["order_id", "region", "refunded"],
+            vec![first_rep],
+        );
+        assert_eq!(verdict(&first_repeating, &second), Population::NotExcluded);
+
+        // 3. Multi-key table retaining repeating split key while replacing surrogate key.
+        let surrogates: Vec<String> = (50_000..51_000).map(|n| n.to_string()).collect();
+        let mut cust_a = by(&ids, "customer_id", &weak);
+        cust_a.repeats = true;
+        let mut cust_b = by(&ids, "customer_id", &weak);
+        cust_b.repeats = true;
+        let multi_old = table(
+            "orders",
+            &["order_id", "customer_id", "region", "refunded"],
+            vec![by(&ids, "order_id", &weak), cust_a],
+        );
+        let multi_new = table(
+            "exports",
+            &["export_id", "customer_id", "region", "refunded"],
+            vec![by(&surrogates, "export_id", &weak), cust_b],
+        );
+        assert_eq!(verdict(&multi_old, &multi_new), Population::NotExcluded);
+
+        // 4. Wide table (> NAMES=256 columns) + renamed table + renamed key.
+        let extra: Vec<String> = (0..500).map(|at| format!("const_col_{at:03}")).collect();
+        let mut cols: Vec<&str> = vec!["purchase_id", "region", "refunded"];
+        cols.extend(extra.iter().map(String::as_str));
+        let mut attrs: Vec<Column<'_>> = weak.to_vec();
+        attrs.extend(extra.iter().map(|n| (n.as_str(), &constant as _)));
+        let mut wide_rep = by(&ids, "purchase_id", &attrs);
+        wide_rep.repeats = true;
+        let wide_renamed = table("exports", &cols, vec![wide_rep]);
+        assert_eq!(verdict(&first, &wide_renamed), Population::NotExcluded);
+
+        // 5. Negative checks: disjoint keys or refuted attributes remain Other even when repeating.
+        let disjoint_ids: Vec<String> = (5_001..6_000).map(|n| n.to_string()).collect();
+        let mut disjoint_rep = by(&disjoint_ids, "purchase_id", &weak);
+        disjoint_rep.repeats = true;
+        let disjoint = table(
+            "exports",
+            &["purchase_id", "region", "refunded"],
+            vec![disjoint_rep],
+        );
+        assert_eq!(verdict(&first, &disjoint), Population::Other);
     }
 
     /// `11f`, H-2: without a sample nobody can tell, and that is no reason to start again.

@@ -713,6 +713,62 @@ fn h2_a_renamed_sparse_table_with_a_constant_more_keeps_m_and_the_looks() {
     assert_eq!(links(&elsewhere), []);
 }
 
+/// `11f` round 4, H-2: renaming both file and key column while adding a duplicate row and constant
+/// column still preserves prior M and charged looks.
+#[test]
+fn h2_a_renamed_repeated_key_keeps_m_and_the_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let project = dir.path().join("p");
+    let sparse = |place: &str, table: &str, ids: std::ops::Range<usize>, version: bool| {
+        let data = dir.path().join(place);
+        std::fs::create_dir_all(&data).unwrap();
+        let (name, value) = if version {
+            (",version", ",1")
+        } else {
+            ("", "")
+        };
+        let mut csv = format!("order_id,region,channel,refunded{name}\n");
+        for (row, id) in ids.enumerate() {
+            let row = row + 1;
+            let app = row % 75 == 0;
+            let refunded = row % if app { 4 * 75 } else { 59 } == 0;
+            let east = row % 101 == 0 || (app && row / 75 % 9 == 0);
+            csv.push_str(&format!(
+                "{id},{},{},{}{value}\n",
+                if east { "east" } else { "west" },
+                if app { "app" } else { "web" },
+                u8::from(refunded)
+            ));
+        }
+        std::fs::write(data.join(format!("{table}.csv")), csv).unwrap();
+        data
+    };
+    let account = |receipt: &Value| {
+        let certification = &receipt["certification"];
+        ["m_prior", "look", "alpha_look"].map(|name| certification[name].as_f64().unwrap())
+    };
+    let (_, receipt) = discovered(&project, &sparse("old", "orders", 1..100_001, false), &mock);
+    assert_eq!(
+        (account(&receipt), &receipt["m_run"]),
+        ([0.0, 1.0, 0.025], &json!(1))
+    );
+    // Retain every row, repeat the final row, rename the file and key column, and add a constant.
+    let new = sparse("new", "exports", 1..100_001, true);
+    let path = new.join("exports.csv");
+    let mut csv = std::fs::read_to_string(&path)
+        .unwrap()
+        .replacen("order_id,", "purchase_id,", 1);
+    let last = csv.lines().next_back().unwrap().to_owned();
+    csv.push_str(&last);
+    csv.push('\n');
+    std::fs::write(path, csv).unwrap();
+    let (_, receipt) = discovered(&project, &new, &mock);
+    assert_eq!(account(&receipt), [1.0, 2.0, 0.0125]);
+    let joined = vec![("not_excluded".to_owned(), 3); 2];
+    assert_eq!(links(&project), joined);
+}
+
 fn reader() -> tokio::runtime::Runtime {
     let mut runtime = tokio::runtime::Builder::new_current_thread();
     runtime.enable_all().build().unwrap()
