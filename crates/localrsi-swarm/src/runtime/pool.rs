@@ -23,8 +23,9 @@ struct Inner {
     waiting: BTreeMap<(Priority, u64), oneshot::Sender<Place>>,
 }
 
-/// A semaphore with priorities. An agent waits in at most one pool, so no queue can grow beyond
-/// the number of agents (CP-109).
+/// A semaphore with priorities. An agent waits for a tool place in at most one queue, so none can
+/// grow beyond the number of agents. Only those with a tool place enter the other pools, each with
+/// as many queries as run at once (CP-109).
 #[derive(Clone)]
 pub(crate) struct Pool(Arc<Mutex<Inner>>);
 

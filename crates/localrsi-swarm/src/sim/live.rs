@@ -39,6 +39,7 @@ use tokio_util::sync::CancellationToken;
 use super::content::Dice;
 use crate::{
     AttemptLedger, Gate, Route, SpendMeter, Stores, command_channel, compile_program,
+    core::arena::Archetype,
     discover::{Deps, check, drive},
     frame::{
         Batches, Cell, Frame,
@@ -48,6 +49,7 @@ use crate::{
     open_sqlite,
     program::{Executed, Runner, complete, program_from_yaml, program_to_yaml, run as execute},
     runtime::{
+        action::{self, Action},
         brief::tests::{redacted, result as test_result},
         engine::{Engines, Shared},
         pool::Priority,
@@ -1533,9 +1535,8 @@ async fn a_breach_of_the_data_layer_stops_the_run() {
     }
 }
 
-/// 64 agents want the same rows at once. One query runs, and everybody gets its result.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cp_102_no_second_execution() {
+/// What the tools of a run work with, on an empty store. The site has to stay alive meanwhile.
+pub(crate) async fn engines() -> (impl Sized, Arc<Engines>, Arc<FakeData>) {
     let site = Site::new(8);
     let Started { deps, stores, .. } = site.start().await;
     let data = FakeData::new();
@@ -1554,6 +1555,13 @@ async fn cp_102_no_second_execution() {
         sandbox_limits: SandboxLimits::default(),
         shared: Shared::default(),
     });
+    (site, engines, data)
+}
+
+/// 64 agents want the same rows at once. One query runs, and everybody gets its result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cp_102_no_second_execution() {
+    let (_site, engines, data) = engines().await;
     // All places are taken, so the first flight is still open when the last caller arrives.
     let mut places = Vec::new();
     while engines.shared.sql.load().0 < 4 {
@@ -1581,6 +1589,16 @@ async fn cp_102_no_second_execution() {
     }
     assert_eq!(data.queries.load(Ordering::Relaxed), 1);
     assert!(receipts.iter().all(|receipt| *receipt == receipts[0]));
+}
+
+pub(crate) fn a_claim(engines: &Engines) -> Claim {
+    let text = r#"{"action":"claim","claim":{"statement":"In t000, group a is higher by 0.8","table":"t000","measure":"m000_1","features":["m000_2"],"sql":"SELECT m000_2 > 3 AS grp, COUNT(*) AS n, AVG(m000_1) AS mean, VAR_SAMP(m000_1) AS variance FROM t000 GROUP BY 1","test":"welch_t","direction":"greater"}}"#;
+    let (seed, schema) = (engines.header.seed, engines.discovery.schema());
+    let archetype = Archetype::HypothesisScout;
+    match action::parse(text, archetype, seed, schema, &*engines.redactor) {
+        Ok(Action::Claim(claim)) => *claim,
+        _ => panic!("this is a claim"),
+    }
 }
 
 /// A reader that keeps its snapshot for an hour does not hold up the writer, and keeps what it has.

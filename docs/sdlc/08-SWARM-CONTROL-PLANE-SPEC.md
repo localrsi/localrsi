@@ -118,7 +118,7 @@ Memory is not the main reason. `02` measured 5.6 KB per agent with tasks, far be
 | Rule | Requirement |
 | :--- | :--- |
 | CP-01 | An agent is one `AgentSlot`. No `tokio` task, future, channel or timer belongs to an agent as such |
-| CP-02 | Tasks exist only for the coordinator, the store writer, the observer publisher, the host sampler, and effects in flight. Their number is at most `lanes + 4 queries + 2 sandbox + CPU lanes + 8` |
+| CP-02 | Tasks exist only for the coordinator, the store writer, the observer publisher, the host sampler, and effects in flight. Their number is at most `lanes + 4 queries + 2 sandbox + CPU lanes + 8`, and one per agent that waits for a tool place. Such a task holds the key of its turn and nothing else: no statement, no analysis, no result, and no room for them (CP-109) |
 | CP-03 | The arena has 1,024 slots, allocated once. At most 1,000 Scouts are live, so at least 24 slots stay available to Skeptics. A slot is reused after its agent is terminal and committed, with `generation + 1` |
 
 ### 2.2 Hot slot
@@ -1362,7 +1362,7 @@ leave:   lock; if the generation is mine: waiters -= 1; at 0: cancel the token, 
 | Rule | Requirement |
 | :--- | :--- |
 | CP-108 | **Credits.** An executor receives an `mpsc::OwnedPermit` for its completion together with the work. The coordinator takes it with `try_reserve_owned` before the effect starts. Posting a completion therefore cannot wait or fail |
-| CP-109 | Pool queues are intrusive lists through the arena, like the ready flows. An agent waits in exactly one place, so no queue can overflow |
+| CP-109 | An agent waits for its tool in exactly one queue, so no queue can overflow. Only the 8 agents with a tool place enter the pools behind it, and a battery has at most 4 queries there at once, of the dozens in its plan. So what queries hold before they run (the statement, its tree, its fingerprint) exists for at most 32 of them, and not for every agent. Without this bound a burst of 1,000 agents had 520 analysed queries in memory for 4 that ran, and the pages stayed with the allocator (`11f`, section 10) |
 
 **Pools**
 
@@ -1370,6 +1370,7 @@ leave:   lock; if the generation is mine: waiters -= 1; at 0: cancel the token, 
 | :--- | :--- | :--- | :--- | :--- |
 | `InferencePool` | `L` lanes, at most 128 | Section 3.6 | `max(120 s, 4 × p95 turn time)` | Agents stay `Ready` |
 | Prompt builders | 8, 4 at level Soft, 2 at Hard | With the lane | 5 s | No grant |
+| `ToolPool` | 8 agents whose tools work | Skeptics, then warm agents, then oldest | None: the tools have theirs | `AwaitSql`, `AwaitTransform`, `AwaitVerify`, with nothing but the job in memory |
 | `SqlPool` | 4 leaders | Skeptics, then warm agents, then oldest | `QueryLimits::timeout_ms` | `AwaitSql` |
 | `SandboxPool` | 2 worker processes | Oldest | 2 s CPU, 5 s wall | `AwaitTransform` |
 | `VerifierPool` | `max(1, performance cores - 2)`, shared with redaction and `zstd` | Skeptics, then oldest | Input size and node limits | `AwaitVerify` |
@@ -1383,7 +1384,8 @@ leave:   lock; if the generation is mine: waiters -= 1; at 0: cancel the token, 
 ```text
 rank 0  ingress permit
 rank 1  lane + prompt builder        taken together by the coordinator or not at all
-rank 2  store reader                 by the prompt builder
+rank 1  tool place                   by a tool that has nothing yet. No task has both
+rank 2  store reader                 by the prompt builder, or by a tool that reads its message
 rank 3  query permit                 by a flight leader. A battery job waits here without a CPU permit
 rank 4  planning permit              by a query that runs, until its plan is made
 rank 5  CPU permit, sandbox worker   held for bounded computation only
