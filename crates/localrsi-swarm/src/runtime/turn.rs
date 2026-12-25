@@ -12,8 +12,8 @@ use localrsi_types::{
     error::{Classify, DataError, ErrorClass, InferenceError, SqlRejection},
     id::{AgentId, ContentHash, HypothesisId, RunId, StepId},
     inference::{
-        CompletionChunk, CompletionRequest, CompletionStream, PlacementHint, PromptGuard,
-        SamplingParams, TokenUsage,
+        ChatMessage, CompletionChunk, CompletionRequest, CompletionStream, PlacementHint,
+        PromptGuard, SamplingParams, TokenUsage,
     },
     num::FiniteF64,
     redact::Redacted,
@@ -66,6 +66,32 @@ pub(crate) struct Told<S, E> {
     pub(crate) call_ended: E,
 }
 
+/// All that decides what the messages of an agent's next prompt say (CP-20). A grant changes none of
+/// it, so they can be made before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Text {
+    agent: AgentId,
+    archetype: Archetype,
+    island: u8,
+    head: ContentHash,
+    compacted_at: u16,
+}
+
+impl Text {
+    pub(crate) const fn of(slot: &AgentSlot) -> Self {
+        Self {
+            agent: slot.agent_id,
+            archetype: slot.archetype,
+            island: slot.island,
+            head: slot.transcript_head,
+            compacted_at: slot.compacted_at,
+        }
+    }
+}
+
+/// The messages of a prompt that another task makes. It may fail or be stopped.
+pub(crate) type Ahead = oneshot::Receiver<Result<Vec<ChatMessage>, Failed>>;
+
 /// Everything about the agent that a turn needs. Copied from the slot when the turn is released,
 /// so the task holds no reference to the state.
 #[derive(Debug, Clone)]
@@ -73,11 +99,7 @@ pub(crate) struct TurnJob {
     pub(crate) key: TurnKey,
     pub(crate) route: u8,
     pub(crate) step: StepId,
-    agent: AgentId,
-    archetype: Archetype,
-    island: u8,
-    head: ContentHash,
-    compacted_at: u16,
+    pub(crate) text: Text,
     prompt_tokens: u32,
     /// Micro-dollars held for this turn.
     reserved: u64,
@@ -93,11 +115,7 @@ impl TurnJob {
             key,
             route: slot.backend,
             step: slot.step_id,
-            agent: slot.agent_id,
-            archetype: slot.archetype,
-            island: slot.island,
-            head: slot.transcript_head,
-            compacted_at: slot.compacted_at,
+            text: Text::of(slot),
             prompt_tokens: slot.prompt_tokens,
             reserved: slot.reserved_spend,
             temperature_milli: slot.temperature_milli,
@@ -114,12 +132,14 @@ pub(crate) type Completion = (TurnOutcome, Box<Side>);
 /// the server by contract.
 ///
 /// The prompt is put together while the grant is still being written. Nothing leaves this process
-/// before `granted` says that it is durable (CP-11). `None` if that will not happen.
+/// before `granted` says that it is durable (CP-11). `None` if that will not happen. The messages may
+/// be there already, or be made `ahead` (CP-36a).
 pub(crate) async fn run(
     engines: &Arc<Engines>,
     job: &TurnJob,
     cancel: &CancellationToken,
     mut granted: oneshot::Receiver<()>,
+    mut ahead: Option<Ahead>,
     told: Told<
         impl FnOnce(ControlEvent) + Send + 'static,
         impl FnOnce(ControlEvent) + Send + 'static,
@@ -140,7 +160,7 @@ pub(crate) async fn run(
     } = told;
     let permit = Permit::new(move || started(ControlEvent::TurnStarted { key }));
     let (whole, first) = served.patience();
-    let request = by_grant(&mut granted, || build(engines, job, whole));
+    let request = by_grant(&mut granted, || build(engines, job, whole, ahead.take()));
     let request = tokio::select! {
         biased;
         () = cancel.cancelled() => return none(TurnOutcome::cancelled(Usage::default(), 0)),
@@ -228,7 +248,7 @@ pub(crate) async fn run(
 /// durable before `make` began: it can become so while `make` fails, and then the reason is gone.
 async fn by_grant<T, E, F: Future<Output = Result<T, E>>>(
     granted: &mut oneshot::Receiver<()>,
-    make: impl Fn() -> F,
+    mut make: impl FnMut() -> F,
 ) -> Option<Result<T, E>> {
     let durable = granted.try_recv().is_ok();
     let made = make().await;
@@ -453,14 +473,17 @@ async fn build(
     engines: &Arc<Engines>,
     job: &TurnJob,
     deadline_ms: u64,
+    ahead: Option<Ahead>,
 ) -> Result<CompletionRequest, Failed> {
-    let blobs = engines
-        .hydrate(job.agent, job.head)
-        .await
-        .map_err(|error| Failed::from(&error))?;
-    let brief = match (job.archetype, blobs.first()) {
-        (Archetype::Skeptic, Some(first)) => Some(brief(engines, first).await?),
-        _ => None,
+    // Whatever went wrong ahead of time, for example because the last message was not written yet,
+    // says nothing about this turn.
+    let made = match ahead {
+        Some(ahead) => ahead.await.ok().and_then(Result::ok),
+        None => None,
+    };
+    let messages = match made {
+        Some(messages) => messages,
+        None => messages(engines, job.text).await?,
     };
     let served = &engines.served[usize::from(job.route)];
     let model = served.backend.descriptor();
@@ -482,15 +505,55 @@ async fn build(
                 .fold(0, |seed, byte| seed << 8 | u64::from(*byte)),
         ),
     };
+    Ok(CompletionRequest {
+        schema_version: schema::COMPLETION_REQUEST,
+        step_id: job.step,
+        model: model.backend_model.clone(),
+        messages,
+        sampling,
+        json_schema: model
+            .capabilities
+            .constrained_json
+            .then(|| action::json_schema(job.text.archetype)),
+        token_logprobs: false,
+        adapter: served.adapter.clone(),
+        deadline_ms,
+        hint: Some(PlacementHint {
+            affinity: job.text.agent,
+            prefix: job.prefix,
+            warm: job.warm,
+        }),
+        guard: PromptGuard::default(),
+    })
+}
+
+/// Reads the transcript of an agent and puts the messages of its next prompt together.
+pub(crate) async fn messages(
+    engines: &Arc<Engines>,
+    text: Text,
+) -> Result<Vec<ChatMessage>, Failed> {
+    let Text {
+        agent,
+        archetype,
+        island,
+        head,
+        compacted_at,
+    } = text;
+    let blobs = engines
+        .hydrate(agent, head)
+        .await
+        .map_err(|error| Failed::from(&error))?;
+    let brief = match (archetype, blobs.first()) {
+        (Archetype::Skeptic, Some(first)) => Some(brief(engines, first).await?),
+        _ => None,
+    };
     let shared = Arc::clone(engines);
-    let (agent, archetype, island, compacted_at) =
-        (job.agent, job.archetype, job.island, job.compacted_at);
     let priority = if archetype == Archetype::Skeptic {
         Priority::Skeptic
     } else {
         Priority::Usual
     };
-    let messages = engines
+    engines
         .compute(priority, move || {
             let prompt = Prompt {
                 levels: &shared.levels,
@@ -505,27 +568,7 @@ async fn build(
             prompt.render(&blobs, &*shared.redactor)
         })
         .await?
-        .map_err(|error| Failed::from(&error))?;
-    Ok(CompletionRequest {
-        schema_version: schema::COMPLETION_REQUEST,
-        step_id: job.step,
-        model: model.backend_model.clone(),
-        messages,
-        sampling,
-        json_schema: model
-            .capabilities
-            .constrained_json
-            .then(|| action::json_schema(archetype)),
-        token_logprobs: false,
-        adapter: served.adapter.clone(),
-        deadline_ms,
-        hint: Some(PlacementHint {
-            affinity: agent,
-            prefix: job.prefix,
-            warm: job.warm,
-        }),
-        guard: PromptGuard::default(),
-    })
+        .map_err(|error| Failed::from(&error))
 }
 
 /// The text of a Skeptic's first message, made of typed fields of the store (section 6.2). The
@@ -627,11 +670,11 @@ async fn decide(engines: &Arc<Engines>, job: &TurnJob, text: &str) -> (TurnResul
     let invalid = |cause, security| (TurnResult::Invalid { security, cause }, None);
     let seed = engines.header.seed;
     let schema = engines.discovery.schema();
-    match action::parse(text, job.archetype, seed, schema, &*engines.redactor) {
+    match action::parse(text, job.text.archetype, seed, schema, &*engines.redactor) {
         Err(refused) => {
             // Names are the model's own words, so they are redacted like all of its text.
             let reason = Redacted::text(&*engines.redactor, &refused.to_string());
-            tracing::info!(agent = %job.agent, %reason, "an action was refused");
+            tracing::info!(agent = %job.text.agent, %reason, "an action was refused");
             invalid(refused.cause(), false)
         }
         Ok(Action::Query { .. }) => (TurnResult::Query, None),
@@ -650,7 +693,7 @@ async fn decide(engines: &Arc<Engines>, job: &TurnJob, text: &str) -> (TurnResul
             let fingerprint = match engines.discovery.fingerprint(&request).await {
                 Ok(fingerprint) => fingerprint,
                 Err(DataError::Guard(error)) => {
-                    tracing::info!(agent = %job.agent, code = ?error.code, "the SQL of a claim was refused");
+                    tracing::info!(agent = %job.text.agent, code = ?error.code, "the SQL of a claim was refused");
                     return invalid(Some(error.code), error.class() == ErrorClass::Security);
                 }
                 Err(error) => {
@@ -666,14 +709,14 @@ async fn decide(engines: &Arc<Engines>, job: &TurnJob, text: &str) -> (TurnResul
                 }
             };
             if let Err(result) = roles(engines, &claim, &fingerprint).await {
-                tracing::info!(agent = %job.agent, "a claim was refused: its lineage does not match the roles of its SQL");
+                tracing::info!(agent = %job.text.agent, "a claim was refused: its lineage does not match the roles of its SQL");
                 return (result, None);
             }
             match facts(engines, &claim, &fingerprint) {
                 Some(facts) => (TurnResult::Claim(facts), Some(*claim)),
                 None => {
                     let (entity, measure) = (&claim.lineage.entity, &claim.lineage.measure);
-                    tracing::info!(agent = %job.agent, %entity, %measure, "a claim was refused: the run does not search this table or measure");
+                    tracing::info!(agent = %job.text.agent, %entity, %measure, "a claim was refused: the run does not search this table or measure");
                     invalid(Some(SqlRejection::UnknownColumn), false)
                 }
             }

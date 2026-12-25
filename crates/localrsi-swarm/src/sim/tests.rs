@@ -267,6 +267,14 @@ fn dst_default() {
         reports.iter().any(|report| report.crashes > 0)
             && reports.iter().any(|report| report.quarantined > 0)
     );
+    // CP-36a: a guess is worth its work.
+    let sum = |part: fn(&Report) -> u64| reports.iter().map(part).sum::<u64>();
+    let (right, all) = (
+        sum(|report| report.foreseen.0),
+        sum(|report| report.foreseen.1),
+    );
+    println!("{right} of {all} grants were foreseen");
+    assert!(all > 10_000 && right * 10 > all * 8, "{right} of {all}");
 }
 
 #[test]

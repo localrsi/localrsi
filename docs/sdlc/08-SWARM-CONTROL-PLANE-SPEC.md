@@ -207,7 +207,7 @@ const _: () = assert!(size_of::<AgentSlot>() == 512 && align_of::<AgentSlot>() =
 | Cold | `blobs`, `agent_messages`, `agents` | `state.db` | Disk |
 
 ```text
-hydrate(agent):                               runs in a prompt-builder permit (8 in total)
+hydrate(agent):                               runs in a prompt-builder permit (8 in total), steps 1 to 4 also ahead of it (CP-36a)
   1  hashes  = SELECT blob_hash FROM agent_messages WHERE agent_id = ? ORDER BY position
   2  require rolling_hash(hashes) == slot.transcript_head      else StoreError, quarantine agent
   3  for each hash: warm cache, else SELECT body FROM blobs
@@ -241,16 +241,16 @@ hydrate(agent):                               runs in a prompt-builder permit (8
 | Warm transcript cache | 2 MiB | 2.097 | 2.097 |
 | Completion text and HTTP | (lanes + 4 answers that are read after their lane has a new call) × 32 KiB | 4.325 | 0.655 |
 | Redaction hold-back | lanes × 64 KiB, only under hostile output in every lane | 8.389 | 1.049 |
-| Prompt builders | 8 × 2 × 128 KiB | 2.097 | 2.097 |
+| Prompt builders | (8 + 2 whose turn is not granted yet) × 2 × 128 KiB | 2.621 | 2.621 |
 | SQLite page caches | 3 × 2 MiB + 3 × 512 KiB | 7.864 | 7.864 |
 | Event ring | 1,024 entries | 0.300 | 0.300 |
 | Observer snapshots | 4 × 40 KB | 0.160 | 0.160 |
 | TUI buffers | As in `02` | 1.000 | 1.000 |
-| **Total** | | **39.97** | **28.96** |
-| **Left under 50 MB** | | **10.03** | **21.04** |
+| **Total** | | **40.49** | **29.48** |
+| **Left under 50 MB** | | **9.51** | **20.52** |
 
-- **What this proves.** Every collection is allocated at its bound or refuses to grow, so the accounted total cannot exceed 39.97 MB.
-- **What it does not prove.** Two parts are not arithmetic: the baseline of the real binary with all libraries linked, and allocator fragmentation. They must fit in the remainder. Phase 3B measured the first on R-MAC: 18.27 MB with 0 agents, not 7.2 (`07`, section 7.4). The accounted total is then 51.0 MB at 128 lanes and 40.0 MB at 16, a little too high because the arena is counted twice. The measured peak under load was 30.03 MB. Only `SYS-1` settles NFR-001.
+- **What this proves.** Every collection is allocated at its bound or refuses to grow, so the accounted total cannot exceed 40.49 MB.
+- **What it does not prove.** Two parts are not arithmetic: the baseline of the real binary with all libraries linked, and allocator fragmentation. They must fit in the remainder. Phase 3B measured the first on R-MAC: 18.27 MB with 0 agents, not 7.2 (`07`, section 7.4). The accounted total is then 51.6 MB at 128 lanes and 40.6 MB at 16, a little too high because the arena is counted twice. The measured peak under load was 30.03 MB. Only `SYS-1` settles NFR-001.
 - **Implicit hypotheses** (MT-04) can be far more numerous than claims. They are counted in SQLite and never held in memory.
 - **Counted queries are bounded.** The table that remembers which queries have entered `M` holds 32,768 of them. It answers `New`, `Duplicate` or `CapacityExceeded`, and the reducer asks it before an agent sees anything. An answer whose groups cannot be counted is not shown: the step ends with class `Budget` (`swarm.hypothesis_capacity`), and the agent stops as at any other limit. So `M` never misses a hypothesis that somebody has seen.
 
@@ -378,7 +378,7 @@ An event is **gating** when an effect waits for it: grants, registrations, outco
 | Rule | Requirement |
 | :--- | :--- |
 | CP-10 | `SwarmState` has one owner, the coordinator task. It is not behind a lock and no other task holds a reference |
-| CP-11 | **Log before effect.** No request, query, transform, test, snapshot or broadcast leaves the coordinator until the batch with its event is durable. The state in memory may be up to two batches ahead of the disk, and nobody outside can see that part. A prompt may be put together while its grant is written. It stays in this process: the commit notice lets it go, and if the grant never becomes durable it is dropped unseen. What it needs can be in the same batch as the grant, so an attempt that began before the notice and failed is made once more after it |
+| CP-11 | **Log before effect.** No request, query, transform, test, snapshot or broadcast leaves the coordinator until the batch with its event is durable. The state in memory may be up to two batches ahead of the disk, and nobody outside can see that part. A prompt may be put together while its grant is written. It stays in this process: the commit notice lets it go, and if the grant never becomes durable it is dropped unseen. What it needs can be in the same batch as the grant, so an attempt that began before the notice and failed is made once more after it. Its messages may be there even before the grant (CP-36a) |
 | CP-12 | With an idle writer, a gating event is committed at once. Under load, events that arrive during a commit form the next batch, so batching needs no delay |
 | CP-13 | The coordinator drives the commit itself, without a task of its own, and a stop waits for its end. A failed commit is fatal for the process. It stops, exits with 1, and the next start recovers from disk. The state in memory is never rolled back |
 | CP-14 | The writer sets `wal_autocheckpoint = 0`. Otherwise an unlucky commit pays for the checkpoint and its `fsync`, about 5 ms in `02` A-2. A separate connection runs a `PASSIVE` checkpoint after each epoch close, and `TRUNCATE` when the WAL exceeds 64 MiB and the writer is idle. It reads the answer `(busy, log, checkpointed)`: after 3 epoch closes in a row that a reader has blocked, it logs a warning with the size of the WAL and closes the idle readers |
@@ -607,6 +607,7 @@ grant():
 | CP-34 | Skeptics hold at most `ceil(L / 2)` lanes while Scouts wait. With `L = 1`, the two alternate by deficit alone |
 | CP-35 | Aging: after 120 s in `P3` an entry moves to `P2`, and after 120 s more to `P1`. It is inserted by `ready_lsn` and never moves to `P0` |
 | CP-36 | After a turn, the difference between estimated and real cost is added to the flow's deficit, limited to `[-C_max, C_max]` |
+| CP-36a | While no turn can be granted, the messages of the next two prompts are made ahead of time. `grant()` is run on a copy of the ring as if every lane was free, which names the two agents. Their transcripts have to be durable. A turn takes such messages only if agent, role, island, transcript hash and compaction point are its own, and these decide every word (CP-20). The guess never changes a grant and is not in the log. In the simulator 93% of the grants are foreseen. A wrong guess costs the work, and messages that failed ahead of time are made again. From level Hard on nothing is made ahead |
 
 **Claim: no ready turn waits forever.** Let `C_max` be the largest turn cost and `R > 0` the total service rate in DTE/s.
 
@@ -1370,7 +1371,7 @@ leave:   lock; if the generation is mine: waiters -= 1; at 0: cancel the token, 
 | Pool | Limit | Order | Deadline | When the limit is reached |
 | :--- | :--- | :--- | :--- | :--- |
 | `InferencePool` | `L` lanes, at most 128 | Section 3.6 | `max(120 s, 4 × p95 turn time)` | Agents stay `Ready` |
-| Prompt builders | 8, 4 at level Soft, 2 at Hard | With the lane | 5 s | No grant |
+| Prompt builders | 8, 4 at level Soft, 2 at Hard. Two more below Hard for messages ahead of their grant (CP-36a) | With the lane | 5 s | No grant |
 | `ToolPool` | 8 agents whose tools work | Skeptics, then warm agents, then oldest | None: the tools have theirs | `AwaitSql`, `AwaitTransform`, `AwaitVerify`, with nothing but the job in memory |
 | `SqlPool` | 4 leaders | Skeptics, then warm agents, then oldest | `QueryLimits::timeout_ms` | `AwaitSql` |
 | `SandboxPool` | 2 worker processes | Oldest | 2 s CPU, 5 s wall | `AwaitTransform` |
@@ -1417,7 +1418,7 @@ The first term catches growth early. The second catches what nobody accounted fo
 | :--- | :--- | :--- | :--- |
 | Normal | | | |
 | **Soft** | 35 MB | 32 MB | 1. Empty the warm transcript cache. 2. Prompt builders 8 → 4. 3. Memory memo to half its budget. 4. `PRAGMA shrink_memory` on every connection of every pool, one after the other |
-| **Hard** | 45 MB | 42 MB | Also: 5. No admission and no allotment. 6. At most 16 lanes are granted. 7. Prompt builders → 2. 8. Memory memo to 0 |
+| **Hard** | 45 MB | 42 MB | Also: 5. No admission and no allotment. 6. At most 16 lanes are granted. 7. Prompt builders → 2, and no messages ahead of a grant. 8. Memory memo to 0 |
 | **Emergency** | 48 MB | 45 MB | Also: 9. Close the epoch as a barrier commit. 10. Hold every island except the two with the largest share. 11. No grants until all turns in flight have ended. 12. WAL checkpoint |
 
 | Rule | Requirement |

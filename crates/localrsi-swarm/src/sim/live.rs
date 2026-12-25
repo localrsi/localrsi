@@ -2,6 +2,7 @@
 //! sandbox, the verifier and the Vault behind the ticket are fakes that answer from memory.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io::{BufRead, BufReader},
     path::PathBuf,
@@ -25,6 +26,7 @@ use localrsi_types::{
     inference::*,
     num::{FiniteF64, MicroUsd, PValue},
     program::{PredictionSpec, ProgramInput},
+    redact::{RedactionReport, RedactionStream, Redactor},
     sandbox::{SandboxLimits, TransformSpec},
     schema,
     store::{FalsifierMark, FindingRow, NewRun},
@@ -51,7 +53,7 @@ use crate::{
     runtime::{
         action::{self, Action},
         brief::tests::{redacted, result as test_result},
-        engine::{Engines, Served, Shared},
+        engine::{Engines, Failed, Served, Shared},
         pool::Priority,
         prompt::Levels,
         turn::{self, TurnJob},
@@ -954,6 +956,74 @@ async fn p2_h6_a_slow_first_token_does_not_hold_the_other_lanes() {
     }
 }
 
+/// Counts the prompts that are made.
+struct Counting(Arc<AtomicU32>);
+
+impl Redactor for Counting {
+    fn redact_str<'a>(&self, input: &'a str) -> (Cow<'a, str>, RedactionReport) {
+        // The first words of each prompt.
+        if input.starts_with("You are one of many") || input.starts_with("You examine one claim") {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        localrsi_redact::ByteRedactor.redact_str(input)
+    }
+
+    fn redact_json(&self, raw: &str) -> Result<(String, RedactionReport), RedactError> {
+        localrsi_redact::ByteRedactor.redact_json(raw)
+    }
+
+    fn stream(&self) -> Box<dyn RedactionStream> {
+        localrsi_redact::ByteRedactor.stream()
+    }
+}
+
+/// CP-36a, NFR-011: the next prompt was made after a lane had become free, and the lane was empty
+/// meanwhile, for longer with each turn of the agent. Now it is made while all lanes are busy: two,
+/// and not one for each agent that waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cp_36a_the_next_prompt_is_made_while_the_lanes_are_busy() {
+    let (kept, keeps) = tokio::sync::watch::channel(true);
+    let model = FakeModel {
+        crowd: Some(Crowd {
+            size: 2,
+            late_headers: true,
+            here: tokio::sync::watch::Sender::new(0),
+            keeps: Some(keeps),
+        }),
+        ..FakeModel::new(descriptor(), false)
+    };
+    let site = Site {
+        model: Arc::new(model),
+        lanes: 2,
+        ..Site::new(32)
+    };
+    let Started { mut deps, gate, .. } = site.start().await;
+    let made = Arc::new(AtomicU32::new(0));
+    deps.redactor = Arc::new(Counting(Arc::clone(&made)));
+    let config = site.config.clone();
+    let run =
+        tokio::spawn(async move { drive(config, deps, gate, CancellationToken::new()).await });
+    let counts = || {
+        let calls = site.model.calls.load(Ordering::Relaxed);
+        (calls, made.load(Ordering::SeqCst))
+    };
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while counts() != (2, 4) && std::time::Instant::now() < limit {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(counts(), (2, 4), "calls, and prompts");
+    kept.send_replace(false);
+    run.await.unwrap().unwrap();
+    // Those that were made for nothing are few.
+    let (calls, made) = counts();
+    println!("{made} prompts for {calls} calls");
+    assert!(
+        calls > 100 && made < calls + calls / 4,
+        "{made} for {calls}"
+    );
+}
+
 /// `11f`, P2-M2: the permit of a prompt builder went back after 1 s, although a hybrid route kept the
 /// prompt for its fallback. It goes back with the last copy, however long that takes, and then at
 /// once.
@@ -1674,7 +1744,15 @@ async fn cp_11_no_request_leaves_before_its_grant_is_durable() {
                 started,
                 call_ended: drop,
             };
-            turn::run(&engines, &job, &CancellationToken::new(), granted, told).await
+            turn::run(
+                &engines,
+                &job,
+                &CancellationToken::new(),
+                granted,
+                None,
+                told,
+            )
+            .await
         });
         (turn, started)
     };
@@ -1719,7 +1797,7 @@ async fn nfr_011_the_end_of_a_call_comes_before_its_answer() {
         let (go, granted) = oneshot::channel();
         go.send(()).unwrap();
         let cancel = CancellationToken::new();
-        let turn = turn::run(&engines, &job, &cancel, granted, ended).await;
+        let turn = turn::run(&engines, &job, &cancel, granted, None, ended).await;
         (turn.unwrap().0, told.try_recv().ok())
     };
     let (outcome, told) = turn().await;
@@ -1740,6 +1818,50 @@ async fn nfr_011_the_end_of_a_call_comes_before_its_answer() {
     let (outcome, told) = turn().await;
     assert!(outcome.usage.completion > 0 && told.is_none(), "{told:?}");
     drop(busy);
+}
+
+/// CP-36a: a turn uses the messages that were made ahead of it. If something went wrong with them, it
+/// makes them itself, as if nobody had tried.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cp_36a_messages_that_failed_ahead_of_a_turn_do_not_fail_it() {
+    let (_site, mut engines, _) = engines().await;
+    let model = Arc::new(FakeModel::new(descriptor(), false));
+    let set = Arc::get_mut(&mut engines).unwrap();
+    set.served.push(Served::new(model, None));
+    let slot = AgentSlot::vacant();
+    let job = TurnJob::new(slot.key(0), &slot);
+    let turn = async |ahead| {
+        let told = turn::Told {
+            started: |_| {},
+            call_ended: |_| {},
+        };
+        let (go, granted) = oneshot::channel();
+        go.send(()).unwrap();
+        let cancel = CancellationToken::new();
+        let turn = turn::run(&engines, &job, &cancel, granted, ahead, told).await;
+        let outcome = turn.unwrap().0;
+        (outcome.usage.prompt, format!("{:?}", outcome.result))
+    };
+    let made = |messages| {
+        let (tell, made) = oneshot::channel();
+        assert!(tell.send(messages).is_ok());
+        Some(made)
+    };
+    let alone = turn(None).await;
+    let own = turn::messages(&engines, job.text).await.unwrap();
+    assert_eq!(turn(made(Ok(own.clone()))).await, alone);
+    // They are not made a second time.
+    let marked = own[..1].iter().cloned().map(|message| ChatMessage {
+        content: redacted("You examine one claim"),
+        ..message
+    });
+    assert_ne!(turn(made(Ok(marked.collect()))).await, alone);
+
+    let failed = Failed::new(ErrorClass::Permanent, crate::core::event::Cause::Other);
+    assert_eq!(turn(made(Err(failed))).await, alone);
+    let (stopped, never) = oneshot::channel();
+    drop(stopped);
+    assert_eq!(turn(Some(never)).await, alone);
 }
 
 /// MT-04: the groups of one query are written together, and each of them counts once, whatever is

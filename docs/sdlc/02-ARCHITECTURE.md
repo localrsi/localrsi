@@ -236,7 +236,7 @@ Every channel is bounded. A full channel slows its producer or drops data that c
 
 NFR-001 covers the engine with a fake backend, an empty memo cache and no open data source. Query execution, the memo cache and model memory have their own limits (section 5.3).
 
-`08`, section 2.3, replaces the table below with the account of the arena design: 39.97 MB at 128 lanes, without the libraries that this baseline leaves out. This table is the Phase 2 estimate that section 5.2 was measured against.
+`08`, section 2.3, replaces the table below with the account of the arena design: 40.49 MB at 128 lanes, without the libraries that this baseline leaves out. This table is the Phase 2 estimate that section 5.2 was measured against.
 
 | Component | Bound | Worst case (MB) | Basis |
 | :--- | :--- | :--- | :--- |

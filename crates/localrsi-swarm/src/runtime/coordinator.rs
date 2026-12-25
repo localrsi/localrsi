@@ -33,20 +33,22 @@ use tokio_util::sync::CancellationToken;
 use super::{
     engine::{Engines, Failed},
     kernel::{Batch, Kernel},
-    memory::{LedgerInputs, MB, ledger},
+    memory::{AHEAD, LedgerInputs, MB, ledger},
     observe::{self, Meter},
     tool::{self, ToolJob},
-    turn::{self, Told, TurnJob},
+    turn::{self, Ahead, Text, Told, TurnJob},
 };
 use crate::{
     PendingCommand, SnapshotWriter,
     core::{
+        arena::SlotState,
         event::{
             Action, BackendChange, Cause, ControlEvent, Fault, HostReading, Stamped, TimerKey,
             TurnKey, TurnOutcome, Usage,
         },
         state::{Answered, SwarmState, payload_digest},
     },
+    scheduler::drr,
     store::control::{ControlStore, Side},
 };
 
@@ -157,6 +159,15 @@ struct Running {
     go: Option<oneshot::Sender<()>>,
 }
 
+/// The messages for an agent that is expected to get one of the next lanes (CP-36a).
+struct Next {
+    slot: u32,
+    text: Text,
+    /// Its last message is on disk when this event is.
+    since: u64,
+    work: Option<(Ahead, AbortHandle)>,
+}
+
 /// Why [`Coordinator::run_until`] came back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Halt {
@@ -176,6 +187,10 @@ pub(crate) struct Coordinator {
     running: BTreeMap<TurnKey, Running>,
     /// Turns that the reaper has aborted, until their task is gone.
     reaping: BTreeSet<TurnKey>,
+    /// At most [`AHEAD`].
+    next: Vec<Next>,
+    /// The event after which `next` was last looked up. `None` if it has to be looked up again.
+    looked: Option<u64>,
     chores: JoinSet<Chore>,
     /// Not a chore: every agent waits for it, and each change of the thread takes longer than a
     /// statement (NFR-011).
@@ -252,6 +267,8 @@ impl Coordinator {
             effects: JoinSet::new(),
             running: BTreeMap::new(),
             reaping: BTreeSet::new(),
+            next: Vec::with_capacity(AHEAD),
+            looked: None,
             chores: JoinSet::new(),
             writing: None,
             timers: BinaryHeap::new(),
@@ -294,6 +311,7 @@ impl Coordinator {
             self.fire(now)?;
             self.kernel.drive(now)?;
             self.write(now)?;
+            self.look_ahead();
             let written = !self.kernel.is_writing() && self.kernel.durable == self.kernel.state.lsn;
             if written && reached(&self.kernel.state) {
                 return Ok(Halt::Reached);
@@ -381,6 +399,7 @@ impl Coordinator {
         {
             self.writing = Some(Box::pin(std::future::ready(written)));
         }
+        self.next.clear();
         self.effects.shutdown().await;
         self.running.clear();
         // What they answered is not read any more. A resume finds their steps open.
@@ -750,7 +769,8 @@ impl Coordinator {
                 .iter()
                 .map(|route| u64::from(route.lanes))
                 .sum(),
-            builders: u64::from(state.governor.builders()),
+            builders: u64::from(state.governor.builders())
+                + u64::from(state.governor.works_ahead()) * AHEAD as u64,
             islands: self.engines.levels.bytes() as u64 / 26_000 + 1,
             warm_cache: self.engines.warm_bytes(),
             batches: 2 * 64 * 8 * 1_024,
@@ -853,6 +873,12 @@ impl Coordinator {
             return Ok(());
         };
         let job = TurnJob::new(key, slot);
+        let own = self.next.iter().position(|next| next.text == job.text);
+        let next = own.map(|own| self.next.swap_remove(own));
+        if next.is_some() {
+            self.looked = None;
+        }
+        let ahead = next.and_then(|next| next.work).map(|(made, _)| made);
         let engines = Arc::clone(&self.engines);
         let (first, last) = (self.place()?, self.place()?);
         let outcome = TurnOutcome::failed(ErrorClass::Transient, Fault::Request, Usage::default());
@@ -867,7 +893,7 @@ impl Coordinator {
                     started: |event| drop(first.send((event, None))),
                     call_ended: |event| drop(last.send((event, None))),
                 };
-                let ended = turn::run(&engines, &job, &cancel, granted, told).await;
+                let ended = turn::run(&engines, &job, &cancel, granted, ahead, told).await;
                 // The answer frees the agent, and then nothing may still hold the engines for it.
                 drop(engines);
                 if let Some((outcome, side)) = ended {
@@ -880,6 +906,62 @@ impl Coordinator {
             running.go = Some(go);
         }
         Ok(())
+    }
+
+    /// Has the messages of the next prompts made while every lane is still busy. A long transcript is
+    /// hundreds of messages to read, and a free lane would wait for them (NFR-011).
+    ///
+    /// Reading has no effect, so this needs no grant (CP-11). What `Text` holds decides every word,
+    /// and a turn takes only the messages of its own. So a wrong guess costs time and nothing else.
+    fn look_ahead(&mut self) {
+        let state = &self.kernel.state;
+        if self.looked != Some(state.lsn) {
+            self.looked = Some(state.lsn);
+            let slots = if state.governor.works_ahead() {
+                drr::upcoming::<AHEAD>(state)
+            } else {
+                [None; AHEAD]
+            };
+            let found = slots.map(|slot| slot.and_then(|slot| state.slot(slot)).map(Text::of));
+            self.next.retain(|next| {
+                // One that has its lane already is needed as soon as the grant is written.
+                let has_lane = state.slot(next.slot).is_some_and(|slot| {
+                    slot.state == SlotState::Leased && Text::of(slot) == next.text
+                });
+                let stays = has_lane || found.contains(&Some(next.text));
+                if !stays && let Some((_, task)) = &next.work {
+                    task.abort();
+                }
+                stays
+            });
+            for (slot, text) in slots.into_iter().zip(found) {
+                if let (Some(slot), Some(text)) = (slot, text)
+                    && self.next.len() < AHEAD
+                    && !self.next.iter().any(|next| next.text == text)
+                {
+                    self.next.push(Next {
+                        slot,
+                        text,
+                        since: state.lsn,
+                        work: None,
+                    });
+                }
+            }
+        }
+        for next in &mut self.next {
+            if next.work.is_some() || self.kernel.durable < next.since {
+                continue;
+            }
+            let (text, engines) = (next.text, Arc::clone(&self.engines));
+            let (tell, made) = oneshot::channel();
+            let task = self.effects.spawn(async move {
+                let messages = turn::messages(&engines, text).await;
+                // A turn that has them must not find the engines still in use here.
+                drop(engines);
+                let _not_wanted = tell.send(messages);
+            });
+            next.work = Some((made, task));
+        }
     }
 
     fn perform(&mut self, action: Action) -> Result<(), SwarmError> {

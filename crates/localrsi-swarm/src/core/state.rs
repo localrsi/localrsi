@@ -603,20 +603,34 @@ impl SwarmState {
 
     /// Everything that has to be true before any turn can be granted.
     pub(crate) fn may_grant(&self) -> bool {
+        self.is_granting()
+            && self.count(SlotState::Leased) < self.governor.builders()
+            && self.lanes.busy() < self.lane_limit()
+    }
+
+    /// Whether a lane that becomes free gets another turn.
+    pub(crate) fn is_granting(&self) -> bool {
         self.searching()
             && self.pause == 0
             && !self.draining
             && self.flows.ready() > 0
-            && self.count(SlotState::Leased) < self.governor.builders()
-            && self.lanes.busy() < self.lane_limit()
             && !self.governor.is_waiting_for_quiet()
     }
 
     /// Routes with a free lane, a breaker that lets a turn pass, and the right adapter.
     pub(crate) fn open_routes(&self) -> OpenRoutes {
+        self.routes_beyond(|route| self.lanes.used(route))
+    }
+
+    /// As [`Self::open_routes`], as if no lane was in use.
+    pub(crate) fn running_routes(&self) -> OpenRoutes {
+        self.routes_beyond(|_| 0)
+    }
+
+    fn routes_beyond(&self, used: impl Fn(u8) -> u32) -> OpenRoutes {
         let mut routes = 0;
         for (index, route) in self.routes.iter().enumerate() {
-            let used = self.lanes.used(index as u8);
+            let used = used(index as u8);
             let lanes = route.lanes.min(route.breaker.lane_limit());
             if !route.removed && used < lanes && route.breaker.admits() && self.holds_adapter(index)
             {

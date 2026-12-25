@@ -505,13 +505,13 @@ impl Prompt<'_> {
     }
 
     fn message(&self, position: usize, bytes: &[u8]) -> Result<(ChatRole, String), StoreError> {
-        let marker = marker(self.nonce_key, self.agent, position);
+        let marker = || marker(self.nonce_key, self.agent, position);
         Ok(match serde_json::from_slice(bytes) {
             Ok(Spoken::Assistant { text }) => (ChatRole::Assistant, text),
             Ok(Spoken::Tool { summary, data }) => {
                 let data = data.filter(|_| position >= usize::from(self.compacted_at));
                 let text = data.map_or(summary.clone(), |data| {
-                    format!("{summary}\n{}", data_block(&marker, &data))
+                    format!("{summary}\n{}", data_block(&marker(), &data))
                 });
                 (ChatRole::User, text)
             }
@@ -519,7 +519,7 @@ impl Prompt<'_> {
                 let note: Note = serde_json::from_slice(bytes)?;
                 (
                     ChatRole::User,
-                    note_text(&note, self.space, self.brief.as_deref(), &marker),
+                    note_text(&note, self.space, self.brief.as_deref(), &marker()),
                 )
             }
         })

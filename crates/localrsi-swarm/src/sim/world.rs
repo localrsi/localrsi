@@ -32,9 +32,11 @@ use crate::{
     },
     runtime::{
         kernel::{Kernel, replay},
-        memory::{LedgerInputs, MB, ledger},
+        memory::{AHEAD, LedgerInputs, MB, ledger},
         observe::{self, Meter},
+        turn,
     },
+    scheduler::drr,
 };
 
 const ZERO: ContentHash = ContentHash([0; 32]);
@@ -107,6 +109,8 @@ pub(super) struct Report {
     pub(super) cancelled_queries: u64,
     pub(super) reaped: u64,
     pub(super) snapshots: u64,
+    /// Grants to an agent that was expected to get the next lane, and grants while one was.
+    pub(super) foreseen: (u64, u64),
     pub(super) finalists: u32,
     pub(super) true_finalists: u32,
     pub(super) openings: u32,
@@ -253,6 +257,8 @@ pub(super) struct World {
     pub(super) report: Report,
     /// The newest events, for a failure report.
     recent: VecDeque<Stamped>,
+    /// Who is expected to get the next lane.
+    next: Option<u32>,
     adapters: u64,
     commands: u64,
     pub(super) readers: super::vault::Readers,
@@ -289,6 +295,7 @@ impl World {
             oracle: Oracle::new(usize::from(setup.islands)),
             report: Report::default(),
             recent: VecDeque::new(),
+            next: None,
             adapters: 0,
             commands: 0,
             readers: super::vault::Readers::new(setup.tables),
@@ -466,7 +473,7 @@ impl World {
         ledger(&LedgerInputs {
             state: state.heap_bytes() as u64,
             lanes: u64::from(self.setup.lanes),
-            builders: 8,
+            builders: 8 + AHEAD as u64,
             islands: u64::from(self.setup.islands),
             warm_cache: 2 * 1_024 * 1_024,
             batches: 2 * 64 * 8 * 1_024,
@@ -587,12 +594,27 @@ impl World {
 
     fn ingest(&mut self, event: ControlEvent) -> Check {
         let kernel = self.kernel.as_mut().unwrap();
-        if let ControlEvent::Granted { key, .. } = &event {
-            self.oracle.before_grant(&kernel.state, *key)?;
-        }
+        let granted = match &event {
+            ControlEvent::Granted { key, .. } => {
+                self.oracle.before_grant(&kernel.state, *key)?;
+                if let Some(next) = self.next.take() {
+                    self.report.foreseen.0 += u64::from(next == key.slot);
+                    self.report.foreseen.1 += 1;
+                }
+                Some((key.slot, kernel.state.slot(key.slot).map(turn::Text::of)))
+            }
+            _ => None,
+        };
         kernel
             .ingest(event, self.now, None)
             .map_err(|error| (Inv::Conservation, error.to_string()))?;
+        // CP-36a: or the messages that were made before the grant would not be those of the turn.
+        if let Some((slot, text)) = granted {
+            let same = kernel.state.slot(slot).map(turn::Text::of) == text;
+            ensure(same, Inv::Independence, || {
+                "a grant has changed what the prompt says".to_owned()
+            })?;
+        }
         let logged = kernel.newest().unwrap();
         if self.recent.len() == 50 {
             self.recent.pop_front();
@@ -627,6 +649,10 @@ impl World {
             };
             self.ingest(event)?;
         }
+        self.next = self
+            .kernel
+            .as_ref()
+            .and_then(|kernel| drr::upcoming::<1>(&kernel.state)[0]);
         self.flush()
     }
 
@@ -733,7 +759,7 @@ impl World {
             )?;
         }
         self.oracle.crashed();
-        (self.batch, self.flushing) = (None, false);
+        (self.batch, self.flushing, self.next) = (None, false, None);
         self.backlog.clear();
         self.server = SimServer::default();
         self.sql = SimSql {
