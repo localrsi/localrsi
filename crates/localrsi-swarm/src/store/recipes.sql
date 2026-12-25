@@ -74,17 +74,17 @@ UPDATE steps SET state = 'error', error_json = :error, prompt_tokens = :prompt_t
 WHERE step_id = :step AND state = 'started';
 
 -- name: reserve_attempt
--- Before a request leaves that may be billed. No row means that its step does not run any more.
-INSERT INTO step_attempts (step_id, attempt, run_id, reserved_micro_usd, started_ms)
-SELECT s.step_id, 1 + COALESCE((SELECT MAX(known.attempt) FROM step_attempts AS known WHERE known.step_id = s.step_id), 0),
-       s.run_id, :spend, :now
+-- Before a request leaves that may be billed. The ID is never given again, also when its row is
+-- deleted. No row means that the step does not run any more.
+INSERT INTO step_attempts (step_id, run_id, reserved_micro_usd, started_ms)
+SELECT s.step_id, s.run_id, :spend, :now
 FROM steps AS s WHERE s.step_id = :step AND s.run_id = :run AND s.state = 'started'
-RETURNING attempt;
+RETURNING attempt_id;
 
 -- name: settle_attempt
 -- What the try did cost. No row means that the end of its turn is on disk already.
-UPDATE step_attempts SET billed_micro_usd = :actual_spend WHERE step_id = :step AND attempt = :attempt
-RETURNING attempt;
+UPDATE step_attempts SET billed_micro_usd = :actual_spend WHERE attempt_id = :attempt AND run_id = :run
+RETURNING attempt_id;
 
 -- name: lose_attempts
 -- After charge_abandoned. :lost is what the tries of the step can have cost beyond its reservation.

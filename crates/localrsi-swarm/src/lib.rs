@@ -182,22 +182,15 @@ impl AttemptLedger {
         }
     }
 
-    /// Returns the number of the try once it survives a crash. After an error nothing may be sent.
-    pub async fn reserve(&self, step: StepId, most: MicroUsd) -> Result<u32, StoreError> {
+    /// Returns the ID of the try once it survives a crash. No other try of the run ever gets it.
+    /// After an error nothing may be sent.
+    pub async fn reserve(&self, step: StepId, most: MicroUsd) -> Result<u64, StoreError> {
         self.store.reserve_attempt(&self.lease, step, most).await
     }
 
     /// What the try did cost, and 0 if it was not billed. Without this it counts with `most`.
-    pub async fn settle(
-        &self,
-        step: StepId,
-        attempt: u32,
-        cost: MicroUsd,
-    ) -> Result<(), StoreError> {
-        let ledger = &self.store;
-        ledger
-            .settle_attempt(&self.lease, step, attempt, cost)
-            .await
+    pub async fn settle(&self, attempt: u64, cost: MicroUsd) -> Result<(), StoreError> {
+        self.store.settle_attempt(&self.lease, attempt, cost).await
     }
 }
 

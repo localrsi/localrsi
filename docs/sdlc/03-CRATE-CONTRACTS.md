@@ -7491,11 +7491,12 @@ pub struct AttemptLedger {
 impl AttemptLedger {
     #[must_use]
     pub fn new(stores: &Stores, lease: Lease) -> Self;
-    /// Returns the number of the try once it survives a crash. After an error nothing may be sent.
-    pub async fn reserve(&self, step: StepId, most: MicroUsd) -> Result<u32, StoreError>;
-    /// What the try did cost, and 0 if it was not billed. Without this it counts with `most`.
-    pub async fn settle(&self, step: StepId, attempt: u32, cost: MicroUsd)
-    -> Result<(), StoreError>;
+    /// Returns the ID of the try once it survives a crash. No other try of the run ever gets it.
+    /// After an error nothing may be sent.
+    pub async fn reserve(&self, step: StepId, most: MicroUsd) -> Result<u64, StoreError>;
+    /// What the try did cost, and 0 if it was not billed. Without this it counts with `most`. The
+    /// cost of a try whose turn has ended changes nothing: the turn was charged for all of it.
+    pub async fn settle(&self, attempt: u64, cost: MicroUsd) -> Result<(), StoreError>;
 }
 
 pub struct SwarmDeps {
@@ -8520,7 +8521,7 @@ Because `specialize` and `cluster` see stores, sidecars and backends only as tra
 | `blobs` | `state.db` | Distinct redacted content | Insert only |
 | `agents`, `agent_messages` | `state.db` | Trajectory; message | State; insert only |
 | `steps` | `state.db` | Effect: intent, attempt, outcome, cost | Until finished |
-| `step_attempts` | `state.db` | Request of an open model step that a provider may bill | Cost, once; deleted with the end of the step |
+| `step_attempts` | `state.db` | Request of an open model step that a provider may bill, under an ID that is never used again | Cost, once; deleted with the end of the step |
 | `run_events` | `state.db` | Event | **Append-only** |
 | `hypotheses` | `state.db` | Counted hypothesis | Status; **no delete** |
 | `archive_cells` | `state.db` | MAP-Elites cell | Yes |
@@ -8922,6 +8923,33 @@ CREATE TABLE step_attempts (
     PRIMARY KEY (step_id, attempt)
 ) STRICT, WITHOUT ROWID;
 ```
+
+**`crates/localrsi-swarm/migrations/state/0005_attempt_ids.sql`**
+
+```sql
+-- `11f`, H-4: a try is named by a number that its run never gives again. A cost can arrive after
+-- the rows of its turn were deleted, and the number of the row in its step was then the number of
+-- a try of the next turn, which got the cost of another request.
+CREATE TABLE step_attempts_by_id (
+    attempt_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    step_id             BLOB    NOT NULL REFERENCES steps (step_id),
+    run_id              BLOB    NOT NULL REFERENCES runs (run_id),
+    -- The most that the try can cost.
+    reserved_micro_usd  INTEGER NOT NULL CHECK (reserved_micro_usd >= 0),
+    -- What it did cost. NULL while nobody knows, and then the reservation counts.
+    billed_micro_usd    INTEGER CHECK (billed_micro_usd >= 0),
+    started_ms          INTEGER NOT NULL
+) STRICT;
+
+INSERT INTO step_attempts_by_id (step_id, run_id, reserved_micro_usd, billed_micro_usd, started_ms)
+SELECT step_id, run_id, reserved_micro_usd, billed_micro_usd, started_ms
+FROM step_attempts ORDER BY started_ms, step_id, attempt;
+
+DROP TABLE step_attempts;
+ALTER TABLE step_attempts_by_id RENAME TO step_attempts;
+CREATE INDEX step_attempts_step ON step_attempts (step_id);
+```
+
 
 **`crates/localrsi-swarm/migrations/vault_ledger/0001_init.sql`**
 
@@ -9717,6 +9745,31 @@ CREATE TRIGGER populations_no_delete BEFORE DELETE ON populations
 FOR EACH ROW EXECUTE FUNCTION reject_mutation();
 ```
 
+**`crates/localrsi-swarm/migrations/postgres/0007_attempt_ids.sql`**
+
+```sql
+-- `state/0005_attempt_ids.sql` for Postgres.
+SET LOCAL search_path = localrsi, public;
+
+CREATE TABLE step_attempts_by_id (
+    attempt_id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    step_id             BYTEA  NOT NULL REFERENCES steps (step_id),
+    run_id              BYTEA  NOT NULL REFERENCES runs (run_id),
+    reserved_micro_usd  BIGINT NOT NULL CHECK (reserved_micro_usd >= 0),
+    billed_micro_usd    BIGINT CHECK (billed_micro_usd >= 0),
+    started_ms          BIGINT NOT NULL
+);
+
+INSERT INTO step_attempts_by_id (step_id, run_id, reserved_micro_usd, billed_micro_usd, started_ms)
+SELECT step_id, run_id, reserved_micro_usd, billed_micro_usd, started_ms
+FROM step_attempts ORDER BY started_ms, step_id, attempt;
+
+DROP TABLE step_attempts;
+ALTER TABLE step_attempts_by_id RENAME TO step_attempts;
+CREATE INDEX step_attempts_step ON step_attempts (step_id);
+```
+
+
 ### 7.4 Transactions
 
 These statements carry the guarantees of `02`, section 6. `localrsi-swarm` keeps them as named constants. Parameters are written `:name`; `sqlx` binds them by position.
@@ -9800,17 +9853,17 @@ UPDATE steps SET state = 'error', error_json = :error, prompt_tokens = :prompt_t
 WHERE step_id = :step AND state = 'started';
 
 -- name: reserve_attempt
--- Before a request leaves that may be billed. No row means that its step does not run any more.
-INSERT INTO step_attempts (step_id, attempt, run_id, reserved_micro_usd, started_ms)
-SELECT s.step_id, 1 + COALESCE((SELECT MAX(known.attempt) FROM step_attempts AS known WHERE known.step_id = s.step_id), 0),
-       s.run_id, :spend, :now
+-- Before a request leaves that may be billed. The ID is never given again, also when its row is
+-- deleted. No row means that the step does not run any more.
+INSERT INTO step_attempts (step_id, run_id, reserved_micro_usd, started_ms)
+SELECT s.step_id, s.run_id, :spend, :now
 FROM steps AS s WHERE s.step_id = :step AND s.run_id = :run AND s.state = 'started'
-RETURNING attempt;
+RETURNING attempt_id;
 
 -- name: settle_attempt
 -- What the try did cost. No row means that the end of its turn is on disk already.
-UPDATE step_attempts SET billed_micro_usd = :actual_spend WHERE step_id = :step AND attempt = :attempt
-RETURNING attempt;
+UPDATE step_attempts SET billed_micro_usd = :actual_spend WHERE attempt_id = :attempt AND run_id = :run
+RETURNING attempt_id;
 
 -- name: lose_attempts
 -- After charge_abandoned. :lost is what the tries of the step can have cost beyond its reservation.
@@ -9979,7 +10032,7 @@ WHERE batch_id = :batch AND state = 'accepted' RETURNING rollouts;
 | `begin_step`, new | `reserve`, `open_step` |
 | `begin_step`, found `started` | `charge_abandoned`, `lose_attempts` and `forget_attempts`, then `reserve` and `retry_step`; or `quarantine_step` at the attempt limit |
 | `AttemptLedger::reserve` | `reserve_attempt`; barrier |
-| `AttemptLedger::settle` | `settle_attempt` |
+| `AttemptLedger::settle` | `settle_attempt`. No row, and no change, when the turn has ended |
 | `commit_step` | Blobs, `settle_run`, `finish_step` for `StepOutcome::Ok` or `fail_step` for `StepOutcome::Err`, `forget_attempts`, agent row, `agent_messages`, `append_event` per event |
 | `register_hypothesis` | `register_hypothesis` and, if it changed a row, `count_hypothesis`; then `register_implicit` per group, and one `count_hypothesis` for as many of them as were new |
 | `ControlStore::commit` (internal to `localrsi-swarm`) | `append_control` per event, then the rows of each event (`put_blob`, `put_message`, `put_receipt`, `put_agent` or, for an agent that has a row, `move_agent`) with its `append_event`. `read_ends` only when the writer does not know the ends of the run. `08`, section 12.4 |

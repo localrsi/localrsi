@@ -1,16 +1,21 @@
 //! Every migration and every named statement of `03` section 7 on real SQLite files, with the
 //! failure cases that the stores rely on.
 
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use localrsi_swarm::{
-    copy_vault_ledger,
+    AttemptLedger, copy_vault_ledger, open_sqlite,
     store::{
         recipes::Recipe,
         sqlite::{Databases, Value, change, execute, settings},
     },
 };
-use localrsi_types::{error::StoreError, id::RunId};
+use localrsi_types::{
+    error::StoreError,
+    id::{RunId, StepId},
+    num::MicroUsd,
+    time::{Clock, UnixMillis},
+};
 use sqlx::{AssertSqlSafe, Row, SqlitePool, sqlite::SqliteRow};
 use tempfile::TempDir;
 
@@ -441,7 +446,7 @@ async fn files_are_migrated_and_have_the_specified_settings() {
     let fixture = Fixture::new().await;
     let db = &fixture.db;
     for (pool, migrations, synchronous, cache) in [
-        (&db.state, 4, 1, -2048),
+        (&db.state, 5, 1, -2048),
         (&db.vault_ledger, 4, 2, -512),
         (&db.memo, 1, 1, -512),
         (&db.project, 1, 1, -512),
@@ -501,6 +506,95 @@ fn assert_private(run_dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(run_dir).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
+}
+
+/// `11f`, H-4: the number of a try was free again once its turn was forgotten. The cost of a request
+/// can arrive later than that, and it was then written to the try of the next turn.
+#[tokio::test]
+async fn h4_a_late_cost_changes_only_its_own_try() {
+    let mut f = Fixture::new().await;
+    f.open_step(&id(12), "model").await.unwrap();
+    let step = [("step", Value::Blob(&[12; 16]))];
+    // The store holds the lock on the run, so the recipes go on beside it, on their own connection.
+    f.db.close().await;
+    f.db = Databases::open(f.dir.path(), RunId([0xee; 16]))
+        .await
+        .unwrap();
+    let file = f.dir.path().join("runs").join(RunId(RUN).to_string());
+    let file = settings(&file.join("state.db"), 512);
+    f.db.state = SqlitePool::connect_with(file).await.unwrap();
+    let clock = Arc::new(FixedClock);
+    let stores = open_sqlite(f.dir.path(), RunId(RUN), clock).await.unwrap();
+    let lease = stores.runs.acquire_lease(RunId(RUN), "test", 15_000);
+    let ledger = AttemptLedger::new(&stores, lease.await.unwrap());
+    // What a recovery reads.
+    let recovery = "SELECT step_id, SUM(COALESCE(billed_micro_usd, reserved_micro_usd)) AS most \
+                    FROM step_attempts WHERE run_id = ?1 GROUP BY step_id ORDER BY step_id";
+    let state = f.db.state.clone();
+    let open = async || {
+        let rows = sqlx::query_as::<_, (Vec<u8>, i64)>(recovery).bind(RUN.as_slice());
+        rows.fetch_all(&state).await.unwrap()
+    };
+
+    let late = ledger.reserve(StepId(id(12)), MicroUsd(200)).await;
+    let late = late.unwrap();
+    // The turn fails, and the batch that says so forgets its tries.
+    f.run(Recipe::ForgetAttempts, &step).await.unwrap();
+    assert_eq!(open().await, []);
+    let next = ledger.reserve(StepId(id(12)), MicroUsd(300)).await;
+    let next = next.unwrap();
+    assert!(next > late, "{next} after {late}");
+    ledger.settle(late, MicroUsd(7)).await.unwrap();
+    assert_eq!(open().await, [(vec![12; 16], 300)]);
+    let billed = "SELECT COUNT(*) FROM step_attempts WHERE billed_micro_usd IS NOT NULL";
+    assert_eq!(f.read(billed).await, 0);
+    ledger.settle(next, MicroUsd(40)).await.unwrap();
+    assert_eq!(open().await, [(vec![12; 16], 40)]);
+
+    // Nor is the number of a step that has ended free again.
+    f.run(Recipe::ForgetAttempts, &step).await.unwrap();
+    f.open_step(&id(13), "model").await.unwrap();
+    let other = ledger.reserve(StepId(id(13)), MicroUsd(500)).await;
+    assert!(other.unwrap() > next);
+    ledger.settle(next, MicroUsd(1)).await.unwrap();
+    assert_eq!(open().await, [(vec![13; 16], 500)]);
+}
+
+/// The tries of a run that an older version began keep what is known about them.
+#[tokio::test]
+async fn h4_open_tries_survive_the_new_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    // The rows of the test have no run and no step.
+    let file = settings(&dir.path().join("state.db"), 512).foreign_keys(false);
+    let pool = SqlitePool::connect_with(file).await.unwrap();
+    for migration in [
+        include_str!("../migrations/state/0001_init.sql"),
+        include_str!("../migrations/state/0002_control_plane.sql"),
+        include_str!("../migrations/state/0003_control_commands.sql"),
+        include_str!("../migrations/state/0004_step_attempts.sql"),
+        "INSERT INTO step_attempts VALUES (x'0B', 1, x'01', 300, 250, 5), (x'0A', 1, x'01', 100, NULL, 7), \
+                                          (x'0B', 2, x'01', 400, NULL, 6);",
+        include_str!("../migrations/state/0005_attempt_ids.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(&pool).await.unwrap();
+    }
+    let sql = "SELECT attempt_id, hex(step_id), reserved_micro_usd, billed_micro_usd, started_ms \
+               FROM step_attempts ORDER BY attempt_id";
+    let rows = sqlx::query_as::<_, (i64, String, i64, Option<i64>, i64)>(sql);
+    let expected = [
+        (1, "0B".to_owned(), 300, Some(250), 5),
+        (2, "0B".to_owned(), 400, None, 6),
+        (3, "0A".to_owned(), 100, None, 7),
+    ];
+    assert_eq!(rows.fetch_all(&pool).await.unwrap(), expected);
+}
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now(&self) -> UnixMillis {
+        UnixMillis(NOW)
+    }
 }
 
 // ---------------------------------------------------------------- all recipes, in run order

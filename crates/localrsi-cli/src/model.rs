@@ -284,17 +284,16 @@ impl AttemptJournal for Journal {
         &self,
         step: StepId,
         most: NanoUsd,
-    ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         Ok(self.0.reserve(step, micros(most)).await?)
     }
 
     async fn settle(
         &self,
-        step: StepId,
-        attempt: u32,
+        attempt: u64,
         cost: NanoUsd,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        Ok(self.0.settle(step, attempt, micros(cost)).await?)
+        Ok(self.0.settle(attempt, micros(cost)).await?)
     }
 }
 

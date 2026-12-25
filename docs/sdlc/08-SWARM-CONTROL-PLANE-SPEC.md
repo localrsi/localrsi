@@ -2854,7 +2854,7 @@ message Cancel {
 crates/localrsi-swarm/
 ├── migrations/
 │   ├── state/          0001_init.sql, 0002_control_plane.sql, 0003_control_commands.sql,
-│   │                   0004_step_attempts.sql
+│   │                   0004_step_attempts.sql, 0005_attempt_ids.sql
 │   ├── vault_ledger/   0001_init.sql, 0002_manifest.sql, 0003_former_lineages.sql,
 │   │                   0004_populations.sql
 │   ├── memo/, project/, postgres/                                      as in 03

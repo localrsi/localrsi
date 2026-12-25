@@ -15,21 +15,19 @@ use crate::budget::NanoUsd;
 /// it covers every router that shares the governor.
 #[async_trait]
 pub trait AttemptJournal: Send + Sync {
-    /// Returns the number of the try once the entry survives a crash. After an error nothing is
-    /// sent.
+    /// Returns the ID of the try once the entry survives a crash. No other try ever gets it: the
+    /// cost can arrive after the entry was forgotten and the step has sent another request. After
+    /// an error nothing is sent.
     async fn reserve(
         &self,
         step: StepId,
         most: NanoUsd,
-    ) -> Result<u32, Box<dyn Error + Send + Sync>>;
+    ) -> Result<u64, Box<dyn Error + Send + Sync>>;
 
-    /// What the try did cost, and 0 if it was not billed. Until then it counts with `most`.
-    async fn settle(
-        &self,
-        step: StepId,
-        attempt: u32,
-        cost: NanoUsd,
-    ) -> Result<(), Box<dyn Error + Send + Sync>>;
+    /// What the try did cost, and 0 if it was not billed. Until then it counts with `most`. An
+    /// entry that is gone stays gone, and no other one changes.
+    async fn settle(&self, attempt: u64, cost: NanoUsd)
+    -> Result<(), Box<dyn Error + Send + Sync>>;
 }
 
 /// Cause of [`InferenceError::Connect`] when a try could not be written down. No request was sent.
@@ -48,7 +46,7 @@ impl Error for NotRecorded {}
 pub(crate) struct Recorded {
     journal: Arc<dyn AttemptJournal>,
     step: StepId,
-    attempt: u32,
+    attempt: u64,
 }
 
 impl Recorded {
@@ -71,7 +69,7 @@ impl Recorded {
     }
 
     pub async fn settle(self, cost: NanoUsd) {
-        let settled = self.journal.settle(self.step, self.attempt, cost).await;
+        let settled = self.journal.settle(self.attempt, cost).await;
         if let Err(error) = settled {
             tracing::warn!(step = %self.step, %error, "a try counts with all that it could cost");
         }

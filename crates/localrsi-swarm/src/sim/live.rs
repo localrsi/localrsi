@@ -1813,11 +1813,11 @@ impl InferenceBackend for Dying {
         request: CompletionRequest,
     ) -> Result<CompletionStream, InferenceError> {
         let (ledger, step) = (self.attempts.get().unwrap(), request.step_id);
-        assert_eq!(ledger.reserve(step, MicroUsd(MOST)).await.unwrap(), 1);
+        let first = ledger.reserve(step, MicroUsd(MOST)).await.unwrap();
         if let Some(cost) = self.first {
-            ledger.settle(step, 1, cost).await.unwrap();
+            ledger.settle(first, cost).await.unwrap();
         }
-        assert_eq!(ledger.reserve(step, MicroUsd(MOST)).await.unwrap(), 2);
+        assert!(ledger.reserve(step, MicroUsd(MOST)).await.unwrap() > first);
         self.in_flight.send_modify(|count| *count += 1);
         std::future::pending().await
     }

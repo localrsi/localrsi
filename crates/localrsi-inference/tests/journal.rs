@@ -52,7 +52,7 @@ impl AttemptJournal for Journal {
         &self,
         step: StepId,
         most: NanoUsd,
-    ) -> Result<u32, Box<dyn Error + Send + Sync>> {
+    ) -> Result<u64, Box<dyn Error + Send + Sync>> {
         if self.broken.load(Ordering::Relaxed) {
             return Err("the disk is full".into());
         }
@@ -65,13 +65,12 @@ impl AttemptJournal for Journal {
             cost: None,
             sent,
         });
-        Ok(entries.len() as u32)
+        Ok(entries.len() as u64)
     }
 
     async fn settle(
         &self,
-        _: StepId,
-        attempt: u32,
+        attempt: u64,
         cost: NanoUsd,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         self.entries.lock().unwrap()[attempt as usize - 1].cost = Some(cost);

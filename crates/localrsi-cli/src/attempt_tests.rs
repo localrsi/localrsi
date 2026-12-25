@@ -88,13 +88,13 @@ struct Discover {
     args: DiscoverArgs,
 }
 
-struct Process {
-    stores: Stores,
-    lease: Lease,
+pub struct Process {
+    pub stores: Stores,
+    pub lease: Lease,
 }
 
 impl Process {
-    async fn start(app: &App) -> Self {
+    pub async fn start(app: &App) -> Self {
         let discover = Discover::try_parse_from(["discover", "data"]).unwrap();
         let config = swarm_config(app, &discover.args, "cheap".to_owned()).unwrap();
         let config = RunConfig::Discover {

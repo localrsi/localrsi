@@ -163,21 +163,20 @@ pub(crate) trait ControlStore: Send + Sync {
 
     async fn tally(&self, run: RunId) -> Result<Tally, StoreError>;
 
-    /// Writes down that a try of `step` may cost `most`, and returns its number. It survives power
-    /// loss once this returns.
+    /// Writes down that a try of `step` may cost `most`, and returns its ID, which no other try of
+    /// the run ever gets. It survives power loss once this returns.
     async fn reserve_attempt(
         &self,
         lease: &Lease,
         step: StepId,
         most: MicroUsd,
-    ) -> Result<u32, StoreError>;
+    ) -> Result<u64, StoreError>;
 
-    /// What that try did cost. Does nothing once the end of its turn is on disk.
+    /// What that try did cost, and no other. Does nothing once the end of its turn is on disk.
     async fn settle_attempt(
         &self,
         lease: &Lease,
-        step: StepId,
-        attempt: u32,
+        attempt: u64,
         cost: MicroUsd,
     ) -> Result<(), StoreError>;
 
@@ -1020,7 +1019,7 @@ impl ControlStore for Databases {
         lease: &Lease,
         step: StepId,
         most: MicroUsd,
-    ) -> Result<u32, StoreError> {
+    ) -> Result<u64, StoreError> {
         let mut write = self.write(lease, true).await?;
         let values = [
             ("step", Value::Blob(&step.0)),
@@ -1028,7 +1027,7 @@ impl ControlStore for Databases {
         ];
         let row = write.run(Recipe::ReserveAttempt, &values).await?;
         let row = row.ok_or_else(|| conflict("a step that is not running", "sent to a model"))?;
-        let attempt = u32::try_from(unsigned(&row, "attempt")?).map_err(backend)?;
+        let attempt = unsigned(&row, "attempt_id")?;
         write.commit().await?;
         Ok(attempt)
     }
@@ -1036,15 +1035,13 @@ impl ControlStore for Databases {
     async fn settle_attempt(
         &self,
         lease: &Lease,
-        step: StepId,
-        attempt: u32,
+        attempt: u64,
         cost: MicroUsd,
     ) -> Result<(), StoreError> {
         // If this is lost, the try counts with the most that it could cost.
         let mut write = self.write(lease, false).await?;
         let values = [
-            ("step", Value::Blob(&step.0)),
-            ("attempt", Value::Int(i64::from(attempt))),
+            ("attempt", Value::Int(int(attempt)?)),
             ("actual_spend", Value::Int(int(cost.0)?)),
         ];
         write.run(Recipe::SettleAttempt, &values).await?;
