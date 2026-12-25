@@ -469,6 +469,44 @@ async fn h2_the_same_rows_are_found_under_other_columns() {
         assert_eq!(compared(&one, &other), Population::Other, "{header}");
     }
 
+    // Attributes that are nearly always the same, a constant more, and another file name (round 3).
+    // Nothing shows that these are the same rows, and nothing excludes it.
+    let sparse = |app: i64, web: i64, from: i64, version: &'static str| {
+        move |id: i64| {
+            let id = id - from;
+            let is_app = id % app == 0;
+            let refunded = id % if is_app { 4 * app } else { web } == 0;
+            let east = id % 101 == 0 || (is_app && id / app % 9 == 0);
+            let (region, channel) = (
+                if east { "east" } else { "west" },
+                if is_app { "app" } else { "web" },
+            );
+            format!("{region},{channel},{}{version}", u8::from(refunded))
+        }
+    };
+    let header = "order_id,region,channel,refunded";
+    for (app, web) in [(75, 59), (80, 83), (91, 79)] {
+        let ids = 1..4_001;
+        let plain = rows(header, ids.clone(), &sparse(app, web, 0, ""));
+        let wider = rows(
+            &format!("{header},version"),
+            ids,
+            &sparse(app, web, 0, ",1"),
+        );
+        let (lineage, plain) = sealed(plain, "orders.csv").await;
+        for file in ["orders.csv", "exports.csv"] {
+            let (other, found) = sealed(wider.clone(), file).await;
+            assert_ne!(other, lineage);
+            for found in [compared(&plain, &found), compared(&found, &plain)] {
+                assert_ne!(found, Population::Other, "{app} {web} {file}");
+            }
+        }
+        // Other orders in the same form.
+        let others = rows(header, 900_000..904_000, &sparse(app, web, 899_999, ""));
+        let (_, others) = sealed(others, "exports.csv").await;
+        assert_eq!(compared(&plain, &others), Population::Other, "{app} {web}");
+    }
+
     // A new column with more values than the old key, and before it.
     let scanned = |id| format!("{},{}", id * 7_919 % 10_007, person(id));
     let text = rows("person_id,a_scan_id,age,churned", 0..900, &scanned);

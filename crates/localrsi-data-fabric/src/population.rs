@@ -10,7 +10,8 @@
 //! say nothing, because every shop has an order 17, unless they are one of a kind. If a shared key
 //! has other values in every attribute that could agree, the rows are others. If there is nothing to
 //! compare, for example because every informative column was replaced, nobody can tell. The ledger
-//! then counts what it has rather than nothing ([`Population::NotExcluded`]).
+//! then counts what it has rather than nothing ([`Population::NotExcluded`]), whatever the tables are
+//! called.
 //!
 //! The sample is taken from both sides of the split. It never leaves the ledger: agents see
 //! neither it nor what it was compared with.
@@ -67,8 +68,9 @@ const UNIQUE_BITS: f64 = 48.0;
 /// is only a 0 for a lineage that was charged before there were sketches.
 const NAMELESS: u8 = 1;
 const VERSION: u8 = 2;
-/// Of the comparison. The ledger keeps it with every link.
-pub const POPULATION_VERSION: u32 = VERSION as u32;
+/// Of the comparison. The ledger keeps it with every link. Up to 2, a table with another name had
+/// other rows unless they were shown to be the same.
+pub const POPULATION_VERSION: u32 = 3;
 
 const LIMITS: QueryLimits = QueryLimits {
     max_rows: KEYS as u32,
@@ -387,34 +389,72 @@ impl Sketch {
         bytes.0.is_empty().then_some(sketch)
     }
 
-    /// Whether they may be two versions of one table: more than half of the columns of the smaller
-    /// one are in the other one too.
-    fn is_kin(&self, other: &Self) -> bool {
+    /// Whether the table has a column of this name. Of more names than it keeps, a sketch has the
+    /// smallest ones, and a larger one may have been left out.
+    fn may_have(&self, name: u32) -> bool {
+        let left_out = self.names.len() == NAMES && self.names.last() < Some(&name);
+        left_out
+            || self.names.binary_search(&name).is_ok()
+            || self.samples.iter().any(|sample| sample.name == name)
+    }
+
+    /// Whether more than half of the columns of the smaller one are in the other one too. A name that
+    /// one of them may have left out is not counted.
+    fn shares_columns(&self, other: &Self) -> bool {
+        let kept = |names: &[u32], by: &[u32]| {
+            let all = by.len() < NAMES;
+            names
+                .iter()
+                .filter(|name| all || Some(*name) <= by.last())
+                .count()
+        };
         let shared = self.names.iter();
         let shared = shared.filter(|name| other.names.binary_search(name).is_ok());
-        let least = self.names.len().min(other.names.len());
-        self.table == other.table && shared.count() * 2 > least
+        let least = kept(&self.names, &other.names).min(kept(&other.names, &self.names));
+        least == 0 || shared.count() * 2 > least
+    }
+
+    /// Whether a column that names the rows of this table is in the other one, sampled there or not:
+    /// better keys may have taken its place. One that names several rows counts if there is no other.
+    fn has_a_key_of(&self, other: &Self) -> bool {
+        let exact = other.samples.iter().any(|sample| !sample.repeats);
+        let mut keys = other.samples.iter().filter(|s| !(exact && s.repeats));
+        other.samples.is_empty() || keys.any(|key| self.may_have(key.name))
     }
 
     fn compare(&self, other: &Self) -> Population {
         let nameless = self.table == 0 || other.table == 0;
         // Findings by the same key, first of keys that name one row.
         let (mut exact, mut rough) = (Vec::new(), Vec::new());
+        // The rows have the same keys in columns of different names, and nothing speaks against it.
+        let mut renamed = false;
         for mine in &self.samples {
             for theirs in &other.samples {
                 let finding = mine.compare(theirs);
                 if finding == Finding::Same {
                     return Population::Same;
                 }
+                let repeats = mine.repeats || theirs.repeats;
                 if nameless || mine.name == theirs.name {
-                    let repeats = mine.repeats || theirs.repeats;
                     let findings = if repeats { &mut rough } else { &mut exact };
                     findings.push(finding);
+                } else {
+                    renamed |= finding == Finding::Open && !repeats;
                 }
             }
         }
-        if !nameless && !self.is_kin(other) {
+        // The name of a table is the name of a file, which anybody can change. So another one alone
+        // excludes nothing: the columns have to differ, or what names the rows (`11f`, H-2).
+        let kin = || {
+            let named_alike = self.table == other.table;
+            let keyed_alike = || self.has_a_key_of(other) || other.has_a_key_of(self);
+            self.shares_columns(other) && (named_alike || renamed || keyed_alike())
+        };
+        if !nameless && !kin() {
             return Population::Other;
+        }
+        if renamed && exact.is_empty() {
+            return Population::NotExcluded;
         }
         for findings in [&exact, &rough] {
             if findings.contains(&Finding::Refuted) {
@@ -852,8 +892,70 @@ mod tests {
         // Only the new one was sampled: the names say that it can be the same table.
         let only = table("orders", &names, vec![new]);
         assert_eq!(verdict(&first, &only), Population::NotExcluded);
+        // Also under another name, because the old key is still a column.
+        let elsewhere = table("scans", &names, vec![by(&scans, "scan_id", &[])]);
+        assert_eq!(verdict(&first, &elsewhere), Population::NotExcluded);
+        // Without it, and with as few common columns, it is another table.
+        let names = ["scan_id", "age", "lane"];
         let elsewhere = table("scans", &names, vec![by(&scans, "scan_id", &[])]);
         assert_eq!(verdict(&first, &elsewhere), Population::Other);
+    }
+
+    /// `11f` round 3, H-2: another file name says nothing about the rows. If they cannot be told
+    /// apart, the count goes on, whatever else has another name and however many constants were added.
+    #[test]
+    fn h2_a_new_table_name_excludes_nothing() {
+        let ids = numbers(1_000);
+        let rare = |id: &str| u8::from(id == "17").to_string();
+        let region = |id: &str| if id == "101" { "east" } else { "west" }.to_owned();
+        let constant = |_: &str| "1".to_owned();
+        let weak: [Column<'_>; 2] = [("region", &region), ("refunded", &rare)];
+        let sketch = |name: &str, key: &str, ids: &[String], columns: &[Column<'_>]| {
+            let mut names = vec![key];
+            names.extend(columns.iter().map(|(name, _)| *name));
+            table(name, &names, vec![by(ids, key, columns)])
+        };
+        let first = sketch("orders", "order_id", &ids, &weak);
+        let extra: Vec<String> = (0..300).map(|at| format!("v{at:03}")).collect();
+        for constants in [0, 1, 40, 300] {
+            let mut wider = weak.to_vec();
+            wider.extend(
+                extra[..constants]
+                    .iter()
+                    .map(|n| (n.as_str(), &constant as _)),
+            );
+            for (name, key) in [
+                ("orders", "order_id"),
+                ("exports", "order_id"),
+                ("exports", "id"),
+            ] {
+                let later = sketch(name, key, &ids, &wider);
+                let found = verdict(&first, &later);
+                assert_eq!(found, Population::NotExcluded, "{name} {key} {constants}");
+            }
+        }
+
+        // Rows that can be told apart are others under any name: they have other keys, or the same
+        // keys and other values.
+        let later: Vec<String> = (5_001..6_000).map(|id| id.to_string()).collect();
+        let age = |id: &str| draw(1, id, 90);
+        let other_age = |id: &str| draw(2, id, 90);
+        let known = sketch("people", "id", &ids, &[("age", &age), ("gone", &rare)]);
+        for name in ["orders", "exports"] {
+            let others = sketch(name, "order_id", &later, &weak);
+            assert_eq!(verdict(&first, &others), Population::Other, "{name}");
+            let others = sketch(name, "id", &ids, &[("age", &other_age), ("gone", &rare)]);
+            assert_eq!(verdict(&known, &others), Population::Other, "{name}");
+        }
+        // So are small tables of two shops that have nothing in common but the numbers of their rows,
+        // or a few general columns.
+        let few = numbers(40);
+        let stores = sketch("stores", "store_id", &few, &weak);
+        let wards = sketch("wards", "ward_id", &few, &[("floor", &rare)]);
+        assert_eq!(verdict(&stores, &wards), Population::Other);
+        let many: Vec<String> = numbers(5_000).split_off(100);
+        let customers = sketch("customers", "customer_id", &many, &weak);
+        assert_eq!(verdict(&stores, &customers), Population::Other);
     }
 
     /// `11f`, H-2: without a sample nobody can tell, and that is no reason to start again.
@@ -869,7 +971,10 @@ mod tests {
         let missed = table("orders", &["order_id", "age", "x"], vec![missing.clone()]);
         assert_eq!(verdict(&read, &missed), Population::NotExcluded);
         assert_eq!(verdict(&missed, &missed), Population::NotExcluded);
-        let patients = table("patients", &["order_id", "age"], vec![missing]);
+        // A new name of the table does not say more.
+        let renamed = table("exports", &["order_id", "age", "x"], vec![missing.clone()]);
+        assert_eq!(verdict(&read, &renamed), Population::NotExcluded);
+        let patients = table("patients", &["patient_id", "age"], vec![missing]);
         assert_eq!(verdict(&read, &patients), Population::Other);
         // An empty table has no sample at all.
         let empty = table("orders", &["order_id", "age"], Vec::new());

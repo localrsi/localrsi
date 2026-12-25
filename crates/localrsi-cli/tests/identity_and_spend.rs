@@ -153,7 +153,13 @@ async fn chat(State(counts): State<Counts>, Json(body): Json<Value>) -> Response
     counts.turns.fetch_add(1, Ordering::Relaxed);
     let first = !messages.iter().any(|m| m["role"] == "assistant");
     let text = if system.contains("You are one of many analysts") && first {
-        CLAIM.to_owned()
+        // The only table has this name in one test.
+        let table = if system.contains("exports") {
+            "exports"
+        } else {
+            "orders"
+        };
+        CLAIM.replace("orders", table)
     } else if system.contains("You examine one claim") || system.contains("You are one of many") {
         json!({"action": "answer", "summary": "no flaw found"}).to_string()
     } else if body.get("response_format").is_some() {
@@ -632,16 +638,79 @@ fn h2_a_constant_column_more_in_a_wide_table_keeps_m_and_the_looks() {
     );
     assert!(first.exists());
 
-    // The ledger says why.
+    assert_eq!(links(&project), vec![("same_rows".to_owned(), 3); 2]);
+}
+
+/// Why the ledger has joined two lineages, and by which version of the comparison. One row per
+/// direction.
+fn links(project: &Path) -> Vec<(String, i64)> {
     let ledger = format!("sqlite://{}", project.join("vault-ledger.db").display());
-    let links = reader().block_on(async {
+    reader().block_on(async {
         let mut db = sqlx::SqliteConnection::connect(&ledger).await.unwrap();
         let sql = "SELECT verdict, version FROM population_links";
         let links: Vec<(String, i64)> = sqlx::query_as(sql).fetch_all(&mut db).await.unwrap();
         db.close().await.unwrap();
         links
-    });
-    assert_eq!(links, vec![("same_rows".to_owned(), 2); 2]);
+    })
+}
+
+/// `11f` round 3, H-2: 100,000 orders whose attributes are nearly always the same get another file
+/// name and a constant column. Nobody can show that the rows are the same, and the new name must not
+/// decide that they are others. Other orders under that name start at zero.
+#[test]
+fn h2_a_renamed_sparse_table_with_a_constant_more_keeps_m_and_the_looks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let project = dir.path().join("p");
+    let sparse = |place: &str, table: &str, ids: std::ops::Range<usize>, version: bool| {
+        let data = dir.path().join(place);
+        std::fs::create_dir_all(&data).unwrap();
+        let (name, value) = if version {
+            (",version", ",1")
+        } else {
+            ("", "")
+        };
+        let mut csv = format!("order_id,region,channel,refunded{name}\n");
+        for (row, id) in ids.enumerate() {
+            let row = row + 1;
+            let app = row % 75 == 0;
+            let refunded = row % if app { 4 * 75 } else { 59 } == 0;
+            let east = row % 101 == 0 || (app && row / 75 % 9 == 0);
+            csv.push_str(&format!(
+                "{id},{},{},{}{value}\n",
+                if east { "east" } else { "west" },
+                if app { "app" } else { "web" },
+                u8::from(refunded)
+            ));
+        }
+        std::fs::write(data.join(format!("{table}.csv")), csv).unwrap();
+        data
+    };
+    let account = |receipt: &Value| {
+        let certification = &receipt["certification"];
+        ["m_prior", "look", "alpha_look"].map(|name| certification[name].as_f64().unwrap())
+    };
+    let (_, receipt) = discovered(&project, &sparse("old", "orders", 1..100_001, false), &mock);
+    assert_eq!(
+        (account(&receipt), &receipt["m_run"]),
+        ([0.0, 1.0, 0.025], &json!(1))
+    );
+    let (_, receipt) = discovered(&project, &sparse("new", "exports", 1..100_001, true), &mock);
+    assert_eq!(account(&receipt), [1.0, 2.0, 0.0125]);
+    let joined = vec![("not_excluded".to_owned(), 3); 2];
+    assert_eq!(links(&project), joined);
+
+    let others = sparse("others", "exports", 700_001..706_001, false);
+    let elsewhere = dir.path().join("q");
+    let (_, receipt) = discovered(
+        &elsewhere,
+        &sparse("again", "orders", 1..6_001, true),
+        &mock,
+    );
+    assert_eq!(account(&receipt), [0.0, 1.0, 0.025]);
+    let (_, receipt) = discovered(&elsewhere, &others, &mock);
+    assert_eq!(account(&receipt), [0.0, 1.0, 0.025]);
+    assert_eq!(links(&elsewhere), []);
 }
 
 fn reader() -> tokio::runtime::Runtime {

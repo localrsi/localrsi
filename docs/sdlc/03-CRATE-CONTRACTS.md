@@ -7269,7 +7269,7 @@ pub struct SealedSource {
 }
 
 /// Version of the rule of [`compare_populations`]. It is kept with every link in the ledger.
-pub const POPULATION_VERSION: u32 = 2;
+pub const POPULATION_VERSION: u32 = 3;
 
 /// What two entries of `SealedSource::populations` say about the rows behind them (VLT-51).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
