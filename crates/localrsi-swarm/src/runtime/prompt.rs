@@ -4,7 +4,7 @@
 //! actions, the tables of the island, the role, then the agent's own messages.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
@@ -527,9 +527,13 @@ impl Prompt<'_> {
 }
 
 /// Compressed messages of agents that are likely to run soon. 2 MiB (section 2.3).
+///
+/// Messages come and go all the time, and a `HashMap` that is more than half full doubles once the
+/// marks of removed entries have filled it. That came late in a run, took 2 MB, and nobody counted
+/// it (NFR-003). A tree has only what is in it.
 #[derive(Default)]
 pub(crate) struct WarmCache {
-    entries: HashMap<ContentHash, (u64, Packed)>,
+    entries: BTreeMap<ContentHash, (u64, Packed)>,
     order: BTreeMap<u64, ContentHash>,
     clock: u64,
     bytes: usize,
@@ -538,6 +542,11 @@ pub(crate) struct WarmCache {
 pub(crate) const WARM_BYTES: usize = 2 * 1_024 * 1_024;
 
 impl WarmCache {
+    /// What an entry takes beside its text: its places in the two trees, whose nodes are about two
+    /// thirds full, and what the allocator rounds up.
+    const OVERHEAD: usize =
+        (size_of::<(ContentHash, u64, Packed)>() + size_of::<(u64, ContentHash)>()) * 3 / 2 + 16;
+
     pub(crate) fn get(&mut self, hash: ContentHash) -> Option<Packed> {
         self.clock += 1;
         let (stamp, blob) = self.entries.get_mut(&hash)?;
@@ -548,9 +557,8 @@ impl WarmCache {
     }
 
     pub(crate) fn put(&mut self, blob: Packed) {
-        const OVERHEAD: usize = 160;
         self.clock += 1;
-        let size = |blob: &Packed| blob.stored_bytes() + OVERHEAD;
+        let size = |blob: &Packed| blob.stored_bytes() + Self::OVERHEAD;
         self.bytes += size(&blob);
         self.order.insert(self.clock, blob.hash);
         if let Some((stamp, old)) = self.entries.insert(blob.hash, (self.clock, blob)) {
