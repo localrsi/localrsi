@@ -477,6 +477,42 @@ fn backend_version(libraries: &[String], backend: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- the run
 
+/// Training memory ceiling and effective backend request for `pretrain-research`.
+///
+/// When the hardware plan allocates a GPU training budget (`plan.training_budget_bytes > 0`), it
+/// is used verbatim and never raised (`11e`: 512 MiB must not become 1 GiB). On CPU-only hosts
+/// where `plan.training_budget_bytes == 0`, the pure-Python / NumPy CPU runners may still run
+/// within a conservative quarter-of-RAM ceiling (capped at 2 GiB), while explicit GPU backends
+/// (`mlx`, `torch`) are refused.
+fn pretrain_budget(
+    hardware: &localrsi_types::hardware::HardwareProfile,
+    plan: &localrsi_types::hardware::TierPlan,
+    requested: &str,
+) -> anyhow::Result<(u64, String)> {
+    if plan.training_budget_bytes > 0 {
+        return Ok((plan.training_budget_bytes, requested.to_owned()));
+    }
+    if matches!(requested, "mlx" | "torch") {
+        return Err(refuse(
+            Exit::Preflight,
+            "the hardware plan leaves no memory for training",
+        ));
+    }
+    let cpu_budget = (hardware.ram_bytes / 4).min(2 << 30);
+    if cpu_budget < (64 << 20) {
+        return Err(refuse(
+            Exit::Preflight,
+            "the hardware plan leaves no memory for training",
+        ));
+    }
+    let effective = if requested == "auto" {
+        "python".to_owned()
+    } else {
+        requested.to_owned()
+    };
+    Ok((cpu_budget, effective))
+}
+
 pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
     let (template, template_hash) = validated("pretrain-research").await?;
     let (eta, rungs) = ladder(&template)?;
@@ -515,14 +551,9 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
     let total_bytes = fit_lock.bytes + inner_lock.bytes + sealed_lock.bytes;
 
     let (hardware, plan) = crate::probe::detect().await?;
-    // The plan's training budget, never raised (`11e`: 512 MiB became 1 GiB).
-    let memory = plan.training_budget_bytes;
-    if memory == 0 {
-        return Err(refuse(
-            Exit::Preflight,
-            "the hardware plan leaves no memory for training",
-        ));
-    }
+    // The plan's training budget, never raised (`11e`: 512 MiB became 1 GiB). On CPU-only hosts
+    // (`training_budget_bytes == 0`), CPU backends (`python`/`numpy`) get a bounded RAM ceiling.
+    let (memory, effective_requested) = pretrain_budget(&hardware, &plan, &requested)?;
     if total_bytes > memory / 4 {
         return Err(refuse(
             Exit::Preflight,
@@ -534,7 +565,7 @@ pub async fn pretrain(app: &App, args: &DiscoverArgs) -> anyhow::Result<Exit> {
 
     let discovery: [(u8, &[Doc]); 2] = [(TAG_FIT, &parts.fit), (TAG_INNER, &parts.inner)];
     let mut search_worker = Worker::start(app.seed, memory).await?;
-    let backend = resolve_backend(&mut search_worker, &requested, memory).await?;
+    let backend = resolve_backend(&mut search_worker, &effective_requested, memory).await?;
     audit(&mut search_worker, &fit_lock, &inner_lock, &discovery).await?;
     let worker_version = search_worker.version.clone();
     let population = args.trajectories.max(eta as u32) as usize;
@@ -1077,5 +1108,64 @@ mod tests {
             Some("numpy=2.1.0")
         );
         assert_eq!(backend_version(&libraries, "mlx"), None);
+    }
+
+    #[test]
+    fn pretrain_budget_keeps_gpu_ceiling_and_allows_bounded_cpu_fallback() {
+        use localrsi_types::{
+            hardware::{Accelerator, HardwareProfile, TierPlan},
+            schema,
+        };
+        let mut hw = HardwareProfile {
+            schema_version: schema::HARDWARE_PROFILE,
+            os: "linux".to_owned(),
+            os_version: "24.04".to_owned(),
+            arch: "x86_64".to_owned(),
+            performance_cores: 4,
+            efficiency_cores: 0,
+            ram_bytes: 16 << 30,
+            free_disk_bytes: 100 << 30,
+            accelerator: Accelerator::None,
+            gpu_ceiling: None,
+            rdma: localrsi_types::hardware::RdmaStatus {
+                thunderbolt_generation: 0,
+                os_supported: false,
+                enabled: None,
+                devices: Vec::new(),
+                blockers: Vec::new(),
+            },
+            backends: Vec::new(),
+        };
+        let mut plan = TierPlan {
+            schema_version: schema::TIER_PLAN,
+            swarm_model: None,
+            context_tokens: 4096,
+            kv_4bit: false,
+            slots: 1,
+            inference_budget_bytes: 0,
+            training_budget_bytes: 512 << 20,
+            assignments: Vec::new(),
+            blocked: Vec::new(),
+        };
+        // Non-zero GPU training budget is never raised (`11e`).
+        assert_eq!(
+            pretrain_budget(&hw, &plan, "auto").unwrap(),
+            (512 << 20, "auto".to_owned())
+        );
+        // CPU-only host: python/auto run under a bounded <= 2 GiB RAM ceiling; GPU backends refused.
+        plan.training_budget_bytes = 0;
+        assert_eq!(
+            pretrain_budget(&hw, &plan, "python").unwrap(),
+            (2 << 30, "python".to_owned())
+        );
+        assert_eq!(
+            pretrain_budget(&hw, &plan, "auto").unwrap(),
+            (2 << 30, "python".to_owned())
+        );
+        assert!(pretrain_budget(&hw, &plan, "mlx").is_err());
+        assert!(pretrain_budget(&hw, &plan, "torch").is_err());
+        // Tiny host with < 256 MiB RAM is still refused.
+        hw.ram_bytes = 128 << 20;
+        assert!(pretrain_budget(&hw, &plan, "python").is_err());
     }
 }
