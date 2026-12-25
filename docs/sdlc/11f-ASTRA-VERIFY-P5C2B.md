@@ -1116,3 +1116,69 @@ The ARC-20 blocker is resolved. The original Round 4 H-2 reproduction and asymme
 No repository files were modified.
 
 VERDICT: BLOCKERS_REMAIN
+
+
+---
+
+# Round 6 — Final pre-merge verification
+
+**H-2 is CLOSED. No remaining blockers identified.**
+
+Verified branch `fix/p5-c2b-runtime-security-nfr` at `HEAD = c25e124`, against baseline `3dce191`.
+
+## 1. Remediation assessment
+
+The fix at `crates/localrsi-data-fabric/src/population.rs:489-498` correctly preserves unrefuted renamed-key evidence for both unique and repeating handles. Existing refutation and disjointness decisions remain intact.
+
+The regression coverage is sufficient:
+
+- `population.rs:1052-1064` verifies both unique and repeating renamed handles with a reused surrogate name, in both comparison directions.
+- `identity_and_spend.rs:771-787` reproduces the exact Round 5 failure using both surrogate names.
+
+## 2. Round 5 reproduction
+
+Independently executed in both debug and release profiles.
+
+| Surrogate | Prior M | Look | Alpha | Population links |
+|---|---:|---:|---:|---:|
+| `batch_id` | 1 | 2 | 0.0125 | 2 |
+| `order_id` | 1 | 2 | 0.0125 | 2 |
+
+Both cases preserve historical accounting and record `not_excluded` links at version 3.
+
+**Result: PASS.**
+
+## 3. Independent differential verification
+
+I additionally ran 128 synthetic comparisons per revision using the extracted population comparison logic, varying repetition flags, sample ordering and comparison direction.
+
+| Expected outcome | `3dce191` | `c25e124` |
+|---|---:|---:|
+| Retained renamed keys → `NotExcluded` | 4/32 | **32/32** |
+| Disjoint or refuted → `Other` | 64/64 | **64/64** |
+| Confirmed matches → `Same` | 32/32 | **32/32** |
+
+The fix addresses the defect without changing the negative controls.
+
+## 4. Independent test results
+
+| Check | Result |
+|---|---:|
+| Data-fabric unit tests | 64/64 PASS |
+| Files integration | 29/29 PASS |
+| PostgreSQL integration | 6/6 PASS |
+| Sidecar integration | 11/11 PASS |
+| CLI identity and spend — debug | 14/14 PASS |
+| CLI identity and spend — release | 14/14 PASS |
+| Git diff whitespace | PASS |
+| Working tree | Clean |
+
+**138 test executions passed, zero failed, zero ignored.**
+
+The existing non-fatal macOS compact-unwind linker warning remains. Verification was restricted to the requested H-2 scope. No repository files were modified.
+
+## Final assessment
+
+The sole Round 5 blocker is resolved. Population continuity, historical multiplicity and charged looks are preserved across the surrogate-name collision. No regression was identified in either requested suite.
+
+VERDICT: APPROVED_FOR_MERGE
