@@ -7433,6 +7433,8 @@ impl Stores {
         sketches: &[Vec<u8>],
         rule: PopulationRule,
     ) -> Result<Inherited, StoreError>;
+    /// The JSON of the receipt that closed `run`. The file in the directory of the run is a copy.
+    pub async fn closing_receipt(&self, run: RunId) -> Result<Option<String>, StoreError>;
 }
 
 /// What two sketches say about the rows behind them, the strongest last.

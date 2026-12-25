@@ -19,9 +19,8 @@ use localrsi_types::{
 };
 
 use crate::{
-    app::{App, executable},
+    app::{App, executable, write_atomic},
     cli::Exit,
-    discover::read_receipt,
     exit::refuse,
     host::Footprint,
 };
@@ -155,6 +154,8 @@ pub async fn inherit(
     Ok(())
 }
 
+const RECEIPT: &str = "receipt.json";
+
 /// What a command that would return a stored receipt has in front of it.
 pub struct Asked {
     /// Of the configuration and of the source as it is open now ([`run_id`]).
@@ -163,16 +164,18 @@ pub struct Asked {
     pub dataset: ContentHash,
 }
 
-/// The stored receipt of a run that is complete. Refused with the policy exit unless everything
-/// that names the run is what it was (`11`, H-1): the configuration, the data, the ontology, the
-/// server and `--snapshot`. The receipt in the directory has to be the one of this run and of the
-/// split that it sealed, for the same data under another ontology or seed has other results.
-pub fn finished(
+/// The receipt of a run that is complete, from its store. Refused with the policy exit unless
+/// everything that names the run is what it was (`11`, H-1): the configuration, the data, the
+/// ontology, the server and `--snapshot`. That is asked of every run that is complete, whatever its
+/// directory holds: without `receipt.json` such a run used to go on, and another ontology got the
+/// old result (`11f`, H-1). A copy in the directory has to say the same as the store.
+pub async fn finished(
     run_dir: &Path,
+    stores: &Stores,
     record: &RunRecord,
     asked: &Asked,
 ) -> anyhow::Result<Option<RunReceipt>> {
-    if record.status != RunStatus::Completed || !run_dir.join("receipt.json").exists() {
+    if record.status != RunStatus::Completed {
         return Ok(None);
     }
     let run = &record.run;
@@ -197,16 +200,36 @@ pub fn finished(
             "the reviewed ontology, the server or `--snapshot` is not what it was made with",
         ));
     }
-    let receipt = read_receipt(run_dir)?;
+    let Some(stored) = stores.closing_receipt(run.run_id).await? else {
+        return Err(changed("its store has no receipt"));
+    };
+    let receipt: RunReceipt = serde_json::from_str(&stored)?;
     let own = receipt.run_id == run.run_id
         && receipt.config_hash == run.config_hash
         && receipt.config == run.config
         && receipt.dataset_fingerprint == asked.dataset
         && record.split_hash == Some(receipt.split_hash);
     if !own {
+        return Err(changed("the receipt in its store is that of another run"));
+    }
+    let copy = match std::fs::read(run_dir.join(RECEIPT)) {
+        Ok(copy) => serde_json::from_slice(&copy).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Some(receipt)),
+        Err(error) => return Err(error.into()),
+    };
+    if copy.as_ref() != Some(&receipt) {
         return Err(changed(
-            "the receipt in its directory is that of another run",
+            "the receipt in its directory is that of another run, or was changed",
         ));
     }
     Ok(Some(receipt))
+}
+
+/// Writes the copy of the receipt again if it is gone.
+pub fn restore(run_dir: &Path, receipt: &RunReceipt) -> anyhow::Result<()> {
+    let path = run_dir.join(RECEIPT);
+    if path.exists() {
+        return Ok(());
+    }
+    write_atomic(&path, &serde_json::to_vec_pretty(receipt)?)
 }

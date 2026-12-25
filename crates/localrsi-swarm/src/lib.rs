@@ -68,6 +68,13 @@ impl Stores {
         self.control.grounding(run).await
     }
 
+    /// The JSON of the receipt that closed `run`. This is the receipt; the file in the directory of
+    /// the run is a copy that anybody can move or change (`11f`, H-1).
+    pub async fn closing_receipt(&self, run: RunId) -> Result<Option<String>, StoreError> {
+        let stored = self.control.run_receipt(run).await?;
+        Ok(stored.map(|receipt| receipt.body_json))
+    }
+
     /// Records in `vault-ledger.db` which lineages an earlier version gave to the data that
     /// `lineage` now names. Their charges then count in `M` and in the looks. No charge is
     /// rewritten. Call it before the Vault Gate charges (VLT-51; `11`, H-2).

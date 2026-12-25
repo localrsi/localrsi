@@ -40,7 +40,7 @@ use crate::{
     cli::{ClusterArg, Exit, TierArg, TrainArgs},
     discover,
     exit::refuse,
-    model, weights,
+    model, opening, weights,
 };
 
 /// Signal scenarios used as planted environments, skin by skin.
@@ -263,6 +263,12 @@ async fn train(
     // Prompt evolution trains nothing, so its run has no closing receipt in the store; the file is
     // written last.
     let closed = record.status == RunStatus::Completed || tier == ResearchTier::Tier0Gepa;
+    if record.status == RunStatus::Completed
+        && let Some(stored) = stores.closing_receipt(run_id).await?
+    {
+        // Without its file a run that is complete was trained again (`11f`, H-1).
+        opening::restore(&run_dir, &serde_json::from_str(&stored)?)?;
+    }
     if closed && run_dir.join("receipt.json").exists() {
         app.note(format!("training run {run_id} is complete"));
         return Ok(Exit::Success);

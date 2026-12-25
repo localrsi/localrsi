@@ -634,9 +634,10 @@ pub async fn execute(
         config_hash: launched,
         dataset,
     };
-    if let Some(receipt) = opening::finished(&run_dir, &record, &asked)? {
+    if let Some(receipt) = opening::finished(&run_dir, &stores, &record, &asked).await? {
         // Refused if the split in the directory, or that of the source, is not the sealed one.
         split_for(&open, &run_dir, &config, &record)?;
+        opening::restore(&run_dir, &receipt)?;
         app.note(format!(
             "run {run_id} is complete; its receipt is unchanged"
         ));

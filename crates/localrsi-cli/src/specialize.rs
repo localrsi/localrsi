@@ -166,7 +166,8 @@ pub async fn run(app: &App, args: SpecializeArgs) -> anyhow::Result<Exit> {
         config_hash,
         dataset,
     };
-    if let Some(receipt) = opening::finished(&run_dir, &record, &asked)? {
+    if let Some(receipt) = opening::finished(&run_dir, &stores, &record, &asked).await? {
+        opening::restore(&run_dir, &receipt)?;
         app.note(format!(
             "run {run_id} is complete; its receipt is unchanged"
         ));

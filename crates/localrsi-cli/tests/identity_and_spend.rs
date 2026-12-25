@@ -423,6 +423,61 @@ fn h1_a_completed_run_answers_only_for_itself() {
     assert_eq!(mock.turns(), turns, "none of this asked a model");
 }
 
+/// `11f`, H-1: a completed run is held to the same without the copy of its receipt. It used to go
+/// on, and gave the old result for another ontology.
+#[test]
+fn h1_a_completed_run_without_its_receipt_is_held_to_the_same() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::start();
+    let (project, data) = (dir.path().join("p"), dir.path().join("data"));
+    write_data(&data, 1);
+    let ontology = dir.path().join("ontology.yaml");
+    let reviewed = "version: 1\ntables:\n  - {name: orders, withheld: [amount]}\n";
+    std::fs::write(&ontology, reviewed).unwrap();
+    let output = run(discover(&project, &data, &mock)
+        .arg("--ontology")
+        .arg(&ontology));
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    let run_dir = only_run(&project);
+    let id = run_dir.file_name().unwrap();
+    let (receipt, aside) = (run_dir.join("receipt.json"), dir.path().join("aside.json"));
+    let own = std::fs::read(&receipt).unwrap();
+    std::fs::rename(&receipt, &aside).unwrap();
+    let turns = mock.turns();
+    let resume = || run(localrsi(&project).args(["discover", "--resume"]).arg(id));
+    let refused = |why: &str| {
+        let output = resume();
+        assert_eq!(code(&output), 3, "{why}: {}", said(&output));
+        assert!(said(&output).contains(why), "{}", said(&output));
+        assert!(!receipt.exists(), "{why}: no receipt for what is refused");
+    };
+
+    std::fs::write(&ontology, reviewed.replace("amount", "channel")).unwrap();
+    refused("the reviewed ontology");
+    std::fs::write(&ontology, reviewed).unwrap();
+
+    let orders = std::fs::read(data.join("orders.csv")).unwrap();
+    let mut more = orders.clone();
+    more.extend(b"3001,1,2026-01-02T12:00:00Z,app,10.00,0\n");
+    std::fs::write(data.join("orders.csv"), more).unwrap();
+    refused("no longer the data");
+    std::fs::write(data.join("orders.csv"), orders).unwrap();
+
+    let split = std::fs::read_to_string(run_dir.join("split.json")).unwrap();
+    let mut foreign: Value = serde_json::from_str(&split).unwrap();
+    let seed = &mut foreign["split"]["seed"];
+    *seed = json!(seed.as_u64().unwrap() + 1);
+    std::fs::write(run_dir.join("split.json"), foreign.to_string()).unwrap();
+    refused("no longer gives the split");
+    std::fs::write(run_dir.join("split.json"), split).unwrap();
+
+    // Nothing has changed. The store has the receipt, and the copy comes back as it was.
+    let output = resume();
+    assert_eq!(code(&output), 0, "{}", said(&output));
+    assert_eq!(std::fs::read(&receipt).unwrap(), own);
+    assert_eq!(mock.turns(), turns, "none of this asked a model");
+}
+
 /// H-1 for `specialize`: the same file name with other rows is another run.
 #[test]
 fn h1_specialize_binds_the_rows_too() {
