@@ -334,7 +334,7 @@ Files are `0600`, databases with their `-wal` and `-shm` files included. A direc
 | Setting | Value | Reason |
 | :--- | :--- | :--- |
 | `journal_mode` | `WAL` | Readers and the writer do not block each other |
-| `synchronous` | `NORMAL`; `FULL` for a barrier transaction | Section 6.3. The setting belongs to the connection, so the pools never replace one because of its age |
+| `synchronous` | `NORMAL`; `FULL` for a barrier transaction | Section 6.3. The setting belongs to the connection, so it is part of the command that begins each transaction |
 | `fullfsync` | On for `vault-ledger.db` on macOS | Plain `fsync` on macOS does not flush the drive cache |
 | `foreign_keys` | On | Receipts cannot point at missing hypotheses |
 | `busy_timeout` | 5,000 ms | Another process may read or check the lock |
@@ -352,7 +352,7 @@ Files are `0600`, databases with their `-wal` and `-shm` files included. A direc
 | Rule | Requirement |
 | :--- | :--- |
 | ARC-30 | The store writer commits up to 64 events or 50 ms of them together, and at once when it is idle and something waits. An effect starts only after the commit that announces it |
-| ARC-31 | If any operation in the group is a barrier, the writer sets `synchronous = FULL` for that transaction. A sync of the WAL also makes all earlier ordinary commits durable. The close of an epoch is a barrier too (ARC-42) |
+| ARC-31 | If any operation in the group is a barrier, the writer sets `synchronous = FULL` for that transaction, in one command with its `BEGIN IMMEDIATE`. It does so every time and remembers no level, so a caller that gives up a write cannot leave the next barrier without its sync. A sync of the WAL also makes all earlier ordinary commits durable. The close of an epoch is a barrier too (ARC-42) |
 
 After power loss, the database is consistent and may miss the last ordinary steps. They run again. Money is still safe: the reservation of a paid step and the entry of each of its tries were barriers, so all that was lost is charged in full.
 

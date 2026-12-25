@@ -283,8 +283,8 @@ async fn open(
         .max_connections(connections)
         // The file is on this machine, so a connection that was fine a moment ago is still fine.
         .test_before_acquire(false)
-        // `sqlx` replaces a connection after 30 minutes, or 10 without work. The new one of the
-        // writer would not sync, while [`Writer`] says that it does, so a barrier would not hold.
+        // `sqlx` replaces a connection after 30 minutes, or 10 without work. The new one would read
+        // the schema and compile every statement again, in the middle of a run.
         .max_lifetime(None)
         .idle_timeout(None)
         .connect_with(options)

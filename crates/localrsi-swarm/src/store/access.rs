@@ -24,6 +24,10 @@ use super::{
 };
 use crate::core::note::BLOB;
 
+/// Starts a transaction whose commit survives power loss. `sqlx` hands both statements to SQLite as
+/// one command.
+pub(crate) const BEGIN_SYNCED: &str = "PRAGMA synchronous = FULL; BEGIN IMMEDIATE";
+
 /// Blobs below this size are stored as they are.
 const PACK_FROM: usize = 256;
 
@@ -187,10 +191,9 @@ impl Packed {
     }
 }
 
-/// What the connection of the writer is set to, and what it knows from the last transaction.
+/// What the writer knows from the last transaction.
 #[derive(Debug, Default)]
 pub(crate) struct Writer {
-    synced: bool,
     /// Nobody else writes to the file ([`Databases::open`] has locked it). `None` after a transaction
     /// that did not commit.
     ends: Option<(RunId, Ends)>,
@@ -271,22 +274,22 @@ impl Databases {
     }
 
     /// `synced` commits survive power loss, the others only the death of the process.
+    ///
+    /// The level is set in the command that starts the transaction, on its connection, every time.
+    /// The writer used to remember the level and to set it only for a change. If a caller gave up in
+    /// between, SQLite had another level than the writer believed, and a barrier was not synced
+    /// (`11f` round 3). Now there is nothing to remember, and no moment in between.
     pub(crate) async fn begin(
         &self,
         synced: bool,
     ) -> Result<(Transaction<'static, Sqlite>, MutexGuard<'_, Writer>), StoreError> {
-        let synced = synced && self.syncs;
-        let mut writer = self.writer.lock().await;
-        if writer.synced != synced {
-            let level = if synced {
-                "PRAGMA synchronous = FULL"
-            } else {
-                "PRAGMA synchronous = NORMAL"
-            };
-            sqlx::query(level).execute(&self.state).await.map_err(db)?;
-            writer.synced = synced;
-        }
-        let tx = self.state.begin_with("BEGIN IMMEDIATE").await.map_err(db)?;
+        let begin = if synced && self.syncs {
+            BEGIN_SYNCED
+        } else {
+            "PRAGMA synchronous = NORMAL; BEGIN IMMEDIATE"
+        };
+        let writer = self.writer.lock().await;
+        let tx = self.state.begin_with(begin).await.map_err(db)?;
         Ok((tx, writer))
     }
 
@@ -676,6 +679,63 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(stored(&db).await, (1, 1, 0));
+    }
+
+    /// `11f` round 3, ARC-31: a caller that gives up an ordinary write, at whatever place it waits,
+    /// takes nothing from the next barrier. SQLite had gone down to `NORMAL` and the writer still
+    /// believed in `FULL`, so a request that may be billed was sent before its entry was synced.
+    #[tokio::test]
+    async fn arc_31_a_barrier_is_synced_after_a_write_that_was_given_up() {
+        use crate::store::control::ControlStore as _;
+        let (_dir, mut db, _) = a_run().await;
+        db.syncs = true;
+        let lease = db.acquire_lease(RUN, "test", 60_000).await.unwrap();
+        let step = StepId([6; 16]);
+        for row in [
+            "INSERT INTO agents (agent_id, run_id, role, island, phase) \
+             VALUES (x'05050505050505050505050505050505', x'01010101010101010101010101010101', \
+                     'scout', 1, 'awaiting_model')",
+            "INSERT INTO steps (step_id, run_id, agent_id, step_index, kind, input_hash, state, \
+                                reserved_spend, started_ms) \
+             VALUES (x'06060606060606060606060606060606', x'01010101010101010101010101010101', \
+                     x'05050505050505050505050505050505', 0, 'model', zeroblob(32), 'started', 100, 1)",
+        ] {
+            sqlx::query(row).execute(&db.state).await.unwrap();
+        }
+        // The pool of the writer has one connection.
+        let level = async || -> i64 {
+            let level = sqlx::query_scalar("PRAGMA synchronous");
+            level.fetch_one(&db.state).await.unwrap()
+        };
+        let barrier = async || {
+            let most = localrsi_types::num::MicroUsd(300);
+            let attempt = db.reserve_attempt(&lease, step, most).await.unwrap();
+            (attempt, level().await)
+        };
+        let mut lowered = 0;
+        for round in 0..16 {
+            let (attempt, before) = barrier().await;
+            let free = localrsi_types::num::MicroUsd(0);
+            let mut ordinary = Box::pin(db.settle_attempt(&lease, attempt, free));
+            // Each time at another place, twice at each.
+            for _ in 0..round / 2 {
+                if futures_util::poll!(&mut ordinary).is_ready() {
+                    break;
+                }
+                // SQLite does what it was told, and nobody takes the answer.
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            drop(ordinary);
+            lowered += usize::from(level().await == 1);
+            let (_, after) = barrier().await;
+            assert_eq!([before, after], [2, 2], "round {round}");
+        }
+        assert!(lowered >= 12, "{lowered} of the writes had begun");
+        // What ends well is still not synced, and so is what follows a barrier.
+        let (attempt, _) = barrier().await;
+        let free = localrsi_types::num::MicroUsd(0);
+        db.settle_attempt(&lease, attempt, free).await.unwrap();
+        assert_eq!(level().await, 1);
     }
 
     /// The writer keeps the ends of the run in memory. They are those of the database after every
