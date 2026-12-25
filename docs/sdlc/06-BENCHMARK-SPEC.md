@@ -839,7 +839,7 @@ Fairness rules: it passes the same functional fixtures as the Rust code, it is w
 
 **SYS-7.** There are always more agents ready than lanes, so a lane that becomes free is filled at once. What lies between the end of one call and the start of the next is the scheduler alone: the end of the call, the reducer, the grant, the commit with both, and the dispatch of a prompt that was put together during the commit. The answer is read while the lane has its next call already (`CallEnded`, `08`, CP-37). When 4 others are being read, and on a route whose cache is in the lane, reading it is a part of the gap. The process counts these gaps in buckets that are 1% wide, and the receipt has the buckets. The percentiles are recomputed from them. Fewer than 100 gaps are void.
 
-**SYS-8.** The parent reads the resident set every 5 s with `ps`, and the receipt has every sample. The slope is a least-squares line through the samples after the warm-up. Neighbouring samples are alike, so its 95% interval uses the standard error of Newey and West over `1.3 sqrt(n)` lags with the quantiles of Kiefer and Vogelsang, and it is never narrower than the 16 KiB pages allow.
+**SYS-8.** The parent reads the resident set every 5 s with `ps`, and the receipt has every sample. The slope is a least-squares line through the samples of the window. Neighbouring samples are alike, so its 95% interval uses the standard error of Newey and West over `1.3 sqrt(n)` lags with the quantiles of Kiefer and Vogelsang, and it is never narrower than the 16 KiB pages allow.
 
 | Interval | Verdict of G-B4-10 |
 | :--- | :--- |

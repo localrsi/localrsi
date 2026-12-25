@@ -6,6 +6,10 @@
 //! small DataFusion source, `monty` workers and the memory governor. Only the model is a fake.
 //! It waits as long as a model would and gives answers from the whole range of actions.
 //!
+//! The parent makes the data and the [`Script`] of the model. The process that is weighed only
+//! reads them, as `discover <dir>` does: what a generator leaves in the allocator is no part of a
+//! swarm (`11f`, section 10).
+//!
 //! The parent reads the resident set every 5 s and writes the samples into the receipt. The slope
 //! is computed from them, by this file, also when a receipt is verified.
 
@@ -141,7 +145,25 @@ pub(super) fn load_share(overhead: Option<Overhead>, soak: &Map<String, Value>) 
 
 // ---------------------------------------------------------------- the process
 
-/// `localrsi __swarm-soak <dir> <load as JSON>`. Runs until its standard input ends.
+/// Files that [`prepare`] writes for the process, in its directory.
+const DATA: &str = "data";
+const ONTOLOGY: &str = "ontology.yaml";
+const SCRIPT: &str = "script.json";
+
+/// Makes everything that the process reads. CPU work, and much more memory than a swarm has.
+fn prepare(dir: &Path, seed: u64) -> anyhow::Result<()> {
+    let db = trapbench::generate(seed, "S1-1", trapbench::Scale::Smoke)
+        .map_err(|error| anyhow!(error))?;
+    let data = dir.join(DATA);
+    private::build(&data)?;
+    db.write_csv(&data)?;
+    write_atomic(&dir.join(ONTOLOGY), ontology(&db).as_bytes())?;
+    let script = serde_json::to_vec(&Script::of(&db))?;
+    write_atomic(&dir.join(SCRIPT), &script)
+}
+
+/// `localrsi __swarm-soak <dir> <load as JSON>`, after [`prepare`]. Runs until its standard input
+/// ends.
 pub fn main(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     let arguments: Vec<String> = arguments
         .filter_map(|word| word.into_string().ok())
@@ -176,14 +198,8 @@ async fn swarm(dir: &Path, load: Load) -> anyhow::Result<Value> {
         let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
         stop.cancel();
     });
-    let db = trapbench::generate(load.seed, "S1-1", trapbench::Scale::Smoke)
-        .map_err(|error| anyhow!(error))?;
-    let data = dir.join("data");
-    private::build(&data)?;
-    db.write_csv(&data)?;
-    let ontology_file = dir.join("ontology.yaml");
-    write_atomic(&ontology_file, ontology(&db).as_bytes())?;
-
+    let script: Script = serde_json::from_slice(&std::fs::read(dir.join(SCRIPT))?)?;
+    let (data, ontology_file) = (dir.join(DATA), dir.join(ONTOLOGY));
     let (project, seed, agents) = (dir.join("project"), load.seed, load.agents);
     let line = [
         "localrsi".to_owned(),
@@ -218,7 +234,7 @@ async fn swarm(dir: &Path, load: Load) -> anyhow::Result<Value> {
     config.agent.max_tool_calls = 2_000;
     let launch = Launch {
         schema_version: discover::LAUNCH_SCHEMA,
-        name: db.scenario.clone(),
+        name: script.scenario.clone(),
         source: SourceRecord::Files {
             paths: vec![std::path::absolute(&data)?],
         },
@@ -231,8 +247,7 @@ async fn swarm(dir: &Path, load: Load) -> anyhow::Result<Value> {
         backend: BackendChoice::new(&args.backend, Some(&name)),
         routes: Vec::new(),
     };
-    let model = Arc::new(Paced::new(name, load, &db, app.redactor.clone()));
-    drop(db);
+    let model = Arc::new(Paced::new(name, load, script, app.redactor.clone()));
     let route = Route {
         backend: model.clone(),
         adapter: None,
@@ -447,24 +462,25 @@ impl Gaps {
     }
 }
 
-/// A fake model that takes its time. Its answers cover every action, valid and not.
-struct Paced {
-    descriptor: ModelDescriptor,
-    load: Load,
-    redactor: Arc<dyn Redactor>,
+/// What the model needs to know of the database, and no row of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Script {
+    scenario: String,
     /// Table, category columns and amount of the queries.
     fact: String,
     groups: Vec<String>,
     amount: String,
+    /// Claims with [`Self::HOLE`] where the constant of their condition goes.
     claims: Vec<String>,
-    asked: AtomicU64,
-    gaps: Arc<Mutex<Gaps>>,
 }
 
-impl Paced {
-    fn new(name: String, load: Load, db: &Database, redactor: Arc<dyn Redactor>) -> Self {
-        let mut descriptor = model::generic(&name);
-        descriptor.backend = BackendKind::Fake;
+impl Script {
+    /// Constants that a claim can have, from 1.
+    const VALUES: u64 = 150;
+    /// A number, because the condition has one there. No column has it.
+    const HOLE: u64 = 918_273_645;
+
+    fn of(db: &Database) -> Self {
         let fact = db.outcome_table.clone();
         // Every skin has the same columns under other names (`06` section 2.2).
         let columns = db
@@ -472,46 +488,47 @@ impl Paced {
             .map(|table| table.columns.clone())
             .unwrap_or_default();
         let column = |at: usize| columns.get(at).cloned().unwrap_or_default();
-        let mut claims = Vec::new();
-        for value in 1..=150 {
-            for (at, measure) in [
-                (2, Measure::Rate),
-                (3, Measure::Rate),
-                (2, Measure::MeanAmount),
-                (3, Measure::MeanAmount),
-            ] {
-                let claim = Claim {
-                    scenario_id: db.scenario.clone(),
-                    measure,
-                    predicate: vec![Condition {
-                        table: fact.clone(),
-                        column: column(at),
-                        op: Op::Lt,
-                        value: json!(value),
-                        lag_days: 0,
-                    }],
-                    direction: Direction::Up,
-                    effect: 0.1,
-                    adjusted_for: Vec::new(),
-                };
-                claims.push(claim_action("SOAK", db, &claim));
-            }
-        }
+        let claims = [
+            (2, Measure::Rate),
+            (3, Measure::Rate),
+            (2, Measure::MeanAmount),
+            (3, Measure::MeanAmount),
+        ];
+        let claims = claims.map(|(at, measure)| Self::action(db, column(at), measure, Self::HOLE));
         Self {
-            descriptor,
-            load,
-            redactor,
+            scenario: db.scenario.clone(),
             groups: [2, 3, 5, 6].map(column).to_vec(),
             amount: column(7),
             fact,
-            claims,
-            asked: AtomicU64::new(0),
-            gaps: Arc::new(Mutex::new(Gaps::new(load))),
+            claims: claims.to_vec(),
         }
     }
 
-    fn gaps(&self) -> std::sync::MutexGuard<'_, Gaps> {
-        self.gaps.lock().unwrap_or_else(PoisonError::into_inner)
+    fn action(db: &Database, column: String, measure: Measure, below: u64) -> String {
+        let claim = Claim {
+            scenario_id: db.scenario.clone(),
+            measure,
+            predicate: vec![Condition {
+                table: db.outcome_table.clone(),
+                column,
+                op: Op::Lt,
+                value: json!(below),
+                lag_days: 0,
+            }],
+            direction: Direction::Up,
+            effect: 0.1,
+            adjusted_for: Vec::new(),
+        };
+        claim_action("SOAK", db, &claim)
+    }
+
+    /// One of 600 claims.
+    fn claim(&self, pick: u64) -> String {
+        let kinds = self.claims.len().max(1) as u64;
+        let value = 1 + pick / kinds % Self::VALUES;
+        let claim = self.claims.get((pick % kinds) as usize);
+        let claim = claim.map_or("", String::as_str);
+        claim.replace(&Self::HOLE.to_string(), &value.to_string())
     }
 
     fn query(&self, group: u64, constant: u64) -> String {
@@ -538,9 +555,7 @@ impl Paced {
         match kind {
             0..60 => json!({"action": "query", "sql": self.query(pick, pick / 4 % 100)}),
             60..75 => json!({"action": "query", "sql": self.query(pick, 1_000_000 + pick % (1 << 40))}),
-            75..90 => {
-                return self.claims[pick as usize % self.claims.len().max(1)].clone();
-            }
+            75..90 => return self.claim(pick),
             90..95 if transform => {
                 let (fact, amount) = (&self.fact, &self.amount);
                 let site = &self.groups[0];
@@ -561,6 +576,35 @@ impl Paced {
             _ => return "I would rather look at the weather.".to_owned(),
         }
         .to_string()
+    }
+}
+
+/// A fake model that takes its time. Its answers cover every action, valid and not.
+struct Paced {
+    descriptor: ModelDescriptor,
+    load: Load,
+    redactor: Arc<dyn Redactor>,
+    script: Script,
+    asked: AtomicU64,
+    gaps: Arc<Mutex<Gaps>>,
+}
+
+impl Paced {
+    fn new(name: String, load: Load, script: Script, redactor: Arc<dyn Redactor>) -> Self {
+        let mut descriptor = model::generic(&name);
+        descriptor.backend = BackendKind::Fake;
+        Self {
+            descriptor,
+            load,
+            redactor,
+            script,
+            asked: AtomicU64::new(0),
+            gaps: Arc::new(Mutex::new(Gaps::new(load))),
+        }
+    }
+
+    fn gaps(&self) -> std::sync::MutexGuard<'_, Gaps> {
+        self.gaps.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -604,7 +648,7 @@ impl InferenceBackend for Paced {
         let said =
             |message: &&localrsi_types::inference::ChatMessage| message.role == ChatRole::Assistant;
         let turn = request.messages.iter().filter(said).count();
-        let text = self.act(system, turn, mix(self.load.seed, 2 * n));
+        let text = self.script.act(system, turn, mix(self.load.seed, 2 * n));
         let prompt: usize = request.messages.iter().map(|m| m.content.get().len()).sum();
         // A server has read the prompt long before its answer is there.
         drop(request);
@@ -648,6 +692,8 @@ impl InferenceBackend for Paced {
 pub(super) async fn measure(exe: &Path, scratch: &Path, load: Load) -> anyhow::Result<Vec<Trial>> {
     let dir = scratch.join("swarm");
     private::build(&dir)?;
+    let (place, seed) = (dir.clone(), load.seed);
+    tokio::task::spawn_blocking(move || prepare(&place, seed)).await??;
     let log = dir.join("stderr.log");
     // It can quote whatever the process says, so nobody else reads it, whatever the umask (M-1).
     let stderr = private::create(&log)?;
@@ -1350,6 +1396,31 @@ mod tests {
     fn gaps_start() -> Instant {
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         *START.get_or_init(Instant::now)
+    }
+
+    /// `11f`, section 10: the process that is weighed reads what its parent has made: the claims it
+    /// would have made itself, and little enough to keep.
+    #[test]
+    fn the_script_says_what_the_database_would() {
+        let scratch = tempfile::tempdir().unwrap();
+        prepare(scratch.path(), 1).unwrap();
+        let text = std::fs::read(scratch.path().join(SCRIPT)).unwrap();
+        assert!(text.len() < 16 * 1_024, "{} bytes", text.len());
+        let script: Script = serde_json::from_slice(&text).unwrap();
+        let db = trapbench::generate(1, "S1-1", trapbench::Scale::Smoke).unwrap();
+        assert_eq!(script, Script::of(&db));
+        let columns = &db.table(&db.outcome_table).unwrap().columns;
+        let mut different = std::collections::BTreeSet::new();
+        for pick in 0..600 {
+            let measure = [Measure::Rate, Measure::MeanAmount][(pick / 2 % 2) as usize];
+            let column = columns[2 + (pick % 2) as usize].clone();
+            let claim = script.claim(pick);
+            assert_eq!(claim, Script::action(&db, column, measure, 1 + pick / 4));
+            different.insert(claim);
+        }
+        assert_eq!(different.len(), 600);
+        assert_eq!(script.claim(600), script.claim(0));
+        assert!(scratch.path().join(DATA).is_dir() && scratch.path().join(ONTOLOGY).is_file());
     }
 
     /// Found when a battery at 13% paused the swarm: no step was slow and no byte was added.
