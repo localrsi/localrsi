@@ -50,12 +50,12 @@ arrow-schema = "60.2.0"
 arrow-ipc = { version = "60.2.0", features = ["zstd"] }
 datafusion = { version = "56.0.0", default-features = false, features = ["sql", "parquet", "datetime_expressions", "math_expressions", "string_expressions", "unicode_expressions", "recursive_protection"] }
 sqlparser = "=0.63.0"
-object_store = { version = "0.14.3", default-features = false, features = ["fs", "aws-base", "reqwest", "ring"] }
+object_store = { version = "0.14.3", default-features = false, features = ["fs"] }
 
 # --- durable state --------------------------------------------------------
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "migrate", "macros"] }
 lru = "0.19.2"
-zstd = "0.14.5"
+zstd = { version = "0.14.5", default-features = false }
 croner = { version = "5.1.0", default-features = false, features = ["std", "jiff"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 
@@ -121,12 +121,10 @@ localrsi-sql-vault = { opt-level = 3 }
 localrsi-redact = { opt-level = 3 }
 aho-corasick = { opt-level = 3 }
 memchr = { opt-level = 3 }
-# Statistics
-localrsi-verifier = { opt-level = 3 }
-# NFR-011: each step is hashed, compressed and committed
+# NFR-011: each step is hashed and compressed
 blake3 = { opt-level = 3 }
 zstd-sys = { opt-level = 3 }
-libsqlite3-sys = { opt-level = 3 }
-# `monty`, the Arrow kernels and `highs-sys` are back at "z", in the order of `07` section 6.2: with
-# every crate wired the binary had 43.17 MB (NFR-035). `monty` still runs B4's programs 130 times
-# faster than a fresh CPython at level 3 (G-B4-07 needs 10), and HiGHS solves small MILPs only.
+# `monty`, the Arrow kernels, `highs-sys`, `libsqlite3-sys` and `localrsi-verifier` stay at "z",
+# in the order of `07` section 6.2: with every crate wired the binary had 43.17 MB (NFR-035).
+# `monty` still runs B4's programs 130 times faster than a fresh CPython at level 3 (G-B4-07 needs
+# 10), and HiGHS solves small MILPs only.

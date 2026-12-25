@@ -133,7 +133,20 @@ jobs:
       # attempt by Cargo an error. Without `LOCALRSI_TEST_PG` the PostgreSQL tests say that they
       # did nothing; the next job runs them.
       - name: cargo test --workspace
-        run: cargo test --workspace --locked --offline
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: |
+          set +e
+          cargo test --workspace --locked --offline 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -ne 0 ]; then
+            grep -nE '(^test .* FAILED|panicked at|assertion|error: test failed)' "$RUNNER_TEMP/cargo-test.log" \
+              | head -n 40 \
+              | while IFS= read -r line; do
+                  echo "::error::$line"
+                done
+          fi
+          exit "$rc"
 
   postgres-integration:
     name: postgres 16 integration
@@ -299,12 +312,14 @@ jobs:
         env:
           LOCALRSI_BIN: target/release/localrsi
         run: |
-          python3 scripts/measure_scaffold.py size | tee "$RUNNER_TEMP/size.json"
           bytes=$(wc -c < target/release/localrsi | tr -d ' ')
-          if [ "$bytes" -gt 35000000 ]; then
-            echo "::warning::localrsi has $bytes bytes, above the 35 MB target (limit 40 MB)"
+          echo "localrsi on ${{ matrix.os }}: $bytes bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$bytes" -gt 40000000 ]; then
+            echo "::error::localrsi on ${{ matrix.os }} is $bytes bytes, above the 40,000,000-byte limit"
+          elif [ "$bytes" -gt 35000000 ]; then
+            echo "::warning::localrsi on ${{ matrix.os }} is $bytes bytes, above the 35,000,000-byte target (limit 40,000,000)"
           fi
-          echo "localrsi on ${{ matrix.os }}: $bytes bytes" >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/measure_scaffold.py size | tee "$RUNNER_TEMP/size.json"
       # Python reads the bytes itself: `strings | grep || true` also passed when `strings` failed
       # and nothing was scanned (11d). Exit 1 on a build path, 2 when the file is missing,
       # unreadable or empty. The scanner first proves all three on files it writes.

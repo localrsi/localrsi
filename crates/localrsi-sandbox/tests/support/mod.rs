@@ -67,6 +67,9 @@ fn build() -> PathBuf {
     if !cfg!(debug_assertions) {
         build.arg("--release");
     }
+    if std::env::var_os("CARGO_NET_OFFLINE").is_some() {
+        build.arg("--offline");
+    }
     let built = build.output().unwrap();
     let errors = String::from_utf8_lossy(&built.stderr);
     assert!(built.status.success(), "{errors}");

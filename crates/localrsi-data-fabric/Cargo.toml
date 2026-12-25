@@ -20,8 +20,8 @@ datafusion = { workspace = true }
 futures-util = { workspace = true }
 getrandom = { workspace = true }
 object_store = { workspace = true }
-# Turns on TLS in the `reqwest` that `object_store` uses. Without it `aws-base` does not compile.
-reqwest = { workspace = true }
+# Turns on TLS in the `reqwest` that `object_store` uses when `s3` is enabled.
+reqwest = { workspace = true, optional = true }
 serde = { workspace = true }
 serde-saphyr = { workspace = true }
 serde_json = { workspace = true }
@@ -30,6 +30,10 @@ sysinfo = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+
+[features]
+default = []
+s3 = ["object_store/aws-base", "object_store/reqwest", "object_store/ring", "dep:reqwest"]
 
 [dev-dependencies]
 proptest = { workspace = true }

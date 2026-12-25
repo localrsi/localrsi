@@ -135,34 +135,38 @@ fn trusted_interpreter(path: &Path, uid: u32) -> bool {
 /// The interpreter of every Python child (`11d`, High: `python3` came from the ambient `PATH`, so
 /// a writable directory early on it, or `.`, chose the code that receives Vault documents).
 ///
-/// `LOCALRSI_PYTHON` must be an absolute path. Without it, the first `python3` in an absolute
-/// `PATH` directory is a candidate; relative entries are skipped. Either way the candidate's links
-/// are resolved and the resolved file must pass [`trusted_interpreter`]. That resolved path runs,
-/// not the name.
+/// `LOCALRSI_PYTHON` must be an absolute path and pass [`trusted_interpreter`]. Without it, each
+/// `python3` in an absolute `PATH` directory is resolved in order and the first that passes
+/// [`trusted_interpreter`] is chosen; relative entries and untrusted directories are skipped. That
+/// resolved path runs, not the name.
 pub(super) fn python() -> anyhow::Result<PathBuf> {
-    let candidate = match std::env::var_os("LOCALRSI_PYTHON") {
-        Some(path) => {
-            let path = PathBuf::from(path);
-            if !path.is_absolute() {
-                return Err(untrusted_python());
-            }
-            path
+    let uid = own_uid()?;
+    if let Some(path) = std::env::var_os("LOCALRSI_PYTHON") {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() {
+            return Err(untrusted_python());
         }
-        None => std::env::var_os("PATH")
-            .and_then(|paths| {
-                std::env::split_paths(&paths)
-                    .filter(|dir| dir.is_absolute())
-                    .map(|dir| dir.join("python3"))
-                    .find(|path| path.is_file())
-            })
-            .ok_or_else(untrusted_python)?,
-    };
-    let resolved = fs::canonicalize(&candidate).map_err(|_| untrusted_python())?;
-    if trusted_interpreter(&resolved, own_uid()?) {
-        Ok(resolved)
-    } else {
-        Err(untrusted_python())
+        let resolved = fs::canonicalize(&path).map_err(|_| untrusted_python())?;
+        return if trusted_interpreter(&resolved, uid) {
+            Ok(resolved)
+        } else {
+            Err(untrusted_python())
+        };
     }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths).filter(|dir| dir.is_absolute()) {
+            let candidate = dir.join("python3");
+            if !candidate.is_file() {
+                continue;
+            }
+            if let Ok(resolved) = fs::canonicalize(&candidate)
+                && trusted_interpreter(&resolved, uid)
+            {
+                return Ok(resolved);
+            }
+        }
+    }
+    Err(untrusted_python())
 }
 
 /// A Python command with a scrubbed environment, isolated mode and no bytecode files, run by the
@@ -1056,8 +1060,15 @@ mod tests {
     #[test]
     fn only_an_interpreter_that_nobody_else_can_change_is_trusted() {
         let uid = own_uid().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+        // Use `/tmp` (root-owned sticky dir) when available so a host or CI `$TMPDIR` with
+        // group-writable ancestors does not mask the permissions this test sets on `bin`/`python3`.
+        let dir = if Path::new("/tmp").is_dir() {
+            tempfile::tempdir_in("/tmp").unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        };
         let root = fs::canonicalize(dir.path()).unwrap();
+        fs::set_permissions(&root, Permissions::from_mode(0o755)).unwrap();
         let bin = root.join("bin");
         fs::create_dir(&bin).unwrap();
         let python = bin.join("python3");
